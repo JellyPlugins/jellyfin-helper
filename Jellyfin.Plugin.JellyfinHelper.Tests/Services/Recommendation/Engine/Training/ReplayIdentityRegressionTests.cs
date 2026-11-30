@@ -61,7 +61,7 @@ public sealed class ReplayIdentityRegressionTests
             AllowedItemIds = profile.AccessibleItemIds, AllowedTitleKeys = titles.Values.ToHashSet(), TitleKeysByItemId = titles
         };
         using var service = new TrainingService(watch.Object, feedback.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger>()) { ChoiceHistory = history };
-        var batch = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [new HeuristicScoringStrategy(), new[] { new RecommendationResult { UserId = user } }, null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [new HeuristicScoringStrategy(), new[] { new RecommendationResult { UserId = user } }, null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var choice = Assert.Single(examples, row => row.Choice is not null).Choice!;
         Assert.Equal(retain ? 2 : 1, choice.Alternatives.Length);
@@ -114,7 +114,7 @@ public sealed class ReplayIdentityRegressionTests
             AllowedItemIds = profile.AccessibleItemIds, AllowedTitleKeys = titles.Values.ToHashSet(), TitleKeysByItemId = titles
         };
         using var service = new TrainingService(watch.Object, feedback.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger>()) { ChoiceHistory = history };
-        var batch = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [new HeuristicScoringStrategy(), new[] { new RecommendationResult { UserId = user } }, null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [new HeuristicScoringStrategy(), new[] { new RecommendationResult { UserId = user } }, null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var replay = Assert.Single(examples, row => row.Choice is not null);
         Assert.Equal(chosenKey, replay.ObservationId);

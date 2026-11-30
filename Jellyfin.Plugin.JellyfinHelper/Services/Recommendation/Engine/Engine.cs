@@ -667,7 +667,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         var ratingScore = isUnrated
             ? EngineConstants.ColdStartUnratedRatingPrior
             : ContentScoring.ComputeCombinedCriticScore(candidate.CommunityRating, candidate.CriticRating);
-        var recencyScore = ContentScoring.ComputeRecencyScore(candidate.PremiereDate ?? candidate.DateCreated ?? DateTime.UnixEpoch);
+        var recencyScore = ContentScoring.ComputeRecencyScore(candidate.PremiereDate ?? candidate.DateCreated ?? DateTime.UnixEpoch, candidate.RecencyReferenceAtUtc);
 
         if (useCommunityPrior && maxLogPopularity > 0.0)
         {
@@ -1566,7 +1566,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         CancellationToken cancellationToken = default)
     {
         var content = GetCapturedOrLiveContent(candidate, context.ContentAffinityLookup);
-        var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow);
+        var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow, context.ScoringAt);
         var genres = content.EffectiveGenres;
         var genreScore = SimilarityComputer.ComputeGenreSimilarity(genres, context.GenrePreferences, context.GenreNormSq);
         var collabScore = ContentScoring.ComputeCollaborativeScore(candidate.Id, context.CoOccurrence, context.CollaborativeMax);

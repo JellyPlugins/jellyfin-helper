@@ -17,6 +17,9 @@ public sealed record TitleScoringMetadataSnapshot
     /// <summary>Gets the actual UTC read boundary.</summary>
     public DateTime AcquiredAtUtc { get; init; }
 
+    /// <summary>Gets the age-feature reference clock, distinct from acquisition and publication.</summary>
+    public DateTime RecencyReferenceAtUtc { get; init; }
+
     /// <summary>Gets the observed community rating, or null when unavailable.</summary>
     public float? CommunityRating { get; init; }
 
@@ -35,12 +38,14 @@ public sealed record TitleScoringMetadataSnapshot
     /// <summary>Captures the already-read owning title without an additional library or network lookup.</summary>
     /// <param name="item">The allowed physical movie or series.</param>
     /// <param name="acquiredAtUtc">The actual read instant.</param>
+    /// <param name="recencyReferenceAtUtc">Optional fixed scoring clock; never used to backdate acquisition.</param>
     /// <returns>Immutable numeric inputs with truthful acquisition.</returns>
-    internal static TitleScoringMetadataSnapshot Capture(BaseItem item, DateTime acquiredAtUtc) => new()
+    internal static TitleScoringMetadataSnapshot Capture(BaseItem item, DateTime acquiredAtUtc, DateTime? recencyReferenceAtUtc = null) => new()
     {
         SourceItemId = item.Id,
         IsSeries = item is Series,
         AcquiredAtUtc = DateTimeNormalization.ToUtc(acquiredAtUtc),
+        RecencyReferenceAtUtc = DateTimeNormalization.ToUtc(recencyReferenceAtUtc ?? acquiredAtUtc),
         CommunityRating = ValidRating(item.CommunityRating),
         CriticRating = ValidRating(item.CriticRating),
         PremiereDate = ValidDate(item.PremiereDate),
