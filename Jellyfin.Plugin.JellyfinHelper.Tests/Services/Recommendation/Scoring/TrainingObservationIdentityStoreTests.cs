@@ -1,4 +1,8 @@
 using System.IO.Abstractions.TestingHelpers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Xunit;
 
@@ -116,6 +120,199 @@ public sealed class TrainingObservationIdentityStoreTests
         var row = Assert.Single(store.Normalize([Example(changed)], [new(User, Item, 12, false)]));
         Assert.Equal(first, row.ObservationId);
         Assert.True(row.IdentityQuarantined);
+    }
+
+    [Fact]
+    public void AnObservationRegisteredBeforeItsPhysicalReferenceCanResolveItsFirstProvider()
+    {
+        var store = new TrainingObservationIdentityStore();
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        store.Normalize([Example(library)], []);
+        var row = Assert.Single(store.Normalize([Example(provider)], [new(User, Item, 11, false)]));
+        Assert.Equal(library, row.ObservationId);
+        Assert.False(row.IdentityQuarantined);
+    }
+
+    [Fact]
+    public void ARepeatedNormalizationValidatesDiskWithoutRewritingOrLosingAliases()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "unchanged-observation-bindings.json"));
+        var writes = 0;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) => { writes++; files.File.WriteAllText(target, text); });
+        var row = Example(TrainingExample.CreateLibraryObservationId(User, Item));
+        store.Normalize([row], [new(User, Item, 0, false)]);
+        var before = files.File.ReadAllText(path);
+        store.Normalize([row], [new(User, Item, 0, false)], required: true);
+        Assert.Equal(2, writes);
+        Assert.Equal(before, files.File.ReadAllText(path));
+        files.File.WriteAllText(path, "{");
+        Assert.Throws<JsonException>(() => store.Normalize([row], [], required: true));
+        Assert.Equal(2, writes);
+        Assert.Equal("{", files.File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void AnUncommittedEmptyViewLoadsBindingsPublishedBeforeItsNextNormalization()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "late-observation-bindings.json"));
+        var waiting = Store(files, path);
+        Assert.Empty(waiting.Normalize([], []));
+        Store(files, path).Normalize([Example(TrainingExample.CreateLibraryObservationId(User, Item))], [new(User, Item, 0, false)]);
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        Assert.Equal(TrainingExample.CreateLibraryObservationId(User, Item), Assert.Single(waiting.Normalize([Example(provider)], [new(User, Item, 11, false)], required: true)).ObservationId);
+    }
+
+    [Fact]
+    public void AValidButChangedRegistryCannotOverwriteAnAlreadyCommittedInMemoryBinding()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "changed-observation-bindings.json"));
+        var store = Store(files, path);
+        var row = Example(TrainingExample.CreateLibraryObservationId(User, Item));
+        store.Normalize([row], [new(User, Item, 0, false)]);
+        var node = JsonNode.Parse(files.File.ReadAllText(path))!;
+        node["Entries"]![row.ObservationId.ToString()]!["IsLibrary"] = false;
+        RecomputeChecksum(node);
+        var changed = node.ToJsonString();
+        files.File.WriteAllText(path, changed);
+        Assert.Throws<IOException>(() => store.Normalize([row], [], required: true));
+        Assert.Equal(changed, files.File.ReadAllText(path));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("entries")]
+    [InlineData("version")]
+    [InlineData("checksum")]
+    [InlineData("empty-key")]
+    [InlineData("empty-user")]
+    [InlineData("empty-root")]
+    [InlineData("missing-root")]
+    [InlineData("null-binding")]
+    [InlineData("foreign-root")]
+    [InlineData("quarantine")]
+    public void InvalidBindingEnvelopesNeverResetOrRewriteExistingEvidence(string damage)
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "invalid-observation-bindings.json"));
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        Store(files, path).Normalize([Example(provider)], [new(User, Item, 11, false)]);
+        var node = JsonNode.Parse(files.File.ReadAllText(path))!;
+        var entries = (JsonObject)node["Entries"]!;
+        var library = TrainingExample.CreateLibraryObservationId(User, Item).ToString();
+        switch (damage)
+        {
+            case "entries": node["Entries"] = null; break;
+            case "version": node["Version"] = 2; break;
+            case "checksum": node["Checksum"] = "invalid"; break;
+            case "empty-key": entries[Guid.Empty.ToString()] = entries[library]!.DeepClone(); break;
+            case "empty-user": entries[library]!["User"] = Guid.Empty.ToString(); break;
+            case "empty-root": entries[library]!["Root"] = Guid.Empty.ToString(); break;
+            case "missing-root": entries[library]!["Root"] = Guid.NewGuid().ToString(); break;
+            case "null-binding": entries[library] = null; break;
+            case "foreign-root": entries[library]!["User"] = Guid.NewGuid().ToString(); break;
+            case "quarantine": entries[library]!["Quarantined"] = true; break;
+        }
+
+        if (damage is not ("null" or "entries" or "checksum")) RecomputeChecksum(node);
+        var damaged = damage == "null" ? "null" : node.ToJsonString();
+        files.File.WriteAllText(path, damaged);
+        Assert.Throws<IOException>(() => Store(files, path).Normalize([Example(provider)], [], required: true));
+        Assert.Equal(damaged, files.File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void AliasAndByteBudgetsDeferFittingWithoutPublishingPartialBindings()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "bounded-observation-bindings.json"));
+        var limited = new TrainingObservationIdentityStore(path, files, files.File.WriteAllText, maximumAliases: 1);
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        limited.Normalize([Example(library)], [new(User, Item, 0, false)]);
+        var before = files.File.ReadAllText(path);
+        Assert.Throws<IOException>(() => limited.Normalize([Example(library)], [new(User, Item, 11, false)]));
+        Assert.Equal(before, files.File.ReadAllText(path));
+        var tooSmall = new TrainingObservationIdentityStore(path, files, files.File.WriteAllText, maximumFileBytes: 1);
+        Assert.Throws<IOException>(() => tooSmall.Normalize([], []));
+        var newPath = path + ".new";
+        var cannotPublish = new TrainingObservationIdentityStore(newPath, files, files.File.WriteAllText, maximumFileBytes: 1);
+        Assert.Throws<IOException>(() => cannotPublish.Normalize([Example(library)], []));
+        Assert.False(files.File.Exists(newPath));
+        Assert.False(files.File.Exists(newPath + ".required"));
+    }
+
+    [Theory]
+    [InlineData(0, 1024)]
+    [InlineData(1, 0)]
+    public void NonpositivePersistenceBudgetsAreRejected(int aliases, int bytes)
+        => Assert.Throws<ArgumentOutOfRangeException>(() => new TrainingObservationIdentityStore(maximumAliases: aliases, maximumFileBytes: bytes));
+
+    [Fact]
+    public void AliasesCannotBeReusedUnderAnotherUserAndUnstableRowsStayUnchanged()
+    {
+        var store = new TrainingObservationIdentityStore();
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        store.Normalize([Example(library)], [new(User, Item, 0, false)]);
+        Assert.Throws<IOException>(() => store.Normalize([Example(library, Guid.NewGuid())], []));
+        var unstable = new TrainingExample { Features = new(), ObservationId = Guid.NewGuid(), UserId = User };
+        Assert.Same(unstable, Assert.Single(store.Normalize([unstable], [new(Guid.Empty, Item, 0, false), new(User, Guid.Empty, 0, false)])));
+    }
+
+    [Fact]
+    public void ChoiceAliasesAreDetachedDeduplicatedAndCannotCompareATitleWithItself()
+    {
+        var store = new TrainingObservationIdentityStore();
+        var first = Guid.NewGuid();
+        var duplicate = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(User, Item);
+        var row = Example(chosen);
+        row.Choice = new()
+        {
+            ChosenObservationId = chosen, ChosenItemId = Item, ChosenFeatures = row.Features.Copy(),
+            Alternatives = [new(TrainingExample.CreateLibraryObservationId(User, first), row.Features.Copy()), new(TrainingExample.CreateLibraryObservationId(User, duplicate), row.Features.Copy()), new(chosen, row.Features.Copy())]
+        };
+        var normalized = Assert.Single(store.Normalize([row], [new(User, Item, 0, false), new(User, first, 700, false), new(User, duplicate, 700, false)]));
+        var choice = Assert.IsType<RecommendationChoiceEvidence>(normalized.Choice);
+        Assert.Equal(TrainingExample.CreateProviderObservationId(User, 700, "movie"), Assert.Single(choice.Alternatives).ObservationId);
+        Assert.NotSame(row.Choice.ChosenFeatures, choice.ChosenFeatures);
+        choice.ChosenFeatures.GenreSimilarity = .9;
+        Assert.Equal(.4, row.Choice.ChosenFeatures.GenreSimilarity);
+        Assert.Equal(3, row.Choice.Alternatives.Length);
+        row.Choice = row.Choice with { Alternatives = [new(Guid.NewGuid(), row.Features.Copy())] };
+        Assert.Null(Assert.Single(store.Normalize([row], [])).Choice);
+        row.Choice = row.Choice with { ChosenFeatures = null! };
+        Assert.Null(Assert.Single(store.Normalize([row], [])).Choice);
+    }
+
+    [Fact]
+    public void TheProductionAtomicWriterPersistsBindingsBeforeRestart()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jfh-observation-identities-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Join(directory, "identities.json");
+        try
+        {
+            var library = TrainingExample.CreateLibraryObservationId(User, Item);
+            new TrainingObservationIdentityStore(path).Normalize([Example(library)], [new(User, Item, 0, false)]);
+            Assert.True(File.Exists(path));
+            Assert.False(new TrainingObservationIdentityStore(path).Matches(User, Item, library, library));
+            var restarted = new TrainingObservationIdentityStore(path);
+            Assert.Equal(library, Assert.Single(restarted.Normalize([Example(library)], [], required: true)).ObservationId);
+            Assert.True(restarted.Matches(User, Item, library, library));
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void RecomputeChecksum(JsonNode node)
+    {
+        var entries = (JsonObject)node["Entries"]!;
+        var payload = JsonSerializer.Serialize(entries.OrderBy(pair => Guid.Parse(pair.Key)).Select(pair => new KeyValuePair<Guid, JsonNode?>(Guid.Parse(pair.Key), pair.Value)));
+        node["Checksum"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
     }
 
     private static TrainingObservationIdentityStore Store(MockFileSystem files, string path)
