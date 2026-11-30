@@ -397,6 +397,32 @@ public sealed class ExternalCandidateFeatureImputationTests
         Assert.Equal(features.ToVector(), card.ScoringFeatures!.ToVector());
     }
 
+    [Theory]
+    [InlineData("movie")]
+    [InlineData("tv")]
+    public void EmptyDetailDateRetainsTheSourceYearOnTheRecommendationCard(string mediaType)
+    {
+        var placeholder = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var item = new TmdbDiscoverItem
+        {
+            Id = 123,
+            MediaType = mediaType,
+            SourceYear = 2024,
+            ReleaseDateFromYear = true,
+            ReleaseDate = mediaType == "movie" ? placeholder : null,
+            FirstAirDate = mediaType == "tv" ? placeholder : null
+        };
+        var type = typeof(SeerrDiscoveryService);
+        var flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        var detail = new SeerrMediaDetailResponse { ReleaseDate = mediaType == "movie" ? string.Empty : null, FirstAirDate = mediaType == "tv" ? string.Empty : null };
+        type.GetMethod("ApplyReleaseMetadata", flags)!.Invoke(null, [item, detail]);
+        Assert.Null(item.EffectiveReleaseDate);
+        Assert.False(item.ReleaseDateFromYear);
+        var card = (DiscoveryRecommendation)type.GetMethod("BuildRecommendation", flags)!
+            .Invoke(null, [item, BuildNumericFeatures(item, NumericMeans(.65, .2)), .5, new List<string>(), new HashSet<string>(), null, null])!;
+        Assert.Equal(2024, card.Year);
+    }
+
     private static double[] NumericMeans(double critic, double popularity)
     {
         var means = Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray();

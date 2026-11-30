@@ -94,7 +94,7 @@ public class TrainingServiceTests
         Assert.Equal(first.GeneratedAtUtc, second.GeneratedAtUtc);
         Assert.Equal(first.Features.ToVector(), second.Features.ToVector());
         Assert.Contains(TrainingExample.CreateProviderObservationId(user, 11, "movie"), second.ObservationAliases!);
-        Assert.Empty(recording.LastReceivedHeldOutSet!);
+        Assert.Empty(recording.LastReceivedHeldOutSet ?? []);
     }
 
     [Theory]

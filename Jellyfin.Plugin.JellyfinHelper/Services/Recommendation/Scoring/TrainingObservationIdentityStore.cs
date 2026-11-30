@@ -25,6 +25,8 @@ internal sealed class TrainingObservationIdentityStore
     private readonly int _maximumAliases;
     private readonly int _maximumFileBytes;
     private Dictionary<Guid, Binding>? _bindings;
+    private Dictionary<Guid, Binding>? _pendingBindings;
+    private string? _pendingEnvelope;
     private bool _committed;
 
     internal TrainingObservationIdentityStore(string? path = null, IFileSystem? files = null, Action<string, string>? write = null, int maximumAliases = MaximumAliases, int maximumFileBytes = MaximumFileBytes)
@@ -172,6 +174,11 @@ internal sealed class TrainingObservationIdentityStore
             return;
         }
 
+        if (_pendingBindings is { } pendingBindings && _pendingEnvelope is { } pendingEnvelope)
+        {
+            PublishPending(_path, pendingBindings, pendingEnvelope);
+        }
+
         if (!_files.File.Exists(_path))
         {
             if (required || _committed || _files.File.Exists(_path + ".required"))
@@ -221,14 +228,32 @@ internal sealed class TrainingObservationIdentityStore
             throw new IOException("Observation identity bindings exceed the bounded persistence budget.");
         }
 
-        _files.Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        if (!_files.File.Exists(_path + ".required"))
+        _pendingBindings = new Dictionary<Guid, Binding>(bindings);
+        _pendingEnvelope = envelope;
+        Publish(_path, envelope);
+        _pendingBindings = null;
+        _pendingEnvelope = null;
+        _committed = true;
+    }
+
+    private void PublishPending(string path, Dictionary<Guid, Binding> bindings, string envelope)
+    {
+        Publish(path, envelope);
+        _bindings = bindings;
+        _pendingBindings = null;
+        _pendingEnvelope = null;
+        _committed = true;
+    }
+
+    private void Publish(string path, string envelope)
+    {
+        _files.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        if (!_files.File.Exists(path + ".required"))
         {
-            _write(_path + ".required", Marker);
+            _write(path + ".required", Marker);
         }
 
-        _write(_path, envelope);
-        _committed = true;
+        _write(path, envelope);
     }
 
     private static string Payload(Dictionary<Guid, Binding> bindings) => JsonSerializer.Serialize(bindings.OrderBy(pair => pair.Key));

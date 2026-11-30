@@ -3485,7 +3485,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 ? "tv"
                 : MediaTypeMovie,
             Title = item.DisplayTitle,
-            Year = item.EffectiveReleaseDate?.Year,
+            Year = item.EffectiveReleaseDate?.Year ?? item.SourceYear,
             Score = score,
             ScoringFeatures = features.Copy(),
             TitleMetadata = item.TitleMetadata,

@@ -308,6 +308,33 @@ public sealed class TrainingObservationIdentityStoreTests
         }
     }
 
+    [Fact]
+    public void ATransientFirstPublicationCanBeRetriedByTheSameStoreButARestartStaysFailClosed()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "retry-observation-bindings.json"));
+        var failDataWrite = true;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            if (failDataWrite && target == path)
+            {
+                failDataWrite = false;
+                throw new IOException("transient publication failure");
+            }
+
+            files.File.WriteAllText(target, text);
+        });
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        Assert.Throws<IOException>(() => store.Normalize([Example(library)], [new(User, Item, 0, false)]));
+        Assert.True(files.File.Exists(path + ".required"));
+        Assert.False(files.File.Exists(path));
+        Assert.Throws<IOException>(() => Store(files, path).Normalize([], [], required: true));
+        Assert.False(files.File.Exists(path));
+        Assert.Equal(library, Assert.Single(store.Normalize([Example(library)], [])).ObservationId);
+        Assert.True(files.File.Exists(path));
+        Assert.True(store.Matches(User, Item, library, library));
+    }
+
     private static void RecomputeChecksum(JsonNode node)
     {
         var entries = (JsonObject)node["Entries"]!;
