@@ -540,6 +540,8 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │   ├── ModelSnapshotTests.cs                     # Detached continuing fits, Adam isolation, immutable v6 predictors and inference parity
 │       │   ├── LanguageFeatureImputationTests.cs           # Learned/Neural fitting-only priors, legacy refits/restart and normalization isolation
 │       │   ├── FeatureDerivationContractTests.cs           # Forward-only cohort markers and retained legacy inputs
+│       │   ├── RecommendationAuditRegressionTests.cs       # Raw imputation, undated opinions and genuine per-user discovery evidence
+│       │   ├── TrainingObservationIdentityStoreTests.cs     # Durable alias/holdout roles and fail-closed migration
 │       │   ├── ModelInputFeaturesTests.cs                   # Exact v6 inputs, bounded missing coordinates and fitting-only context means
 │       │   ├── ContentFitConfidenceTests.cs               # Score-space confidence without extra ML coordinates or double application
 │       │   ├── EnsembleAdmissionEvaluatorTests.cs        # Compatible observation views, independent calibration/acceptance and minority/incumbent protections
@@ -1571,7 +1573,17 @@ while the editor closes, including after Escape.
 - `ScoringHelper.cs`
 - `StrategySelector.cs`
 - `TrainingExample.cs`
+- `TrainingObservationIdentityStore.cs` - Durable, checksummed user/title bindings and conservative alias-conflict quarantine
 - `TrainingMath.cs` - Shared eligibility filtering, independent weighted validation loss and affine input-layer rebasing
+
+The current input derivation (v3, still 41 V6 coordinates) keeps external inputs
+independent of model means. Missing numeric fields use fitting-only model
+imputation; undated opinions never gain freshness from publication. Current
+fitting uses permanent alias bindings and cannot warm-start across changed input
+contracts. Existing predictions and spent acceptance receipts remain unchanged.
+
+- `TitleScoringMetadataSnapshot.cs` - Actual acquisition of owning-title ratings, premiere and library-addition dates
+- `TitleScoringMetadataSnapshotTests.cs` - Exact numeric capture, historical cutoffs and immutable recorded inputs
 
 Both learning strategies filter effective sample weights before minimum-data
 checks, normalization or optimizer updates. A batch below the optimizer's weight

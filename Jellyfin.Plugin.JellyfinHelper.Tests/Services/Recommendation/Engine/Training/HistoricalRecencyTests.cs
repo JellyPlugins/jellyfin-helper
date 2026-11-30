@@ -15,6 +15,12 @@ public sealed class HistoricalRecencyTests
     private static readonly DateTime Release = new(2026, 7, 1, 0, 0, 0, DateTimeKind.Utc);
     private static readonly DateTime Added = Prediction.AddDays(-7);
 
+    private static TitleScoringMetadataSnapshot Numeric(Guid item, bool series = false) => new()
+    {
+        SourceItemId = item, IsSeries = series, AcquiredAtUtc = Added,
+        PremiereDate = Release, DateCreated = Added, Year = 2026
+    };
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -45,13 +51,25 @@ public sealed class HistoricalRecencyTests
     public void OrganicStandalone_UsesDatedWatchOrStableHistoricalFallback(string type, bool dated)
     {
         var user = Guid.NewGuid();
-        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = type, Played = true, Year = 2026, DateCreated = Added, LastPlayedDate = dated ? Prediction : null }] };
+        var item = Guid.NewGuid();
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = type, Played = true, Year = 2026, DateCreated = Added, LastPlayedDate = dated ? Prediction : null, ScoringMetadata = Numeric(item, type == "Series") }] };
         var fallback = new RecommendationResult { UserId = user, GeneratedAt = Prediction };
 
         var built = TrainingDataBuilder.BuildExamples(dated ? [] : [fallback], [profile], TestContext.Current.CancellationToken);
 
         Assert.Equal(1, built.OrganicCount);
-        AssertRecency(Assert.Single(built.Examples), Release, Added, Prediction);
+        var example = Assert.Single(built.Examples);
+        if (dated)
+        {
+            AssertRecency(example, Release, Added, Prediction);
+        }
+        else
+        {
+            Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
+            Assert.False(example.Features.HasRecencyMetadata);
+            Assert.Equal(.5, example.Features.RecencyScore);
+            Assert.Empty(TrainingMath.FilterEffectiveExamples([example], Prediction, LearnedScoringStrategy.MinSampleWeight));
+        }
     }
 
     [Fact]
@@ -61,8 +79,8 @@ public sealed class HistoricalRecencyTests
         var series = Guid.NewGuid();
         var profile = new UserWatchProfile { UserId = user, WatchedItems =
         [
-            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction.AddDays(-3), DateCreated = Added },
-            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction, DateCreated = Added.AddDays(1) }
+            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction.AddDays(-3), DateCreated = Added, ScoringMetadata = Numeric(series, true) },
+            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction, DateCreated = Added.AddDays(1), ScoringMetadata = Numeric(series, true) }
         ] };
 
         var built = TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken);
@@ -111,7 +129,8 @@ public sealed class HistoricalRecencyTests
 
         var example = Assert.Single(built.Examples);
         Assert.Equal(interaction, example.GeneratedAtUtc); // Example weight follows the outcome; the feature does not.
-        Assert.Equal(recorded ? stored.RecencyScore : ContentScoring.ComputeRecencyScore(Release, Prediction), example.Features.RecencyScore);
+        Assert.Equal(recorded ? stored.RecencyScore : .5, example.Features.RecencyScore);
+        if (!recorded) Assert.False(example.Features.HasRecencyMetadata);
         Assert.Equal(recorded ? stored.LibraryAddedRecency : 0.5, example.Features.LibraryAddedRecency);
         if (recorded)
         {

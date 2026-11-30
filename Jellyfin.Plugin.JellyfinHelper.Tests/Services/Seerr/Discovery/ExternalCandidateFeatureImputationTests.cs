@@ -84,7 +84,7 @@ public sealed class ExternalCandidateFeatureImputationTests
     }
 
     [Fact]
-    public void Build_WithMeans_ImputesPlaceholdersButKeepsComputedFeatures()
+    public void Build_WithMeans_KeepsRawInputsAndImputesOnlyTheModelVector()
     {
         var profile = BuildActionHeavyProfile();
         var genrePrefs = PreferenceBuilder.BuildGenrePreferenceVector(profile);
@@ -109,9 +109,11 @@ public sealed class ExternalCandidateFeatureImputationTests
             profile,
             means);
 
-        // Placeholder features are imputed to their means.
-        Assert.Equal(means[(int)FeatureIndex.CollaborativeScore], features.CollaborativeScore, 9);
-        Assert.Equal(means[(int)FeatureIndex.LanguageAffinity], features.LanguageAffinity, 9);
+        Assert.Equal(.5, features.CollaborativeScore, 9);
+        Assert.Equal(.5, features.LanguageAffinity, 9);
+        var vector = features.ToModelVector(means);
+        Assert.Equal(means[(int)FeatureIndex.CollaborativeScore], vector[(int)FeatureIndex.CollaborativeScore], 9);
+        Assert.Equal(means[(int)FeatureIndex.LanguageAffinity], vector[(int)FeatureIndex.LanguageAffinity], 9);
 
         // Computed features are untouched: GenreSimilarity is high (candidate genre matches the profile) and
         // PopularityScore follows the 100/200 normalization, not a mean.
@@ -131,7 +133,7 @@ public sealed class ExternalCandidateFeatureImputationTests
         var features = ExternalCandidateFeatureBuilder.Build(new TmdbDiscoverItem { Id = 700, MediaType = "movie", GenreIds = [28], KnownPeople = null }, preferences, ["Favorite actor"], 2015, exposure, profile, firstMeans);
         Assert.False(features.HasPeopleMetadata);
         Assert.False(features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
-        Assert.Equal(firstMeans[(int)FeatureIndex.PeopleSimilarity], features.PeopleSimilarity);
+        Assert.Equal(0, features.PeopleSimilarity);
         var original = features.ToVector();
         foreach (var means in new[] { firstMeans, secondMeans })
         {
@@ -184,9 +186,10 @@ public sealed class ExternalCandidateFeatureImputationTests
         var features = Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([new DiscoveryFeedbackResult { UserId = user, Entries = [entry] }], new Dictionary<Guid, UserWatchProfile> { [user] = profile }, null, means, TestContext.Current.CancellationToken).Examples).Features;
         Assert.Equal(hasCredits, features.HasPeopleMetadata);
         Assert.Equal(hasCredits, features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
-        Assert.Equal(hasCredits ? 0.0 : means[(int)FeatureIndex.PeopleSimilarity], features.PeopleSimilarity);
+        Assert.Equal(0, features.PeopleSimilarity);
         var vector = features.ToModelVector(means);
-        Assert.Equal(features.PeopleSimilarity * features.GenreSimilarity, vector[(int)FeatureIndex.PeopleGenreInteraction]);
+        Assert.Equal(hasCredits ? 0 : means[(int)FeatureIndex.PeopleSimilarity], vector[(int)FeatureIndex.PeopleSimilarity]);
+        Assert.Equal(vector[(int)FeatureIndex.PeopleSimilarity] * features.GenreSimilarity, vector[(int)FeatureIndex.PeopleGenreInteraction]);
     }
 
     [Fact]
@@ -277,8 +280,8 @@ public sealed class ExternalCandidateFeatureImputationTests
         Assert.Equal(known, features.HasPopularityMetadata);
         Assert.Equal(known, features.IsExternalFeatureKnown(FeatureIndex.CombinedCriticScore));
         Assert.Equal(known, features.IsExternalFeatureKnown(FeatureIndex.PopularityScore));
-        Assert.Equal(critic, features.CombinedCriticScore, 10);
-        Assert.Equal(popularity, features.PopularityScore, 10);
+        Assert.Equal(known ? critic : .5, features.CombinedCriticScore, 10);
+        Assert.Equal(known ? popularity : 0, features.PopularityScore, 10);
         var raw = features.ToVector();
         foreach (var model in new[] { means, NumericMeans(.25, .75) })
         {
@@ -287,7 +290,7 @@ public sealed class ExternalCandidateFeatureImputationTests
             Assert.Equal(expectedCritic, vector[2], 10);
             Assert.Equal(known ? popularity : model[16], vector[16], 10);
             Assert.Equal(features.GenreSimilarity * expectedCritic, vector[7], 10);
-            Assert.Equal(features.RecencyScore * expectedCritic, vector[22], 10);
+            Assert.Equal(vector[3] * expectedCritic, vector[22], 10);
             Assert.Equal(41, vector.Length);
         }
         Assert.Equal(raw, features.ToVector());
@@ -340,10 +343,10 @@ public sealed class ExternalCandidateFeatureImputationTests
         var entry = new DiscoveryFeedbackEntry { TmdbId = 700, Genres = ["Action"], ShownAtUtc = shown, RequestedAtUtc = shown.AddDays(1), HasRatingMetadata = known, HasPopularityMetadata = known };
         var built = DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([new() { UserId = user, Entries = [entry] }], new Dictionary<Guid, UserWatchProfile>(), null, NumericMeans(.65, .2), TestContext.Current.CancellationToken);
         var features = Assert.Single(built.Examples).Features;
-        Assert.Equal(known, features.HasRatingMetadata);
-        Assert.Equal(known, features.HasPopularityMetadata);
-        Assert.Equal(known == false ? .65 : 0, features.ToModelVector(NumericMeans(.65, .2))[2]);
-        Assert.Equal(known == false ? .2 : 0, features.ToModelVector(NumericMeans(.65, .2))[16]);
+        Assert.Equal(known == true, features.HasRatingMetadata);
+        Assert.Equal(known == true, features.HasPopularityMetadata);
+        Assert.Equal(known == true ? 0 : .65, features.ToModelVector(NumericMeans(.65, .2))[2]);
+        Assert.Equal(known == true ? 0 : .2, features.ToModelVector(NumericMeans(.65, .2))[16]);
         Assert.Equal(shown.AddDays(1), Assert.Single(built.Examples).GeneratedAtUtc);
     }
 

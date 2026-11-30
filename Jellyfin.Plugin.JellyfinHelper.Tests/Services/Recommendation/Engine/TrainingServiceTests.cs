@@ -82,19 +82,19 @@ public class TrainingServiceTests
             await File.WriteAllTextAsync(Path.Join(recovery, Guid.NewGuid().ToString("N") + ".json"), "{", TestContext.Current.CancellationToken);
         }
 
-        using var restored = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
-        {
-            EnumerateRecoveryFiles = path => malformed ? Directory.EnumerateFiles(path, "*.json") : throw new UnauthorizedAccessException("Originals are inaccessible.")
-        };
-        var harness = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.EngineTestFactory.Create();
-        using var engine = harness.Engine;
-        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true }] }]);
-        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([new MediaBrowser.Controller.Entities.Movies.Movie { Id = item, Path = "/media/confirmed.mkv", ProviderIds = new() { ["Tmdb"] = "700" } }]);
-        harness.FeedbackStore.Setup(store => store.LoadAll()).Returns(() => restored.LoadAll());
-        harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(() => restored.LoadForUser(user));
-        harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlySet<(int, string)> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
         try
         {
+            using var restored = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
+            {
+                EnumerateRecoveryFiles = path => malformed ? Directory.EnumerateFiles(path, "*.json") : throw new UnauthorizedAccessException("Originals are inaccessible.")
+            };
+            var harness = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.EngineTestFactory.Create();
+            using var engine = harness.Engine;
+            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true }] }]);
+            harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([new MediaBrowser.Controller.Entities.Movies.Movie { Id = item, Path = "/media/confirmed.mkv", ProviderIds = new() { ["Tmdb"] = "700" } }]);
+            harness.FeedbackStore.Setup(store => store.LoadAll()).Returns(() => restored.LoadAll());
+            harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(() => restored.LoadForUser(user));
+            harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlySet<(int, string)> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
             var update = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("UpdateDiscoveryWatchedStatus", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Assert.False((bool)update.Invoke(engine, [TestContext.Current.CancellationToken])!);
             harness.FeedbackStore.Verify(store => store.LoadForUser(user), Times.Once);
@@ -104,7 +104,6 @@ public class TrainingServiceTests
         }
         finally
         {
-            restored.Dispose();
             if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
         }
     }
@@ -270,7 +269,7 @@ public class TrainingServiceTests
         using var service = CreateSut();
         service.ChoiceHistory = history;
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var choice = Assert.Single(examples, example => example.Choice is not null).Choice!;
         Assert.Equal(otherObservation, Assert.Single(choice.Alternatives).ObservationId);
@@ -397,7 +396,7 @@ public class TrainingServiceTests
         };
         using var service = CreateSut();
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), new[] { prior }, null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), new[] { prior }, null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var excludedProviderId = TrainingExample.CreateTitleObservationId(user, excluded, 700, false);
         Assert.NotEmpty(examples);
@@ -458,7 +457,7 @@ public class TrainingServiceTests
         using var service = CreateSut();
         service.ChoiceHistory = history;
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var choice = Assert.Single(examples, row => row.Choice is not null).Choice!;
         Assert.DoesNotContain(choice.Alternatives, alternative => alternative.ObservationId == excludedId);
