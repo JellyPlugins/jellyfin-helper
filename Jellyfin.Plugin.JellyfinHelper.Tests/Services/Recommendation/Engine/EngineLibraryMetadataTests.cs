@@ -56,6 +56,23 @@ public sealed class EngineLibraryMetadataTests : IDisposable
         }
     }
 
+    [Fact]
+    public void VerifiedCachedAliasesReachTrainingIdentityLookupsWithoutChangingNativeProviderIds()
+    {
+        var cache = new TitleMetadataCache();
+        var harness = EngineTestFactory.Create(titleMetadataCache: cache);
+        using var engine = harness.Engine;
+        var config = harness.ConfigService.Object.GetConfiguration();
+        var series = new Series { Id = Guid.NewGuid(), Path = "/synthetic/alias-series", ProviderIds = new() { ["Tvdb"] = "456" } };
+        cache.Store(config, new TitleMetadataSnapshot { TmdbId = 123, TvdbId = 456, MediaType = "tv", FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) });
+        var metadata = engine.BuildTrainingLibraryMetadata([], [series]);
+        Assert.True(metadata.TmdbIds!.TryGetValue(series.Id, out var id));
+        Assert.Equal(123, id);
+        var lookup = TrainingDataBuilder.BuildTitleIdLookup([], new Collection<UserWatchProfile>(), metadata);
+        Assert.Equal(123, lookup[series.Id]);
+        Assert.False(series.ProviderIds.ContainsKey("Tmdb"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -61,5 +61,8 @@ public sealed record TitleScoringMetadataSnapshot
 
     private static float? ValidRating(float? rating) => rating is { } value && float.IsFinite(value) && value >= 0 ? value : null;
 
-    private static DateTime? ValidDate(DateTime? date) => date is { } value && value != default ? DateTimeNormalization.ToUtc(value) : null;
+    /// <summary>Uses the same missing-date sentinel for native captures and legacy recommendation reconstruction.</summary>
+    /// <param name="date">The captured date, including a legacy default sentinel.</param>
+    /// <returns>A normalized observed date, or null when no date was supplied.</returns>
+    internal static DateTime? ValidDate(DateTime? date) => date is { } value && value != default ? DateTimeNormalization.ToUtc(value) : null;
 }

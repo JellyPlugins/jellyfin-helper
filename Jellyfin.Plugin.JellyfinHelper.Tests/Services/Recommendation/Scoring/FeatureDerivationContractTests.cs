@@ -442,9 +442,9 @@ public class FeatureDerivationContractTests
     [Fact]
     public void LegacyV6Bundle_LoadsAsUnknownWithoutRewritingItsFile()
     {
-        var directory = Path.Combine(Path.GetTempPath(), "opencode", "feature-derivation-" + Guid.NewGuid().ToString("N"));
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "feature-derivation-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
-        var state = Path.Combine(directory, "ensemble_state.json");
+        var state = Path.Join(directory, "ensemble_state.json");
         var path = AcceptedModelStore.GetBundlePath(state)!;
         var legacy = new AcceptedModelBundle
         {

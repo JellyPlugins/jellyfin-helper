@@ -70,6 +70,68 @@ public sealed class HistoricalRecencyTests
     }
 
     [Theory]
+    [InlineData("premiere")]
+    [InlineData("added")]
+    [InlineData("both")]
+    [InlineData("premiere-with-added")]
+    public void LegacyColdStartTreatsDefaultDateSentinelsAsMissing(string state)
+    {
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var recommendation = new RecommendedItem { ItemId = item, ItemType = "Movie", Genres = ["Drama"] };
+        if (state != "added") recommendation.PremiereDate = default(DateTime);
+        if (state is "added" or "both") recommendation.DateCreated = default(DateTime);
+        if (state == "premiere-with-added") recommendation.DateCreated = Added;
+        var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [recommendation] };
+        var profile = new UserWatchProfile
+        {
+            UserId = user,
+            WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = Prediction.AddDays(2) }]
+        };
+
+        var features = Assert.Single(TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples).Features;
+        var hasAdded = state == "premiere-with-added";
+        Assert.Equal(hasAdded, features.HasRecencyMetadata);
+        Assert.Equal(hasAdded, features.HasLibraryAddedMetadata);
+        var expected = hasAdded ? ContentScoring.ComputeRecencyScore(Added, Prediction) : .5;
+        Assert.Equal(expected, features.RecencyScore);
+        Assert.Equal(expected, features.LibraryAddedRecency);
+    }
+
+    [Theory]
+    [InlineData(null, null, false)]
+    [InlineData(float.NaN, float.PositiveInfinity, false)]
+    [InlineData(-1f, -1f, false)]
+    [InlineData(0f, null, true)]
+    [InlineData(null, 0f, true)]
+    [InlineData(8f, 20f, true)]
+    [InlineData(float.NaN, 20f, true)]
+    public void ReconstructedRatingsPreserveKnownZeroAndImputeOnlyUnavailableNumericInputs(float? community, float? critic, bool known)
+    {
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var recommendation = new RecommendedItem { ItemId = item, ItemType = "Movie", CommunityRating = community, CriticRating = critic };
+        var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [recommendation] };
+        var profile = new UserWatchProfile
+        {
+            UserId = user,
+            WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = Prediction.AddDays(2) }]
+        };
+        var features = Assert.Single(TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples).Features;
+        var observed = ContentScoring.ComputeCombinedCriticScore(community, critic);
+        Assert.Equal(known, features.HasRatingMetadata);
+        Assert.Equal(observed, features.CombinedCriticScore);
+        var raw = features.ToVector();
+        var means = Enumerable.Repeat(.73, CandidateFeatures.FeatureCount).ToArray();
+        var model = features.ToModelVector(means);
+        Assert.Equal(known ? observed : .73, model[(int)FeatureIndex.CombinedCriticScore]);
+        Assert.Equal(.73, model[(int)FeatureIndex.RecencyScore]);
+        Assert.Equal(.73, model[(int)FeatureIndex.LibraryAddedRecency]);
+        Assert.Equal(.73, model[(int)FeatureIndex.YearProximityScore]);
+        Assert.Equal(raw, features.ToVector());
+    }
+
+    [Theory]
     [InlineData("Movie", true)]
     [InlineData("Movie", false)]
     [InlineData("Series", true)]

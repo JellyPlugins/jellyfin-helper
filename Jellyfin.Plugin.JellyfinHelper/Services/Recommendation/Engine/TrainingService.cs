@@ -488,10 +488,7 @@ internal sealed class TrainingService : IDisposable
         {
             foreach (var row in profile.WatchedItems)
             {
-                var parent = row.SeriesId.GetValueOrDefault();
-                var title = parent != Guid.Empty ? parent : row.ItemId;
-                var provider = parent == Guid.Empty && string.Equals(row.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) ? 0 : ids.GetValueOrDefault(title);
-                references.Add(new(profile.UserId, title, provider, parent != Guid.Empty || string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase)));
+                references.Add(WatchedIdentityReference(profile.UserId, row, ids));
             }
         }
 
@@ -513,6 +510,14 @@ internal sealed class TrainingService : IDisposable
         }
 
         return references.ToArray();
+    }
+
+    private static TrainingObservationIdentityStore.Reference WatchedIdentityReference(Guid user, WatchedItemInfo row, IReadOnlyDictionary<Guid, int> titleIds)
+    {
+        var parent = row.SeriesId.GetValueOrDefault();
+        var title = parent != Guid.Empty ? parent : row.ItemId;
+        var provider = parent == Guid.Empty && string.Equals(row.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) ? 0 : titleIds.GetValueOrDefault(title);
+        return new(user, title, provider, parent != Guid.Empty || string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase));
     }
 
     internal static IReadOnlyList<RecommendationResult> ScopePreviousResultsByUser(IReadOnlyList<RecommendationResult> previousResults, Collection<UserWatchProfile> profiles)

@@ -640,7 +640,7 @@ public sealed class EngineContentFitTests
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1);
         var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), heuristic);
         typeof(EnsembleScoringStrategy).GetField("_acceptedPrediction", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(ensemble, new AcceptedPrediction(heuristic, learned, neural.CapturePredictionSnapshot(), new AdmissionMixture(.66, .09), .3));
+            .SetValue(ensemble, new AcceptedPrediction(heuristic, learned, neural.CapturePredictionSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion), new AdmissionMixture(.66, .09), .3, CandidateFeatures.CurrentFeatureDerivationVersion));
         var harness = EngineTestFactory.Create(ensemble);
         using var lifetime = harness.Engine;
         var user = Guid.NewGuid();
@@ -663,6 +663,7 @@ public sealed class EngineContentFitTests
             : harness.Engine.GetRecommendations(user, 3, TestContext.Current.CancellationToken)!;
         var chosen = Assert.Single(result.Recommendations, item => item.ItemId == story.Id);
         var broad = Assert.Single(result.Recommendations, item => item.ItemId == family.Id);
+        Assert.Equal(.75, ensemble.GetDiagnosticsSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion).EffectiveAlpha, precision: 12);
         Assert.True(learned.Score(chosen.ScoringFeatures!) < learned.Score(broad.ScoringFeatures!));
         Assert.True(chosen.Score > broad.Score);
         Assert.Equal(story.Id, result.Recommendations[0].ItemId);

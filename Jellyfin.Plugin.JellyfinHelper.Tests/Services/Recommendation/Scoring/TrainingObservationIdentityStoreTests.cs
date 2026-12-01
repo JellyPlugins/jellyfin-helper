@@ -335,6 +335,198 @@ public sealed class TrainingObservationIdentityStoreTests
         Assert.True(store.Matches(User, Item, library, library));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PendingUpdatesCannotRecreateMissingOrOverwriteChangedCommittedBindings(bool changed)
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "committed-pending-observation-bindings.json"));
+        var failDataWrite = false;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            if (failDataWrite && target == path)
+            {
+                failDataWrite = false;
+                throw new IOException("transient update failure");
+            }
+
+            files.File.WriteAllText(target, text);
+        });
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        store.Normalize([Example(library)], [new(User, Item, 0, false)]);
+        var before = files.File.ReadAllText(path);
+        failDataWrite = true;
+        Assert.Throws<IOException>(() => store.Normalize([Example(provider)], [new(User, Item, 11, false)]));
+        if (changed)
+        {
+            var envelope = JsonNode.Parse(before)!;
+            envelope["Entries"]![library.ToString()]!["IsLibrary"] = false;
+            RecomputeChecksum(envelope);
+            files.File.WriteAllText(path, envelope.ToJsonString());
+        }
+        else
+        {
+            files.File.Delete(path);
+        }
+
+        var damaged = changed ? files.File.ReadAllText(path) : null;
+        Assert.Throws<IOException>(() => store.Normalize([], [], required: true));
+        Assert.Equal(changed, files.File.Exists(path));
+        if (changed) Assert.Equal(damaged, files.File.ReadAllText(path));
+        Assert.True(files.File.Exists(path + ".required"));
+        Assert.True(store.Matches(User, Item, library, library));
+        Assert.False(store.Matches(User, Item, library, provider));
+    }
+
+    [Fact]
+    public void PendingUpdatesCannotOverwriteCorruptCommittedBindings()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "corrupt-pending-observation-bindings.json"));
+        var failDataWrite = false;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            if (failDataWrite && target == path)
+            {
+                failDataWrite = false;
+                throw new IOException("transient update failure");
+            }
+
+            files.File.WriteAllText(target, text);
+        });
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        store.Normalize([Example(library)], [new(User, Item, 0, false)]);
+        failDataWrite = true;
+        Assert.Throws<IOException>(() => store.Normalize([Example(library)], [new(User, Item, 11, false)]));
+        files.File.WriteAllText(path, "{");
+        Assert.Throws<JsonException>(() => store.Normalize([], []));
+        Assert.Equal("{", files.File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void AFirstPublicationRetryCannotOverwriteBindingsPublishedByAnotherStore()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "foreign-pending-observation-bindings.json"));
+        var failDataWrite = true;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            if (failDataWrite && target == path)
+            {
+                failDataWrite = false;
+                throw new IOException("transient first publication failure");
+            }
+
+            files.File.WriteAllText(target, text);
+        });
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        Assert.Throws<IOException>(() => store.Normalize([Example(library)], [new(User, Item, 0, false)]));
+        var otherPath = path + ".other";
+        var otherItem = Guid.NewGuid();
+        var otherLibrary = TrainingExample.CreateLibraryObservationId(User, otherItem);
+        Store(files, otherPath).Normalize([Example(otherLibrary)], [new(User, otherItem, 0, false)]);
+        var foreign = files.File.ReadAllText(otherPath);
+        files.File.WriteAllText(path, foreign);
+        Assert.Throws<IOException>(() => store.Normalize([], []));
+        Assert.Equal(foreign, files.File.ReadAllText(path));
+        Assert.False(store.Matches(User, Item, library, library));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PendingPublicationRetainsTheExactOriginalAliasesWhenTheNextInputChanges(bool markerFailure)
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "exact-pending-observation-bindings.json"));
+        var failWrite = true;
+        var published = new List<string>();
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            if (failWrite && target == (markerFailure ? path + ".required" : path))
+            {
+                failWrite = false;
+                throw new IOException("transient publication failure");
+            }
+
+            files.File.WriteAllText(target, text);
+            if (target == path) published.Add(text);
+        });
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        Assert.Throws<IOException>(() => store.Normalize([Example(library)], [new(User, Item, 0, false)]));
+        Assert.False(store.Matches(User, Item, library, library));
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        var resolved = Assert.Single(store.Normalize([Example(provider)], [new(User, Item, 11, false)]));
+        Assert.Equal(library, resolved.ObservationId);
+        Assert.False(resolved.IsPermanentHoldout);
+        Assert.Equal(2, published.Count);
+        var firstPublished = JsonNode.Parse(published[0])!;
+        Assert.Equal(library.ToString(), firstPublished["Entries"]![library.ToString()]!["Root"]!.GetValue<string>());
+        Assert.Null(firstPublished["Entries"]![provider.ToString()]);
+        Assert.True(store.Matches(User, Item, library, provider));
+    }
+
+    [Fact]
+    public void PendingUpdatesRetryOnlyAgainstTheirUnchangedCommittedBaseline()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "retry-pending-update-observation-bindings.json"));
+        var failDataWrite = false;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            if (failDataWrite && target == path)
+            {
+                failDataWrite = false;
+                throw new IOException("transient update failure");
+            }
+
+            files.File.WriteAllText(target, text);
+        });
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        store.Normalize([Example(library)], [new(User, Item, 0, false)]);
+        var before = files.File.ReadAllText(path);
+        failDataWrite = true;
+        Assert.Throws<IOException>(() => store.Normalize([Example(provider)], [new(User, Item, 11, false)]));
+        Assert.Equal(before, files.File.ReadAllText(path));
+        Assert.Empty(store.Normalize([], [], required: true));
+        Assert.True(store.Matches(User, Item, library, provider));
+        var restarted = Store(files, path);
+        Assert.Equal(library, Assert.Single(restarted.Normalize([Example(provider)], [], required: true)).ObservationId);
+    }
+
+    [Fact]
+    public void AnAtomicPublicationThatSucceededBeforeThrowingIsAdoptedWithoutAnotherWrite()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "completed-pending-observation-bindings.json"));
+        var failAfterWrite = true;
+        var dataWrites = 0;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            files.File.WriteAllText(target, text);
+            if (target == path)
+            {
+                dataWrites++;
+                if (failAfterWrite)
+                {
+                    failAfterWrite = false;
+                    throw new IOException("uncertain publication outcome");
+                }
+            }
+        });
+        var library = TrainingExample.CreateLibraryObservationId(User, Item);
+        Assert.Throws<IOException>(() => store.Normalize([Example(library)], [new(User, Item, 0, false)]));
+        var published = files.File.ReadAllText(path);
+        Assert.False(store.Matches(User, Item, library, library));
+        Assert.Equal(library, Assert.Single(store.Normalize([Example(library)], [], required: true)).ObservationId);
+        Assert.Equal(1, dataWrites);
+        Assert.Equal(published, files.File.ReadAllText(path));
+        Assert.True(store.Matches(User, Item, library, library));
+    }
+
     private static void RecomputeChecksum(JsonNode node)
     {
         var entries = (JsonObject)node["Entries"]!;

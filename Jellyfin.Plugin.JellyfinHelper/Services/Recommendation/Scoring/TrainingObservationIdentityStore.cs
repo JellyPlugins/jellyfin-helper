@@ -107,7 +107,7 @@ internal sealed class TrainingObservationIdentityStore
         }
 
         var library = TrainingExample.CreateLibraryObservationId(reference.User, reference.Item);
-        var provider = reference.Tmdb > 0 ? TrainingExample.CreateProviderObservationId(reference.User, reference.Tmdb, reference.IsSeries ? "tv" : "movie") : library;
+        var provider = TrainingExample.CreateTitleObservationId(reference.User, reference.Item, reference.Tmdb, reference.IsSeries);
         bindings.TryGetValue(library, out var physical);
         bindings.TryGetValue(provider, out var known);
         var root = physical?.Root ?? known?.Root ?? provider;
@@ -190,12 +190,24 @@ internal sealed class TrainingObservationIdentityStore
             return;
         }
 
-        if (_files.FileInfo.New(_path).Length > _maximumFileBytes)
+        var entries = ReadBindings(_path);
+        if (_committed && _bindings is not null && !SameBindings(entries, _bindings))
+        {
+            throw new IOException("Committed observation identity bindings changed; fitting is deferred without overwriting them.");
+        }
+
+        _bindings = entries;
+        _committed = true;
+    }
+
+    private Dictionary<Guid, Binding> ReadBindings(string path)
+    {
+        if (_files.FileInfo.New(path).Length > _maximumFileBytes)
         {
             throw new IOException("Observation identity bindings exceed the validated size limit.");
         }
 
-        var envelope = JsonSerializer.Deserialize<Envelope>(_files.File.ReadAllText(_path)) ?? throw new IOException("Observation identity bindings are unreadable.");
+        var envelope = JsonSerializer.Deserialize<Envelope>(_files.File.ReadAllText(path)) ?? throw new IOException("Observation identity bindings are unreadable.");
         var entries = envelope.Entries ?? throw new IOException("Observation identity entries are missing.");
         var payload = Payload(entries);
         if (envelope.Version != 1 || entries.Count > _maximumAliases || envelope.Checksum != Digest(payload)
@@ -205,13 +217,7 @@ internal sealed class TrainingObservationIdentityStore
             throw new IOException("Observation identity binding integrity check failed.");
         }
 
-        if (_committed && _bindings is not null && !SameBindings(entries, _bindings))
-        {
-            throw new IOException("Committed observation identity bindings changed; fitting is deferred without overwriting them.");
-        }
-
-        _bindings = entries;
-        _committed = true;
+        return entries;
     }
 
     private void Save(Dictionary<Guid, Binding> bindings)
@@ -230,15 +236,37 @@ internal sealed class TrainingObservationIdentityStore
 
         _pendingBindings = new Dictionary<Guid, Binding>(bindings);
         _pendingEnvelope = envelope;
-        Publish(_path, envelope);
-        _pendingBindings = null;
-        _pendingEnvelope = null;
-        _committed = true;
+        PublishPending(_path, _pendingBindings, envelope);
     }
 
     private void PublishPending(string path, Dictionary<Guid, Binding> bindings, string envelope)
     {
+        if (_files.File.Exists(path))
+        {
+            var persisted = ReadBindings(path);
+            if (SameBindings(persisted, bindings))
+            {
+                // The atomic writer may have published successfully before reporting failure.
+                CompletePending(bindings);
+                return;
+            }
+
+            if (!_committed || _bindings is null || !SameBindings(persisted, _bindings))
+            {
+                throw new IOException("Observation identity bindings changed during publication; pending evidence is retained without overwriting them.");
+            }
+        }
+        else if (_committed)
+        {
+            throw new IOException("Committed observation identity bindings are missing; pending updates cannot recreate them.");
+        }
+
         Publish(path, envelope);
+        CompletePending(bindings);
+    }
+
+    private void CompletePending(Dictionary<Guid, Binding> bindings)
+    {
         _bindings = bindings;
         _pendingBindings = null;
         _pendingEnvelope = null;

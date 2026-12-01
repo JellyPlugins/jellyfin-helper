@@ -489,6 +489,29 @@ internal static class TrainingFeatureComputer
             watchedStudioSets);
     }
 
+    /// <summary>Reconstructs numeric inputs only from the original recommendation's captured metadata.</summary>
+    /// <param name="features">New current-contract features, never an existing prediction snapshot.</param>
+    /// <param name="recommendation">The original captured recommendation.</param>
+    /// <param name="predictionTime">Its original prediction boundary.</param>
+    /// <param name="averageYear">Historical user-year preference.</param>
+    internal static void ApplyRecommendationNumericMetadata(CandidateFeatures features, RecommendedItem recommendation, DateTime predictionTime, double averageYear)
+    {
+        var hasCommunityRating = recommendation.CommunityRating is { } community && float.IsFinite(community) && community >= 0;
+        var hasCriticRating = recommendation.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
+        var added = TitleScoringMetadataSnapshot.ValidDate(recommendation.DateCreated);
+        var release = TitleScoringMetadataSnapshot.ValidDate(recommendation.PremiereDate) ?? added;
+        var hasYear = recommendation.Year is >= 1 and <= 9999;
+        features.HasRatingMetadata = hasCommunityRating || hasCriticRating;
+        features.CombinedCriticScore = ContentScoring.ComputeCombinedCriticScore(recommendation.CommunityRating, recommendation.CriticRating);
+        features.HasRecencyMetadata = release.HasValue;
+        features.RecencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, predictionTime) : .5;
+        features.HasLibraryAddedMetadata = added.HasValue;
+        features.LibraryAddedRecency = added.HasValue ? ContentScoring.ComputeRecencyScore(added.Value, predictionTime) : .5;
+        features.HasYearMetadata = hasYear;
+        features.YearProximityScore = hasYear ? ContentScoring.ComputeYearProximity(recommendation.Year, averageYear) : .5;
+        features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
+    }
+
     /// <summary>Uses dated title observations, never a guessed release date or later provider rating.</summary>
     /// <param name="features">New current-contract features.</param>
     /// <param name="metadata">The owning title's captured numeric observation.</param>

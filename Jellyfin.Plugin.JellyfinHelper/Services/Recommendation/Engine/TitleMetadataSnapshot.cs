@@ -44,6 +44,10 @@ public sealed record TitleMetadataSnapshot
     /// <summary>Gets the provider's series format, not its lifecycle status.</summary>
     public string? SeriesType { get; init; }
 
+    /// <summary>Gets the observed TV lifecycle; it is not narrative format or proof of an end date.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SeriesLifecycle { get; init; }
+
     /// <summary>Gets a provider's explicit Anime-mode hint. False clears that hint; it never proves western animation or an age rating.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? AnimeHint { get; init; }
@@ -142,6 +146,7 @@ public sealed record TitleMetadataSnapshot
             KeywordReferences = Field(KeywordReferences, nameof(KeywordReferences)),
             OriginalLanguage = Field(OriginalLanguage, nameof(OriginalLanguage)),
             SeriesType = Field(SeriesType, nameof(SeriesType)),
+            SeriesLifecycle = Field(SeriesLifecycle, nameof(SeriesLifecycle)),
             AnimeHint = Field(AnimeHint, nameof(AnimeHint)),
             OriginCountries = Field(OriginCountries, nameof(OriginCountries)),
             ProductionCountries = Field(ProductionCountries, nameof(ProductionCountries)),
@@ -165,6 +170,8 @@ public sealed record TitleMetadataSnapshot
         => new()
         {
             TmdbId = detail.Id,
+            TvdbId = mediaType == "tv" ? detail.TvdbId : 0,
+            ImdbId = detail.ImdbId,
             MediaType = mediaType,
             GenreIds = CaptureGenreIds(detail.Genres),
             KeywordIds = CaptureList(detail.Keywords, keyword => keyword.Id <= 0, keyword => keyword.Id),
@@ -172,6 +179,7 @@ public sealed record TitleMetadataSnapshot
             KeywordReferences = CaptureList(detail.Keywords, keyword => keyword.Id <= 0 || string.IsNullOrWhiteSpace(keyword.Name), keyword => new ProviderKeyword(keyword.Id, keyword.Name)),
             OriginalLanguage = detail.OriginalLanguage,
             SeriesType = detail.SeriesType,
+            SeriesLifecycle = mediaType == "tv" ? ContentAffinityResolver.NormalizeSeriesLifecycle(detail.SeriesStatus) : null,
             OriginCountries = CaptureList(detail.OriginCountry, string.IsNullOrWhiteSpace, country => country, StringComparer.OrdinalIgnoreCase),
             ProductionCountries = CaptureList(detail.ProductionCountries, country => string.IsNullOrWhiteSpace(country.Code), country => country.Code ?? string.Empty, StringComparer.OrdinalIgnoreCase),
             ProductionCompanies = ProducerEvidence.Capture(detail.ProductionCompanies, ProducerEvidence.CompanyKind),

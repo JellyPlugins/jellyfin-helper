@@ -100,6 +100,49 @@ public class TrainingServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void ScheduledFittingRetriesInitialPublicationWithoutChangingThePendingTitlePartition(bool markerFailure)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var item = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var at = DateTime.UtcNow.AddDays(-2);
+        var watched = new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = at, Genres = ["Drama"] };
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [watched] }]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "scheduled-pending-title-identities.json"));
+        var failWrite = true;
+        var recording = new RecordingStrategy();
+        var publicationTrainingCounts = new List<int>();
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, (target, text) =>
+        {
+            if (failWrite && target == (markerFailure ? path + ".required" : path))
+            {
+                failWrite = false;
+                throw new IOException("transient first publication failure");
+            }
+
+            files.File.WriteAllText(target, text);
+            publicationTrainingCounts.Add(recording.TrainInvocationCount);
+        });
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = at.AddDays(-1) };
+        Assert.False(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(0, recording.TrainInvocationCount);
+        Assert.False(files.File.Exists(path));
+        watched.TmdbId = 11;
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var fitted = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.Equal(TrainingExample.CreateLibraryObservationId(user, item), fitted.ObservationId);
+        Assert.False(fitted.IsPermanentHoldout);
+        Assert.Equal(at, fitted.GeneratedAtUtc);
+        Assert.Contains(TrainingExample.CreateProviderObservationId(user, 11, "movie"), fitted.ObservationAliases!);
+        Assert.Equal(1, recording.TrainInvocationCount);
+        Assert.All(publicationTrainingCounts, count => Assert.Equal(0, count));
+        Assert.Empty(recording.LastReceivedHeldOutSet ?? []);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void MissingBindingsRequiredByGlobalOrPersonalModelsDeferAllFitting(bool personalModel)
     {
         var user = Guid.NewGuid();

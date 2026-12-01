@@ -106,6 +106,7 @@ internal static class TitleMetadataMerger
             KeywordReferences = Union(snapshot => snapshot.KeywordReferences, nameof(TitleMetadataSnapshot.KeywordReferences)),
             OriginalLanguage = Consistent(snapshot => snapshot.OriginalLanguage, nameof(TitleMetadataSnapshot.OriginalLanguage), ContentDescriptor.NormalizeOriginalLanguage),
             SeriesType = Consistent(snapshot => snapshot.SeriesType, nameof(TitleMetadataSnapshot.SeriesType), ContentDescriptor.NormalizeNarrativeType),
+            SeriesLifecycle = Consistent(snapshot => snapshot.SeriesLifecycle, nameof(TitleMetadataSnapshot.SeriesLifecycle), ContentAffinityResolver.NormalizeSeriesLifecycle),
             AnimeHint = animeHint?.AnimeHint,
             OriginCountries = Union(snapshot => snapshot.OriginCountries, nameof(TitleMetadataSnapshot.OriginCountries), StringComparer.OrdinalIgnoreCase),
             ProductionCountries = Union(snapshot => snapshot.ProductionCountries, nameof(TitleMetadataSnapshot.ProductionCountries), StringComparer.OrdinalIgnoreCase),

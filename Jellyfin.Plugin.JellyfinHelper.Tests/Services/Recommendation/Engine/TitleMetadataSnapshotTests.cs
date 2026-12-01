@@ -1,7 +1,9 @@
 using System.Collections.Immutable;
 using System.Text.Json;
+using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
+using MediaBrowser.Controller.Entities.TV;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
@@ -58,5 +60,85 @@ public sealed class TitleMetadataSnapshotTests
         Assert.Equal(original.KeywordIds!.Value, restored.KeywordIds!.Value);
         Assert.Empty(restored.Keywords!.Value);
         Assert.Null(restored.GenreIds);
+    }
+
+    [Fact]
+    public void ActualSeerrExternalIdsLinkTvdbOnlyMetadataWithoutChangingTheNativeItem()
+    {
+        var acquired = DateTime.UtcNow.AddMinutes(-1);
+        var detail = JsonSerializer.Deserialize<SeerrMediaDetailResponse>("""
+            {"id":123,"externalIds":{"tvdbId":456,"imdbId":"tt0012345"},"type":"Scripted"}
+            """)!;
+        var snapshot = TitleMetadataSnapshot.FromDetail(detail, "tv", acquired);
+        Assert.Equal(456, snapshot.TvdbId);
+        Assert.Equal("tt0012345", snapshot.ImdbId);
+
+        var configuration = new PluginConfiguration
+        {
+            SeerrUrl = "https://seerr.example.test", SeerrApiKey = "seerr-test",
+            SonarrInstances = [new ArrInstanceConfig { Url = "https://sonarr.example.test", ApiKey = "sonarr-test" }]
+        };
+        var cache = new TitleMetadataCache();
+        cache.StoreSupplemental(configuration, new TitleMetadataSnapshot
+        {
+            TvdbId = 456, MediaType = "tv", SourceGenres = ["Animation"], AnimeHint = true, FetchedAtUtc = acquired
+        }, new("sonarr", configuration.SonarrInstances[0].Url, configuration.SonarrInstances[0].ApiKey), null);
+        cache.Store(configuration, snapshot);
+        var linked = Assert.IsType<TitleMetadataSnapshot>(cache.Get(configuration, 0, "tv", 456));
+        Assert.Equal(123, linked.TmdbId);
+        Assert.True(linked.AnimeHint);
+        Assert.Contains("Animation", linked.SourceGenres!.Value);
+        var native = new Series { Id = Guid.NewGuid(), ProviderIds = new() { ["Tvdb"] = "456" } };
+        Assert.Contains((123, "tv"), TitleProviderIdentity.ResolveTmdbKeys([native], cache, configuration, TestContext.Current.CancellationToken));
+        Assert.False(native.ProviderIds.ContainsKey("Tmdb"));
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"externalIds\":null}")]
+    [InlineData("{\"externalIds\":[]}")]
+    [InlineData("{\"externalIds\":{\"tvdbId\":-1,\"imdbId\":\"nm123\"}}")]
+    [InlineData("{\"externalIds\":{\"tvdbId\":\"456\",\"imdbId\":5}}")]
+    [InlineData("{\"externalIds\":{\"tvdbId\":2147483648,\"imdbId\":\"bad\"}}")]
+    public void AbsentOrMalformedExternalIdsCannotInventATitleBridge(string json)
+    {
+        var detail = JsonSerializer.Deserialize<SeerrMediaDetailResponse>(json)!;
+        var snapshot = TitleMetadataSnapshot.FromDetail(detail, "tv", DateTime.UtcNow);
+        Assert.Equal(0, snapshot.TvdbId);
+        Assert.Null(snapshot.ImdbId);
+    }
+
+    [Fact]
+    public void ExternalTitleIdsStayTypedAndKeepTheirOriginalAcquisitionThroughPartialRefreshes()
+    {
+        var configuration = new PluginConfiguration { SeerrUrl = "https://seerr.example.test", SeerrApiKey = "seerr-test" };
+        var acquired = DateTime.UtcNow.AddDays(-2);
+        var detail = JsonSerializer.Deserialize<SeerrMediaDetailResponse>("""{"id":123,"externalIds":{"tvdbId":456,"imdbId":"TT0012345"}}""")!;
+        var cache = new TitleMetadataCache();
+        cache.Store(configuration, TitleMetadataSnapshot.FromDetail(detail, "tv", acquired));
+        cache.Store(configuration, TitleMetadataSnapshot.FromDetail(new SeerrMediaDetailResponse { Id = 123, Overview = "new synopsis" }, "tv", DateTime.UtcNow.AddMinutes(-1)));
+        var restored = Assert.IsType<TitleMetadataSnapshot>(cache.Get(configuration, 0, "tv", 456));
+        Assert.Equal("tt0012345", restored.ImdbId);
+        Assert.Equal(acquired, restored.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.TvdbId)]);
+        Assert.Equal(acquired, restored.FieldFetchedAtUtc[nameof(TitleMetadataSnapshot.ImdbId)]);
+        var movie = TitleMetadataSnapshot.FromDetail(detail, "movie", acquired);
+        Assert.Equal(0, movie.TvdbId);
+        Assert.Equal("tt0012345", movie.ImdbId);
+        Assert.Null(cache.Get(configuration, 0, "movie", 456));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeLifecycleIsAuthoritativeButMissingStatesCanUseCurrentSameTitleMetadata(bool nativeKnown)
+    {
+        var series = new Series { Id = Guid.NewGuid(), ProviderIds = new() { ["Tvdb"] = "456" } };
+        if (nativeKnown) series.Status = MediaBrowser.Model.Entities.SeriesStatus.Continuing;
+        var metadata = new TitleMetadataSnapshot { TmdbId = 123, TvdbId = 456, MediaType = "tv", SeriesLifecycle = "Ended", FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) };
+        Assert.Equal(nativeKnown ? "Continuing" : "Ended", ContentAffinityResolver.ResolveSeriesStatus(series, metadata));
+        Assert.Equal(nativeKnown ? "Continuing" : null, ContentAffinityResolver.ResolveSeriesStatus(series, metadata with { TvdbId = 999 }));
+        Assert.Equal(nativeKnown ? "Continuing" : null, ContentAffinityResolver.ResolveSeriesStatus(series, metadata with { FetchedAtUtc = DateTime.UtcNow.AddDays(1) }));
+        Assert.Null(ContentAffinityResolver.ResolveSeriesStatus(new MediaBrowser.Controller.Entities.Movies.Movie(), metadata));
+        Assert.Null(series.EndDate);
     }
 }

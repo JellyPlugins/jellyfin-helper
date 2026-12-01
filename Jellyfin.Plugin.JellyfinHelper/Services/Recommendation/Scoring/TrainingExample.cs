@@ -25,9 +25,7 @@ public sealed class TrainingExample
     private double _label;
     private double _sampleWeight = 1.0;
     private DateTime _generatedAtUtc = DateTime.UtcNow;
-    private Guid _observationId = Guid.NewGuid();
     private IReadOnlyList<Guid>? _observationAliases;
-    private bool _identityQuarantined;
 
     /// <summary>Gets or sets the feature signals for this example.</summary>
     public required CandidateFeatures Features { get; set; }
@@ -65,7 +63,7 @@ public sealed class TrainingExample
     public Guid UserId { get; set; }
 
     /// <summary>Gets or initializes the observation identity; builders assign a stable user/title key.</summary>
-    public Guid ObservationId { get => _observationId; init => _observationId = value; }
+    public Guid ObservationId { get; init; } = Guid.NewGuid();
 
     /// <summary>Gets or initializes original title aliases; spent identities remain protected after provider resolution.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -73,7 +71,7 @@ public sealed class TrainingExample
 
     /// <summary>Gets or initializes a value indicating whether conflicting previously used identities forbid fitting and evaluation.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool IdentityQuarantined { get => _identityQuarantined; init => _identityQuarantined = value; }
+    public bool IdentityQuarantined { get; init; }
 
     /// <summary>Gets or initializes a value indicating whether the identity remains stable across builds and restarts.</summary>
     public bool HasStableObservationId { get; init; }
@@ -154,12 +152,15 @@ public sealed class TrainingExample
     /// <param name="choice">The choice to clone; null omits the choice without dereferencing its features.</param>
     /// <returns>An independently mutable copy of the original observation without the supplied choice.</returns>
     internal TrainingExample Copy(RecommendationChoiceEvidence? choice)
+        => Copy(choice, ObservationId, ObservationAliases, IdentityQuarantined);
+
+    private TrainingExample Copy(RecommendationChoiceEvidence? choice, Guid observation, IReadOnlyList<Guid>? aliases, bool quarantined)
         => new()
         {
             UserId = UserId,
-            ObservationId = ObservationId,
-            ObservationAliases = ObservationAliases,
-            IdentityQuarantined = IdentityQuarantined,
+            ObservationId = observation,
+            ObservationAliases = aliases,
+            IdentityQuarantined = quarantined,
             HasStableObservationId = HasStableObservationId,
             IsObserved = IsObserved,
             IsContrastSample = IsContrastSample,
@@ -177,13 +178,7 @@ public sealed class TrainingExample
     /// <param name="quarantined">Whether independent prior identities conflicted.</param>
     /// <returns>A detached replay/fitting view with unchanged evidence.</returns>
     internal TrainingExample WithObservationBinding(Guid observation, IReadOnlyList<Guid> aliases, bool quarantined)
-    {
-        var copy = Copy(null);
-        copy._observationId = observation;
-        copy._observationAliases = aliases.ToArray();
-        copy._identityQuarantined = quarantined;
-        return copy;
-    }
+        => Copy(null, observation, aliases, quarantined);
 
     /// <summary>Creates a stable, name-free observation key for one user's interaction with a title.</summary>
     /// <param name="userId">The owning user.</param>

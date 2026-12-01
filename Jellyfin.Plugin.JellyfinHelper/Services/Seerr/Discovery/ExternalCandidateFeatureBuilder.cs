@@ -304,6 +304,8 @@ internal static class ExternalCandidateFeatureBuilder
             features.MarkExternalFeatureKnown(FeatureIndex.StudioMatch);
         }
 
+        ApplySeriesLifecycle(features, candidate);
+
         if (ProductionCountries(candidate) is { } countries)
         {
             features.ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity(countries, userContext.Countries);
@@ -311,12 +313,24 @@ internal static class ExternalCandidateFeatureBuilder
         }
     }
 
+    private static void ApplySeriesLifecycle(CandidateFeatures features, TmdbDiscoverItem candidate)
+    {
+        if (features.IsSeries && ContentAffinityResolver.NormalizeSeriesLifecycle(CurrentMetadata(candidate, DateTime.UtcNow)?.SeriesLifecycle) is { } status)
+        {
+            features.SeriesCompletability = EngineConstants.ComputeSeriesCompletability(true, status, hasEndDate: false);
+            features.MarkExternalFeatureKnown(FeatureIndex.SeriesCompletability);
+        }
+    }
+
+    private static TitleMetadataSnapshot? CurrentMetadata(TmdbDiscoverItem candidate, DateTime now)
+        => candidate.TitleMetadata is { } supplied && supplied.TmdbId == candidate.Id && supplied.MediaType == candidate.MediaType
+            ? supplied.At(now, now.AddDays(-30))
+            : null;
+
     private static string[]? ProductionCountries(TmdbDiscoverItem candidate)
     {
         var now = DateTime.UtcNow;
-        var metadata = candidate.TitleMetadata is { } supplied && supplied.TmdbId == candidate.Id && supplied.MediaType == candidate.MediaType
-            ? supplied.At(now, now.AddDays(-30))
-            : null;
+        var metadata = CurrentMetadata(candidate, now);
         var credits = candidate.Credits is { } captured && captured.TmdbId == candidate.Id && captured.MediaType == candidate.MediaType
             ? captured.At(now, now.AddDays(-30))
             : null;

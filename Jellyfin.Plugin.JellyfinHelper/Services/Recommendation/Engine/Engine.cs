@@ -623,8 +623,8 @@ public sealed class Engine : IRecommendationEngine, IDisposable
                 TmdbCollectionId = GetCapturedOrLiveContent(s.Item, contentAffinityLookup).TmdbCollectionId,
                 ProductionCountries = ContentAffinityResolver.ResolveProductionCountries(s.Item),
                 InheritedTags = ContentAffinityResolver.ResolveInheritedTags(s.Item),
-                SeriesStatus = ContentAffinityResolver.ResolveSeriesStatus(s.Item),
-                EndDate = ContentAffinityResolver.ResolveSeriesEndDate(s.Item),
+                SeriesStatus = GetCapturedOrLiveContent(s.Item, contentAffinityLookup).SeriesStatus,
+                EndDate = GetCapturedOrLiveContent(s.Item, contentAffinityLookup).SeriesEndDate,
                 WriterNames = ResolveWriterNames(s.Item),
                 PeopleWeights = []
             })
@@ -856,10 +856,12 @@ public sealed class Engine : IRecommendationEngine, IDisposable
     {
         var metadata = BuildLibraryItemMetadata(movies, series);
         var items = movies.Concat(series).ToList();
+        var identities = TitleProviderIdentity.ResolveTmdbKeysByItem(items, _titleMetadataCache, _configService.GetConfiguration());
         var boxSetProviderIds = new Dictionary<Guid, int>();
         var linkedCollections = BuildCollectionLookup(items, out var collectionIds, out var membershipsComplete, out var continuation, boxSetProviderIds: boxSetProviderIds);
         return metadata with
         {
+            TmdbIds = identities.ToDictionary(pair => pair.Key, pair => pair.Value.TmdbId),
             ProducerMetadata = items.ToDictionary(item => item.Id, CachedTitleMetadata),
             BoxSetIds = membershipsComplete
                 ? items.ToDictionary(item => item.Id, item => (IReadOnlyList<Guid>)(linkedCollections.GetValueOrDefault(item.Id) ?? []))
@@ -2093,7 +2095,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
                 ContentAffinityResolver.ResolveTmdbCollectionName(candidate),
                 credits.ProductionCountries?.ToList() ?? [],
                 ContentAffinityResolver.ResolveInheritedTags(candidate),
-                ContentAffinityResolver.ResolveSeriesStatus(candidate),
+                ContentAffinityResolver.ResolveSeriesStatus(candidate, titleMetadata),
                 ContentAffinityResolver.ResolveSeriesEndDate(candidate),
                 ContentAffinityResolver.ExtractWriterNames(people),
                 ExtractBillingWeightMap(people),
@@ -2164,7 +2166,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             ContentAffinityResolver.ResolveTmdbCollectionName(candidate),
             credits.ProductionCountries?.ToList() ?? [],
             ContentAffinityResolver.ResolveInheritedTags(candidate),
-            ContentAffinityResolver.ResolveSeriesStatus(candidate),
+            ContentAffinityResolver.ResolveSeriesStatus(candidate, titleMetadata),
             ContentAffinityResolver.ResolveSeriesEndDate(candidate),
             ContentAffinityResolver.ExtractWriterNames(people),
             ExtractBillingWeightMap(people),

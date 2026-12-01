@@ -668,9 +668,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             IsFavorite = userData.IsFavorite,
             UserRating = userData.Rating,
             CommunityRating = item.CommunityRating,
-            ScoringMetadata = TitleScoringMetadataSnapshot.Capture(
-                seriesId.HasValue && metadata.SeriesItems.TryGetValue(seriesId.Value, out var numericSeries) ? numericSeries : item,
-                DateTime.UtcNow),
+            ScoringMetadata = CaptureWatchedNumericMetadata(item, seriesId, metadata),
             OfficialRating = officialRating,
             Genres = genres,
             LocalGenres = genres.ToArray(),
@@ -726,6 +724,12 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         profile.WatchedItems.Add(watchedItem);
 
         AccumulateWatchedItemStatistics(profile, item, userData, watchedSeriesIds, watchedItem.Genres, ref ratingSum, ref ratingCount);
+    }
+
+    private static TitleScoringMetadataSnapshot CaptureWatchedNumericMetadata(BaseItem item, Guid? seriesId, WatchedMetadata metadata)
+    {
+        var source = seriesId.HasValue && metadata.SeriesItems.TryGetValue(seriesId.Value, out var series) ? series : item;
+        return TitleScoringMetadataSnapshot.Capture(source, DateTime.UtcNow);
     }
 
     private TitleMetadataSnapshot? CachedWatchedTitleMetadata(BaseItem item, WatchedItemInfo row, WatchedMetadata metadata)

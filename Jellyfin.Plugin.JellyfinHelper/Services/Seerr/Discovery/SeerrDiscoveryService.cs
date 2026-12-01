@@ -434,13 +434,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var history = MetadataHistoryKeys(_watchHistoryService.GetAllUserWatchProfiles());
         var excludedLibraries = CleanupConfigHelper.ParseCommaSeparated(config.ExcludedLibraries);
         var scope = excludedLibraries.Count == 0 ? null : LibraryPathResolver.GetLibraryRootScope(_libraryManager, excludedLibraries);
-        var library = (_libraryManager.GetItemList(new InternalItemsQuery
+        var libraryItems = (_libraryManager.GetItemList(new InternalItemsQuery
         {
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series], Recursive = true
         }) ?? []).Where(item => item is Movie or Series && !_virtualItemDetector.IsVirtual(item)
-                && (scope is null || LibraryPathResolver.IsAllowed(item.Path, scope)))
-            .Select(item => (TmdbId: TmdbLibraryMapper.TryGetTmdbId(item, out var id) ? id : 0, MediaType: item is Series ? "tv" : "movie"))
-            .Where(key => key.TmdbId > 0).Distinct();
+                && (scope is null || LibraryPathResolver.IsAllowed(item.Path, scope))).ToArray();
+        var library = TitleProviderIdentity.ResolveTmdbKeys(libraryItems, _titleMetadataCache, config, cancellationToken);
         var pending = _titleMetadataCache.ReserveRefreshes(config, history.Concat(library), 128, language);
         var options = new ParallelOptions
         {

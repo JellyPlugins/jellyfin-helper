@@ -866,13 +866,6 @@ internal static class TrainingDataBuilder
         var userRatingScore = ContentScoring.ComputeGenreRatingScore(rec.Genres, userProfile, engagementExclude);
         var collabScore = ContentScoring.ComputeCollaborativeScore(rec.ItemId, coOccurrence, collaborativeMax);
 
-        var hasCommunityRating = rec.CommunityRating is { } communityRating && float.IsFinite(communityRating) && communityRating >= 0;
-        var hasCriticRating = rec.CriticRating is { } criticRating && float.IsFinite(criticRating) && criticRating >= 0;
-        var hasYearMetadata = rec.Year is >= 1 and <= 9999;
-        var combinedCriticScore =
-            ContentScoring.ComputeCombinedCriticScore(rec.CommunityRating, rec.CriticRating);
-        var popularityScore = ContentScoring.ComputePopularityScore(collabScore, combinedCriticScore);
-
         // Compute actual SeriesAffinity (train/serve parity) using the per-user context built once in
         // EmitRecommendationFeedbackExamples. Exclude this candidate's own series: at inference a scored
         // Series is never in the user's progressing set (watched series are filtered out upstream), so
@@ -894,33 +887,12 @@ internal static class TrainingDataBuilder
         var tagSimilarity = TrainingFeatureComputer.ComputeTagSimilarityFromCache(candidateTags, preferredTags);
         var recGenreSet = GenreNormalizer.Set(rec.Genres);
 
-        double recencyScore;
-        if (rec.PremiereDate.HasValue)
-        {
-            recencyScore = ContentScoring.ComputeRecencyScore(rec.PremiereDate.Value, predictionTime);
-        }
-        else if (rec.DateCreated.HasValue)
-        {
-            recencyScore = ContentScoring.ComputeRecencyScore(rec.DateCreated.Value, predictionTime);
-        }
-        else
-        {
-            recencyScore = 0.5;
-        }
-
         var features = new CandidateFeatures
         {
             FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion,
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(rec.Genres, genrePreferences),
             HasGenreEvidence = recGenreSet.Count > 0 && genrePreferences.Count > 0,
             CollaborativeScore = collabScore,
-            CombinedCriticScore = combinedCriticScore,
-            HasRatingMetadata = hasCommunityRating || hasCriticRating,
-            HasRecencyMetadata = rec.PremiereDate.HasValue || rec.DateCreated.HasValue,
-            HasLibraryAddedMetadata = rec.DateCreated.HasValue,
-            HasYearMetadata = hasYearMetadata,
-            RecencyScore = recencyScore,
-            YearProximityScore = hasYearMetadata ? ContentScoring.ComputeYearProximity(rec.Year, avgYear) : .5,
             GenreCount = GenreNormalizer.Set(rec.Genres).Count,
             IsSeries = isSeries,
             UserRatingScore = userRatingScore,
@@ -930,7 +902,6 @@ internal static class TrainingDataBuilder
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
             SeriesAffinity = seriesAffinity,
-            PopularityScore = popularityScore,
             DayOfWeekAffinity = TrainingFeatureComputer.ComputeTrainingTemporalAffinity(
                 new WatchedItemInfo { ItemId = rec.ItemId, LastPlayedDate = prevResult.GeneratedAt },
                 recGenreSet,
@@ -945,9 +916,6 @@ internal static class TrainingDataBuilder
                 predictionTimeUtc: predictionTime),
             IsWeekend = TemporalFeatures.ResolveIsWeekend(userProfile, prevResult.GeneratedAt),
             TagSimilarity = tagSimilarity,
-            LibraryAddedRecency = rec.DateCreated.HasValue
-                ? ContentScoring.ComputeRecencyScore(rec.DateCreated.Value, predictionTime)
-                : .5,
             ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
                 rec.Genres,
                 contentSets.CreditPreferences.Keys(candidateCredits).ToArray(),
@@ -972,6 +940,7 @@ internal static class TrainingDataBuilder
 
         var (underexposure, dominanceRatio, affinityGap) =
             PreferenceBuilder.ComputeGenreExposureFeatures(rec.Genres, genreExposure);
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, rec, predictionTime, avgYear);
         features.GenreUnderexposure = underexposure;
         features.GenreDominanceRatio = dominanceRatio;
         features.GenreAffinityGap = affinityGap;
@@ -1577,11 +1546,6 @@ internal static class TrainingDataBuilder
             neg.ItemId,
             coOccurrence,
             collaborativeMax);
-        var negHasCommunityRating = neg.CommunityRating is { } negCommunityRating && float.IsFinite(negCommunityRating) && negCommunityRating >= 0;
-        var negHasCriticRating = neg.CriticRating is { } negCriticRating && float.IsFinite(negCriticRating) && negCriticRating >= 0;
-        var negHasYearMetadata = neg.Year is >= 1 and <= 9999;
-        var combinedCriticScore =
-            ContentScoring.ComputeCombinedCriticScore(neg.CommunityRating, neg.CriticRating);
         var isSeries = string.Equals(neg.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase);
 
         var negPeopleSimilarity = lookups.CachedPeopleLookup.TryGetValue(neg.ItemId, out var negPeople)
@@ -1595,20 +1559,6 @@ internal static class TrainingDataBuilder
                              && negStudios.Any(preferredStudiosNeg.Contains);
         var negTagSimilarity = TrainingFeatureComputer.ComputeTagSimilarityFromCache(negTags, preferredTagsNeg);
 
-        double negRecencyScore;
-        if (neg.PremiereDate.HasValue)
-        {
-            negRecencyScore = ContentScoring.ComputeRecencyScore(neg.PremiereDate.Value, predictionTime);
-        }
-        else if (neg.DateCreated.HasValue)
-        {
-            negRecencyScore = ContentScoring.ComputeRecencyScore(neg.DateCreated.Value, predictionTime);
-        }
-        else
-        {
-            negRecencyScore = 0.5;
-        }
-
         var (familiarityNeg, genreAvgCompletionNeg, genreAbandonRateNeg) = ContentScoring.ComputeGenreEngagement(negGenres, scoringContexts.GenreEngagement);
         var userRatingScoreNeg = ContentScoring.ComputeGenreRatingScore(negGenres, scoringContexts.GenreEngagement);
         var features = new CandidateFeatures
@@ -1617,13 +1567,6 @@ internal static class TrainingDataBuilder
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(negGenres, genrePreferences),
             HasGenreEvidence = GenreNormalizer.Set(negGenres).Count > 0 && genrePreferences.Count > 0,
             CollaborativeScore = collabScore,
-            CombinedCriticScore = combinedCriticScore,
-            HasRatingMetadata = negHasCommunityRating || negHasCriticRating,
-            HasRecencyMetadata = neg.PremiereDate.HasValue || neg.DateCreated.HasValue,
-            HasLibraryAddedMetadata = neg.DateCreated.HasValue,
-            HasYearMetadata = negHasYearMetadata,
-            RecencyScore = negRecencyScore,
-            YearProximityScore = negHasYearMetadata ? ContentScoring.ComputeYearProximity(neg.Year, avgYear) : .5,
             GenreCount = GenreNormalizer.Set(negGenres).Count,
             IsSeries = isSeries,
             UserRatingScore = userRatingScoreNeg,
@@ -1635,14 +1578,10 @@ internal static class TrainingDataBuilder
             SeriesAffinity = scoringContexts.SeriesAffinity is not null
                 ? ContentScoring.ComputeSeriesAffinity(isSeries, neg.ItemId, negGenres, scoringContexts.SeriesAffinity, contentSets.TypedPeopleLookup)
                 : 0.0,
-            PopularityScore = ContentScoring.ComputePopularityScore(collabScore, combinedCriticScore),
             DayOfWeekAffinity = 0.5,
             HourOfDayAffinity = 0.5,
             IsWeekend = TemporalFeatures.ResolveIsWeekend(userProfile, predictionTime),
             TagSimilarity = negTagSimilarity,
-            LibraryAddedRecency = neg.DateCreated.HasValue
-                ? ContentScoring.ComputeRecencyScore(neg.DateCreated.Value, predictionTime)
-                : .5,
             ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
                 negGenres,
                 neg.PeopleNames,
@@ -1667,6 +1606,7 @@ internal static class TrainingDataBuilder
 
         var (negUnderexp, negDomRatio, negAffGap) =
             PreferenceBuilder.ComputeGenreExposureFeatures(negGenres, genreExposureNeg);
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, neg, predictionTime, avgYear);
         features.GenreUnderexposure = negUnderexp;
         features.GenreDominanceRatio = negDomRatio;
         features.GenreAffinityGap = negAffGap;

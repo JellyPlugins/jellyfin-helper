@@ -1208,6 +1208,24 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     }
 
     [Fact]
+    public async Task WarmupUsesVerifiedCurrentAliasesForTvdbOnlyLibraryTitles()
+    {
+        Plugin.Instance!.Configuration.RecommendationsTaskMode = TaskMode.Activate;
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(new Collection<UserWatchProfile>());
+        var series = new Series { Id = Guid.NewGuid(), Path = "/media/known-alias", ProviderIds = new() { ["Tvdb"] = "456" } };
+        _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([series]);
+        _titleMetadata.Store(Plugin.Instance.Configuration, new TitleMetadataSnapshot
+        {
+            TmdbId = 123, TvdbId = 456, MediaType = "tv", FetchedAtUtc = DateTime.UtcNow.AddDays(-2)
+        });
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/tv/123", HttpStatusCode.OK, """{"id":123,"keywords":[{"id":42,"name":"anime"}]}""");
+        await _sut.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        Assert.Single(_handler.Requests, request => request.Path == "/api/v1/tv/123");
+        Assert.Equal("anime", Assert.Single(_titleMetadata.Get(Plugin.Instance.Configuration, 0, "tv", 456)!.Keywords!.Value));
+        Assert.False(series.ProviderIds.ContainsKey("Tmdb"));
+    }
+
+    [Fact]
     public async Task WarmupWithoutAPluginInstanceIsANetworkFreeNoOp()
     {
         ControllerTestFactory.TeardownPluginInstance();
