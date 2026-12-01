@@ -318,10 +318,6 @@ public sealed class WatchedItemInfo
         if (episode || ScoringMetadata is not null)
         {
             copy.Year = numeric?.Year;
-        }
-
-        if (ScoringMetadata is not null)
-        {
             copy.CommunityRating = numeric?.CommunityRating;
         }
 
@@ -351,5 +347,6 @@ public sealed class WatchedItemInfo
 
     private bool HasUnchangedMetadata(TitleMetadataSnapshot? metadata, TitleScoringMetadataSnapshot? numeric, bool episode)
         => Credits is null && SeriesCredits is null && ProductionCountries.Count == 0
-            && ReferenceEquals(metadata, TitleMetadata) && ReferenceEquals(numeric, ScoringMetadata) && (!episode || Year == numeric?.Year);
+            && ReferenceEquals(metadata, TitleMetadata) && ReferenceEquals(numeric, ScoringMetadata)
+            && (!episode || (Year == numeric?.Year && Nullable.Equals(CommunityRating, numeric?.CommunityRating)));
 }

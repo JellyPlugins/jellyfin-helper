@@ -194,6 +194,49 @@ internal sealed class TrainingObservationIdentityStore
     private static bool HasBlockedSource(Guid user, Guid? item, HashSet<Guid> blocked)
         => item is { } source && source != Guid.Empty && blocked.Contains(TrainingExample.CreateLibraryObservationId(user, source));
 
+    /// <summary>Projects full original captures without dropping temporarily unbound alternatives or publishing new aliases.</summary>
+    /// <param name="captures">The original chronological choice snapshots.</param>
+    /// <returns>Detached canonical captures with unavailable alternatives retained.</returns>
+    internal List<TrainingExample> NormalizeCapturedChoices(IReadOnlyList<TrainingExample> captures)
+    {
+        lock (_gate)
+        {
+            var bindings = _bindings ?? throw new IOException("Observation bindings must be normalized before retaining original choices.");
+            var aliases = bindings.GroupBy(pair => pair.Value.Root).ToDictionary(group => group.Key, group => group.Select(pair => pair.Key).Order().ToArray());
+            return captures.Select(row => ProjectCapturedChoice(row, bindings, aliases)).ToList();
+        }
+    }
+
+    private static TrainingExample ProjectCapturedChoice(TrainingExample row, Dictionary<Guid, Binding> bindings, Dictionary<Guid, Guid[]> aliases)
+    {
+        if (!IsStable(row) || row.Features is null || !bindings.TryGetValue(row.ObservationId, out var binding))
+        {
+            return row;
+        }
+
+        ValidateOwner(binding, row.UserId);
+        var copy = row.WithObservationBinding(binding.Root, aliases[binding.Root], binding.Quarantined);
+        if (row.Choice is { } choice && choice.HasCompatibleDerivation(row.Features.FeatureDerivationVersion))
+        {
+            var alternatives = choice.Alternatives.Select(alternative => ProjectCapturedAlternative(alternative, row.UserId, bindings))
+                .Where(alternative => alternative.ObservationId != binding.Root).DistinctBy(alternative => alternative.ObservationId).ToImmutableArray();
+            copy.Choice = alternatives.IsEmpty ? null : choice with { ChosenObservationId = binding.Root, ChosenFeatures = choice.ChosenFeatures.Copy(), Alternatives = alternatives };
+        }
+
+        return copy;
+    }
+
+    private static RecommendationChoiceAlternative ProjectCapturedAlternative(RecommendationChoiceAlternative alternative, Guid user, Dictionary<Guid, Binding> bindings)
+    {
+        if (!bindings.TryGetValue(alternative.ObservationId, out var binding))
+        {
+            return alternative with { Features = alternative.Features.Copy() };
+        }
+
+        ValidateOwner(binding, user);
+        return alternative with { ObservationId = binding.Root, Features = alternative.Features.Copy() };
+    }
+
     /// <summary>Validates a captured physical copy against both its retained root and current provider alias.</summary>
     /// <param name="user">The owning user.</param>
     /// <param name="item">The actual referenced library copy.</param>

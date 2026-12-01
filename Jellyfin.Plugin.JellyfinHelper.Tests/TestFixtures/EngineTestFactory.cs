@@ -7,6 +7,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
@@ -57,8 +58,9 @@ internal static class EngineTestFactory
     /// <param name="titleMetadataCache">Optional shared cached provider metadata.</param>
     /// <param name="virtualItems">Optional production virtual-library detector.</param>
     /// <param name="choiceHistory">Optional observed-choice replay store.</param>
+    /// <param name="publicationHistory">Optional publication inputs used only by scheduled fitting.</param>
     /// <returns>A new <see cref="EngineHarness"/> containing the constructed engine instance and all its associated mock references.</returns>
-    internal static EngineHarness Create(IScoringStrategy? strategyOverride = null, ILinkedChildrenService? linkedChildren = null, TitleMetadataCache? titleMetadataCache = null, VirtualItemDetector? virtualItems = null, RecommendationChoiceHistory? choiceHistory = null)
+    internal static EngineHarness Create(IScoringStrategy? strategyOverride = null, ILinkedChildrenService? linkedChildren = null, TitleMetadataCache? titleMetadataCache = null, VirtualItemDetector? virtualItems = null, RecommendationChoiceHistory? choiceHistory = null, PlaylistExposureHistory? publicationHistory = null)
     {
         var watchHistory = new Mock<IWatchHistoryService>();
         watchHistory.Setup(w => w.GetAllUserWatchProfiles())
@@ -123,7 +125,8 @@ internal static class EngineTestFactory
             titleMetadataCache)
         {
             VirtualItems = virtualItems,
-            ChoiceHistory = choiceHistory
+            ChoiceHistory = choiceHistory,
+            PublicationHistory = publicationHistory
         };
 
         return new EngineHarness(

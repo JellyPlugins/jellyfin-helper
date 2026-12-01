@@ -13,6 +13,29 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Tr
 /// <summary>Actual choice evidence survives publication and restarts without becoming fresh or leaking held-out outcomes.</summary>
 public sealed class RecommendationChoiceHistoryTests
 {
+    [Fact]
+    public void AChoiceFirstCapturedDuringCapacityWithholdingRetainsAllOriginalAlternatives()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        var withheld = original.Choice!.Alternatives[0];
+        var available = new RecommendationChoiceAlternative(Identity(false), withheld.Features.Copy());
+        original.Choice = original.Choice with { Alternatives = [withheld, available] };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("first-capture-during-capacity.json");
+        var active = new HashSet<Guid> { user };
+        var history = new RecommendationChoiceHistory(files, path);
+        var limited = history.Merge([original], active, now, unavailableIdentities: new HashSet<Guid> { withheld.ObservationId });
+        Assert.Equal(available.ObservationId, Assert.Single(Assert.Single(limited, row => row.Choice is not null).Choice!.Alternatives).ObservationId);
+        Assert.True(history.Save());
+        var restored = new RecommendationChoiceHistory(files, path).Merge([original.Copy(null)], active, now);
+        var choice = Assert.Single(restored, row => row.Choice is not null).Choice!;
+        Assert.Equal(2, choice.Alternatives.Length);
+        Assert.Contains(choice.Alternatives, alternative => alternative.ObservationId == withheld.ObservationId);
+        Assert.Equal(original.Choice.RecommendedAtUtc, choice.RecommendedAtUtc);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

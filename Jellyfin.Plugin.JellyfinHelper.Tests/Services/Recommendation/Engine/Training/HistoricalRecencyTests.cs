@@ -164,8 +164,8 @@ public sealed class HistoricalRecencyTests
     public void EpisodeChoicesUseOnlyTheAcceptedParentsCreationDateIncludingUnknownDates(bool accepted, bool dated)
     {
         var parent = Guid.NewGuid();
-        var numeric = Numeric(parent, series: true) with { AcquiredAtUtc = accepted ? Added : Prediction.AddTicks(1), DateCreated = dated ? Added : null };
-        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = parent, Played = true, DateCreated = Added.AddDays(1), ScoringMetadata = numeric };
+        var numeric = Numeric(parent, series: true) with { AcquiredAtUtc = accepted ? Added : Prediction.AddTicks(1), DateCreated = dated ? Added : null, CommunityRating = 8 };
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = parent, Played = true, DateCreated = Added.AddDays(1), Year = 2026, CommunityRating = 1, ScoringMetadata = numeric };
         var method = typeof(TrainingDataBuilder).GetMethod("ProjectHistoricalChoice", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
         var recommendation = Assert.IsType<RecommendedItem>(method.Invoke(null, [row, Prediction]));
         Assert.Equal(accepted && dated ? Added : (DateTime?)null, recommendation.DateCreated);
@@ -176,6 +176,10 @@ public sealed class HistoricalRecencyTests
         Assert.Equal(aggregated.HasLibraryAddedMetadata, reconstructed.HasLibraryAddedMetadata);
         Assert.Equal(aggregated.LibraryAddedRecency, reconstructed.LibraryAddedRecency);
         Assert.Equal(aggregated.RecencyScore, reconstructed.RecencyScore);
+        Assert.Equal(aggregated.HasRatingMetadata, reconstructed.HasRatingMetadata);
+        Assert.Equal(aggregated.CombinedCriticScore, reconstructed.CombinedCriticScore);
+        Assert.Equal(accepted ? 8 : (float?)null, recommendation.CommunityRating);
+        Assert.Equal(1, row.CommunityRating);
         Assert.Equal(Added.AddDays(1), row.DateCreated);
     }
 

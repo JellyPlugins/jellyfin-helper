@@ -326,13 +326,18 @@ internal static class DiversityReranker
         var explorationCount = Math.Min(count - selected.Count, explorationPool.Count);
         for (var e = 0; e < explorationCount; e++)
         {
-            var minimumPenalty = explorationPool.Min(entry => ExposurePenalty(context.ExposurePenalties, entry.Item.Id));
-            var preferred = explorationPool.Select((entry, index) => (Entry: entry, Index: index))
-                .Where(entry => ExposurePenalty(context.ExposurePenalties, entry.Entry.Item.Id) <= minimumPenalty + 1e-12).Select(entry => entry.Index).ToArray();
-            var randIdx = context.Seed.HasValue ? 0 : preferred[RandomNumberGenerator.GetInt32(preferred.Length)];
+            var randIdx = context.Seed.HasValue ? 0 : RandomExplorationIndex(explorationPool, context.ExposurePenalties);
             selected.Add(explorationPool[randIdx]);
             explorationPool.RemoveAt(randIdx);
         }
+    }
+
+    private static int RandomExplorationIndex(IReadOnlyList<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> pool, IReadOnlyDictionary<Guid, double>? penalties)
+    {
+        var minimum = pool.Min(entry => ExposurePenalty(penalties, entry.Item.Id));
+        var preferred = pool.Select((entry, index) => (Entry: entry, Index: index))
+            .Where(entry => ExposurePenalty(penalties, entry.Entry.Item.Id) <= minimum + 1e-12).Select(entry => entry.Index).ToArray();
+        return preferred[RandomNumberGenerator.GetInt32(preferred.Length)];
     }
 
     private static double ExposurePenalty(IReadOnlyDictionary<Guid, double>? penalties, Guid item)
@@ -357,7 +362,12 @@ internal static class DiversityReranker
         {
         }
 
-        internal SimilarityCache(Func<BaseItem, TitleMetadataSnapshot?>? producerMetadata, IReadOnlyDictionary<Guid, double>? exposurePenalties = null)
+        internal SimilarityCache(Func<BaseItem, TitleMetadataSnapshot?>? producerMetadata)
+            : this(producerMetadata, null)
+        {
+        }
+
+        internal SimilarityCache(Func<BaseItem, TitleMetadataSnapshot?>? producerMetadata, IReadOnlyDictionary<Guid, double>? exposurePenalties)
         {
             _producerMetadata = producerMetadata;
             _exposurePenalties = exposurePenalties;

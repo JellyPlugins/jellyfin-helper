@@ -52,9 +52,15 @@ public class DiversityRerankerTests
     [InlineData(-1)]
     public void InvalidExposureUtilityCannotCorruptAValidPrediction(double invalid)
     {
-        var item = new Movie { Id = Guid.NewGuid() };
-        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> { (item, .9, string.Empty, string.Empty, null) };
+        var stronger = new Movie { Id = Guid.NewGuid() };
+        var weaker = new Movie { Id = Guid.NewGuid() };
+        var item = invalid < 0 ? weaker : stronger;
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (stronger, .9, string.Empty, string.Empty, null), (weaker, .8, string.Empty, string.Empty, null)
+        };
         var selected = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, new DiversityReranker.SelectionMetadata(ExposurePenalties: new Dictionary<Guid, double> { [item.Id] = invalid }));
+        Assert.Equal(stronger.Id, Assert.Single(selected).Item.Id);
         Assert.Equal(.9, Assert.Single(selected).Score);
     }
 

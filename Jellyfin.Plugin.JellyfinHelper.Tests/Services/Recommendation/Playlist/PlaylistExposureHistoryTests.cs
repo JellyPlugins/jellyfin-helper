@@ -1,6 +1,11 @@
 using System.IO.Abstractions.TestingHelpers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Playlist;
@@ -76,6 +81,22 @@ public sealed class PlaylistExposureHistoryTests
         Assert.True(files.File.Exists(OwnerPath + ".required"));
     }
 
+    [Fact]
+    public void ABackwardClockCorrectionKeepsCommittedPublicationTimeAndDoesNotBlockReads()
+    {
+        var files = new MockFileSystem();
+        var clock = new Clock(Start);
+        var history = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = clock };
+        history.RecordPublished(Owner, Guid.NewGuid(), [First]);
+        var before = files.File.ReadAllText(OwnerPath);
+        clock.Now = Start.AddMinutes(-5);
+        Assert.Equal(.30, history.CapturePenalties(Owner, [First])[First.LibraryId]);
+        var restarted = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = clock };
+        Assert.Equal(.30, restarted.CapturePenalties(Owner, [First])[First.LibraryId]);
+        Assert.Equal(before, files.File.ReadAllText(OwnerPath));
+        Assert.Throws<ArgumentException>(() => restarted.RecordPublished(Owner, Guid.NewGuid(), [First], Start.AddMinutes(1)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -149,6 +170,51 @@ public sealed class PlaylistExposureHistoryTests
     }
 
     [Fact]
+    public void LegacyExposureChecksumsCannotAuthorizeUnprotectedPredictionSnapshots()
+    {
+        var files = new MockFileSystem();
+        files.Directory.CreateDirectory(DirectoryPath);
+        var entries = new Dictionary<Guid, object> { [First.LibraryId] = new { Item = First, PublishedAtUtc = Start, Playlist = Guid.NewGuid() } };
+        var checksum = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entries.OrderBy(pair => pair.Key)))));
+        var legacy = JsonSerializer.Serialize(new { Version = 1, Owner, Checksum = checksum, Entries = entries, PreviousChecksum = (string?)null });
+        files.File.WriteAllText(OwnerPath, legacy);
+        var history = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = new Clock(Start) };
+        Assert.Equal(.30, history.CapturePenalties(Owner, [First])[First.LibraryId]);
+        Assert.Null(history.LastPublishedSelection(Owner));
+        var node = JsonNode.Parse(legacy)!;
+        node["Selection"] = JsonSerializer.SerializeToNode(new RecommendationResult { UserId = Owner, GeneratedAt = Start, Recommendations = [new() { ItemId = First.LibraryId, Score = .9 }] });
+        files.File.WriteAllText(OwnerPath, node.ToJsonString());
+        Assert.Throws<IOException>(() => new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText).LastPublishedSelection(Owner));
+        Assert.Equal(node.ToJsonString(), files.File.ReadAllText(OwnerPath));
+    }
+
+    [Fact]
+    public void ActualPredictionSnapshotsSurviveRestartDetachedAndChecksumProtected()
+    {
+        var files = new MockFileSystem();
+        var clock = new Clock(Start);
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .8, HasRatingMetadata = false, ContentFitSupport = .7 };
+        var item = new RecommendedItem { ItemId = First.LibraryId, ItemType = "Movie", TmdbId = First.TmdbId, Score = .84, ScoringFeatures = features };
+        var selection = new RecommendationResult { UserId = Owner, GeneratedAt = Start.AddMinutes(-1), Recommendations = [item] };
+        new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = clock }
+            .ReplayPublished(Owner, new PlaylistExposureHistory.Publication(Guid.NewGuid(), Start, [First], [First.LibraryId], selection));
+        clock.Now = Start.AddMinutes(-5);
+        var restarted = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = clock };
+        var restored = restarted.LastPublishedSelection(Owner)!;
+        Assert.Equal(selection.GeneratedAt, restored.GeneratedAt);
+        var prediction = Assert.Single(restored.Recommendations);
+        Assert.Equal(.84, prediction.Score);
+        Assert.Equal(features.ToVector(), prediction.ScoringFeatures!.ToVector());
+        Assert.False(prediction.ScoringFeatures.HasRatingMetadata);
+        prediction.Score = .01;
+        Assert.Equal(.84, Assert.Single(restarted.LastPublishedSelection(Owner)!.Recommendations).Score);
+        var node = JsonNode.Parse(files.File.ReadAllText(OwnerPath))!;
+        node["Selection"]!["Recommendations"]![0]!["Score"] = .99;
+        files.File.WriteAllText(OwnerPath, node.ToJsonString());
+        Assert.Throws<IOException>(() => restarted.LastPublishedSelection(Owner));
+    }
+
+    [Fact]
     public void FirstLoadRecoveryUsesTheRealPublicationBoundaryNotTheReadTime()
     {
         var clock = new Clock(Start.AddDays(14));
@@ -174,6 +240,38 @@ public sealed class PlaylistExposureHistoryTests
         Assert.Equal(1, history.PruneInactive(new HashSet<Guid>(), _ => true));
         Assert.False(files.File.Exists(OwnerPath));
         Assert.False(files.File.Exists(OwnerPath + ".required"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InterruptedInactivePruningRecoversForAReenabledOwnerWithoutMaskingUnexpectedFileLoss(bool failMain)
+    {
+        var files = new MockFileSystem();
+        var failed = true;
+        var history = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText, delete: path =>
+        {
+            if (failed && path == (failMain ? OwnerPath : OwnerPath + ".required"))
+            {
+                failed = false;
+                throw new IOException("inactive cleanup interrupted");
+            }
+
+            files.File.Delete(path);
+        }) { Clock = new Clock(Start) };
+        history.RecordPublished(Owner, Guid.NewGuid(), [First]);
+        Assert.Throws<IOException>(() => history.PruneInactive(new HashSet<Guid>(), _ => true));
+        Assert.True(files.File.Exists(OwnerPath + ".pruning"));
+        var penalty = history.CapturePenalties(Owner, [First])[First.LibraryId];
+        Assert.Equal(failMain ? .30 : 0, penalty);
+        Assert.False(files.File.Exists(OwnerPath + ".pruning"));
+        var restarted = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = new Clock(Start) };
+        Assert.Equal(failMain ? .30 : 0, restarted.CapturePenalties(Owner, [First])[First.LibraryId]);
+        if (failMain)
+        {
+            files.File.Delete(OwnerPath);
+            Assert.Throws<IOException>(() => restarted.CapturePenalties(Owner, [First]));
+        }
     }
 
     [Fact]

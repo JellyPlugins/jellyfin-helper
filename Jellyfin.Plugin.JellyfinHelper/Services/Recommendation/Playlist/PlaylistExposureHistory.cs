@@ -24,11 +24,12 @@ internal sealed class PlaylistExposureHistory
     private readonly string? _directory;
     private readonly IFileSystem _files;
     private readonly Action<string, string> _write;
+    private readonly Action<string> _delete;
     private readonly int _maximumEntries;
     private readonly int _maximumBytes;
     private readonly Dictionary<Guid, OwnerState> _owners = [];
 
-    internal PlaylistExposureHistory(string? directory = null, IFileSystem? files = null, Action<string, string>? write = null, int maximumEntries = MaximumEntries, int maximumBytes = MaximumBytes)
+    internal PlaylistExposureHistory(string? directory = null, IFileSystem? files = null, Action<string, string>? write = null, int maximumEntries = MaximumEntries, int maximumBytes = MaximumBytes, Action<string>? delete = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
@@ -40,6 +41,7 @@ internal sealed class PlaylistExposureHistory
         _directory = directory;
         _files = files ?? new FileSystem();
         _write = write ?? ((path, text) => AtomicFile.WriteAllText(path, text));
+        _delete = delete ?? _files.File.Delete;
         _maximumEntries = Math.Min(maximumEntries, MaximumEntries);
         _maximumBytes = Math.Min(maximumBytes, MaximumBytes);
     }
@@ -76,7 +78,38 @@ internal sealed class PlaylistExposureHistory
         }
     }
 
+    /// <summary>Closes pending persistence before any new host-side playlist creation.</summary>
+    /// <param name="owner">The current verified owner.</param>
+    internal void EnsureReady(Guid owner)
+    {
+        lock (_gate)
+        {
+            Load(owner);
+        }
+    }
+
     internal void RecordPublished(Guid owner, Guid playlist, IReadOnlyList<Title> actualTitles, DateTime? publishedAtUtc = null)
+        => Record(owner, playlist, actualTitles, publishedAtUtc, committedReceipt: false);
+
+    /// <summary>Replays an owner-verified durable publication receipt, preserving its time even after clock correction.</summary>
+    /// <param name="owner">The verified publication owner.</param>
+    /// <param name="receipt">The durable verified publication.</param>
+    internal void ReplayPublished(Guid owner, Publication receipt)
+        => Record(owner, receipt.Playlist, receipt.Titles, receipt.PublishedAtUtc, committedReceipt: true, receipt.Selection);
+
+    /// <summary>Gets the latest actual playlist prediction inputs, never the generic API candidate pool.</summary>
+    /// <param name="owner">The current verified owner.</param>
+    /// <returns>A detached published selection or null when no prediction snapshot exists.</returns>
+    internal RecommendationResult? LastPublishedSelection(Guid owner)
+    {
+        lock (_gate)
+        {
+            var selection = Load(owner).LastSelection;
+            return selection is null ? null : CloneSelection(selection);
+        }
+    }
+
+    private void Record(Guid owner, Guid playlist, IReadOnlyList<Title> actualTitles, DateTime? publishedAtUtc, bool committedReceipt, RecommendationResult? selection = null)
     {
         if (playlist == Guid.Empty)
         {
@@ -88,7 +121,7 @@ internal sealed class PlaylistExposureHistory
             var state = Load(owner);
             var now = Clock.GetUtcNow().UtcDateTime;
             var published = publishedAtUtc ?? now;
-            if (published <= DateTime.UnixEpoch || published > now || actualTitles.Any(title => !IsValid(title)))
+            if (published <= DateTime.UnixEpoch || (!committedReceipt && published > now) || actualTitles.Any(title => !IsValid(title)))
             {
                 throw new ArgumentException("Only dated, verified physical titles can establish playlist exposure.", nameof(actualTitles));
             }
@@ -102,7 +135,12 @@ internal sealed class PlaylistExposureHistory
                 }
             }
 
-            Publish(owner, state, Bounded(next));
+            if (selection is not null && (selection.UserId != owner || selection.Recommendations.Count > 100))
+            {
+                throw new ArgumentException("Publication prediction inputs must belong to their verified owner.", nameof(selection));
+            }
+
+            Publish(owner, state, Bounded(next), selection ?? state.LastSelection);
         }
     }
 
@@ -113,8 +151,8 @@ internal sealed class PlaylistExposureHistory
             var owners = _owners.Keys.ToHashSet();
             if (_directory is not null && _files.Directory.Exists(_directory))
             {
-                var paths = _files.Directory.EnumerateFiles(_directory, "*.json*").Take((MaximumOwners * 3) + 1).ToArray();
-                if (paths.Length > MaximumOwners * 3)
+                var paths = _files.Directory.EnumerateFiles(_directory, "*.json*").Take((MaximumOwners * 4) + 1).ToArray();
+                if (paths.Length > MaximumOwners * 4)
                 {
                     throw new IOException("The bounded playlist exposure inventory is full.");
                 }
@@ -133,9 +171,14 @@ internal sealed class PlaylistExposureHistory
 
                 if (_directory is not null)
                 {
-                    _files.File.Delete(OwnerPath(owner));
-                    _files.File.Delete(OwnerPath(owner) + ".pending");
-                    _files.File.Delete(OwnerPath(owner) + ".required");
+                    _write(OwnerPath(owner) + ".pruning", owner.ToString("N"));
+                    if (!isCurrentlyInactive(owner))
+                    {
+                        _delete(OwnerPath(owner) + ".pruning");
+                        continue;
+                    }
+
+                    FinishPrune(owner);
                 }
 
                 _owners.Remove(owner);
@@ -152,6 +195,8 @@ internal sealed class PlaylistExposureHistory
         {
             throw new ArgumentException("A playlist exposure owner is required.", nameof(owner));
         }
+
+        RecoverInterruptedPrune(owner);
 
         if (!_owners.TryGetValue(owner, out var state))
         {
@@ -179,6 +224,44 @@ internal sealed class PlaylistExposureHistory
         }
 
         return state;
+    }
+
+    private void RecoverInterruptedPrune(Guid owner)
+    {
+        if (_directory is null || !_files.File.Exists(OwnerPath(owner) + ".pruning"))
+        {
+            return;
+        }
+
+        ValidatePrune(owner);
+        if (_files.File.Exists(OwnerPath(owner)))
+        {
+            // No destructive step completed: a re-enabled owner's valid history wins.
+            Read(owner);
+            _delete(OwnerPath(owner) + ".pruning");
+            return;
+        }
+
+        FinishPrune(owner);
+        _owners.Remove(owner);
+    }
+
+    private void ValidatePrune(Guid owner)
+    {
+        var path = OwnerPath(owner) + ".pruning";
+        if (!_files.File.Exists(path) || _files.FileInfo.New(path).Length > 128 || _files.File.ReadAllText(path) != owner.ToString("N"))
+        {
+            throw new IOException("Playlist exposure prune provenance is invalid; history will not be deleted.");
+        }
+    }
+
+    private void FinishPrune(Guid owner)
+    {
+        ValidatePrune(owner);
+        _delete(OwnerPath(owner));
+        _delete(OwnerPath(owner) + ".pending");
+        _delete(OwnerPath(owner) + ".required");
+        _delete(OwnerPath(owner) + ".pruning");
     }
 
     private OwnerState CreateOwnerState(Guid owner)
@@ -231,6 +314,7 @@ internal sealed class PlaylistExposureHistory
 
         state.Entries = stored?.Entries ?? [];
         state.Checksum = stored?.Checksum;
+        state.LastSelection = stored?.Selection;
         state.Pending = pending;
     }
 
@@ -246,10 +330,12 @@ internal sealed class PlaylistExposureHistory
         }
 
         var stored = JsonSerializer.Deserialize<Envelope>(_files.File.ReadAllText(path));
-        if (stored is null || stored.Version != 1 || stored.Owner != owner || stored.Entries is null || stored.Entries.Count > _maximumEntries
-            || stored.Checksum != Digest(stored.Entries)
+        if (stored is null || stored.Version is not (1 or 2) || stored.Owner != owner || stored.Entries is null || stored.Entries.Count > _maximumEntries
+            || (stored.Version == 1 && stored.Selection is not null)
+            || stored.Checksum != (stored.Version == 1 ? Digest(stored.Entries) : DigestPublication(stored.Entries, stored.Selection))
             || stored.Entries.Any(pair => pair.Value is null || pair.Key != pair.Value.Item.LibraryId || !IsValid(pair.Value.Item) || pair.Value.Playlist == Guid.Empty
-                || pair.Value.PublishedAtUtc <= DateTime.UnixEpoch || pair.Value.PublishedAtUtc > Clock.GetUtcNow().UtcDateTime))
+                || pair.Value.PublishedAtUtc <= DateTime.UnixEpoch)
+            || (stored.Selection is { } selection && (selection.UserId != owner || selection.Recommendations.Count > 100 || selection.GeneratedAt <= DateTime.UnixEpoch)))
         {
             throw new IOException("Playlist exposure history integrity validation failed.");
         }
@@ -257,14 +343,15 @@ internal sealed class PlaylistExposureHistory
         return stored;
     }
 
-    private void Publish(Guid owner, OwnerState state, Dictionary<Guid, Exposure> entries)
+    private void Publish(Guid owner, OwnerState state, Dictionary<Guid, Exposure> entries, RecommendationResult? selection)
     {
-        if (entries.Count == state.Entries.Count && entries.All(pair => state.Entries.GetValueOrDefault(pair.Key) == pair.Value) && state.Checksum is not null)
+        if (entries.Count == state.Entries.Count && entries.All(pair => state.Entries.GetValueOrDefault(pair.Key) == pair.Value) && state.Checksum is not null && ReferenceEquals(selection, state.LastSelection))
         {
             return;
         }
 
-        var envelope = new Envelope(1, owner, Digest(entries), entries, state.Checksum);
+        var captured = selection is null ? null : CloneSelection(selection);
+        var envelope = new Envelope(2, owner, DigestPublication(entries, captured), entries, state.Checksum, captured);
         if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope)) > _maximumBytes)
         {
             throw new IOException("Playlist exposure history exceeds the bounded publication budget.");
@@ -297,11 +384,12 @@ internal sealed class PlaylistExposureHistory
                 _write(path, JsonSerializer.Serialize(envelope));
             }
 
-            _files.File.Delete(path + ".pending");
+            _delete(path + ".pending");
         }
 
         state.Entries = envelope.Entries;
         state.Checksum = envelope.Checksum;
+        state.LastSelection = envelope.Selection;
         state.Pending = null;
     }
 
@@ -332,18 +420,25 @@ internal sealed class PlaylistExposureHistory
     private static string Digest(Dictionary<Guid, Exposure> entries)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entries.OrderBy(pair => pair.Key)))));
 
+    private static string DigestPublication(Dictionary<Guid, Exposure> entries, RecommendationResult? selection)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entries.OrderBy(pair => pair.Key)) + JsonSerializer.Serialize(selection, JsonDefaults.Options))));
+
+    private static RecommendationResult CloneSelection(RecommendationResult selection)
+        => JsonSerializer.Deserialize<RecommendationResult>(JsonSerializer.Serialize(selection, JsonDefaults.Options), JsonDefaults.Options)!;
+
     internal readonly record struct Title(Guid LibraryId, int TmdbId, bool IsSeries);
 
-    internal sealed record Publication(Guid Playlist, DateTime PublishedAtUtc, IReadOnlyList<Title> Titles);
+    internal sealed record Publication(Guid Playlist, DateTime PublishedAtUtc, IReadOnlyList<Title> Titles, IReadOnlyList<Guid>? PublishedItems = null, RecommendationResult? Selection = null);
 
     private sealed record Exposure(Title Item, DateTime PublishedAtUtc, Guid Playlist);
 
-    private sealed record Envelope(int Version, Guid Owner, string Checksum, Dictionary<Guid, Exposure> Entries, string? PreviousChecksum);
+    private sealed record Envelope(int Version, Guid Owner, string Checksum, Dictionary<Guid, Exposure> Entries, string? PreviousChecksum, RecommendationResult? Selection = null);
 
     private sealed class OwnerState
     {
         internal Dictionary<Guid, Exposure> Entries { get; set; } = [];
         internal string? Checksum { get; set; }
         internal Envelope? Pending { get; set; }
+        internal RecommendationResult? LastSelection { get; set; }
     }
 }

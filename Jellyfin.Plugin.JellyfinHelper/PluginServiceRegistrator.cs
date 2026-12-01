@@ -287,7 +287,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         {
             ChoiceHistory = sp.GetRequiredService<RecommendationChoiceHistory>(),
             ObservationIdentities = sp.GetRequiredService<TrainingObservationIdentityStore>(),
-            ExposureHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
+            PublicationHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
             VirtualItems = sp.GetRequiredService<VirtualItemDetector>()
         });
         serviceCollection.AddSingleton<IRecommendationCacheService, RecommendationCacheService>();

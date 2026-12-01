@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 
@@ -57,14 +58,14 @@ internal sealed class PlaylistCreationJournal
         }
     }
 
-    internal Attempt Begin(Guid owner, IReadOnlySet<Guid> before)
+    internal Attempt Begin(Guid owner, IReadOnlySet<Guid> before, bool requireExposure = false)
     {
         if (before.Count >= MaximumOwnerIds)
         {
             throw new IOException("The pre-create playlist inventory must leave room for one returned replacement.");
         }
 
-        return Save(new Attempt(Guid.NewGuid(), owner, before.Order().ToImmutableArray()), creating: true);
+        return Save(new Attempt(Guid.NewGuid(), owner, before.Order().ToImmutableArray()) { ExposureRequired = requireExposure }, creating: true);
     }
 
     /// <summary>A completed recovery never grants name-only deletion of an uninspected later host registration.</summary>
@@ -86,13 +87,24 @@ internal sealed class PlaylistCreationJournal
     internal Attempt RecordMarked(Guid owner, Guid attemptId)
         => Save(Require(owner, attemptId) with { Marked = true }, creating: false);
 
-    internal bool Complete(Guid owner, Guid attemptId)
+    internal Attempt RecordExposure(Guid owner, Guid attemptId, PlaylistExposureHistory.Publication publication)
+        => Save(Require(owner, attemptId) with { Exposure = publication, ExposureRequired = true }, creating: false);
+
+    internal Attempt RecordExposureCommitted(Guid owner, Guid attemptId)
+        => Save(Require(owner, attemptId) with { ExposureCommitted = true }, creating: false);
+
+    internal bool Complete(Guid owner, Guid attemptId, bool abandonExposure = false)
     {
         Attempt current;
         bool needsOwnerGuard;
         lock (_gate)
         {
             if (!_entries.TryGetValue(owner, out var value) || value.Id != attemptId)
+            {
+                return false;
+            }
+
+            if (value.Marked && value.ExposureRequired && !value.ExposureCommitted && !abandonExposure)
             {
                 return false;
             }
@@ -156,6 +168,11 @@ internal sealed class PlaylistCreationJournal
         Validate(attempt);
         var contents = JsonSerializer.Serialize(attempt, JsonDefaults.Options);
         var length = Encoding.UTF8.GetByteCount(contents);
+        if (length > MaximumEnvelopeBytes)
+        {
+            throw new IOException("Playlist publication receipt exceeds its reserved envelope limit.");
+        }
+
         var reservation = MaximumStateBytes(attempt);
         // The returned Guid and false (longer than true) marker state are charged
         // before the host can register anything. Rewrites never release that lease.
@@ -225,7 +242,17 @@ internal sealed class PlaylistCreationJournal
         => attempt.Owner.ToString("N") + string.Concat(attempt.BeforeIds.Select(id => "\n" + id.ToString("N")));
 
     private static long MaximumStateBytes(Attempt attempt)
-        => Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(attempt with { ReturnedId = attempt.Id, Marked = false }, JsonDefaults.Options));
+        => attempt.ExposureRequired ? MaximumEnvelopeBytes : Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(attempt with { ReturnedId = attempt.Id, Marked = false }, JsonDefaults.Options));
+
+    internal void CheckExposureSize(Guid owner, Guid attemptId, PlaylistExposureHistory.Publication proposed)
+    {
+        var current = Require(owner, attemptId);
+        var maximum = current with { ReturnedId = proposed.Playlist, Marked = true, Exposure = proposed, ExposureRequired = true, ExposureCommitted = true };
+        if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(maximum, JsonDefaults.Options)) > MaximumEnvelopeBytes)
+        {
+            throw new IOException("Playlist prediction receipt exceeds the reserved publication envelope; no host creation is authorized.");
+        }
+    }
 
     private void Load()
     {
@@ -347,7 +374,12 @@ internal sealed class PlaylistCreationJournal
     {
         if (value.Id == Guid.Empty || value.Owner == Guid.Empty || value.BeforeIds.IsDefault || value.BeforeIds.Length > MaximumOwnerIds
             || value.BeforeIds.Contains(Guid.Empty) || value.BeforeIds.Distinct().Count() != value.BeforeIds.Length
-            || value.ReturnedId == Guid.Empty || (value.ReturnedId.HasValue && value.BeforeIds.Contains(value.ReturnedId.Value)) || (value.Marked && !value.ReturnedId.HasValue))
+            || value.ReturnedId == Guid.Empty || (value.ReturnedId.HasValue && value.BeforeIds.Contains(value.ReturnedId.Value)) || (value.Marked && !value.ReturnedId.HasValue)
+            || (value.Exposure is { } publication && (!value.ExposureRequired || publication.Playlist != value.ReturnedId
+                || publication.PublishedAtUtc <= DateTime.UnixEpoch || publication.Titles.Count > MaximumOwnerIds || publication.Titles.Any(title => title.LibraryId == Guid.Empty || title.TmdbId < 0)
+                || publication.PublishedItems is null || publication.PublishedItems.Count > MaximumOwnerIds || publication.PublishedItems.Contains(Guid.Empty)
+                || (publication.Selection is { } selection && selection.UserId != value.Owner)))
+            || (value.ExposureCommitted && (value.Exposure is null || !value.Marked)))
         {
             throw new IOException("Playlist creation provenance is invalid.");
         }
@@ -355,6 +387,15 @@ internal sealed class PlaylistCreationJournal
 
     internal sealed record Attempt(Guid Id, Guid Owner, ImmutableArray<Guid> BeforeIds, Guid? ReturnedId = null, bool Marked = false)
     {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ExposureRequired { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public PlaylistExposureHistory.Publication? Exposure { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ExposureCommitted { get; init; }
+
         internal long FileBytes { get; init; }
 
         internal long ReservedBytes { get; init; }

@@ -45,10 +45,12 @@ internal sealed class RecommendationChoiceHistory
         IReadOnlySet<(Guid User, Guid Title)>? eligibleTitles = null,
         Func<Guid, Guid, bool>? canUseLibraryItem = null,
         Func<Guid, Guid, Guid, bool>? canUseCapturedItem = null,
-        IReadOnlySet<Guid>? unavailableIdentities = null)
+        IReadOnlySet<Guid>? unavailableIdentities = null,
+        IReadOnlyList<TrainingExample>? originalCaptures = null)
     {
         var engaged = current.Where(row => row.IsObserved && row.HasStableObservationId).Select(Key).ToHashSet();
         engaged.UnionWith(engagedTitles ?? new HashSet<(Guid, Guid)>());
+        var captures = (originalCaptures ?? current).Select(row => PrepareStoredChoice(row, engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities)).ToArray();
         // Withdraw comparisons from both fitting and admission. LastPlayedDate cannot
         // recover an alternative's first engagement, and a later watch must not revive
         // a prior unobserved comparison on the next publication or restart.
@@ -66,7 +68,7 @@ internal sealed class RecommendationChoiceHistory
             }
 
             PruneInvalidChoices(activeUsers, observed, referenceTime, unavailableIdentities);
-            CaptureCurrentChoices(current, activeUsers, observed, referenceTime);
+            CaptureCurrentChoices(captures, activeUsers, observed, referenceTime, unavailableIdentities);
 
             var retained = BalancedEntries();
             _entries.Clear();
@@ -126,10 +128,11 @@ internal sealed class RecommendationChoiceHistory
         IReadOnlyList<TrainingExample> current,
         IReadOnlySet<Guid> activeUsers,
         Dictionary<(Guid User, Guid Title), TrainingExample> observed,
-        DateTime referenceTime)
+        DateTime referenceTime,
+        IReadOnlySet<Guid>? unavailable)
     {
-        foreach (var row in current.Where(row => activeUsers.Contains(row.UserId) && Valid(row, referenceTime)
-            && observed[Key(row)].Label > .5))
+        foreach (var row in current.Where(row => activeUsers.Contains(row.UserId) && !row.IdentityQuarantined && Valid(row, referenceTime)
+            && (observed.TryGetValue(Key(row), out var outcome) ? outcome.Label > .5 : HasUnavailableIdentity(row, unavailable))))
         {
             var key = Key(row);
             if (!_entries.TryGetValue(key, out var previous) || row.Choice!.ChosenAtUtc > previous.Choice!.ChosenAtUtc)

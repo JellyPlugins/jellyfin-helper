@@ -420,6 +420,7 @@ internal sealed class TrainingService : IDisposable
             _ => null
         };
         var (examples, organicCount, _, discoveryCount) = TrainingDataBuilder.BuildExamples(scopedResults, allProfiles, discoveryFeedback, seriesEpisodeCounts, genreStudioIdf, libraryItemMetadata, featureMeans, cancellationToken);
+        var captures = examples.Where(row => row.Choice is not null).ToArray();
         var deferredIdentities = 0;
         try
         {
@@ -428,10 +429,13 @@ internal sealed class TrainingService : IDisposable
                 var required = strategy is EnsembleScoringStrategy scoring && scoring.GetDiagnosticsSnapshot().ModelFeatureDerivationVersion >= 3;
                 required |= registry is not null && allProfiles.Any(profile => registry.GetDiagnostics(profile.UserId).ModelFeatureDerivationVersion >= 3);
                 examples = ObservationIdentities.Normalize(examples, IdentityReferences(examples, scopedResults, allProfiles, libraryItemMetadata), required);
+                captures = ObservationIdentities.NormalizeCapturedChoices(captures).ToArray();
                 deferredIdentities += ObservationIdentities.Capacity.DeferredExamples;
             }
 
-            examples = MergeChoiceHistory(examples, scopedResults, allProfiles, libraryItemMetadata, cancellationToken);
+            examples = captures.Length == 0
+                ? MergeChoiceHistory(examples, scopedResults, allProfiles, libraryItemMetadata, cancellationToken)
+                : MergeChoiceHistoryWithCaptures(examples, scopedResults, allProfiles, libraryItemMetadata, captures, cancellationToken);
             if (ObservationIdentities is not null)
             {
                 examples = ObservationIdentities.Normalize(examples, IdentityReferences(examples, scopedResults, allProfiles, libraryItemMetadata));
@@ -568,6 +572,9 @@ internal sealed class TrainingService : IDisposable
     }
 
     private List<TrainingExample> MergeChoiceHistory(List<TrainingExample> examples, IReadOnlyList<RecommendationResult> previousResults, Collection<UserWatchProfile> allProfiles, LibraryItemMetadata? libraryItemMetadata, CancellationToken cancellationToken)
+        => MergeChoiceHistoryWithCaptures(examples, previousResults, allProfiles, libraryItemMetadata, null, cancellationToken);
+
+    private List<TrainingExample> MergeChoiceHistoryWithCaptures(List<TrainingExample> examples, IReadOnlyList<RecommendationResult> previousResults, Collection<UserWatchProfile> allProfiles, LibraryItemMetadata? libraryItemMetadata, IReadOnlyList<TrainingExample>? captures, CancellationToken cancellationToken)
     {
         if (ChoiceHistory is null)
         {
@@ -595,7 +602,7 @@ internal sealed class TrainingService : IDisposable
         var eligible = libraryItemMetadata?.AllowedItemIds is not null && libraryItemMetadata.Value.AllowedTitleKeys is not null
             ? ChoiceHistory.CaptureEligibleReplayTitles(examples, activeUserIds, canUseLibraryItem!, canUseCapturedItem ?? ((user, item, observation) => observation == TrainingExample.CreateLibraryObservationId(user, item)), cancellationToken)
             : null;
-        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, eligible, canUseLibraryItem, canUseCapturedItem, ObservationIdentities?.Capacity.WithheldIdentities);
+        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, eligible, canUseLibraryItem, canUseCapturedItem, ObservationIdentities?.Capacity.WithheldIdentities, captures);
         // Only the bounded caller wait belongs to fitting; atomic I/O remains managed.
         if (!ChoiceHistory.SaveAsync(cancellationToken).GetAwaiter().GetResult())
         {

@@ -76,11 +76,13 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         var parent = new Series { Id = Guid.NewGuid(), Path = "/media/show", ProviderIds = new() { ["Tmdb"] = "11" } };
         var episode = new Episode { Id = Guid.NewGuid(), SeriesId = parent.Id, Path = "/media/show/episode.mkv" };
         var orphan = new Episode { Id = Guid.NewGuid(), Path = "/media/orphan.mkv" };
-        var stub = new Episode { Id = Guid.NewGuid(), SeriesId = parent.Id, Path = "/media/stub.mkv", IsVirtualItem = true };
-        var items = new Dictionary<Guid, BaseItem> { [parent.Id] = parent, [episode.Id] = episode, [orphan.Id] = orphan, [stub.Id] = stub };
+        var virtualParent = new Series { Id = Guid.NewGuid(), Path = "/media/other-show", ProviderIds = new() { ["Tmdb"] = "12" } };
+        var stub = new Episode { Id = Guid.NewGuid(), SeriesId = virtualParent.Id, Path = "/media/stub.mkv", IsVirtualItem = true };
+        var items = new Dictionary<Guid, BaseItem> { [parent.Id] = parent, [virtualParent.Id] = virtualParent, [episode.Id] = episode, [orphan.Id] = orphan, [stub.Id] = stub };
         _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => items.GetValueOrDefault(id));
         var captured = Assert.Single(RecommendationPlaylistService.CaptureExposureTitles([episode.Id, orphan.Id, stub.Id], _libraryManagerMock.Object, null));
         Assert.Equal(new PlaylistExposureHistory.Title(parent.Id, 11, true), captured);
+        Assert.Empty(RecommendationPlaylistService.CaptureExposureTitles([stub.Id], _libraryManagerMock.Object, null));
     }
 
     [Fact]
@@ -160,6 +162,210 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         var penalties = history.CapturePenalties(owner.Id, result.Recommendations.Select(item => new PlaylistExposureHistory.Title(item.ItemId, 0, false)).ToArray());
         Assert.InRange(penalties[result.Recommendations[0].ItemId], .29, .30);
         Assert.Equal(0, penalties[result.Recommendations[1].ItemId]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedExposureCommitResumesTheVerifiedReplacementAcrossRestartBeforeAnyFurtherCreate(bool failPendingWrite)
+    {
+        var owner = new Jellyfin.Database.Implementations.Entities.User("viewer", "test", "test");
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var playlists = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
+        ArrangeOwnedInventory(owner, playlists, hostPopulatesEntries: false);
+        var input = CreateResult(owner.Id, owner.Username, 1);
+        var movie = new Movie { Id = input.Recommendations[0].ItemId, Path = "/media/published.mkv" };
+        _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => playlists.TryGetValue(id, out var playlist) ? playlist : id == movie.Id ? movie : null);
+        var creates = 0;
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            creates++;
+            var replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, LinkedChildren = [LinkedChild.Create(movie)] };
+            playlists.Add(replacement.Id, replacement);
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        var files = new System.IO.Abstractions.TestingHelpers.MockFileSystem();
+        var directory = Path.Join(_recoveryDirectory, "exposures");
+        var clock = new PublicationClock(DateTime.UtcNow);
+        var fails = false;
+        void Write(string path, string text)
+        {
+            if (fails && path.EndsWith(failPendingWrite ? ".pending" : ".json", StringComparison.Ordinal)) throw new IOException("exposure persistence unavailable");
+            files.File.WriteAllText(path, text);
+        }
+
+        var history = new PlaylistExposureHistory(directory, files, Write) { Clock = clock };
+        history.RecordPublished(owner.Id, Guid.NewGuid(), [new(Guid.NewGuid(), 12, false)]);
+        fails = true;
+        var service = CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history });
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([input], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        Assert.Equal(1, creates);
+        Assert.True(playlists.ContainsKey(incumbent.Id));
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([input], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        Assert.Equal(1, creates);
+        fails = false;
+        clock.Now = clock.Now.AddDays(7);
+        var restoredHistory = new PlaylistExposureHistory(directory, files, Write) { Clock = clock };
+        var restarted = CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = restoredHistory });
+        var resumed = await restarted.UpdatePlaylistsForAllUsersAsync([input], TestContext.Current.CancellationToken);
+        Assert.Equal(0, resumed.PlaylistsFailed);
+        Assert.Equal(1, resumed.PlaylistsCreated);
+        Assert.Equal(1, creates);
+        Assert.Single(playlists);
+        Assert.Equal(.175, restoredHistory.CapturePenalties(owner.Id, [new(movie.Id, 0, false)])[movie.Id], 12);
+    }
+
+    [Fact]
+    public async Task PlaylistOnlyRotationPreservesGenericResultsAndActualPublishedPredictionSnapshots()
+    {
+        var user = Guid.NewGuid();
+        var old = new RecommendedItem { ItemId = Guid.NewGuid(), Name = "old", ItemType = "Movie", Score = .90, Genres = ["Action"], ScoringFeatures = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures { FeatureDerivationVersion = 3, GenreSimilarity = .9 } };
+        var fresh = new RecommendedItem { ItemId = Guid.NewGuid(), Name = "fresh", ItemType = "Movie", Score = .84, Genres = ["Action"], ScoringFeatures = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures { FeatureDerivationVersion = 3, GenreSimilarity = .8 } };
+        var result = new RecommendationResult { UserId = user, UserName = "viewer", Recommendations = [old], PlaylistCandidates = [old, fresh] };
+        SetupEnabledUsers([result]);
+        SetupPlaylistQuery();
+        var movies = new Dictionary<Guid, BaseItem> { [old.ItemId] = new Movie { Id = old.ItemId, Path = "/media/old.mkv" }, [fresh.ItemId] = new Movie { Id = fresh.ItemId, Path = "/media/fresh.mkv" } };
+        foreach (var movie in movies.Values) _libraryManagerMock.Setup(library => library.GetItemById(movie.Id)).Returns(movie);
+        Guid[]? actual = null;
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Callback((PlaylistCreationRequest request) => actual = request.ItemIdList.ToArray())
+            .ReturnsAsync(() => new PlaylistCreationResult(Guid.NewGuid().ToString()));
+        var history = new PlaylistExposureHistory();
+        history.RecordPublished(user, Guid.NewGuid(), [new(old.ItemId, 0, false)]);
+        var sync = await CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history }).UpdatePlaylistsForAllUsersAsync([result], TestContext.Current.CancellationToken);
+        Assert.True(sync.PlaylistsCreated == 1, string.Join("\n", _pluginLogMock.Invocations.Select(invocation => string.Join(" ", invocation.Arguments))));
+        Assert.Equal(fresh.ItemId, Assert.Single(actual!));
+        Assert.Equal(old.ItemId, Assert.Single(result.Recommendations).ItemId);
+        Assert.Equal(.90, old.Score);
+        var published = Assert.Single(history.LastPublishedSelection(user)!.Recommendations);
+        Assert.Equal(fresh.ItemId, published.ItemId);
+        Assert.Equal(.84, published.Score);
+        Assert.Equal(fresh.ScoringFeatures.ToVector(), published.ScoringFeatures!.ToVector());
+    }
+
+    [Fact]
+    public void FinalPublicationSelectionRetainsDistinctCapturedTasteLanes()
+    {
+        var lane = Guid.NewGuid();
+        var otherLane = Guid.NewGuid();
+        var pool = Enumerable.Range(0, 5).Select(index => new RecommendedItem
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", Score = .90 - (index * .02), Genres = ["Action"],
+            ScoringFeatures = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures
+            {
+                FeatureDerivationVersion = 3, GenreSimilarity = .9, ContentFitSupport = .9, ContentTasteKey = index < 3 ? lane : otherLane
+            }
+        }).ToArray();
+        var result = new RecommendationResult { UserId = Guid.NewGuid(), Recommendations = new Collection<RecommendedItem>(pool.Take(3).ToArray()), PlaylistCandidates = pool };
+        var service = CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = new PlaylistExposureHistory() });
+        var selection = Assert.IsType<RecommendationResult>(typeof(RecommendationPlaylistService)
+            .GetMethod("SelectPublication", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(service, [result]));
+        Assert.Equal(pool[0].ItemId, selection.Recommendations[0].ItemId);
+        Assert.Equal(pool[3].ItemId, selection.Recommendations[1].ItemId);
+        Assert.Equal(3, selection.Recommendations.Count);
+        Assert.Equal(pool.Take(3).Select(item => item.ItemId), result.Recommendations.Select(item => item.ItemId));
+        Assert.Equal(pool[3].Score, selection.Recommendations[1].Score);
+    }
+
+    [Theory]
+    [InlineData(.2, "Movie")]
+    [InlineData(.8, "Series")]
+    public void FinalPublicationSelectionKeepsTheCapturedPersonalMediaMix(double share, string expectedType)
+    {
+        var pool = new[] { "Movie", "Series" }.Select(type => new RecommendedItem { ItemId = Guid.NewGuid(), ItemType = type, Score = .9, Genres = ["Action"] }).ToArray();
+        var result = new RecommendationResult { UserId = Guid.NewGuid(), Recommendations = [pool[0]], PlaylistCandidates = pool, PlaylistTargetSeriesShare = share, PlaylistSelectionSeed = 1 };
+        var service = CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = new PlaylistExposureHistory() });
+        var selection = Assert.IsType<RecommendationResult>(typeof(RecommendationPlaylistService)
+            .GetMethod("SelectPublication", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(service, [result]));
+        Assert.Equal(expectedType, Assert.Single(selection.Recommendations).ItemType);
+        Assert.Equal(.9, Assert.Single(selection.Recommendations).Score);
+        Assert.Equal("Movie", Assert.Single(result.Recommendations).ItemType);
+    }
+
+    [Fact]
+    public void RetainedInterestsUseOnlyOneAlreadyReservedPlaylistExplorationSlot()
+    {
+        var pool = Enumerable.Range(0, 6).Select(index => new RecommendedItem
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", Score = .9 - (index * .02), Genres = ["Action"],
+            ScoringFeatures = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures
+            {
+                FeatureDerivationVersion = 3, GenreSimilarity = .9, ContentFitSupport = index < 4 ? .9 : .2, ContentTasteKey = Guid.NewGuid()
+            }
+        }).ToArray();
+        var result = new RecommendationResult { UserId = Guid.NewGuid(), Recommendations = new Collection<RecommendedItem>(pool.Take(3).ToArray()), PlaylistCandidates = pool, PlaylistSelectionSeed = 1 };
+        var service = CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = new PlaylistExposureHistory() });
+        var selection = Assert.IsType<RecommendationResult>(typeof(RecommendationPlaylistService)
+            .GetMethod("SelectPublication", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(service, [result]));
+        Assert.Equal(3, selection.Recommendations.Count);
+        Assert.All(selection.Recommendations.Take(2), item => Assert.True(item.ScoringFeatures!.ContentFitSupport >= .5));
+        Assert.Equal(pool[4].ItemId, Assert.Single(selection.Recommendations, item => item.ScoringFeatures!.ContentFitSupport < .5).ItemId);
+        Assert.Equal(pool[4].Score, selection.Recommendations[2].Score);
+    }
+
+    [Fact]
+    public void PublicationAdmissionReservesTheLargestCommittedReceiptStateBeforeHostCreation()
+    {
+        const int maximum = 256 * 1024;
+        var journal = new PlaylistCreationJournal(_recoveryDirectory);
+        var owner = Guid.NewGuid();
+        var attempt = journal.Begin(owner, new HashSet<Guid>(), requireExposure: true);
+        var item = new RecommendedItem { ItemId = Guid.NewGuid(), ItemType = "Movie", Score = .9 };
+        var selection = new RecommendationResult { UserId = owner, Recommendations = [item] };
+        var receipt = new PlaylistExposureHistory.Publication(attempt.Id, selection.GeneratedAt, [new(item.ItemId, 0, false)], [item.ItemId], selection);
+        var prototype = attempt with { ReturnedId = receipt.Playlist, Marked = true, Exposure = receipt, ExposureRequired = true };
+        var bytes = System.Text.Encoding.UTF8.GetByteCount(System.Text.Json.JsonSerializer.Serialize(prototype, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options));
+        item.Name = new string('x', maximum - bytes);
+        Assert.Equal(maximum, System.Text.Encoding.UTF8.GetByteCount(System.Text.Json.JsonSerializer.Serialize(prototype, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options)));
+        Assert.Throws<IOException>(() => journal.CheckExposureSize(owner, attempt.Id, receipt));
+        var committedBytes = System.Text.Encoding.UTF8.GetByteCount(System.Text.Json.JsonSerializer.Serialize(prototype with { ExposureCommitted = true }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options));
+        item.Name = item.Name[..^(committedBytes - maximum)];
+        journal.CheckExposureSize(owner, attempt.Id, receipt);
+        journal.RecordReturned(owner, attempt.Id, receipt.Playlist);
+        journal.RecordExposure(owner, attempt.Id, receipt);
+        journal.RecordMarked(owner, attempt.Id);
+        Assert.Equal(attempt.ReservedBytes, journal.RecordExposureCommitted(owner, attempt.Id).ReservedBytes);
+        Assert.True(journal.Complete(owner, attempt.Id));
+    }
+
+    [Fact]
+    public async Task ACorruptExposureOwnerDoesNotBlockOtherOwnersPlaylistPublication()
+    {
+        var first = CreateResult(Guid.NewGuid(), "first", 1);
+        var second = CreateResult(Guid.NewGuid(), "second", 1);
+        SetupEnabledUsers([first, second]);
+        SetupPlaylistQuery();
+        var movies = new[] { first, second }.SelectMany(result => result.Recommendations).ToDictionary(item => item.ItemId, item => (BaseItem)new Movie { Id = item.ItemId, Path = "/media/" + item.ItemId + ".mkv" });
+        foreach (var movie in movies.Values) _libraryManagerMock.Setup(library => library.GetItemById(movie.Id)).Returns(movie);
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).ReturnsAsync(() => new PlaylistCreationResult(Guid.NewGuid().ToString()));
+        var files = new System.IO.Abstractions.TestingHelpers.MockFileSystem();
+        var directory = Path.Join(_recoveryDirectory, "exposures");
+        files.Directory.CreateDirectory(directory);
+        files.File.WriteAllText(Path.Join(directory, first.UserId.ToString("N") + ".json"), "{");
+        var history = new PlaylistExposureHistory(directory, files, files.File.WriteAllText);
+        var sync = await CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history }).UpdatePlaylistsForAllUsersAsync([first, second], TestContext.Current.CancellationToken);
+        Assert.True(sync.PlaylistsFailed == 1, string.Join("\n", _pluginLogMock.Invocations.Select(invocation => string.Join(" ", invocation.Arguments))));
+        Assert.Equal(1, sync.PlaylistsCreated);
+        _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == first.UserId)), Times.Never);
+        _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == second.UserId)), Times.Once);
+    }
+
+    [Fact]
+    public async Task ExposurePruningPropagatesCancellationFromTheLiveOwnerLookup()
+    {
+        var owner = Guid.NewGuid();
+        var history = new PlaylistExposureHistory();
+        history.RecordPublished(owner, Guid.NewGuid(), [new(Guid.NewGuid(), 0, false)]);
+        _userManagerMock.Setup(manager => manager.GetUsers()).Returns([]);
+        _userManagerMock.Setup(manager => manager.GetUserById(owner)).Throws(new OperationCanceledException());
+        SetupPlaylistQuery();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history })
+            .UpdatePlaylistsForAllUsersAsync([], TestContext.Current.CancellationToken));
+    }
+
+    private sealed class PublicationClock(DateTime now) : TimeProvider
+    {
+        internal DateTime Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => new(Now);
     }
 
     [Fact]
