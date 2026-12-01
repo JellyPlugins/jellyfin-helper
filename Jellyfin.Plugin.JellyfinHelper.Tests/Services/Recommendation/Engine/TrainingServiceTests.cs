@@ -157,6 +157,169 @@ public class TrainingServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void IdentityCapacityWithholdingCannotEraseAStoredChoiceWhileOtherBoundTitlesKeepFitting(bool boundCohort)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var chosenItem = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var alternativeItem = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(user, chosenItem);
+        var alternative = TrainingExample.CreateLibraryObservationId(user, alternativeItem);
+        var at = DateTime.UtcNow.AddDays(-3);
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7 };
+        var saved = new TrainingExample
+        {
+            UserId = user, ObservationId = chosen, HasStableObservationId = true, IsObserved = true, Label = .85,
+            SampleWeight = .7, GeneratedAtUtc = at, Features = features,
+            Choice = new RecommendationChoiceEvidence
+            {
+                ChosenObservationId = chosen, ChosenItemId = chosenItem, ChosenFeatures = features.Copy(), AvailableAtUtc = at.AddDays(-1),
+                RecommendedAtUtc = at, ChosenAtUtc = at.AddDays(1), Alternatives = [new(alternative, features.Copy()) { LibraryItemId = alternativeItem }]
+            }
+        };
+        var references = new List<TrainingObservationIdentityStore.Reference> { new(user, chosenItem, 0, false), new(user, alternativeItem, 0, false) };
+        var initialRows = new List<TrainingExample> { saved };
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = chosenItem, ItemType = "Movie", TmdbId = 11, Played = true, LastPlayedDate = at.AddDays(1), Genres = ["Drama"] }]
+        };
+        if (boundCohort)
+        {
+            Guid knownItem;
+            Guid known;
+            do { knownItem = Guid.NewGuid(); known = TrainingExample.CreateLibraryObservationId(user, knownItem); }
+            while (new TrainingExample { Features = features.Copy(), ObservationId = known, HasStableObservationId = true }.IsPermanentHoldout);
+            references.Add(new(user, knownItem, 0, false));
+            initialRows.Add(new TrainingExample { UserId = user, ObservationId = known, HasStableObservationId = true, IsObserved = true, Label = .85, GeneratedAtUtc = at, Features = features.Copy() });
+            profile.WatchedItems.Add(new WatchedItemInfo { ItemId = knownItem, ItemType = "Movie", Played = true, LastPlayedDate = at.AddDays(2), Genres = ["Drama"] });
+        }
+
+        var files = new MockFileSystem();
+        var identityPath = Path.GetFullPath(Path.Join(Path.GetTempPath(), "capacity-protected-choice-identities.json"));
+        var replayPath = identityPath + ".replay";
+        new TrainingObservationIdentityStore(identityPath, files, files.File.WriteAllText, maximumAliases: references.Count).Normalize(initialRows, references);
+        var history = new RecommendationChoiceHistory(files, replayPath);
+        history.Merge([saved], new HashSet<Guid> { user }, DateTime.UtcNow);
+        Assert.True(history.Save());
+        _watchHistoryMock.Setup(watch => watch.GetAllUserWatchProfiles()).Returns([profile]);
+        using var service = CreateSut();
+        service.ObservationIdentities = new(identityPath, files, files.File.WriteAllText, maximumAliases: references.Count);
+        service.ChoiceHistory = new RecommendationChoiceHistory(files, replayPath);
+        var recording = new RecordingStrategy();
+        Assert.Equal(boundCohort, service.Train(recording, [new RecommendationResult { UserId = user }], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(boundCohort ? 1 : 0, recording.TrainInvocationCount);
+        var restarted = new RecommendationChoiceHistory(files, replayPath);
+        var replayed = restarted.Merge([saved.Copy(null)], new HashSet<Guid> { user }, DateTime.UtcNow);
+        var retained = Assert.Single(replayed, row => row.Choice is not null).Choice!;
+        Assert.Equal(saved.Choice.RecommendedAtUtc, retained.RecommendedAtUtc);
+        Assert.Equal(saved.Choice.ChosenAtUtc, retained.ChosenAtUtc);
+        Assert.Equal(.7, retained.ChosenFeatures.GenreSimilarity);
+        Assert.Equal(alternative, Assert.Single(retained.Alternatives).ObservationId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProviderDuplicatesAtCapacityKeepTheBoundCopyFittingButNeverFitTheUnboundPhysicalSource(bool watchedDuplicate)
+    {
+        Guid user;
+        Guid provider;
+        do { user = Guid.NewGuid(); provider = TrainingExample.CreateProviderObservationId(user, 11, "movie"); }
+        while (new TrainingExample { Features = new CandidateFeatures(), ObservationId = provider, HasStableObservationId = true }.IsPermanentHoldout);
+        var item = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", TmdbId = 11, Played = true, LastPlayedDate = now.AddDays(-2), Genres = ["Drama"] }]
+        };
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "scheduled-provider-copy-capacity.json"));
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText, maximumAliases: 2);
+        service.ChoiceHistory = new RecommendationChoiceHistory();
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = now.AddDays(-1) };
+        var first = new RecordingStrategy();
+        Assert.True(service.Train(first, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var original = Assert.Single(first.LastReceivedTrainSet!);
+        var duplicate = Guid.NewGuid();
+        if (watchedDuplicate)
+        {
+            profile.WatchedItems.Add(new WatchedItemInfo { ItemId = duplicate, ItemType = "Movie", TmdbId = 11, Played = true, LastPlayedDate = now.AddHours(-1), Genres = ["Drama"] });
+        }
+        else
+        {
+            previous.Recommendations.Add(new RecommendedItem { ItemId = duplicate, ItemType = "Movie", TmdbId = 11, Genres = ["Drama"] });
+        }
+
+        var recording = new RecordingStrategy();
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var retained = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.Equal(provider, retained.ObservationId);
+        Assert.Equal(original.GeneratedAtUtc, retained.GeneratedAtUtc);
+        Assert.Equal(original.SampleWeight, retained.SampleWeight);
+        Assert.Equal(original.Features.ToVector(), retained.Features.ToVector());
+        Assert.DoesNotContain(TrainingExample.CreateLibraryObservationId(user, duplicate), retained.ObservationAliases!);
+        Assert.False(service.ObservationIdentities.Matches(user, duplicate, provider, provider));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetainedChosenSourcesOutsideTheLiveWatchProfileStillValidateCurrentProviderCorrections(bool corrected)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var item = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var chosen = TrainingExample.CreateLibraryObservationId(user, item);
+        Guid other;
+        Guid alternative;
+        do { other = Guid.NewGuid(); alternative = TrainingExample.CreateLibraryObservationId(user, other); }
+        while (new TrainingExample { Features = new CandidateFeatures(), ObservationId = alternative, HasStableObservationId = true }.IsPermanentHoldout);
+        var at = DateTime.UtcNow.AddDays(-3);
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7 };
+        var saved = new TrainingExample
+        {
+            UserId = user, ObservationId = chosen, HasStableObservationId = true, IsObserved = true, Label = .85, GeneratedAtUtc = at, Features = features,
+            Choice = new RecommendationChoiceEvidence
+            {
+                ChosenObservationId = chosen, ChosenItemId = item, ChosenFeatures = features.Copy(), AvailableAtUtc = at.AddDays(-1),
+                RecommendedAtUtc = at, ChosenAtUtc = at.AddDays(1), Alternatives = [new(alternative, features.Copy()) { LibraryItemId = other }]
+            }
+        };
+        var files = new MockFileSystem();
+        var identityPath = Path.GetFullPath(Path.Join(Path.GetTempPath(), "retained-selected-provider-identities.json"));
+        var identities = new TrainingObservationIdentityStore(identityPath, files, files.File.WriteAllText);
+        identities.Normalize([saved], [new(user, item, 0, false), new(user, other, 0, false)]);
+        identities.Normalize([], [new(user, item, 11, false), new(user, other, 0, false)], required: true);
+        var history = new RecommendationChoiceHistory(files, identityPath + ".replay");
+        history.Merge([saved], new HashSet<Guid> { user }, DateTime.UtcNow);
+        Assert.True(history.Save());
+        _watchHistoryMock.Setup(watch => watch.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user }]);
+        _feedbackStoreMock.Setup(store => store.LoadAll()).Returns([new DiscoveryFeedbackResult
+        {
+            UserId = user, Entries = [new DiscoveryFeedbackEntry
+            {
+                TmdbId = 11, MediaType = "movie", RequestedAtUtc = at.AddDays(1), ShownAtUtc = at, PredictionEvidenceAtUtc = at,
+                ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, GenreSimilarity = .8 }
+            }]
+        }]);
+        var currentProvider = corrected ? 12 : 11;
+        var metadata = new LibraryItemMetadata(new Dictionary<Guid, IReadOnlyList<string>>(), new Dictionary<Guid, IReadOnlyList<string>>(), new Dictionary<Guid, IReadOnlyList<Guid>>(), new Dictionary<Guid, int> { [item] = currentProvider })
+        {
+            AllowedItemIds = new HashSet<Guid> { item, other }, AllowedTitleKeys = new HashSet<(int, string)> { (currentProvider, "movie") },
+            TitleKeysByItemId = new Dictionary<Guid, (int, string)> { [item] = (currentProvider, "movie") }
+        };
+        using var service = CreateSut();
+        service.ObservationIdentities = identities;
+        service.ChoiceHistory = new RecommendationChoiceHistory(files, identityPath + ".replay");
+        var recording = new RecordingStrategy();
+        Assert.Equal(!corrected, service.Train(recording, [new RecommendationResult { UserId = user }], libraryItemMetadata: metadata, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(corrected ? 0 : 1, recording.TrainInvocationCount);
+        Assert.Equal(corrected, System.Text.Json.Nodes.JsonNode.Parse(files.File.ReadAllText(identityPath))!["Entries"]![chosen.ToString()]!["Quarantined"]!.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void ScheduledFittingRetriesInitialPublicationWithoutChangingThePendingTitlePartition(bool markerFailure)
     {
         var user = Guid.Parse("11111111-2222-3333-4444-555555555555");

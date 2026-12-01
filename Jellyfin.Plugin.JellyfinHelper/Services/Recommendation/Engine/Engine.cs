@@ -13,6 +13,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
@@ -128,6 +129,9 @@ public sealed class Engine : IRecommendationEngine, IDisposable
 
     /// <summary>Gets the shared detector for plugin stubs and virtual library entries, configured by registration.</summary>
     internal VirtualItemDetector? VirtualItems { get; init; }
+
+    /// <summary>Gets publication-only repeat utility; it never changes model features or feedback labels.</summary>
+    internal PlaylistExposureHistory? ExposureHistory { get; init; }
 
     /// <inheritdoc />
     public RecommendationResult? GetRecommendations(
@@ -592,7 +596,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             scored.Add((candidate, score, "Popular and highly rated", "reasonPopular", null));
         }
 
-        var selected = DiversityReranker.ApplyDiversityWithMetadata(scored, maxResults, new DiversityReranker.SelectionMetadata(explorationSeed, ProducerMetadata: item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata));
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(scored, maxResults, new DiversityReranker.SelectionMetadata(explorationSeed, ProducerMetadata: item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata, ExposurePenalties: CapturePlaylistPenalties(userId, scored.Select(item => item.Item))));
         var topItems = MovieSequencePolicy.Apply(selected, scored, userProfile, maxResults, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, cancellationToken)
             .Select(s => new RecommendedItem
             {
@@ -1141,7 +1145,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         scored = DiversityReranker.DeduplicateSeries(scored);
 
         var selectionPool = scored.Where(candidate => contentEligible.Contains(candidate.Item.Id)).ToList();
-        var selected = DiversityReranker.ApplyDiversityWithMetadata(selectionPool, maxResults, new DiversityReranker.SelectionMetadata(explorationSeed, contentSupported, tasteLanes, MediaTypeBalance.TargetSeriesShare(userProfile, scoringAt), retainedInterests, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata));
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(selectionPool, maxResults, new DiversityReranker.SelectionMetadata(explorationSeed, contentSupported, tasteLanes, MediaTypeBalance.TargetSeriesShare(userProfile, scoringAt), retainedInterests, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata, CapturePlaylistPenalties(userProfile.UserId, selectionPool.Select(item => item.Item))));
         selected = MovieSequencePolicy.Apply(selected, selectionPool, userProfile, maxResults, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, ct);
         var selectedIds = selected.Select(item => item.Item.Id).ToHashSet();
         ReserveSelectedRankingTrace(rankingTrace, selected, selectedIds);
@@ -1216,6 +1220,9 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             CaptureRankingTrace(ranking.RankingTrace, candidate, snapshot.Features, ranked.Score, scoringContext.Strategy);
         }
     }
+
+    private IReadOnlyDictionary<Guid, double>? CapturePlaylistPenalties(Guid user, IEnumerable<BaseItem> candidates)
+        => ExposureHistory?.CapturePenalties(user, candidates.Select(item => new PlaylistExposureHistory.Title(item.Id, ResolveTitleTmdbId(item), item is Series)).ToArray());
 
     private static void CaptureContentSelectionEvidence(Guid candidateId, CandidateFeatures features, HashSet<Guid> eligible, HashSet<Guid> supported, Dictionary<Guid, Guid> tasteLanes)
     {

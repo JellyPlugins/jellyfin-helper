@@ -42,6 +42,126 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyVerifiedPublishedPlaylistEntriesEstablishRepeatHistory(bool creationFails)
+    {
+        var result = CreateResult(Guid.NewGuid(), "viewer", 1);
+        SetupEnabledUsers([result]);
+        SetupPlaylistQuery();
+        var item = new Movie { Id = result.Recommendations[0].ItemId, Path = "/media/published.mkv", ProviderIds = new() { ["Tmdb"] = "11" } };
+        _libraryManagerMock.Setup(library => library.GetItemById(item.Id)).Returns(item);
+        if (creationFails)
+        {
+            _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).ThrowsAsync(new IOException("creation unavailable"));
+        }
+        else
+        {
+            _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).ReturnsAsync(() => new PlaylistCreationResult(Guid.NewGuid().ToString()));
+        }
+
+        var history = new PlaylistExposureHistory();
+        var service = CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history });
+        var sync = await service.UpdatePlaylistsForAllUsersAsync([result], TestContext.Current.CancellationToken);
+        Assert.Equal(creationFails ? 0 : 1, sync.PlaylistsCreated);
+        var penalty = history.CapturePenalties(result.UserId, [new(item.Id, 11, false)])[item.Id];
+        if (creationFails) Assert.Equal(0, penalty);
+        else Assert.InRange(penalty, .29, .30);
+    }
+
+    [Fact]
+    public void ExposureCaptureUsesThePhysicalSeriesParentAndNeverVirtualOrOrphanEpisodes()
+    {
+        var parent = new Series { Id = Guid.NewGuid(), Path = "/media/show", ProviderIds = new() { ["Tmdb"] = "11" } };
+        var episode = new Episode { Id = Guid.NewGuid(), SeriesId = parent.Id, Path = "/media/show/episode.mkv" };
+        var orphan = new Episode { Id = Guid.NewGuid(), Path = "/media/orphan.mkv" };
+        var stub = new Episode { Id = Guid.NewGuid(), SeriesId = parent.Id, Path = "/media/stub.mkv", IsVirtualItem = true };
+        var items = new Dictionary<Guid, BaseItem> { [parent.Id] = parent, [episode.Id] = episode, [orphan.Id] = orphan, [stub.Id] = stub };
+        _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => items.GetValueOrDefault(id));
+        var captured = Assert.Single(RecommendationPlaylistService.CaptureExposureTitles([episode.Id, orphan.Id, stub.Id], _libraryManagerMock.Object, null));
+        Assert.Equal(new PlaylistExposureHistory.Title(parent.Id, 11, true), captured);
+    }
+
+    [Fact]
+    public void ExposureRecoveryUsesOnlyOwnerMarkedPlaylistsAndTheirOriginalCreationDates()
+    {
+        var owner = Guid.NewGuid();
+        var item = new Movie { Id = Guid.NewGuid(), Path = "/media/movie.mkv" };
+        _libraryManagerMock.Setup(library => library.GetItemById(item.Id)).Returns(item);
+        var created = DateTime.UtcNow.AddDays(-7);
+        var managed = new MediaBrowser.Controller.Playlists.Playlist
+        {
+            Id = Guid.NewGuid(), OwnerUserId = owner, DateCreated = created,
+            ProviderIds = new() { [RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N") },
+            LinkedChildren = [new LinkedChild { Type = MediaBrowser.Controller.Entities.LinkedChildType.Manual, ItemId = item.Id }]
+        };
+        var manual = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner, DateCreated = created, LinkedChildren = managed.LinkedChildren };
+        var recovered = Assert.Single(RecommendationPlaylistService.RecoverExposures(owner, [managed, manual], _libraryManagerMock.Object, null, null));
+        Assert.Equal(managed.Id, recovered.Playlist);
+        Assert.Equal(created, recovered.PublishedAtUtc);
+        Assert.Equal(item.Id, Assert.Single(recovered.Titles).LibraryId);
+    }
+
+    [Fact]
+    public async Task ExposurePersistenceFailureKeepsTheIncumbentAndRetainsAnExactPendingPublication()
+    {
+        var owner = new Jellyfin.Database.Implementations.Entities.User("viewer", "test", "test");
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id };
+        var playlists = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
+        ArrangeOwnedInventory(owner, playlists, hostPopulatesEntries: false);
+        var result = CreateResult(owner.Id, owner.Username, 1);
+        var movie = new Movie { Id = result.Recommendations[0].ItemId, Path = "/media/published.mkv" };
+        _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => playlists.TryGetValue(id, out var playlist) ? playlist : id == movie.Id ? movie : null);
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            replacement.LinkedChildren = [LinkedChild.Create(movie)];
+            playlists[replacement.Id] = replacement;
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        var files = new System.IO.Abstractions.TestingHelpers.MockFileSystem();
+        var failed = true;
+        var exposurePath = Path.Join(_recoveryDirectory, "exposures");
+        var history = new PlaylistExposureHistory(exposurePath, files, (path, text) =>
+        {
+            if (failed && path.EndsWith(".json", StringComparison.Ordinal)) throw new IOException("exposure state cannot commit");
+            files.File.WriteAllText(path, text);
+        });
+        var service = CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history });
+        var sync = await service.UpdatePlaylistsForAllUsersAsync([result], TestContext.Current.CancellationToken);
+        Assert.Equal(0, sync.PlaylistsCreated);
+        Assert.Equal(1, sync.PlaylistsFailed);
+        Assert.True(playlists.ContainsKey(incumbent.Id));
+        _libraryManagerMock.Verify(library => library.DeleteItem(It.Is<BaseItem>(item => item.Id == incumbent.Id), It.IsAny<DeleteOptions>(), It.IsAny<bool>()), Times.Never);
+        failed = false;
+        Assert.InRange(history.CapturePenalties(owner.Id, [new(movie.Id, 0, false)])[movie.Id], .29, .30);
+    }
+
+    [Fact]
+    public async Task APartiallyPersistedPlaylistDoesNotMarkItsMissingRequestedTitlesAsShown()
+    {
+        var owner = new Jellyfin.Database.Implementations.Entities.User("viewer", "test", "test");
+        var replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id };
+        var playlists = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeOwnedInventory(owner, playlists, hostPopulatesEntries: false);
+        var result = CreateResult(owner.Id, owner.Username, 2);
+        var movies = result.Recommendations.Select(item => new Movie { Id = item.ItemId, Path = "/media/" + item.ItemId + ".mkv" }).ToDictionary(item => item.Id);
+        _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => playlists.TryGetValue(id, out var playlist) ? playlist : movies.GetValueOrDefault(id));
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            replacement.LinkedChildren = [LinkedChild.Create(movies[result.Recommendations[0].ItemId])];
+            playlists[replacement.Id] = replacement;
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        var history = new PlaylistExposureHistory();
+        var sync = await CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history }).UpdatePlaylistsForAllUsersAsync([result], TestContext.Current.CancellationToken);
+        Assert.Equal(1, sync.TotalItemsAdded);
+        var penalties = history.CapturePenalties(owner.Id, result.Recommendations.Select(item => new PlaylistExposureHistory.Title(item.ItemId, 0, false)).ToArray());
+        Assert.InRange(penalties[result.Recommendations[0].ItemId], .29, .30);
+        Assert.Equal(0, penalties[result.Recommendations[1].ItemId]);
+    }
+
     [Fact]
     public async Task AmbiguityResolutionRequiresAnOwnerAndLegacyProvidersRemainConservative()
     {

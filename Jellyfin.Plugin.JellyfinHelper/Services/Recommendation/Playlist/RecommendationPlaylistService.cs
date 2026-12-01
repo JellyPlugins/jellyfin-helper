@@ -62,6 +62,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     private readonly ConcurrentDictionary<Guid, HashSet<Guid>> _uncertainCreations = new();
     private readonly PlaylistOwnerOperations _ownerOperations = new();
     private readonly Lock _recoveryInitializationGate = new();
+    private readonly PlaylistExposureHistory? _exposureHistory;
     private PlaylistCreationJournal? _creationJournal;
 
     /// <summary>
@@ -93,6 +94,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         _virtualItems = libraryServices?.VirtualItems;
         _linkedChildren = libraryServices?.LinkedChildren;
         _ownedPlaylists = libraryServices?.OwnedPlaylists;
+        _exposureHistory = libraryServices?.ExposureHistory;
         RecoveryDirectory = libraryServices?.RecoveryDirectory ?? (Plugin.Instance?.DataFolderPath is { } data ? Path.Join(data, "jellyfin-helper-playlist-recovery") : null);
     }
 
@@ -172,6 +174,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         {
             ClearInactiveUnmarkedReplacements(liveUserIds, disabledUserIds, cancellationToken);
             syncResult.OldPlaylistsRemoved += RemoveIdentifiedInactivePlaylists(liveUserIds, disabledUserIds, cancellationToken);
+            PruneInactiveExposures(liveUserIds.Except(disabledUserIds).ToHashSet());
         }
 
         _pluginLog.LogInfo(
@@ -455,7 +458,8 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
             itemIds = request.ItemIdList.ToArray();
 
-            var addedItems = ReadPersistedReplacementItems(Guid.Parse(playlistResult.Id), result.UserId, itemIds);
+            var persistedItems = ReadPersistedReplacementItems(Guid.Parse(playlistResult.Id), result.UserId, itemIds);
+            var addedItems = persistedItems.Length;
             if (addedItems == 0)
             {
                 syncResult.PlaylistsFailed++;
@@ -479,6 +483,10 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 syncResult.PlaylistsFailed++;
                 return;
             }
+
+            // Record only persisted, owner-verified replacement entries. An exposure write
+            // failure leaves the incumbent in place instead of pretending these were unseen.
+            _exposureHistory?.RecordPublished(result.UserId, Guid.Parse(playlistResult.Id), CaptureExposureTitles(persistedItems, _libraryManager, _virtualItems));
 
             // New playlist created - now safe to remove old playlists.
             var removed = RemoveUserPlaylistsExcept(result.UserId, playlistResult.Id, cancellationToken, legacyDeletionIds: legacyCleanupIds);
@@ -1289,7 +1297,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
     }
 
-    private int ReadPersistedReplacementItems(Guid id, Guid owner, IReadOnlyCollection<Guid> requested)
+    private Guid[] ReadPersistedReplacementItems(Guid id, Guid owner, IReadOnlyCollection<Guid> requested)
     {
         if (_libraryManager.GetItemById(id) is not MediaBrowser.Controller.Playlists.Playlist playlist || playlist.OwnerUserId != owner || !HasCreationProof(id, owner, playlist))
         {
@@ -1305,7 +1313,64 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             throw new IOException("The returned playlist contains entries not established by this creation attempt.");
         }
 
-        return entries.Distinct().Count();
+        return entries.Distinct().ToArray();
+    }
+
+    internal static PlaylistExposureHistory.Title[] CaptureExposureTitles(IEnumerable<Guid> items, ILibraryManager library, VirtualItemDetector? virtualItems)
+    {
+        var titles = new List<PlaylistExposureHistory.Title>();
+        foreach (var id in items.Distinct())
+        {
+            var item = library.GetItemById(id);
+            if (item is null || item.IsVirtualItem || string.IsNullOrEmpty(item.Path) || virtualItems?.IsVirtual(item) == true)
+            {
+                continue;
+            }
+
+            if (item is Episode episode)
+            {
+                item = episode.SeriesId != Guid.Empty ? library.GetItemById(episode.SeriesId) : null;
+            }
+
+            if (item is not (Movie or Series) || item.IsVirtualItem || string.IsNullOrEmpty(item.Path) || virtualItems?.IsVirtual(item) == true)
+            {
+                continue;
+            }
+
+            titles.Add(new(item.Id, TmdbLibraryMapper.TryGetTmdbId(item, out var provider) ? provider : 0, item is Series));
+        }
+
+        return titles.Distinct().ToArray();
+    }
+
+    internal static IReadOnlyList<PlaylistExposureHistory.Publication> RecoverExposures(Guid owner, IReadOnlyList<BaseItem> owned, ILibraryManager library, ILinkedChildrenService? linked, VirtualItemDetector? virtualItems)
+        => owned.OfType<MediaBrowser.Controller.Playlists.Playlist>().Where(playlist => HasManagedOwner(playlist, owner) && playlist.DateCreated > DateTime.UnixEpoch)
+            .OrderByDescending(playlist => playlist.DateCreated).Take(64)
+            .Select(playlist => new PlaylistExposureHistory.Publication(playlist.Id, DateTimeNormalization.ToUtc(playlist.DateCreated), CaptureExposureTitles(RecoveredExposureItems(playlist, linked), library, virtualItems))).ToArray();
+
+    private static Guid[] RecoveredExposureItems(MediaBrowser.Controller.Playlists.Playlist playlist, ILinkedChildrenService? linked)
+    {
+        var ids = linked is null
+            ? playlist.LinkedChildren.Where(child => child.Type == LinkedChildType.Manual && child.ItemId.HasValue).Select(child => child.ItemId.GetValueOrDefault()).ToArray()
+            : linked.GetLinkedChildrenIds(playlist.Id, (int)LinkedChildType.Manual)?.ToArray() ?? throw new IOException("Managed playlist exposure entries are unavailable.");
+        if (ids.Length > 4096)
+        {
+            throw new IOException("Managed playlist exposure entries exceed their bounded inventory.");
+        }
+
+        return ids;
+    }
+
+    private void PruneInactiveExposures(IReadOnlySet<Guid> enabled)
+    {
+        try
+        {
+            _exposureHistory?.PruneInactive(enabled, owner => GetEnabledOwner(owner) is null);
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            _pluginLog.LogWarning(LogCategory, "Inactive playlist exposure cleanup deferred; existing history retained.", exception, _logger);
+        }
     }
 
     private bool CompleteCreationAttempt(Guid owner, HashSet<Guid> before, HashSet<Guid> current)

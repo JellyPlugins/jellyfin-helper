@@ -44,7 +44,8 @@ internal sealed class RecommendationChoiceHistory
         IReadOnlySet<(Guid User, Guid Title)>? engagedTitles = null,
         IReadOnlySet<(Guid User, Guid Title)>? eligibleTitles = null,
         Func<Guid, Guid, bool>? canUseLibraryItem = null,
-        Func<Guid, Guid, Guid, bool>? canUseCapturedItem = null)
+        Func<Guid, Guid, Guid, bool>? canUseCapturedItem = null,
+        IReadOnlySet<Guid>? unavailableIdentities = null)
     {
         var engaged = current.Where(row => row.IsObserved && row.HasStableObservationId).Select(Key).ToHashSet();
         engaged.UnionWith(engagedTitles ?? new HashSet<(Guid, Guid)>());
@@ -52,7 +53,7 @@ internal sealed class RecommendationChoiceHistory
         // recover an alternative's first engagement, and a later watch must not revive
         // a prior unobserved comparison on the next publication or restart.
         current = current.Where(row => !row.IsContrastSample || (!engaged.Contains(Key(row)) && (eligibleTitles is null || eligibleTitles.Contains(Key(row)))))
-            .Select(row => WithoutEngagedAlternatives(row, engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem)).ToArray();
+            .Select(row => WithoutEngagedAlternatives(WithoutUnavailableIdentities(row, unavailableIdentities, referenceTime), engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem)).ToArray();
         var observed = current.Where(row => row.IsObserved && row.HasStableObservationId)
             .GroupBy(Key).ToDictionary(group => group.Key, group => group.OrderByDescending(row => row.GeneratedAtUtc).First());
         var result = current.ToList();
@@ -61,15 +62,10 @@ internal sealed class RecommendationChoiceHistory
         {
             foreach (var key in _entries.Keys.Where(key => activeUsers.Contains(key.User)).ToArray())
             {
-                _entries[key] = PrepareStoredChoice(_entries[key], engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem);
+                _entries[key] = PrepareStoredChoice(_entries[key], engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities);
             }
 
-            foreach (var key in _entries.Keys.Where(key => !activeUsers.Contains(key.User) || !observed.TryGetValue(key, out var row)
-                || row.Label <= .5 || !Valid(_entries[key], referenceTime)).ToArray())
-            {
-                _entries.Remove(key);
-            }
-
+            PruneInvalidChoices(activeUsers, observed, referenceTime, unavailableIdentities);
             CaptureCurrentChoices(current, activeUsers, observed, referenceTime);
 
             var retained = BalancedEntries();
@@ -77,7 +73,7 @@ internal sealed class RecommendationChoiceHistory
             foreach (var row in retained)
             {
                 _entries[Key(row)] = row;
-                var replay = WithoutEngagedAlternatives(row, engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem);
+                var replay = WithoutEngagedAlternatives(WithoutUnavailableIdentities(row, unavailableIdentities, referenceTime), engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem);
                 if (!current.Any(item => Key(item) == Key(row) && item.Choice?.IsValid(item.ObservationId, referenceTime) == true)
                     && Valid(replay, referenceTime) && AddChoiceView(result, replay, referenceTime))
                 {
@@ -90,6 +86,40 @@ internal sealed class RecommendationChoiceHistory
 
         ApplyOpportunityContrasts(result, referenceTime, engaged, replayed);
         return result;
+    }
+
+    private static bool HasUnavailableIdentity(TrainingExample row, IReadOnlySet<Guid>? unavailable)
+        => unavailable is { Count: > 0 } && (HasUnavailableSource(row.UserId, row.ObservationId, row.Choice?.ChosenItemId, unavailable)
+            || row.ObservationAliases?.Any(unavailable.Contains) == true
+            || (row.Choice?.Alternatives is { IsDefaultOrEmpty: false } alternatives
+                && alternatives.OfType<RecommendationChoiceAlternative>().Any(alternative => HasUnavailableSource(row.UserId, alternative.ObservationId, alternative.LibraryItemId, unavailable))));
+
+    private static bool HasUnavailableSource(Guid user, Guid observation, Guid? item, IReadOnlySet<Guid> unavailable)
+        => unavailable.Contains(observation) || (item is { } source && source != Guid.Empty && unavailable.Contains(TrainingExample.CreateLibraryObservationId(user, source)));
+
+    private static TrainingExample WithoutUnavailableIdentities(TrainingExample row, IReadOnlySet<Guid>? unavailable, DateTime referenceTime)
+    {
+        if (unavailable is null || !HasUnavailableIdentity(row, unavailable) || row.Choice is not { } choice || !choice.IsValid(row.ObservationId, referenceTime))
+        {
+            return row;
+        }
+
+        // A bounded publication failure is not evidence that a past choice disappeared.
+        // Keep the original capture in the registry; only the detached fitting view loses
+        // comparisons whose chosen/alternative identities are unavailable this cycle.
+        var chosenUnavailable = HasUnavailableSource(row.UserId, row.ObservationId, choice.ChosenItemId, unavailable) || row.ObservationAliases?.Any(unavailable.Contains) == true;
+        var alternatives = choice.Alternatives.Where(alternative => !chosenUnavailable && !HasUnavailableSource(row.UserId, alternative.ObservationId, alternative.LibraryItemId, unavailable)).ToImmutableArray();
+        return row.Copy(alternatives.IsEmpty ? null : choice with { Alternatives = alternatives });
+    }
+
+    private void PruneInvalidChoices(IReadOnlySet<Guid> activeUsers, Dictionary<(Guid User, Guid Title), TrainingExample> observed, DateTime referenceTime, IReadOnlySet<Guid>? unavailable)
+    {
+        foreach (var key in _entries.Keys.Where(key => !activeUsers.Contains(key.User)
+            || (observed.TryGetValue(key, out var row) ? row.Label <= .5 : !HasUnavailableIdentity(_entries[key], unavailable))
+            || !Valid(_entries[key], referenceTime)).ToArray())
+        {
+            _entries.Remove(key);
+        }
     }
 
     private void CaptureCurrentChoices(
@@ -109,11 +139,13 @@ internal sealed class RecommendationChoiceHistory
         }
     }
 
-    private static TrainingExample PrepareStoredChoice(TrainingExample stored, HashSet<(Guid User, Guid Title)> engaged, DateTime referenceTime, IReadOnlySet<(Guid User, Guid Title)>? eligibleTitles, Func<Guid, Guid, bool>? canUseLibraryItem, Func<Guid, Guid, Guid, bool>? canUseCapturedItem)
+    private static TrainingExample PrepareStoredChoice(TrainingExample stored, HashSet<(Guid User, Guid Title)> engaged, DateTime referenceTime, IReadOnlySet<(Guid User, Guid Title)>? eligibleTitles, Func<Guid, Guid, bool>? canUseLibraryItem, Func<Guid, Guid, Guid, bool>? canUseCapturedItem, IReadOnlySet<Guid>? unavailable)
     {
-        // Legacy rows stay dormant, never using an accessible duplicate as proof of
-        // the historical physical copy. The separate fitting view applies live scope.
-        if ((canUseLibraryItem is not null || canUseCapturedItem is not null) && !HasPhysicalProvenance(stored.Choice))
+        // Unavailable identities and legacy rows stay dormant rather than losing evidence
+        // through a missing identity/physical proof. Genuine engagement still withdraws
+        // its comparisons permanently; the separate fitting view applies current scope.
+        if (HasUnavailableIdentity(stored, unavailable)
+            || ((canUseLibraryItem is not null || canUseCapturedItem is not null) && !HasPhysicalProvenance(stored.Choice)))
         {
             return WithoutEngagedAlternatives(stored, engaged, referenceTime, null, null, null);
         }

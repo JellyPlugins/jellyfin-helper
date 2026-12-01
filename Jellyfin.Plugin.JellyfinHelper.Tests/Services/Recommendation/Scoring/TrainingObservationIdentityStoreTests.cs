@@ -778,7 +778,12 @@ public sealed class TrainingObservationIdentityStoreTests
         if (quarantine)
         {
             foreach (var pair in (JsonObject)node["Entries"]!) pair.Value!["Quarantined"] = true;
-            node["Entries"]![provider.ToString()]!["EvidenceUsed"] = false;
+            ((JsonObject)node["Entries"]![provider.ToString()]!).Remove("EvidenceUsed");
+            var control = node.DeepClone();
+            foreach (var pair in (JsonObject)control["Entries"]!) pair.Value!["Quarantined"] = false;
+            RecomputeChecksum(control);
+            files.File.WriteAllText(path + ".control", control.ToJsonString());
+            Assert.Empty(Store(files, path + ".control").Normalize([], [new(User, Item, 11, false)], required: true));
         }
         else
         {
@@ -804,6 +809,119 @@ public sealed class TrainingObservationIdentityStoreTests
         Assert.True(store.Capacity.Limited);
         Assert.Equal(before, files.File.ReadAllText(path));
         Assert.True(store.Matches(User, Item, library, library));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUnboundProviderDuplicateCannotWithholdItsAlreadyBoundCopyOrFitAnUnverifiedCopy(bool observedDuplicate)
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "full-store-provider-duplicate.json"));
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        var boundAlias = TrainingExample.CreateLibraryObservationId(User, Item);
+        var duplicateItem = Guid.NewGuid();
+        var duplicateAlias = TrainingExample.CreateLibraryObservationId(User, duplicateItem);
+        var original = Example(provider).WithObservationBinding(provider, [boundAlias], false);
+        var duplicate = Example(provider).WithObservationBinding(provider, [duplicateAlias], false);
+        var store = new TrainingObservationIdentityStore(path, files, files.File.WriteAllText, maximumAliases: 2);
+        store.Normalize([original], [new(User, Item, 11, false)]);
+        var before = files.File.ReadAllText(path);
+        var rows = store.Normalize(observedDuplicate ? [original, duplicate] : [original], [new(User, Item, 11, false), new(User, duplicateItem, 11, false)], required: true);
+        var retained = Assert.Single(rows);
+        Assert.Equal(provider, retained.ObservationId);
+        Assert.Contains(boundAlias, retained.ObservationAliases!);
+        Assert.DoesNotContain(duplicateAlias, retained.ObservationAliases!);
+        Assert.True(store.Matches(User, Item, provider, provider));
+        Assert.False(store.Matches(User, duplicateItem, provider, provider));
+        Assert.Equal(before, files.File.ReadAllText(path));
+        Assert.Equal(observedDuplicate ? 1 : 0, store.Capacity.DeferredExamples);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void NeverFittedOldDerivationsDoNotPermanentlyPinRootsOrBlockLaterCurrentEvidence(int version)
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "old-derivation-reference-budget.json"));
+        var original = TrainingExample.CreateLibraryObservationId(User, Item);
+        var old = Example(original);
+        old.Features.FeatureDerivationVersion = version;
+        var store = new TrainingObservationIdentityStore(path, files, files.File.WriteAllText, maximumAliases: 1);
+        store.Normalize([old], [new(User, Item, 0, false)]);
+        Assert.Null(JsonNode.Parse(files.File.ReadAllText(path))!["Entries"]![original.ToString()]!["EvidenceUsed"]);
+        var nextItem = Guid.NewGuid();
+        var next = TrainingExample.CreateLibraryObservationId(User, nextItem);
+        Assert.Equal(next, Assert.Single(store.Normalize([Example(next)], [new(User, nextItem, 0, false)], required: true)).ObservationId);
+        Assert.False(store.Capacity.Limited);
+        Assert.Equal(1, store.Capacity.CompactedAliases);
+        Assert.False(store.Matches(User, Item, original, original));
+    }
+
+    [Fact]
+    public void AnUnverifiedCopyCannotPinAnUnusedProviderRootAtCapacity()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "unverified-copy-unused-provider.json"));
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        var duplicate = Guid.NewGuid();
+        var duplicateAlias = TrainingExample.CreateLibraryObservationId(User, duplicate);
+        var store = new TrainingObservationIdentityStore(path, files, files.File.WriteAllText, maximumAliases: 2);
+        store.Normalize([], [new(User, Item, 11, false)]);
+        var before = files.File.ReadAllText(path);
+        var row = Example(provider).WithObservationBinding(provider, [duplicateAlias], false);
+        Assert.Empty(store.Normalize([row], [new(User, Item, 11, false), new(User, duplicate, 11, false)], required: true));
+        Assert.Equal(before, files.File.ReadAllText(path));
+        Assert.Null(JsonNode.Parse(before)!["Entries"]![provider.ToString()]!["EvidenceUsed"]);
+    }
+
+    [Fact]
+    public void ACurrentRowCannotPinAnAlternativeFromAnIncompatibleNestedLegacyChoice()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "mixed-derivation-choice-root.json"));
+        var other = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(User, Item);
+        var alternative = TrainingExample.CreateLibraryObservationId(User, other);
+        var row = Example(chosen);
+        var legacy = row.Features.Copy();
+        legacy.FeatureDerivationVersion = 2;
+        var at = DateTime.UtcNow.AddDays(-3);
+        row.Choice = new RecommendationChoiceEvidence
+        {
+            ChosenObservationId = chosen, ChosenItemId = Item, ChosenFeatures = legacy, AvailableAtUtc = at.AddDays(-1),
+            RecommendedAtUtc = at, ChosenAtUtc = at.AddDays(1), Alternatives = [new(alternative, legacy.Copy()) { LibraryItemId = other }]
+        };
+        Assert.Null(Assert.Single(Store(files, path).Normalize([row], [new(User, Item, 0, false), new(User, other, 0, false)])).Choice);
+        var entries = JsonNode.Parse(files.File.ReadAllText(path))!["Entries"]!;
+        Assert.True(entries[chosen.ToString()]!["EvidenceUsed"]!.GetValue<bool>());
+        Assert.Null(entries[alternative.ToString()]!["EvidenceUsed"]);
+    }
+
+    [Fact]
+    public void AQuarantinedChosenBindingCannotMarkUnusedAlternativesAsUsedEvidence()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "quarantined-choice-unused-alternative.json"));
+        var chosen = TrainingExample.CreateLibraryObservationId(User, Item);
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        var other = Guid.NewGuid();
+        var alternative = TrainingExample.CreateLibraryObservationId(User, other);
+        var store = Store(files, path);
+        store.Normalize([Example(chosen)], [new(User, Item, 0, false), new(User, other, 0, false)]);
+        store.Normalize([Example(provider)], [new(User, other, 0, false)]);
+        var row = Example(chosen);
+        var at = DateTime.UtcNow.AddDays(-3);
+        row.Choice = new RecommendationChoiceEvidence
+        {
+            ChosenObservationId = chosen, ChosenItemId = Item, ChosenFeatures = row.Features.Copy(), AvailableAtUtc = at.AddDays(-1),
+            RecommendedAtUtc = at, ChosenAtUtc = at.AddDays(1), Alternatives = [new(alternative, row.Features.Copy()) { LibraryItemId = other }]
+        };
+        Assert.True(Assert.Single(store.Normalize([row], [new(User, Item, 11, false), new(User, other, 0, false)])).IdentityQuarantined);
+        var entries = System.Text.Json.Nodes.JsonNode.Parse(files.File.ReadAllText(path))!["Entries"]!;
+        Assert.Null(entries[alternative.ToString()]!["EvidenceUsed"]);
     }
 
     [Fact]

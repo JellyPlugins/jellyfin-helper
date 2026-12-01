@@ -157,6 +157,53 @@ public sealed class HistoricalRecencyTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void EpisodeChoicesUseOnlyTheAcceptedParentsCreationDateIncludingUnknownDates(bool accepted, bool dated)
+    {
+        var parent = Guid.NewGuid();
+        var numeric = Numeric(parent, series: true) with { AcquiredAtUtc = accepted ? Added : Prediction.AddTicks(1), DateCreated = dated ? Added : null };
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = parent, Played = true, DateCreated = Added.AddDays(1), ScoringMetadata = numeric };
+        var method = typeof(TrainingDataBuilder).GetMethod("ProjectHistoricalChoice", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var recommendation = Assert.IsType<RecommendedItem>(method.Invoke(null, [row, Prediction]));
+        Assert.Equal(accepted && dated ? Added : (DateTime?)null, recommendation.DateCreated);
+        var reconstructed = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        var aggregated = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(reconstructed, recommendation, Prediction, 2026);
+        TrainingFeatureComputer.ApplyNumericMetadata(aggregated, numeric, Prediction, 2026);
+        Assert.Equal(aggregated.HasLibraryAddedMetadata, reconstructed.HasLibraryAddedMetadata);
+        Assert.Equal(aggregated.LibraryAddedRecency, reconstructed.LibraryAddedRecency);
+        Assert.Equal(aggregated.RecencyScore, reconstructed.RecencyScore);
+        Assert.Equal(Added.AddDays(1), row.DateCreated);
+    }
+
+    [Fact]
+    public void ASeriesChoiceRetainsItsSelectedPhysicalParentRatherThanTheLaterWatchedDuplicate()
+    {
+        var user = Guid.NewGuid();
+        var selectedParent = Guid.NewGuid();
+        var laterParent = Guid.NewGuid();
+        var selectedEpisode = Guid.NewGuid();
+        var alternative = Guid.NewGuid();
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems =
+            [
+                new WatchedItemInfo { ItemId = selectedEpisode, ItemType = "Episode", SeriesId = selectedParent, SeriesTmdbId = 11, Played = true, LastPlayedDate = Prediction.AddDays(1), DateCreated = Added, ScoringMetadata = Numeric(selectedParent, true) },
+                new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = laterParent, SeriesTmdbId = 11, Played = true, LastPlayedDate = Prediction.AddDays(2), DateCreated = Added, ScoringMetadata = Numeric(laterParent, true) }
+            ]
+        };
+        var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [new RecommendedItem { ItemId = alternative, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion } }] };
+        var examples = TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples;
+        var chosen = Assert.Single(examples, row => row.Choice is not null);
+        Assert.Equal(selectedEpisode, chosen.Choice!.ChosenItemId);
+        Assert.Equal(TrainingExample.CreateLibraryObservationId(user, selectedParent), Assert.Single(chosen.ObservationAliases!));
+        Assert.DoesNotContain(TrainingExample.CreateLibraryObservationId(user, laterParent), chosen.ObservationAliases!);
+    }
+
+    [Theory]
     [InlineData("Movie", true)]
     [InlineData("Movie", false)]
     [InlineData("Series", true)]

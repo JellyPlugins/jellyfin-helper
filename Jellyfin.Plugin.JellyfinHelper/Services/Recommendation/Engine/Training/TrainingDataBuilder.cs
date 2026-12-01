@@ -624,7 +624,7 @@ internal static class TrainingDataBuilder
             PremiereDate = row.ScoringMetadata?.PremiereDate,
             OfficialRating = row.OfficialRating,
             Year = row.Year,
-            DateCreated = row.DateCreated,
+            DateCreated = seriesId != Guid.Empty ? row.ScoringMetadata?.DateCreated : row.DateCreated,
             AudioLanguages = row.AudioLanguages ?? [],
             SubtitleLanguages = row.SubtitleLanguages ?? [],
             TmdbCollectionId = row.TmdbCollectionId,
@@ -640,11 +640,21 @@ internal static class TrainingDataBuilder
 
     private static void AttachRecommendationChoices(TrainingContext ctx)
     {
-        foreach (var pair in ctx.Examples.Where(example => example.IsObserved && example.Label > 0.5)
-            .Select(example => (Example: example, Choice: ctx.Choices.GetValueOrDefault((example.UserId, example.ObservationId, example.GeneratedAtUtc))))
-            .Where(pair => pair.Choice is not null))
+        if (ctx.Choices.Count == 0)
         {
-            pair.Example.Choice = pair.Choice!.Copy();
+            return;
+        }
+
+        var sources = CaptureChoiceSources(ctx);
+        for (var index = 0; index < ctx.Examples.Count; index++)
+        {
+            var example = ctx.Examples[index];
+            if (example.IsObserved && example.Label > .5 && ctx.Choices.TryGetValue((example.UserId, example.ObservationId, example.GeneratedAtUtc), out var choice))
+            {
+                var attached = WithChoiceSource(example, choice, sources);
+                attached.Choice = choice.Copy();
+                ctx.Examples[index] = attached;
+            }
         }
 
         var referenceTime = ctx.ReferenceTime;
@@ -662,13 +672,32 @@ internal static class TrainingDataBuilder
                 continue;
             }
 
-            var view = observed.Copy();
+            var view = WithChoiceSource(observed, choice, sources);
             view.Features = choice.ChosenFeatures.Copy();
             view.GeneratedAtUtc = choice.RecommendedAtUtc;
             view.Choice = choice.Copy();
             RecommendationChoiceHistory.AddChoiceView(ctx.Examples, view, referenceTime);
         }
     }
+
+    private static Dictionary<(Guid User, Guid Item), Guid> CaptureChoiceSources(TrainingContext ctx)
+    {
+        var needed = ctx.Choices.Select(pair => (pair.Key.User, Item: pair.Value.ChosenItemId.GetValueOrDefault())).ToHashSet();
+        var sources = new Dictionary<(Guid, Guid), Guid>();
+        foreach (var profile in ctx.ProfileById.Values)
+        {
+            foreach (var row in profile.WatchedItems.Where(row => needed.Contains((profile.UserId, row.ItemId))))
+            {
+                var title = row.SeriesId.GetValueOrDefault() != Guid.Empty ? row.SeriesId!.Value : row.ItemId;
+                sources.TryAdd((profile.UserId, row.ItemId), TrainingExample.CreateLibraryObservationId(profile.UserId, title));
+            }
+        }
+
+        return sources;
+    }
+
+    private static TrainingExample WithChoiceSource(TrainingExample row, RecommendationChoiceEvidence choice, Dictionary<(Guid User, Guid Item), Guid> sources)
+        => row.WithObservationBinding(row.ObservationId, [sources[(row.UserId, choice.ChosenItemId.GetValueOrDefault())]], row.IdentityQuarantined);
 
     private static Phase1UserContext BuildRecommendationFeedbackContext(TrainingContext ctx, UserWatchProfile userProfile, HashSet<Guid> watchedIds)
     {
@@ -849,6 +878,7 @@ internal static class TrainingDataBuilder
                 GeneratedAtUtc = prevResult.GeneratedAt,
                 UserId = prevResult.UserId,
                 ObservationId = observationId,
+                ObservationAliases = [TrainingExample.CreateLibraryObservationId(prevResult.UserId, rec.ItemId)],
                 HasStableObservationId = true,
                 IsObserved = outcome.IsObserved,
                 IsContrastSample = isChoiceContrast,
@@ -956,6 +986,7 @@ internal static class TrainingDataBuilder
             GeneratedAtUtc = prevResult.GeneratedAt,
             UserId = userProfile.UserId,
             ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, rec.ItemId, lookups.TmdbIds.GetValueOrDefault(rec.ItemId), isSeries),
+            ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, rec.ItemId)],
             HasStableObservationId = true,
             IsObserved = outcome.IsObserved,
             IsContrastSample = isChoiceContrast,
@@ -1368,6 +1399,7 @@ internal static class TrainingDataBuilder
                 w.ItemId,
                 OrganicProviderId(w, lookups.TmdbIds.GetValueOrDefault(w.ItemId)),
                 isSeries),
+            ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, w.ItemId)],
             HasStableObservationId = true,
             IsObserved = HasReliableOutcome(w, isSeries)
         };
@@ -1509,6 +1541,7 @@ internal static class TrainingDataBuilder
                 SampleWeight = 0.5,
                 UserId = result.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(result.UserId, item.ItemId, ctx.Lookups.TmdbIds.GetValueOrDefault(item.ItemId), string.Equals(item.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase)),
+                ObservationAliases = [TrainingExample.CreateLibraryObservationId(result.UserId, item.ItemId)],
                 HasStableObservationId = true,
                 IsObserved = false,
                 IsContrastSample = true
@@ -1626,6 +1659,7 @@ internal static class TrainingDataBuilder
             SampleWeight = 0.5,
             UserId = userProfile.UserId,
             ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, neg.ItemId, lookups.TmdbIds.GetValueOrDefault(neg.ItemId), isSeries),
+            ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, neg.ItemId)],
             HasStableObservationId = true,
             IsObserved = false,
             IsContrastSample = true

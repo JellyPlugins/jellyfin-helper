@@ -288,6 +288,7 @@ internal static class TrainingFeatureComputer
                 SampleWeight = 0.7,
                 UserId = userProfile.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, seriesId, seriesTmdbId, isSeries: true),
+                ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, seriesId)],
                 HasStableObservationId = true,
                 IsObserved = isObserved
             });

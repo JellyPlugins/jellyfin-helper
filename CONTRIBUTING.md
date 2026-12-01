@@ -529,6 +529,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │       ├── TrainingDataBuilderMetadataParityTests.cs # Watched-item studios/tags resolve from the live library (merged over cache) so training matches the serve path; null-map back-compat; series self-exclusion
 │       │       └── TrainingFeatureComputerTests.cs    # Train/serve parity and prediction-time cutoffs for target and historical-series metadata
 │       ├── Playlist/              # Playlist sync tests
+│       │   ├── PlaylistExposureHistoryTests.cs # Dated publication, 14-day repeat utility and conservative persistence
 │       │   ├── RecommendationPlaylistServiceTests.cs
 │       │   ├── RecommendationPlaylistServiceDeletionFallbackTests.cs # Fallback delete path + OperationCanceled rethrow
 │       │   └── RecommendationPlaylistServiceSecurityTests.cs # SECURITY: path-escape guard on managed playlist folders
@@ -830,6 +831,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── HostedPlaylistInventory.cs # Host-side owner-filtered playlist IDs without viewer visibility
 │   │   │   ├── PlaylistOwnerOperations.cs # Bounded per-owner creation, recovery and cleanup leases
 │   │   │   ├── PlaylistCreationJournal.cs # Durable pre-create ownership inventory and marking state
+│   │   │   ├── PlaylistExposureHistory.cs # Publication-only repeat utility, bounded history and durable recovery
 │   │   │   └── PlaylistSyncResult.cs
 │   │   ├── IRecommendationEngine.cs
 │   │   ├── IRecommendationCacheService.cs
@@ -1174,6 +1176,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Playlist/`
 
+- `PlaylistExposureHistoryTests.cs`
 - `RecommendationPlaylistServiceTests.cs`
 
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Scoring/`
@@ -1552,6 +1555,7 @@ while the editor closes, including after Escape.
 - `HostedPlaylistInventory.cs`
 - `PlaylistOwnerOperations.cs`
 - `PlaylistCreationJournal.cs`
+- `PlaylistExposureHistory.cs`
 
 `Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Scoring/`
 

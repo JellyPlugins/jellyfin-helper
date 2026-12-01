@@ -91,7 +91,10 @@ internal sealed class TrainingObservationIdentityStore
             }
 
             var retained = Project(examples, limited, limited: true);
-            _capacity = new CapacityStatus(true, limited.Bindings.Count, examples.Count - retained.Count, limited.CompactedAliases);
+            _capacity = new CapacityStatus(true, limited.Bindings.Count, examples.Count - retained.Count, limited.CompactedAliases)
+            {
+                WithheldIdentities = limited.Blocked.ToImmutableHashSet()
+            };
             return retained;
         }
     }
@@ -142,17 +145,18 @@ internal sealed class TrainingObservationIdentityStore
 
     private static void PinEvidence(BindingView view, IReadOnlyList<TrainingExample> examples, DateTime referenceTime)
     {
-        foreach (var row in examples.Where(row => IsStable(row) && row.Features is not null && !row.IdentityQuarantined
+        foreach (var row in examples.Where(row => view.HasPublishedSource(row) && !row.IdentityQuarantined
+            && row.Features.FeatureDerivationVersion == CandidateFeatures.CurrentFeatureDerivationVersion
             && (row.IsObserved || row.IsContrastSample || row.IsPassiveSample)
             && row.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight))
         {
             view.Pin(row.ObservationId, row.UserId);
-            if (row.Choice?.IsValid(row.ObservationId, referenceTime) == true)
+            if (row.Choice?.IsValid(row.ObservationId, referenceTime) == true && row.Choice.HasCompatibleDerivation(CandidateFeatures.CurrentFeatureDerivationVersion))
             {
                 foreach (var alternative in row.Choice.Alternatives)
                 {
                     // A retained comparison also owns its aliases, even before the optimizer uses it.
-                    view.Pin(alternative.ObservationId, row.UserId);
+                    view.Pin(alternative.ObservationId, row.UserId, alternative.LibraryItemId);
                 }
             }
         }
@@ -186,6 +190,9 @@ internal sealed class TrainingObservationIdentityStore
         return examples.Where(row => !limited || view.CanUse(row))
             .Select(row => NormalizeRow(row, view.Bindings, aliases, view.Blocked)).ToList();
     }
+
+    private static bool HasBlockedSource(Guid user, Guid? item, HashSet<Guid> blocked)
+        => item is { } source && source != Guid.Empty && blocked.Contains(TrainingExample.CreateLibraryObservationId(user, source));
 
     /// <summary>Validates a captured physical copy against both its retained root and current provider alias.</summary>
     /// <param name="user">The owning user.</param>
@@ -302,7 +309,8 @@ internal sealed class TrainingObservationIdentityStore
         if (row.Choice is { } choice && choice.HasCompatibleDerivation(row.Features.FeatureDerivationVersion))
         {
             var alternatives = choice.Alternatives.Where(alternative => alternative is not null && bindings.TryGetValue(alternative.ObservationId, out var other)
-                && other.User == row.UserId && !other.Quarantined && other.Root != binding.Root && !blocked.Contains(other.Root) && !blocked.Contains(alternative.ObservationId))
+                && other.User == row.UserId && !other.Quarantined && other.Root != binding.Root && !blocked.Contains(other.Root) && !blocked.Contains(alternative.ObservationId)
+                && !HasBlockedSource(row.UserId, alternative.LibraryItemId, blocked))
                 .Select(alternative => alternative with { ObservationId = bindings[alternative.ObservationId].Root, Features = alternative.Features.Copy() })
                 .DistinctBy(alternative => alternative.ObservationId).ToImmutableArray();
             copy.Choice = binding.Quarantined || alternatives.IsEmpty ? null : choice with { ChosenObservationId = binding.Root, ChosenFeatures = choice.ChosenFeatures.Copy(), Alternatives = alternatives };
@@ -469,7 +477,11 @@ internal sealed class TrainingObservationIdentityStore
 
     internal readonly record struct Reference(Guid User, Guid Item, int Tmdb, bool IsSeries);
 
-    internal sealed record CapacityStatus(bool Limited, int Aliases, int DeferredExamples, int CompactedAliases);
+    internal sealed record CapacityStatus(bool Limited, int Aliases, int DeferredExamples, int CompactedAliases)
+    {
+        /// <summary>Gets withheld aliases and roots; their replay originals stay dormant, never fabricated or erased.</summary>
+        internal IReadOnlySet<Guid> WithheldIdentities { get; init; } = ImmutableHashSet<Guid>.Empty;
+    }
 
     private sealed class BindingView
     {
@@ -555,9 +567,10 @@ internal sealed class TrainingObservationIdentityStore
             }
         }
 
-        internal void Pin(Guid observation, Guid user)
+        internal void Pin(Guid observation, Guid user, Guid? physical = null)
         {
-            if (!Bindings.TryGetValue(observation, out var binding) || binding.User != user || Blocked.Contains(observation) || Blocked.Contains(binding.Root))
+            if (!Bindings.TryGetValue(observation, out var binding) || binding.User != user || Blocked.Contains(observation) || Blocked.Contains(binding.Root)
+                || HasBlockedSource(user, physical, Blocked))
             {
                 return;
             }
@@ -621,7 +634,10 @@ internal sealed class TrainingObservationIdentityStore
         internal void BlockReference(Guid library, Guid provider)
         {
             Block(library);
-            Block(provider);
+            if (Bindings.ContainsKey(library) || !Bindings.ContainsKey(provider))
+            {
+                Block(provider);
+            }
         }
 
         private void Block(Guid alias)
@@ -645,9 +661,12 @@ internal sealed class TrainingObservationIdentityStore
             }
         }
 
-        internal bool CanUse(TrainingExample row)
+        internal bool HasPublishedSource(TrainingExample row)
             => IsStable(row) && row.Features is not null && Bindings.TryGetValue(row.ObservationId, out var binding)
-                && binding.User == row.UserId && IsUsed(binding.Root) && !Blocked.Contains(row.ObservationId) && !Blocked.Contains(binding.Root);
+                && binding.User == row.UserId && !binding.Quarantined && !Blocked.Contains(row.ObservationId) && !Blocked.Contains(binding.Root)
+                && row.ObservationAliases?.Any(Blocked.Contains) != true && !HasBlockedSource(row.UserId, row.Choice?.ChosenItemId, Blocked);
+
+        internal bool CanUse(TrainingExample row) => HasPublishedSource(row) && IsUsed(Bindings[row.ObservationId].Root);
     }
 
     private sealed class RootAliases

@@ -438,6 +438,7 @@ internal sealed class TrainingService : IDisposable
                 deferredIdentities += ObservationIdentities.Capacity.DeferredExamples;
                 // Older captures remain intact in replay, but cannot pad the new input/binding contract.
                 examples = examples.Where(row => row.Features.FeatureDerivationVersion == CandidateFeatures.CurrentFeatureDerivationVersion).ToList();
+                RequalifyBoundChoiceContrasts(examples);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -456,6 +457,15 @@ internal sealed class TrainingService : IDisposable
             + $"({organicCount} organic, {contrastCount} qualified fitting contrasts, {discoveryCount} discovery).",
             _logger);
         return new TrainingBatch(examples, scopedResults);
+    }
+
+    private static void RequalifyBoundChoiceContrasts(List<TrainingExample> examples)
+    {
+        var engaged = examples.Where(row => row.IsObserved && row.HasStableObservationId)
+            .Select(row => (row.UserId, row.ObservationId)).ToHashSet();
+        // Binding conflicts can invalidate a replayed choice after its contrasts were built.
+        // Such orphaned comparisons must not become a negative-only fitting cohort.
+        RecommendationChoiceHistory.ApplyOpportunityContrasts(examples, DateTime.UtcNow, engaged);
     }
 
     private void ReportIdentityCapacity(int deferred)
@@ -499,11 +509,19 @@ internal sealed class TrainingService : IDisposable
     {
         var ids = TrainingDataBuilder.BuildTitleIdLookup(previous, profiles, metadata);
         var references = new HashSet<TrainingObservationIdentityStore.Reference>();
+        var chosen = examples.Where(row => row.Choice?.ChosenItemId is { } item && item != Guid.Empty).ToArray();
+        var needed = chosen.Select(row => (row.UserId, row.Choice!.ChosenItemId!.Value)).ToHashSet();
+        var selectedSources = new Dictionary<(Guid User, Guid Item), TrainingObservationIdentityStore.Reference>();
         foreach (var profile in profiles)
         {
             foreach (var row in profile.WatchedItems)
             {
-                references.Add(WatchedIdentityReference(profile.UserId, row, ids));
+                var reference = WatchedIdentityReference(profile.UserId, row, ids);
+                references.Add(reference);
+                if (needed.Contains((profile.UserId, row.ItemId)))
+                {
+                    selectedSources.TryAdd((profile.UserId, row.ItemId), reference);
+                }
             }
         }
 
@@ -513,6 +531,12 @@ internal sealed class TrainingService : IDisposable
             {
                 references.Add(new(result.UserId, item.ItemId, ids.GetValueOrDefault(item.ItemId), string.Equals(item.ItemType, "Series", StringComparison.OrdinalIgnoreCase)));
             }
+        }
+
+        foreach (var row in chosen)
+        {
+            var item = row.Choice!.ChosenItemId!.Value;
+            references.Add(selectedSources.GetValueOrDefault((row.UserId, item), new(row.UserId, item, ids.GetValueOrDefault(item), row.Features.IsSeries)));
         }
 
         foreach (var row in examples.Where(row => row.Choice is { Alternatives.IsDefaultOrEmpty: false }))
@@ -571,7 +595,7 @@ internal sealed class TrainingService : IDisposable
         var eligible = libraryItemMetadata?.AllowedItemIds is not null && libraryItemMetadata.Value.AllowedTitleKeys is not null
             ? ChoiceHistory.CaptureEligibleReplayTitles(examples, activeUserIds, canUseLibraryItem!, canUseCapturedItem ?? ((user, item, observation) => observation == TrainingExample.CreateLibraryObservationId(user, item)), cancellationToken)
             : null;
-        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, eligible, canUseLibraryItem, canUseCapturedItem);
+        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, eligible, canUseLibraryItem, canUseCapturedItem, ObservationIdentities?.Capacity.WithheldIdentities);
         // Only the bounded caller wait belongs to fitting; atomic I/O remains managed.
         if (!ChoiceHistory.SaveAsync(cancellationToken).GetAwaiter().GetResult())
         {
