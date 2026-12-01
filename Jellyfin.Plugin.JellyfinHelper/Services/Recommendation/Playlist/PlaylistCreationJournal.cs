@@ -88,7 +88,10 @@ internal sealed class PlaylistCreationJournal
         => Save(Require(owner, attemptId) with { Marked = true }, creating: false);
 
     internal Attempt RecordExposure(Guid owner, Guid attemptId, PlaylistExposureHistory.Publication publication)
-        => Save(Require(owner, attemptId) with { Exposure = publication, ExposureRequired = true }, creating: false);
+    {
+        ValidatePredictionAdmission(owner, publication);
+        return Save(Require(owner, attemptId) with { Exposure = publication, ExposureRequired = true }, creating: false);
+    }
 
     internal Attempt RecordExposureCommitted(Guid owner, Guid attemptId)
         => Save(Require(owner, attemptId) with { ExposureCommitted = true }, creating: false);
@@ -248,9 +251,21 @@ internal sealed class PlaylistCreationJournal
     {
         var current = Require(owner, attemptId);
         var maximum = current with { ReturnedId = proposed.Playlist, Marked = true, Exposure = proposed, ExposureRequired = true, ExposureCommitted = true };
+        Validate(maximum);
+        ValidatePredictionAdmission(owner, proposed);
         if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(maximum, JsonDefaults.Options)) > MaximumEnvelopeBytes)
         {
             throw new IOException("Playlist prediction receipt exceeds the reserved publication envelope; no host creation is authorized.");
+        }
+    }
+
+    private static void ValidatePredictionAdmission(Guid owner, PlaylistExposureHistory.Publication publication)
+    {
+        // Admission rejects new unreadable inputs. Loading still retains owner-valid
+        // legacy receipts so their prediction failure pauses only that owner's replay.
+        if (!PlaylistExposureHistory.IsReadableSelection(owner, publication.Selection))
+        {
+            throw new IOException("Playlist prediction inputs are undated or unreadable; no publication is authorized.");
         }
     }
 
@@ -376,7 +391,7 @@ internal sealed class PlaylistCreationJournal
             || value.BeforeIds.Contains(Guid.Empty) || value.BeforeIds.Distinct().Count() != value.BeforeIds.Length
             || value.ReturnedId == Guid.Empty || (value.ReturnedId.HasValue && value.BeforeIds.Contains(value.ReturnedId.Value)) || (value.Marked && !value.ReturnedId.HasValue)
             || (value.Exposure is { } publication && (!value.ExposureRequired || publication.Playlist != value.ReturnedId
-                || publication.PublishedAtUtc <= DateTime.UnixEpoch || publication.Titles.Count > MaximumOwnerIds || publication.Titles.Any(title => title.LibraryId == Guid.Empty || title.TmdbId < 0)
+                || publication.PublishedAtUtc <= DateTime.UnixEpoch || publication.Titles is null || publication.Titles.Count > MaximumOwnerIds || publication.Titles.Any(title => title.LibraryId == Guid.Empty || title.TmdbId < 0)
                 || publication.PublishedItems is null || publication.PublishedItems.Count > MaximumOwnerIds || publication.PublishedItems.Contains(Guid.Empty)
                 || (publication.Selection is { } selection && selection.UserId != value.Owner)))
             || (value.ExposureCommitted && (value.Exposure is null || !value.Marked)))

@@ -44,8 +44,8 @@ public sealed class EngineContentFitTests
         harness.ConfigService.Setup(config => config.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SyncRecommendationsToPlaylist = true });
         var unshown = new RecommendationResult { UserId = missing, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .9 }], TrainingContrasts = [new() { ItemId = Guid.NewGuid() }] };
         var generic = new RecommendationResult { UserId = published, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .95 }] };
-        var sources = Assert.IsAssignableFrom<IReadOnlyList<RecommendationResult>>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
-            .GetMethod("ResolvePublishedTrainingSources", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [new[] { unshown, generic }]));
+        var sources = Assert.IsType<IReadOnlyList<RecommendationResult>>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+            .GetMethod("ResolvePublishedTrainingSources", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [new[] { unshown, generic }]), exactMatch: false);
         var missingSource = Assert.Single(sources, source => source.UserId == missing);
         Assert.Empty(missingSource.Recommendations);
         Assert.Null(missingSource.TrainingContrasts);

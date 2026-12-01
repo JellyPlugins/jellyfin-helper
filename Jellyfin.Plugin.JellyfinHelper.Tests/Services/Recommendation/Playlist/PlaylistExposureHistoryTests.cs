@@ -214,6 +214,83 @@ public sealed class PlaylistExposureHistoryTests
         Assert.Throws<IOException>(() => restarted.LastPublishedSelection(Owner));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnreadablePredictionSnapshotsAreRejectedWithoutChangingCommittedHistory(bool defaultDate)
+    {
+        var files = new MockFileSystem();
+        var history = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = new Clock(Start) };
+        history.RecordPublished(Owner, Guid.NewGuid(), [First]);
+        var before = files.File.ReadAllText(OwnerPath);
+        var selection = new RecommendationResult { UserId = Owner, GeneratedAt = defaultDate ? default : DateTime.UnixEpoch, Recommendations = [new() { ItemId = First.LibraryId, Score = .9 }] };
+        var receipt = new PlaylistExposureHistory.Publication(Guid.NewGuid(), Start, [First], [First.LibraryId], selection);
+        Assert.Throws<ArgumentException>(() => history.ReplayPublished(Owner, receipt));
+        Assert.Equal(before, files.File.ReadAllText(OwnerPath));
+        Assert.False(files.File.Exists(OwnerPath + ".pending"));
+        selection.GeneratedAt = Start;
+        history.ReplayPublished(Owner, receipt);
+        Assert.Equal(Start, new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText).LastPublishedSelection(Owner)!.GeneratedAt);
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("failure")]
+    [InlineData("veto")]
+    public void UnconfirmedPruningCannotDeleteAnUncommittedFirstPublication(string outcome)
+    {
+        var files = new MockFileSystem();
+        var clock = new Clock(Start);
+        var writeFails = true;
+        var markerDeleteFails = outcome == "veto";
+        void Delete(string path)
+        {
+            if (markerDeleteFails && path.EndsWith(".pruning", StringComparison.Ordinal)) throw new IOException("provisional marker cleanup unavailable");
+            files.File.Delete(path);
+        }
+
+        var history = new PlaylistExposureHistory(DirectoryPath, files, (path, text) =>
+        {
+            if (path == OwnerPath && writeFails) throw new IOException("first publication cannot commit");
+            files.File.WriteAllText(path, text);
+        }, delete: Delete) { Clock = clock };
+        Assert.Throws<IOException>(() => history.RecordPublished(Owner, Guid.NewGuid(), [First]));
+        var pending = files.File.ReadAllText(OwnerPath + ".pending");
+        var checks = 0;
+        bool Inactive(Guid _)
+        {
+            if (++checks == 1) return true;
+            return outcome switch { "cancel" => throw new OperationCanceledException(), "failure" => throw new IOException("owner lookup failed"), _ => false };
+        }
+
+        if (outcome == "cancel") Assert.Throws<OperationCanceledException>(() => history.PruneInactive(new HashSet<Guid>(), Inactive));
+        else Assert.Throws<IOException>(() => history.PruneInactive(new HashSet<Guid>(), Inactive));
+        Assert.Equal(pending, files.File.ReadAllText(OwnerPath + ".pending"));
+        writeFails = false;
+        clock.Now = Start.AddDays(7);
+        var restarted = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText, delete: Delete) { Clock = clock };
+        Assert.Equal(.175, restarted.CapturePenalties(Owner, [First])[First.LibraryId], 12);
+        Assert.Equal(.175, history.CapturePenalties(Owner, [First])[First.LibraryId], 12);
+        Assert.True(files.File.Exists(OwnerPath));
+        Assert.False(files.File.Exists(OwnerPath + ".pending"));
+    }
+
+    [Fact]
+    public void LegacyPruneMarkersAreNotProofOfConfirmedDeletionIntent()
+    {
+        var files = new MockFileSystem();
+        var history = new PlaylistExposureHistory(DirectoryPath, files, (path, text) =>
+        {
+            if (path == OwnerPath) throw new IOException("first publication cannot commit");
+            files.File.WriteAllText(path, text);
+        }) { Clock = new Clock(Start) };
+        Assert.Throws<IOException>(() => history.RecordPublished(Owner, Guid.NewGuid(), [First]));
+        files.File.WriteAllText(OwnerPath + ".pruning", Owner.ToString("N"));
+        var restored = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = new Clock(Start) };
+        Assert.Equal(.30, restored.CapturePenalties(Owner, [First])[First.LibraryId]);
+        Assert.False(files.File.Exists(OwnerPath + ".pruning"));
+    }
+
     [Fact]
     public void FirstLoadRecoveryUsesTheRealPublicationBoundaryNotTheReadTime()
     {

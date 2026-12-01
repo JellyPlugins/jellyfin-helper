@@ -59,8 +59,7 @@ public sealed class RecommendationChoiceHistoryTests
         var unavailable = new HashSet<Guid> { physicalAlias ? TrainingExample.CreateLibraryObservationId(user, blockedItem) : blocked.ObservationId };
         var current = original.Copy(null);
         var fitting = history.Merge([current], active, now,
-            eligibleTitles: new HashSet<(Guid, Guid)> { (user, original.ObservationId), (user, safe.ObservationId) },
-            canUseLibraryItem: (_, _) => true, canUseCapturedItem: (_, item, _) => item != blockedItem, unavailableIdentities: unavailable);
+            scope: new RecommendationChoiceHistory.ReplayScope(new HashSet<(Guid, Guid)> { (user, original.ObservationId), (user, safe.ObservationId) }, (_, _) => true, (_, item, _) => item != blockedItem), unavailableIdentities: unavailable);
         Assert.Equal(safe.ObservationId, Assert.Single(Assert.Single(fitting, row => row.Choice is not null).Choice!.Alternatives).ObservationId);
         Assert.DoesNotContain(fitting, row => row.IsContrastSample && row.ObservationId == blocked.ObservationId);
         Assert.True(history.Save());
@@ -176,7 +175,7 @@ public sealed class RecommendationChoiceHistoryTests
         var eligible = history.CaptureEligibleReplayTitles([row], new HashSet<Guid> { user }, Physical, Identity, TestContext.Current.CancellationToken);
         Assert.DoesNotContain((user, chosen), eligible);
         Assert.Contains((user, ignored), eligible);
-        Assert.DoesNotContain(history.Merge([row], new HashSet<Guid> { user }, now, eligibleTitles: eligible, canUseLibraryItem: Physical, canUseCapturedItem: Identity), example => example.Choice is not null || example.IsContrastSample);
+        Assert.DoesNotContain(history.Merge([row], new HashSet<Guid> { user }, now, scope: new RecommendationChoiceHistory.ReplayScope(eligible, Physical, Identity)), example => example.Choice is not null || example.IsContrastSample);
         Assert.Equal(original, row.Choice!.ChosenItemId);
     }
 
@@ -202,8 +201,7 @@ public sealed class RecommendationChoiceHistoryTests
             [],
             new HashSet<Guid> { active },
             now,
-            canUseLibraryItem: (user, item) => permissions[user].Contains(item),
-            canUseCapturedItem: (user, item, _) => permissions[user].Contains(item)));
+            scope: new RecommendationChoiceHistory.ReplayScope(CanUseLibraryItem: (user, item) => permissions[user].Contains(item), CanUseCapturedItem: (user, item, _) => permissions[user].Contains(item))));
         Assert.True(history.Save());
         var restarted = new RecommendationChoiceHistory(fs, path);
         var current = original.Copy();
@@ -226,12 +224,12 @@ public sealed class RecommendationChoiceHistoryTests
         var current = original.Copy();
         current.Choice = null;
         var eligible = new HashSet<(Guid User, Guid Title)> { (user, original.ObservationId), (user, original.Choice!.Alternatives[0].ObservationId) };
-        var fitting = history.Merge([current], new HashSet<Guid> { user }, now, eligibleTitles: eligible, canUseLibraryItem: (_, _) => true);
+        var fitting = history.Merge([current], new HashSet<Guid> { user }, now, scope: new RecommendationChoiceHistory.ReplayScope(eligible, (_, _) => true));
         Assert.DoesNotContain(fitting, row => row.Choice is not null || row.IsContrastSample);
         Assert.True(history.Save());
         Assert.Equal(before, fs.File.ReadAllText(path));
         var restarted = new RecommendationChoiceHistory(fs, path);
-        Assert.DoesNotContain(restarted.Merge([current], new HashSet<Guid> { user }, now, eligibleTitles: eligible, canUseLibraryItem: (_, _) => true), row => row.Choice is not null || row.IsContrastSample);
+        Assert.DoesNotContain(restarted.Merge([current], new HashSet<Guid> { user }, now, scope: new RecommendationChoiceHistory.ReplayScope(eligible, (_, _) => true)), row => row.Choice is not null || row.IsContrastSample);
     }
     [Fact]
     public void UnchosenPlaylistAlternativeKeepsItsRelativeSignalAcrossLaterRunsWithoutBecomingAPermanentBan()

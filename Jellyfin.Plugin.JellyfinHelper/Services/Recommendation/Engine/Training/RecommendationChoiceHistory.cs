@@ -42,12 +42,13 @@ internal sealed class RecommendationChoiceHistory
         IReadOnlySet<Guid> activeUsers,
         DateTime referenceTime,
         IReadOnlySet<(Guid User, Guid Title)>? engagedTitles = null,
-        IReadOnlySet<(Guid User, Guid Title)>? eligibleTitles = null,
-        Func<Guid, Guid, bool>? canUseLibraryItem = null,
-        Func<Guid, Guid, Guid, bool>? canUseCapturedItem = null,
+        ReplayScope? scope = null,
         IReadOnlySet<Guid>? unavailableIdentities = null,
         IReadOnlyList<TrainingExample>? originalCaptures = null)
     {
+        var eligibleTitles = scope?.EligibleTitles;
+        var canUseLibraryItem = scope?.CanUseLibraryItem;
+        var canUseCapturedItem = scope?.CanUseCapturedItem;
         var engaged = current.Where(row => row.IsObserved && row.HasStableObservationId).Select(Key).ToHashSet();
         engaged.UnionWith(engagedTitles ?? new HashSet<(Guid, Guid)>());
         var captures = (originalCaptures ?? current).Select(row => PrepareStoredChoice(row, engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities)).ToArray();
@@ -462,6 +463,9 @@ internal sealed class RecommendationChoiceHistory
             && row.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight;
 
     private static (Guid User, Guid Title) Key(TrainingExample row) => (row.UserId, row.ObservationId);
+
+    /// <summary>Current catalog eligibility and physical/typed permission checks travel together; the scope is never persisted as evidence.</summary>
+    internal sealed record ReplayScope(IReadOnlySet<(Guid User, Guid Title)>? EligibleTitles = null, Func<Guid, Guid, bool>? CanUseLibraryItem = null, Func<Guid, Guid, Guid, bool>? CanUseCapturedItem = null);
 
     private sealed record StoredChoices(int FeatureCount, TrainingExample[] Examples);
 }

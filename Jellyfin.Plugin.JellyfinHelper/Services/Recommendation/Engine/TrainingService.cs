@@ -602,7 +602,7 @@ internal sealed class TrainingService : IDisposable
         var eligible = libraryItemMetadata?.AllowedItemIds is not null && libraryItemMetadata.Value.AllowedTitleKeys is not null
             ? ChoiceHistory.CaptureEligibleReplayTitles(examples, activeUserIds, canUseLibraryItem!, canUseCapturedItem ?? ((user, item, observation) => observation == TrainingExample.CreateLibraryObservationId(user, item)), cancellationToken)
             : null;
-        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, eligible, canUseLibraryItem, canUseCapturedItem, ObservationIdentities?.Capacity.WithheldIdentities, captures);
+        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, new RecommendationChoiceHistory.ReplayScope(eligible, canUseLibraryItem, canUseCapturedItem), ObservationIdentities?.Capacity.WithheldIdentities, captures);
         // Only the bounded caller wait belongs to fitting; atomic I/O remains managed.
         if (!ChoiceHistory.SaveAsync(cancellationToken).GetAwaiter().GetResult())
         {
