@@ -1225,6 +1225,35 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         Assert.False(series.ProviderIds.ContainsKey("Tmdb"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DateEnrichmentRechecksOrdinaryYearEligibilityButKeepsRankedSourceExemption(bool ranked)
+    {
+        var profile = NewProfile();
+        profile.WatchedItems.Add(new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Year = 2000, Genres = ["Action"], LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles(profile));
+        _history.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        var initial = BuildDiscoverJson([28], Candidate(9001, 8)).Replace("2023-01-01", "2000-01-01", StringComparison.Ordinal);
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/discover/movies/genre/28?page=1", HttpStatusCode.OK, initial);
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/movie/9001", HttpStatusCode.OK, """{"id":9001,"releaseDate":"1970-01-01","genres":[{"id":28}],"mediaInfo":{"status":1}}""");
+        IReadOnlyList<DiscoveryRecommendation> recommendations;
+        if (ranked)
+        {
+            var result = await _sut.ScoreExternalCandidatesAsync(profile.UserId, [new ExternalDiscoveryCandidate { TmdbId = 9001, MediaType = "movie", Title = "Source-ranked title", Year = 2000, VoteAverage = 8, GenreIds = [28] }], TestContext.Current.CancellationToken);
+            recommendations = Assert.IsType<DiscoveryResult>(result).Recommendations;
+        }
+        else
+        {
+            await _sut.GenerateDiscoveryRecommendationsAsync(TestContext.Current.CancellationToken);
+            recommendations = (await _cache.LoadAsync(TestContext.Current.CancellationToken)).SelectMany(result => result.Recommendations).ToArray();
+        }
+
+        Assert.Contains(_handler.Requests, request => request.Path == "/api/v1/movie/9001");
+        Assert.Equal(ranked, recommendations.Any(item => item.TmdbId == 9001));
+        if (ranked) Assert.Equal(1970, Assert.Single(recommendations).Year);
+    }
+
     [Fact]
     public async Task WarmupWithoutAPluginInstanceIsANetworkFreeNoOp()
     {

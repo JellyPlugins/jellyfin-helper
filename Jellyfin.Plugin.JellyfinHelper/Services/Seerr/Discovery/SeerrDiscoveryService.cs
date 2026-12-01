@@ -3307,9 +3307,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         // Phase 3: score all age-eligible candidates, including those outside optional enrichment.
         // Only the selected pool is checked for current Seerr status afterward.
         var scored = new List<(TmdbDiscoverItem Item, CandidateFeatures Features, double Score, bool Personalized)>(context.Candidates.Count);
+        var minimumYear = context.RankBasedOrdering ? 0 : ComputeMinYear(context.AvgYear, context.Profile.MaxParentalRating is <= ChildAccountMaxParentalRating);
         foreach (var candidate in context.Candidates)
         {
-            if (!CanFinalScore(context, candidate))
+            if (!CanFinalScore(context, candidate) || !PassesYearFilter(candidate, minimumYear))
             {
                 continue;
             }
@@ -4207,11 +4208,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return false;
         }
 
-        // Year-based post-filtering (soft: only if year is available and min is set)
-        return !(minYear > 0
-            && candidate.EffectiveReleaseDate.HasValue
-            && candidate.EffectiveReleaseDate.Value.Year < minYear);
+        return PassesYearFilter(candidate, minYear);
     }
+
+    private static bool PassesYearFilter(TmdbDiscoverItem candidate, int minimumYear)
+        => minimumYear <= 0 || (candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear) is not { } year || year >= minimumYear;
 
     /// <summary>
     ///     Computes the minimum acceptable release year for year-based post-filtering, or 0 when no year filtering applies (child accounts or no average year signal).

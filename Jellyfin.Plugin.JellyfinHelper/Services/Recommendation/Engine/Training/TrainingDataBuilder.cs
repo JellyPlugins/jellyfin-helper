@@ -624,7 +624,7 @@ internal static class TrainingDataBuilder
             PremiereDate = row.ScoringMetadata?.PremiereDate,
             OfficialRating = row.OfficialRating,
             Year = row.Year,
-            DateCreated = row.DateCreated ?? DateTime.UnixEpoch,
+            DateCreated = row.DateCreated,
             AudioLanguages = row.AudioLanguages ?? [],
             SubtitleLanguages = row.SubtitleLanguages ?? [],
             TmdbCollectionId = row.TmdbCollectionId,

@@ -498,7 +498,7 @@ internal static class TrainingFeatureComputer
     {
         var hasCommunityRating = recommendation.CommunityRating is { } community && float.IsFinite(community) && community >= 0;
         var hasCriticRating = recommendation.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
-        var added = TitleScoringMetadataSnapshot.ValidDate(recommendation.DateCreated);
+        var added = TitleScoringMetadataSnapshot.ValidAddedDate(recommendation.DateCreated);
         var release = TitleScoringMetadataSnapshot.ValidDate(recommendation.PremiereDate) ?? added;
         var hasYear = recommendation.Year is >= 1 and <= 9999;
         features.HasRatingMetadata = hasCommunityRating || hasCriticRating;
@@ -525,10 +525,10 @@ internal static class TrainingFeatureComputer
         hasRating |= available?.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
         features.HasRatingMetadata = hasRating;
         features.CombinedCriticScore = hasRating ? ContentScoring.ComputeCombinedCriticScore(available?.CommunityRating, available?.CriticRating) : .5;
-        var release = available?.PremiereDate ?? available?.DateCreated;
+        var release = TitleScoringMetadataSnapshot.ValidDate(available?.PremiereDate) ?? TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated);
         features.HasRecencyMetadata = release.HasValue;
         features.RecencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, predictionTime) : .5;
-        var added = available?.DateCreated ?? (knownAddedAt is { } date && date > DateTime.UnixEpoch && date <= predictionTime ? date : null);
+        var added = TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated) ?? (knownAddedAt is { } date && date > DateTime.UnixEpoch && date <= predictionTime ? date : null);
         features.HasLibraryAddedMetadata = added.HasValue;
         features.LibraryAddedRecency = added.HasValue ? ContentScoring.ComputeRecencyScore(added.Value, predictionTime) : .5;
         features.HasYearMetadata = available?.Year is >= 1 and <= 9999;

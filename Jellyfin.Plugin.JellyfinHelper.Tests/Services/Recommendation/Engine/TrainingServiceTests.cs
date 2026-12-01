@@ -98,6 +98,63 @@ public class TrainingServiceTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void IdentityCapacityIsReportedWithoutStoppingTheFullyBoundFittingCohort(bool byteBudget, bool newObservedTitle)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var item = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var now = DateTime.UtcNow;
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = now.AddDays(-2), Genres = ["Drama"] }]
+        };
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "scheduled-capacity-identities.json"));
+        using var service = CreateSut();
+        service.ChoiceHistory = new RecommendationChoiceHistory();
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText, maximumAliases: 1);
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = now.AddDays(-1) };
+        var initial = new RecordingStrategy();
+        Assert.True(service.Train(initial, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var known = Assert.Single(initial.LastReceivedTrainSet!);
+        var before = files.File.ReadAllText(path);
+        service.ObservationIdentities = byteBudget
+            ? new(path, files, files.File.WriteAllText, maximumFileBytes: System.Text.Encoding.UTF8.GetByteCount(before))
+            : new(path, files, files.File.WriteAllText, maximumAliases: 1);
+        var added = Guid.NewGuid();
+        if (newObservedTitle)
+        {
+            profile.WatchedItems.Add(new WatchedItemInfo { ItemId = added, ItemType = "Movie", Played = true, LastPlayedDate = now.AddHours(-1), Genres = ["Drama"] });
+        }
+        else
+        {
+            previous = new RecommendationResult { UserId = user, GeneratedAt = previous.GeneratedAt, TrainingContrasts = [new RecommendedItem { ItemId = added, ItemType = "Movie", Genres = ["Drama"] }] };
+        }
+
+        var recording = new RecordingStrategy();
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(1, recording.TrainInvocationCount);
+        var fitted = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.Equal(known.ObservationId, fitted.ObservationId);
+        Assert.Equal(known.GeneratedAtUtc, fitted.GeneratedAtUtc);
+        Assert.Equal(known.Label, fitted.Label);
+        Assert.Equal(known.Features.ToVector(), fitted.Features.ToVector());
+        Assert.Equal(known.ObservationAliases, fitted.ObservationAliases);
+        Assert.Empty(recording.LastReceivedHeldOutSet ?? []);
+        Assert.Equal(before, files.File.ReadAllText(path));
+        Assert.True(service.ObservationIdentities.Capacity.Limited);
+        var addedAlias = TrainingExample.CreateLibraryObservationId(user, added);
+        Assert.False(service.ObservationIdentities.Matches(user, added, addedAlias, addedAlias));
+        var expected = $"{(newObservedTitle ? 1 : 0)} examples withheld, 1 aliases retained";
+        _pluginLogMock.Verify(log => log.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains(expected, StringComparison.Ordinal)
+            && message.Contains("without deleting required bindings", StringComparison.Ordinal)), null, _loggerMock.Object), Times.Once);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void ScheduledFittingRetriesInitialPublicationWithoutChangingThePendingTitlePartition(bool markerFailure)

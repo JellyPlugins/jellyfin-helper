@@ -3,6 +3,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
@@ -28,6 +29,38 @@ public sealed class TitleScoringMetadataSnapshotTests
         Assert.True(features.HasRatingMetadata);
         Assert.True(features.HasRecencyMetadata);
         Assert.Equal(1, features.YearProximityScore);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void EpisodeYearsWithoutAnAvailableParentSnapshotRemainUnknown(bool parentLinked, bool episodeSnapshot)
+    {
+        var episode = new Episode { Id = Guid.NewGuid(), ProductionYear = 2026 };
+        var row = new WatchedItemInfo
+        {
+            ItemId = episode.Id, ItemType = "Episode", SeriesId = parentLinked ? Guid.NewGuid() : null, Year = 2026,
+            ScoringMetadata = episodeSnapshot ? TitleScoringMetadataSnapshot.Capture(episode, Prediction) : null
+        };
+        Assert.Null(row.AtMetadataCutoff(Prediction).Year);
+        Assert.Equal(2026, row.Year);
+    }
+
+    [Fact]
+    public void AnAcceptedParentSnapshotOverridesAStaleEpisodeYearWithoutMutatingItsCapturedRow()
+    {
+        var parent = new Series { Id = Guid.NewGuid(), ProductionYear = 2010 };
+        var row = new WatchedItemInfo
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = parent.Id, Year = 2026,
+            ScoringMetadata = TitleScoringMetadataSnapshot.Capture(parent, Prediction)
+        };
+        Assert.Equal(2010, row.AtMetadataCutoff(Prediction).Year);
+        Assert.Null(row.AtMetadataCutoff(Prediction.AddTicks(-1)).Year);
+        Assert.Equal(2026, row.Year);
+        Assert.Equal(2010, row.ScoringMetadata.Year);
     }
 
     [Theory]

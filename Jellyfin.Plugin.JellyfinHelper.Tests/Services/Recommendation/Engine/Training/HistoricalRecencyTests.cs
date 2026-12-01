@@ -132,6 +132,31 @@ public sealed class HistoricalRecencyTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EpochCreationSentinelsStayUnknownWithoutDiscardingAGenuinePremiereDate(bool premiere)
+    {
+        var recommendation = new RecommendedItem { DateCreated = DateTime.UnixEpoch, PremiereDate = premiere ? Release : null };
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, recommendation, Prediction, 2026);
+        Assert.False(features.HasLibraryAddedMetadata);
+        Assert.Equal(premiere, features.HasRecencyMetadata);
+        var means = Enumerable.Repeat(.73, CandidateFeatures.FeatureCount).ToArray();
+        var model = features.ToModelVector(means);
+        Assert.Equal(.73, model[(int)FeatureIndex.LibraryAddedRecency]);
+        Assert.Equal(premiere ? ContentScoring.ComputeRecencyScore(Release, Prediction) : .73, model[(int)FeatureIndex.RecencyScore]);
+    }
+
+    [Fact]
+    public void HistoricalChoiceProjectionPreservesAMissingCreationDateRatherThanInventingAnEpochObservation()
+    {
+        var method = typeof(TrainingDataBuilder).GetMethod("ProjectHistoricalChoice", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true };
+        var recommendation = Assert.IsType<RecommendedItem>(method.Invoke(null, [row, Prediction]));
+        Assert.Null(recommendation.DateCreated);
+    }
+
+    [Theory]
     [InlineData("Movie", true)]
     [InlineData("Movie", false)]
     [InlineData("Series", true)]

@@ -49,7 +49,7 @@ public sealed record TitleScoringMetadataSnapshot
         CommunityRating = ValidRating(item.CommunityRating),
         CriticRating = ValidRating(item.CriticRating),
         PremiereDate = ValidDate(item.PremiereDate),
-        DateCreated = ValidDate(item.DateCreated),
+        DateCreated = ValidAddedDate(item.DateCreated),
         Year = item.ProductionYear is >= 1 and <= 9999 ? item.ProductionYear : null
     };
 
@@ -65,4 +65,13 @@ public sealed record TitleScoringMetadataSnapshot
     /// <param name="date">The captured date, including a legacy default sentinel.</param>
     /// <returns>A normalized observed date, or null when no date was supplied.</returns>
     internal static DateTime? ValidDate(DateTime? date) => date is { } value && value != default ? DateTimeNormalization.ToUtc(value) : null;
+
+    /// <summary>Preserves missing library-creation metadata, including legacy epoch sentinels.</summary>
+    /// <param name="date">The observed creation date or a missing-value sentinel.</param>
+    /// <returns>A known UTC creation date, or null; premiere-date semantics remain separate.</returns>
+    internal static DateTime? ValidAddedDate(DateTime? date)
+    {
+        var valid = ValidDate(date);
+        return valid == DateTime.UnixEpoch ? null : valid;
+    }
 }

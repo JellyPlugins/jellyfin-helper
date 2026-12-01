@@ -655,6 +655,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             ? parentRating
             : item.OfficialRating;
 
+        var numeric = CaptureWatchedNumericMetadata(item, seriesId, metadata);
         var watchedItem = new WatchedItemInfo
         {
             ItemId = item.Id,
@@ -668,11 +669,11 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             IsFavorite = userData.IsFavorite,
             UserRating = userData.Rating,
             CommunityRating = item.CommunityRating,
-            ScoringMetadata = CaptureWatchedNumericMetadata(item, seriesId, metadata),
+            ScoringMetadata = numeric,
             OfficialRating = officialRating,
             Genres = genres,
             LocalGenres = genres.ToArray(),
-            Year = item.ProductionYear,
+            Year = numeric.Year,
             SeriesId = seriesId,
             TmdbId = TmdbLibraryMapper.TryGetTmdbId(item, out var itemTmdbId) ? itemTmdbId : 0,
             SeriesTmdbId = seriesTmdbId,
@@ -728,8 +729,16 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
 
     private static TitleScoringMetadataSnapshot CaptureWatchedNumericMetadata(BaseItem item, Guid? seriesId, WatchedMetadata metadata)
     {
-        var source = seriesId.HasValue && metadata.SeriesItems.TryGetValue(seriesId.Value, out var series) ? series : item;
-        return TitleScoringMetadataSnapshot.Capture(source, DateTime.UtcNow);
+        var acquired = DateTime.UtcNow;
+        if (item is not Episode)
+        {
+            return TitleScoringMetadataSnapshot.Capture(item, acquired);
+        }
+
+        var parent = seriesId.GetValueOrDefault();
+        return parent != Guid.Empty && metadata.SeriesItems.TryGetValue(parent, out var series)
+            ? TitleScoringMetadataSnapshot.Capture(series, acquired)
+            : new TitleScoringMetadataSnapshot { SourceItemId = parent, IsSeries = true, AcquiredAtUtc = acquired, RecencyReferenceAtUtc = acquired };
     }
 
     private TitleMetadataSnapshot? CachedWatchedTitleMetadata(BaseItem item, WatchedItemInfo row, WatchedMetadata metadata)

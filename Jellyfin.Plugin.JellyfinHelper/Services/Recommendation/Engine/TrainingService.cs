@@ -420,6 +420,7 @@ internal sealed class TrainingService : IDisposable
             _ => null
         };
         var (examples, organicCount, _, discoveryCount) = TrainingDataBuilder.BuildExamples(scopedResults, allProfiles, discoveryFeedback, seriesEpisodeCounts, genreStudioIdf, libraryItemMetadata, featureMeans, cancellationToken);
+        var deferredIdentities = 0;
         try
         {
             if (ObservationIdentities is not null)
@@ -427,12 +428,14 @@ internal sealed class TrainingService : IDisposable
                 var required = strategy is EnsembleScoringStrategy scoring && scoring.GetDiagnosticsSnapshot().ModelFeatureDerivationVersion >= 3;
                 required |= registry is not null && allProfiles.Any(profile => registry.GetDiagnostics(profile.UserId).ModelFeatureDerivationVersion >= 3);
                 examples = ObservationIdentities.Normalize(examples, IdentityReferences(examples, scopedResults, allProfiles, libraryItemMetadata), required);
+                deferredIdentities += ObservationIdentities.Capacity.DeferredExamples;
             }
 
             examples = MergeChoiceHistory(examples, scopedResults, allProfiles, libraryItemMetadata, cancellationToken);
             if (ObservationIdentities is not null)
             {
                 examples = ObservationIdentities.Normalize(examples, IdentityReferences(examples, scopedResults, allProfiles, libraryItemMetadata));
+                deferredIdentities += ObservationIdentities.Capacity.DeferredExamples;
                 // Older captures remain intact in replay, but cannot pad the new input/binding contract.
                 examples = examples.Where(row => row.Features.FeatureDerivationVersion == CandidateFeatures.CurrentFeatureDerivationVersion).ToList();
             }
@@ -443,6 +446,7 @@ internal sealed class TrainingService : IDisposable
             return new TrainingBatch([], scopedResults);
         }
 
+        ReportIdentityCapacity(deferredIdentities);
         examples = TrainingMath.FilterEffectiveExamples(examples, DateTime.UtcNow, LearnedScoringStrategy.MinSampleWeight).ToList();
         var positiveCount = examples.Count(example => example.Label > .5);
         var contrastCount = examples.Count(example => example.IsContrastSample);
@@ -452,6 +456,17 @@ internal sealed class TrainingService : IDisposable
             + $"({organicCount} organic, {contrastCount} qualified fitting contrasts, {discoveryCount} discovery).",
             _logger);
         return new TrainingBatch(examples, scopedResults);
+    }
+
+    private void ReportIdentityCapacity(int deferred)
+    {
+        if (ObservationIdentities is { } identities && (identities.Capacity.Limited || deferred > 0))
+        {
+            _pluginLog.LogWarning(
+                LogSource,
+                $"Observation identity capacity limited: {deferred} examples withheld, {identities.Capacity.Aliases} aliases retained. Existing bound evidence remains trainable; unused bindings are compacted automatically. Retire obsolete reference-only titles or migrate/increase identity-store capacity without deleting required bindings.",
+                logger: _logger);
+        }
     }
 
     private TrainingInputs? PrepareTrainingInputs(IReadOnlyList<RecommendationResult> previousResults, LibraryItemMetadata? metadata, CancellationToken cancellationToken)

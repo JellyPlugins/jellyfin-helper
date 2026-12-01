@@ -155,6 +155,27 @@ public sealed class WatchHistoryServiceTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void EpisodeYearsHaveTheSameParentOwnerInLiveAndAcceptedHistoricalProfiles(bool parentLinked, bool parentAvailable)
+    {
+        var user = CreateTestUser("year owner");
+        var parent = new Series { Id = Guid.NewGuid(), Path = "/media/parent", ProductionYear = 2010 };
+        var episode = new Episode { Id = Guid.NewGuid(), SeriesId = parentLinked ? parent.Id : Guid.Empty, Path = "/media/parent/episode.mkv", ProductionYear = 2026 };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, episode)).Returns(new UserItemData { Key = "episode", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        var profile = _service.BuildProfile(user, [episode], parentAvailable ? [parent] : [], collectionIds: []);
+        var live = Assert.Single(profile.WatchedItems);
+        var historical = live.AtMetadataCutoff(DateTime.UtcNow.AddMinutes(1));
+        Assert.Equal(parentAvailable ? 2010 : (int?)null, live.Year);
+        Assert.Equal(live.Year, historical.Year);
+        var historicalProfile = new UserWatchProfile { WatchedItems = [historical] };
+        Assert.Equal(ContentScoring.ComputeAverageYear(profile), ContentScoring.ComputeAverageYear(historicalProfile));
+        Assert.Equal(2026, episode.ProductionYear);
+        Assert.Equal(2010, parent.ProductionYear);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void CachedProviderGenresFillMissingHistoryGenresWithoutChangingLibraryMetadata(bool local)

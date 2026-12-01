@@ -302,11 +302,11 @@ public sealed class WatchedItemInfo
     internal WatchedItemInfo AtMetadataCutoff(DateTime cutoff)
     {
         var metadata = TitleMetadata?.At(cutoff);
-        var title = SeriesId.GetValueOrDefault() != Guid.Empty ? SeriesId!.Value : ItemId;
-        var series = SeriesId.GetValueOrDefault() != Guid.Empty || string.Equals(ItemType, "Series", StringComparison.OrdinalIgnoreCase);
+        var episode = SeriesId.GetValueOrDefault() != Guid.Empty || string.Equals(ItemType, "Episode", StringComparison.OrdinalIgnoreCase);
+        var title = episode ? SeriesId.GetValueOrDefault() : ItemId;
+        var series = episode || string.Equals(ItemType, "Series", StringComparison.OrdinalIgnoreCase);
         var numeric = ScoringMetadata?.SourceItemId == title && ScoringMetadata.IsSeries == series ? ScoringMetadata.At(cutoff) : null;
-        if (Credits is null && SeriesCredits is null && ProductionCountries.Count == 0
-            && ReferenceEquals(metadata, TitleMetadata) && ReferenceEquals(numeric, ScoringMetadata))
+        if (HasUnchangedMetadata(metadata, numeric, episode))
         {
             // Training's detached rows are immutable. A metadata-free prefix
             // needs no second row allocation for every historical cutoff.
@@ -315,9 +315,13 @@ public sealed class WatchedItemInfo
 
         var copy = (WatchedItemInfo)MemberwiseClone();
         copy.ScoringMetadata = numeric;
-        if (ScoringMetadata is not null)
+        if (episode || ScoringMetadata is not null)
         {
             copy.Year = numeric?.Year;
+        }
+
+        if (ScoringMetadata is not null)
+        {
             copy.CommunityRating = numeric?.CommunityRating;
         }
 
@@ -344,4 +348,8 @@ public sealed class WatchedItemInfo
 
         return copy;
     }
+
+    private bool HasUnchangedMetadata(TitleMetadataSnapshot? metadata, TitleScoringMetadataSnapshot? numeric, bool episode)
+        => Credits is null && SeriesCredits is null && ProductionCountries.Count == 0
+            && ReferenceEquals(metadata, TitleMetadata) && ReferenceEquals(numeric, ScoringMetadata) && (!episode || Year == numeric?.Year);
 }
