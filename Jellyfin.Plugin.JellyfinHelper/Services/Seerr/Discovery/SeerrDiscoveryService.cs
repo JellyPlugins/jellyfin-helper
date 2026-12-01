@@ -2906,6 +2906,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             Adult = c.Adult,
             ReleaseDate = !isTv && yearForDate.HasValue ? new DateTime(yearForDate.Value, 1, 1, 0, 0, 0, DateTimeKind.Utc) : null,
             FirstAirDate = isTv && yearForDate.HasValue ? new DateTime(yearForDate.Value, 1, 1, 0, 0, 0, DateTimeKind.Utc) : null,
+            ReleaseDateFromYear = yearForDate.HasValue,
+            SourceYear = yearForDate,
             TraktSlug = c.TraktSlug,
             SourceRank = c.SourceRank,
         };
@@ -3076,7 +3078,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private static bool HasPersonalPreferences(CandidateScoringContext context, ExternalCandidateFeatureBuilder.UserContext user)
         => context.GenrePreferences.Count > 0 || context.PreferredPeople.Count > 0
-            || user.Franchises.Count > 0 || user.Tags.Count > 0 || user.Studios.Count > 0;
+            || user.Franchises.Count > 0 || user.Tags.Count > 0 || user.Studios.Count > 0
+            || user.HasPeoplePreferences || user.HasWriterPreferences || user.Countries.Count > 0;
 
     private ExternalCandidateFeatureBuilder.Context PrepareFeatureContext(CandidateScoringContext context, ExternalCandidateFeatureBuilder.UserContext user, IReadOnlyList<double>? means, int catalogVersion)
     {
@@ -3352,6 +3355,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private static bool HasCandidatePersonalEvidence(TmdbDiscoverItem candidate, CandidateFeatures features, ExternalCandidateFeatureBuilder.Context context)
         => features.HasGenreEvidence
             || (context.PreferredPeople.Count > 0 && candidate.KnownPeople is not null)
+            || (context.User.HasPeoplePreferences && features.HasPeopleMetadata == true && features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity))
+            || (context.User.HasPeoplePreferences && features.HasBillingMetadata == true && features.IsExternalFeatureKnown(FeatureIndex.BillingWeightedPeople))
+            || (context.User.HasWriterPreferences && features.HasWriterMetadata == true && features.IsExternalFeatureKnown(FeatureIndex.WriterAffinity))
+            || (context.User.Countries.Count > 0 && features.IsExternalFeatureKnown(FeatureIndex.ProductionLocationAffinity))
             || (context.User.Tags.Count > 0 && features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity))
             || (context.User.Studios.Count > 0 && features.IsExternalFeatureKnown(FeatureIndex.StudioMatch))
             || (HasCollectionPreference(context) && features.IsExternalFeatureKnown(FeatureIndex.FranchiseAffinity));
@@ -3478,7 +3485,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 ? "tv"
                 : MediaTypeMovie,
             Title = item.DisplayTitle,
-            Year = item.EffectiveReleaseDate?.Year,
+            Year = item.EffectiveReleaseDate?.Year ?? item.SourceYear,
             Score = score,
             ScoringFeatures = features.Copy(),
             TitleMetadata = item.TitleMetadata,
@@ -4615,6 +4622,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         ProjectWinningSeerrGenres(candidate, scope);
         RegisterDetailGenres(detail);
         ApplyDetailCollection(candidate, detail);
+        ApplyReleaseMetadata(candidate, detail);
 
         if (candidate.SeerrTitleMetadata.Keywords is { } keywords && acquiredAtUtc >= LatestSeerrFieldAcquisition(previous, scope, nameof(TitleMetadataSnapshot.Keywords)))
         {
@@ -4664,6 +4672,36 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             SetCandidateCredits(candidate, CreditMetadataCapture.External(detail.Credits, acquiredAtUtc, candidate.Id, candidate.MediaType).WithFallback(candidate.Credits));
         }
+    }
+
+    private static void ApplyReleaseMetadata(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail)
+    {
+        var raw = candidate.MediaType == "tv" ? detail.FirstAirDate : detail.ReleaseDate;
+        if (raw is null)
+        {
+            return;
+        }
+
+        DateTime? date = null;
+        if (DateTime.TryParseExact(raw, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
+        {
+            date = parsed;
+        }
+        else if (raw.Length > 0)
+        {
+            return;
+        }
+
+        if (candidate.MediaType == "tv")
+        {
+            candidate.FirstAirDate = date;
+        }
+        else
+        {
+            candidate.ReleaseDate = date;
+        }
+
+        candidate.ReleaseDateFromYear = false;
     }
 
     private static void SetCandidateCredits(TmdbDiscoverItem candidate, CreditMetadataSnapshot? credits)

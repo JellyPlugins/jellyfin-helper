@@ -1560,10 +1560,12 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
 /// </summary>
 internal sealed class ScriptedHttpHandler : HttpMessageHandler
 {
+    private readonly List<HttpResponseMessage> _ownedResponses = [];
     private readonly Dictionary<(HttpMethod Method, string PathSuffix), (HttpStatusCode Status, string Body)> _routes =
         new();
     private readonly object _delayLock = new();
     private readonly Dictionary<(HttpMethod Method, string PathSuffix), Exception> _failures = new();
+    private bool _disposed;
 
     public string? LastRequestBody { get; private set; }
 
@@ -1610,6 +1612,36 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
 
     public void RegisterFailure(HttpMethod method, string pathSuffix, Exception failure)
         => _failures[(method, pathSuffix)] = failure;
+
+    /// <summary>Owns a scripted response as a fixture fallback; the production caller still disposes its returned response.</summary>
+    /// <param name="status">The scripted provider status.</param>
+    /// <param name="body">The scripted response body.</param>
+    /// <returns>A response whose lifetime cannot escape fixture cleanup.</returns>
+    internal HttpResponseMessage CreateResponse(HttpStatusCode status, string body)
+    {
+        lock (_delayLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var response = new HttpResponseMessage(status) { Content = new StringContent(body) };
+            _ownedResponses.Add(response);
+            return response;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            lock (_delayLock)
+            {
+                _disposed = true;
+                foreach (var response in _ownedResponses) response.Dispose();
+                _ownedResponses.Clear();
+            }
+        }
+
+        base.Dispose(disposing);
+    }
 
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
@@ -1690,17 +1722,11 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
                 (url.EndsWith(kvp.Key.PathSuffix, StringComparison.Ordinal) ||
                  fullUrl.EndsWith(kvp.Key.PathSuffix, StringComparison.Ordinal)))
             {
-                return new HttpResponseMessage(kvp.Value.Status)
-                {
-                    Content = new StringContent(kvp.Value.Body)
-                };
+                return CreateResponse(kvp.Value.Status, kvp.Value.Body);
             }
         }
 
         // No registered route -> 404 so unregistered calls surface as failed assertions.
-        return new HttpResponseMessage(HttpStatusCode.NotFound)
-        {
-            Content = new StringContent($"No route registered for {request.Method} {url}")
-        };
+        return CreateResponse(HttpStatusCode.NotFound, $"No route registered for {request.Method} {url}");
     }
 }

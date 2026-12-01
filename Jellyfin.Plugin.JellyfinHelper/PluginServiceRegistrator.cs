@@ -269,6 +269,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
                 fileSystem);
         });
         serviceCollection.AddSingleton<RecommendationChoiceHistory>(CreateRecommendationChoiceHistory);
+        serviceCollection.AddSingleton(sp => new TrainingObservationIdentityStore(
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", "Jellyfin.Plugin.JellyfinHelper"), "training-observation-identities.json"),
+            sp.GetRequiredService<IFileSystem>()));
         serviceCollection.AddSingleton<IRecommendationEngine>(sp => new Engine(
             sp.GetRequiredService<IWatchHistoryService>(),
             sp.GetRequiredService<ILibraryManager>(),
@@ -283,6 +286,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<TitleMetadataCache>())
         {
             ChoiceHistory = sp.GetRequiredService<RecommendationChoiceHistory>(),
+            ObservationIdentities = sp.GetRequiredService<TrainingObservationIdentityStore>(),
             VirtualItems = sp.GetRequiredService<VirtualItemDetector>()
         });
         serviceCollection.AddSingleton<IRecommendationCacheService, RecommendationCacheService>();

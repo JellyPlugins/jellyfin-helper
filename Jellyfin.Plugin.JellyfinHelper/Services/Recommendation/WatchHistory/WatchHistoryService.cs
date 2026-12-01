@@ -668,6 +668,9 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             IsFavorite = userData.IsFavorite,
             UserRating = userData.Rating,
             CommunityRating = item.CommunityRating,
+            ScoringMetadata = TitleScoringMetadataSnapshot.Capture(
+                seriesId.HasValue && metadata.SeriesItems.TryGetValue(seriesId.Value, out var numericSeries) ? numericSeries : item,
+                DateTime.UtcNow),
             OfficialRating = officialRating,
             Genres = genres,
             LocalGenres = genres.ToArray(),

@@ -184,10 +184,11 @@ public sealed class RecommendationChoiceBuilderTests
     }
 
     [Theory]
-    [InlineData(-10, 2, true)]
+    [InlineData(-10, CandidateFeatures.CurrentFeatureDerivationVersion, true)]
     [InlineData(-10, 0, false)]
     [InlineData(-10, 1, false)]
-    [InlineData(0.5, 2, false)]
+    [InlineData(-10, 2, false)]
+    [InlineData(0.5, CandidateFeatures.CurrentFeatureDerivationVersion, false)]
     public void AnOrganicWatchComparesWithThePlaylistOnlyWhenItsMaterialAlreadyExisted(double addedDay, int alternativeVersion, bool comparison)
     {
         var user = Guid.NewGuid();

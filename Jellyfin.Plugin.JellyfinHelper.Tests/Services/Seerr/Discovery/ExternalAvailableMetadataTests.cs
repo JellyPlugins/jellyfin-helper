@@ -114,8 +114,10 @@ public sealed class ExternalAvailableMetadataTests
     {
         var features = Build(new TmdbDiscoverItem(), History());
         var vector = features.ToModelVector(Means());
-        Assert.Equal(0.37, features.FranchiseAffinity);
-        Assert.Equal(0.37, features.TagSimilarity);
+        Assert.Equal(0, features.FranchiseAffinity);
+        Assert.Equal(0, features.TagSimilarity);
+        Assert.Equal(.37, vector[(int)FeatureIndex.FranchiseAffinity]);
+        Assert.Equal(.37, vector[(int)FeatureIndex.TagSimilarity]);
         Assert.Equal(0.37, vector[(int)FeatureIndex.StudioMatch]);
         Assert.Equal(0UL, features.KnownExternalFeatures);
     }
