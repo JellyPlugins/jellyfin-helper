@@ -293,9 +293,7 @@ public sealed class EngineFeatureSnapshotTests
             Assert.Equal(inputs[features.CombinedCriticScore], features.ToVector());
             Assert.Equal(Math.Round(features.CombinedCriticScore, 4), recommendation.Score);
             var dateCreated = Assert.IsType<DateTime>(recommendation.DateCreated);
-            var numeric = Assert.IsType<TitleScoringMetadataSnapshot>(recommendation.ScoringMetadata);
-            Assert.Equal(ContentScoring.ComputeRecencyScore(dateCreated, numeric.RecencyReferenceAtUtc), features.LibraryAddedRecency);
-            Assert.InRange(numeric.AcquiredAtUtc, numeric.RecencyReferenceAtUtc, result.GeneratedAt);
+            Assert.Equal(ContentScoring.ComputeRecencyScore(dateCreated, result.GeneratedAt), features.LibraryAddedRecency);
         }
 
         Assert.Equal(3, result.Recommendations.Count);

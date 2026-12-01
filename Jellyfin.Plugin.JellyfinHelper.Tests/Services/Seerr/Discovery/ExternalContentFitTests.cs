@@ -67,8 +67,7 @@ public sealed class ExternalContentFitTests
         candidate.KnownKeywords = known ? [.. Tags] : null;
         var means = Enumerable.Repeat(.42, CandidateFeatures.FeatureCount).ToArray();
         var features = ExternalCandidateFeatureBuilder.Build(candidate, Genres, [], 2000, PreferenceBuilder.BuildGenreExposureAnalysis(Genres, profile), profile, means);
-        Assert.Equal(known ? 1 : 0, features.TagSimilarity, 12);
-        Assert.Equal(known ? 1 : .42, features.ToModelVector(means)[(int)FeatureIndex.TagSimilarity], 12);
+        Assert.Equal(known ? 1 : .42, features.TagSimilarity, 12);
         Assert.Equal(known, features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
         Assert.Equal(41, features.ToVector().Length);
         Assert.Equal(features.GenreSimilarity * features.CombinedCriticScore, features.ToVector()[(int)FeatureIndex.GenreCriticInteraction]);

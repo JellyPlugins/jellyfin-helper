@@ -391,12 +391,11 @@ public class FeatureDerivationContractTests
     [Theory]
     [InlineData(0, "Verified", false, "LegacyOrUnknownPrior")]
     [InlineData(1, "Verified", false, "DifferentDerivationPrior")]
-    [InlineData(2, "Verified", false, "DifferentDerivationPrior")]
-    [InlineData(CandidateFeatures.CurrentFeatureDerivationVersion, "Provisional", false, "Current")]
-    [InlineData(CandidateFeatures.CurrentFeatureDerivationVersion, "GlobalPrior", false, "Current")]
-    [InlineData(CandidateFeatures.CurrentFeatureDerivationVersion, "Verified", true, "Current")]
-    [InlineData(CandidateFeatures.CurrentFeatureDerivationVersion, "ChoiceRanking", true, "Current")]
-    [InlineData(CandidateFeatures.CurrentFeatureDerivationVersion + 1, "Verified", false, "DifferentDerivationPrior")]
+    [InlineData(2, "Provisional", false, "Current")]
+    [InlineData(2, "GlobalPrior", false, "Current")]
+    [InlineData(2, "Verified", true, "Current")]
+    [InlineData(2, "ChoiceRanking", true, "Current")]
+    [InlineData(3, "Verified", false, "DifferentDerivationPrior")]
     public void Diagnostics_SeparateHistoricalLevelFromCurrentDerivationApproval(int version, string level, bool verified, string status)
     {
         var diagnostics = new EnsembleDiagnostics { ModelFeatureDerivationVersion = version, ValidationLevel = level };

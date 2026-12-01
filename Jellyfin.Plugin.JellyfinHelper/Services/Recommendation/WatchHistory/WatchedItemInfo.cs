@@ -74,9 +74,6 @@ public sealed class WatchedItemInfo
     /// </summary>
     public float? CommunityRating { get; set; }
 
-    /// <summary>Gets or sets dated numeric metadata from the owning title; absent legacy data remains unknown.</summary>
-    public TitleScoringMetadataSnapshot? ScoringMetadata { get; set; }
-
     /// <summary>Gets or sets captured provider certification, never the user's explicit rating or a target-age ban.</summary>
     public string? OfficialRating { get; set; }
 
@@ -302,11 +299,8 @@ public sealed class WatchedItemInfo
     internal WatchedItemInfo AtMetadataCutoff(DateTime cutoff)
     {
         var metadata = TitleMetadata?.At(cutoff);
-        var title = SeriesId.GetValueOrDefault() != Guid.Empty ? SeriesId!.Value : ItemId;
-        var series = SeriesId.GetValueOrDefault() != Guid.Empty || string.Equals(ItemType, "Series", StringComparison.OrdinalIgnoreCase);
-        var numeric = ScoringMetadata?.SourceItemId == title && ScoringMetadata.IsSeries == series ? ScoringMetadata.At(cutoff) : null;
         if (Credits is null && SeriesCredits is null && ProductionCountries.Count == 0
-            && ReferenceEquals(metadata, TitleMetadata) && ReferenceEquals(numeric, ScoringMetadata))
+            && ReferenceEquals(metadata, TitleMetadata))
         {
             // Training's detached rows are immutable. A metadata-free prefix
             // needs no second row allocation for every historical cutoff.
@@ -314,13 +308,6 @@ public sealed class WatchedItemInfo
         }
 
         var copy = (WatchedItemInfo)MemberwiseClone();
-        copy.ScoringMetadata = numeric;
-        if (ScoringMetadata is not null)
-        {
-            copy.Year = numeric?.Year;
-            copy.CommunityRating = numeric?.CommunityRating;
-        }
-
         copy.Credits = Credits?.At(cutoff);
         copy.SeriesCredits = SeriesCredits?.At(cutoff);
         var countrySource = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.CreditPreferenceProfile.Resolve(copy);

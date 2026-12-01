@@ -4420,8 +4420,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
                 new Dictionary<Guid, UserWatchProfile> { [user] = profile }, null, means, TestContext.Current.CancellationToken).Examples).Features;
             Assert.Equal(state != "missing", features.HasPeopleMetadata);
             Assert.Equal(state != "missing", features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
-            Assert.Equal(state == "missing" ? 0 : expected, features.PeopleSimilarity);
-            Assert.Equal(expected, features.ToModelVector(means)[(int)FeatureIndex.PeopleSimilarity]);
+            Assert.Equal(expected, features.PeopleSimilarity);
             Assert.Equal(inference.PeopleSimilarity, features.PeopleSimilarity);
             Assert.Equal(inference.ToModelVector(means)[(int)FeatureIndex.PeopleGenreInteraction], features.ToModelVector(means)[(int)FeatureIndex.PeopleGenreInteraction]);
         }
@@ -4452,8 +4451,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             new Dictionary<Guid, UserWatchProfile>(), null, means, TestContext.Current.CancellationToken).Examples).Features;
         Assert.Equal(explicitEmpty, features.HasPeopleMetadata);
         Assert.Equal(explicitEmpty, features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
-        Assert.Equal(0, features.PeopleSimilarity);
-        Assert.Equal(explicitEmpty ? 0 : .6, features.ToModelVector(means)[(int)FeatureIndex.PeopleSimilarity]);
+        Assert.Equal(explicitEmpty ? 0.0 : 0.6, features.PeopleSimilarity);
     }
 
     [Fact]

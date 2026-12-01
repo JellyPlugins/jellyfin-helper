@@ -30,7 +30,6 @@ public sealed partial class EnsembleScoringStrategy
     private long _lastKnownAcceptedRevision;
     private Func<NeuralScoringStrategy.PredictionSnapshot?>? _sharedPredictionProvider;
     private NeuralTrainingPrior? _pinnedSharedNeuralPrior;
-    private int _trainingPriorFeatureDerivationVersion;
     private HashSet<Guid> _seedAcceptanceObservations = [];
     private long _acceptanceBlockCursor;
     private bool _acceptanceLedgerRequired;
@@ -260,15 +259,13 @@ public sealed partial class EnsembleScoringStrategy
 
     /// <summary>Pins a new personal training seed before the global cycle; serving-prior refreshes never mutate it.</summary>
     /// <param name="prior">The training coordinator's pre-cycle Learned coordinates.</param>
-    /// <param name="featureDerivationVersion">The seed's actual captured input contract.</param>
-    internal void InitializeTrainingPrior(LearnedScoringStrategy prior, int featureDerivationVersion = 0)
+    internal void InitializeTrainingPrior(LearnedScoringStrategy prior)
     {
         lock (_syncRoot)
         {
             if (!_independentAdmissionDisposed && _acceptedBundle is null && !_learned.HasOwnWeights)
             {
                 _learned.SeedFrom(prior);
-                _trainingPriorFeatureDerivationVersion = featureDerivationVersion;
             }
         }
     }
@@ -313,7 +310,6 @@ public sealed partial class EnsembleScoringStrategy
     {
         var now = DateTime.UtcNow;
         var fit = TrainingMath.FilterEffectiveExamples(examples, now, LearnedScoringStrategy.MinSampleWeight);
-        holdout = holdout.Where(row => !row.IdentityQuarantined).ToArray();
         if (fit.Select(row => row.ObservationId).Intersect(holdout.Select(row => row.ObservationId)).Any())
         {
             throw new ArgumentException("Fitting and permanent holdout must not share observation identities.", nameof(holdout));
@@ -334,8 +330,7 @@ public sealed partial class EnsembleScoringStrategy
 
         calibration = EnsembleAdmissionEvaluator.SelectEvaluationBlock(calibration, now);
         var used = spent.Concat(_seedAcceptanceObservations).ToHashSet();
-        var unusedAcceptance = acceptance.Where(row => !used.Contains(row.ObservationId) && !(row.ObservationAliases?.Any(used.Contains) ?? false));
-        var freshAcceptance = SelectFreshAcceptanceBlock(unusedAcceptance, now);
+        var freshAcceptance = SelectFreshAcceptanceBlock(acceptance.Where(row => !used.Contains(row.ObservationId)), now);
         if (freshAcceptance is null)
         {
             return false;
@@ -346,7 +341,7 @@ public sealed partial class EnsembleScoringStrategy
             return false;
         }
 
-        using (var neuralChallenger = CreateNeuralChallenger(trainNeural, derivationVersion))
+        using (var neuralChallenger = CreateNeuralChallenger(trainNeural))
         {
             var context = PrepareChallengers(fit, neuralChallenger, now);
             if (!context.Learned.Train(fit, calibration))
@@ -358,12 +353,7 @@ public sealed partial class EnsembleScoringStrategy
             var models = BuildAdmissionModels(context, candidates);
             var inputDigest = ComputeOperatingInputDigest(fit, calibration, context.Bounds, _ownsNeural ? null : candidates.Neural);
             var reservedThisCycle = new HashSet<Guid>();
-            string? Reserve(IReadOnlyCollection<Guid> ids)
-            {
-                var aliases = freshAcceptance.Where(row => ids.Contains(row.ObservationId)).SelectMany(row => row.ObservationAliases ?? []);
-                return ReserveAcceptanceEvidence(ids.Concat(aliases).Distinct().ToArray(), context.Bounds.Configuration, reservedThisCycle, inputDigest);
-            }
-
+            string? Reserve(IReadOnlyCollection<Guid> ids) => ReserveAcceptanceEvidence(ids, context.Bounds.Configuration, reservedThisCycle, inputDigest);
             var examined = new ExaminedAcceptance(Reserve);
             var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, freshAcceptance, models, now, context.Bounds.AlphaCap, context.Bounds.NeuralCap, examined.Reserve)
                 with { FeatureDerivationVersion = context.Bounds.FeatureDerivationVersion };
@@ -448,7 +438,6 @@ public sealed partial class EnsembleScoringStrategy
                 return false;
             }
 
-            ReconcileObservedAliases(fit);
             UpdateObservedMaturity(fit.Where(row => row.IsObserved && row.HasStableObservationId).Select(row => row.ObservationId).Distinct().ToArray());
             var alpha = OperatingMixturePolicy.Maturity(_trainingExampleCount, DefaultSigmoidMidpoint + _sigmoidMidpointOffset, _alphaMin, _alphaMax);
             var configuration = CaptureEvaluationConfiguration();
@@ -765,23 +754,12 @@ public sealed partial class EnsembleScoringStrategy
 
     /// <summary>Returns ownership to the caller's using scope before any further preparation can fail.</summary>
     /// <param name="trainNeural">Whether this scope should fit its own Neural challenger.</param>
-    /// <param name="derivationVersion">The selected fitting contract.</param>
     /// <returns>A detached owned challenger, or null for shared/non-training scopes.</returns>
-    private NeuralScoringStrategy? CreateNeuralChallenger(bool trainNeural, int derivationVersion)
+    private NeuralScoringStrategy? CreateNeuralChallenger(bool trainNeural)
     {
         lock (_syncRoot)
         {
-            var source = _acceptedNeuralTrainer ?? _neural;
-            if (!trainNeural || !_ownsNeural || source is null)
-            {
-                return null;
-            }
-
-            // Changed feature/binding contracts cannot borrow fitted title knowledge
-            // into a newly reserved permanent holdout partition.
-            return FeatureDerivationContract.IsCompatible(derivationVersion, _acceptedPrediction?.Neural?.FeatureDerivationVersion ?? 0)
-                ? source.CreateChallenger()
-                : new NeuralScoringStrategy(logger: _logger);
+            return trainNeural && _ownsNeural ? (_acceptedNeuralTrainer ?? _neural)?.CreateChallenger() : null;
         }
     }
 
@@ -790,16 +768,12 @@ public sealed partial class EnsembleScoringStrategy
         lock (_syncRoot)
         {
             EnableIndependentAdmission();
-            FeatureDerivationContract.TryResolveUniformVersion(fit, out var derivationVersion);
-            var seedVersion = _acceptedBundle is null && !_learned.HasOwnWeights ? _trainingPriorFeatureDerivationVersion : _acceptedPrediction!.FeatureDerivationVersion;
-            var learned = FeatureDerivationContract.IsCompatible(derivationVersion, seedVersion)
-                ? LearnedStrategy.CreateChallenger()
-                : new LearnedScoringStrategy(logger: _logger);
-            ReconcileObservedAliases(fit);
+            var learned = LearnedStrategy.CreateChallenger();
             UpdateObservedMaturity(fit.Where(row => row.IsObserved && row.HasStableObservationId).Select(row => row.ObservationId).Distinct().ToArray());
             var alphaCap = OperatingMixturePolicy.Maturity(_trainingExampleCount, DefaultSigmoidMidpoint + _sigmoidMidpointOffset, _alphaMin, _alphaMax);
             var neuralCap = alphaCap * OperatingMixturePolicy.NeuralTarget(_trainingExampleCount, _ownsNeural, available: true);
             var configuration = CaptureEvaluationConfiguration();
+            FeatureDerivationContract.TryResolveUniformVersion(fit, out var derivationVersion);
             var context = new ChallengerContext(learned, neural, _acceptedPrediction!, new PromotionBounds(alphaCap, neuralCap, configuration.Floor, configuration, _alphaMin, _trainingExampleCount)
             {
                 FeatureDerivationVersion = derivationVersion
@@ -808,23 +782,6 @@ public sealed partial class EnsembleScoringStrategy
             var sharedPrior = _pinnedSharedNeuralPrior ?? (_sharedPredictionProvider is { } provider ? new NeuralTrainingPrior(provider()) : null);
             SaveAssessment(evaluatedAt);
             return context with { SharedNeuralPrior = sharedPrior };
-        }
-    }
-
-    private void ReconcileObservedAliases(IReadOnlyList<TrainingExample> fitting)
-    {
-        foreach (var row in fitting.Where(row => row.IsObserved && row.ObservationAliases is { Count: > 0 }))
-        {
-            var aliases = row.ObservationAliases!;
-            var used = aliases.Count(_observedTrainingIds.Contains);
-            if (used == 0)
-            {
-                continue;
-            }
-
-            _observedTrainingIds.ExceptWith(aliases);
-            _observedTrainingIds.Add(row.ObservationId);
-            _trainingExampleCount = Math.Max(0, _trainingExampleCount - used + 1);
         }
     }
 

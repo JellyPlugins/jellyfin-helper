@@ -160,7 +160,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
                 using var original = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Assert.IsType<string>(originalPath)));
                 Assert.True(original.RootElement.GetProperty("ticket").GetProperty("submissionUncertain").GetBoolean());
                 posts++;
-                return Task.FromResult(handler.CreateResponse(HttpStatusCode.Created, "{}"));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created) { Content = new StringContent("{}") });
             }
 
             var body = path switch
@@ -170,7 +170,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
                 "/api/v1/movie/700" => """{"id":700,"mediaInfo":null}""",
                 _ => throw new InvalidOperationException("Unexpected native request route: " + path)
             };
-            return Task.FromResult(handler.CreateResponse(HttpStatusCode.OK, body));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
         };
         try
         {

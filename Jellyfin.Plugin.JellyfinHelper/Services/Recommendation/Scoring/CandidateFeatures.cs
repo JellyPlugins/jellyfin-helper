@@ -177,8 +177,8 @@ public sealed class CandidateFeatures
     /// </summary>
     public const int FeatureCount = 41;
 
-    /// <summary>Raw model-independent inputs and dated numeric evidence; not the v6 parameter version.</summary>
-    public const int CurrentFeatureDerivationVersion = 3;
+    /// <summary>The first forward root-derivation contract, including bounded absolute CF support; not the v6 parameter version.</summary>
+    public const int CurrentFeatureDerivationVersion = 2;
 
     /// <summary>
     ///     Normalization ceiling for genre count (items with >= this many genres map to 1.0).
@@ -316,18 +316,6 @@ public sealed class CandidateFeatures
     /// <summary>Gets or sets captured rating availability; null preserves unknowable legacy input semantics.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? HasRatingMetadata { get; set; }
-
-    /// <summary>Gets or sets actual release-date availability; null preserves older captured coordinates.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public bool? HasRecencyMetadata { get; set; }
-
-    /// <summary>Gets or sets actual library-addition availability; null preserves older captures.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public bool? HasLibraryAddedMetadata { get; set; }
-
-    /// <summary>Gets or sets production-year availability, outside the unchanged vector schema.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public bool? HasYearMetadata { get; set; }
 
     /// <summary>Gets or sets captured popularity availability; explicit zero is known, not missing.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -815,7 +803,6 @@ public sealed class CandidateFeatures
     internal void WriteForModel(double[] buffer, IReadOnlyList<double>? means)
     {
         WriteToVector(buffer);
-        ModelInputFeatures.WriteNumeric(this, buffer, means);
         CreditFeatureImputation.Write(this, buffer, means);
         if (HasAudioLanguageEvidence == false)
         {
@@ -838,6 +825,13 @@ public sealed class CandidateFeatures
 
     private void WriteExternalForModel(double[] buffer, IReadOnlyList<double>? means)
     {
+        if (HasRatingMetadata == false)
+        {
+            buffer[(int)FeatureIndex.CombinedCriticScore] = means?.Count == FeatureCount ? Clamp01(means[(int)FeatureIndex.CombinedCriticScore], 0.5) : 0.5;
+            buffer[(int)FeatureIndex.GenreCriticInteraction] = GenreSimilarity * buffer[(int)FeatureIndex.CombinedCriticScore];
+            buffer[(int)FeatureIndex.RecencyCriticInteraction] = RecencyScore * buffer[(int)FeatureIndex.CombinedCriticScore];
+        }
+
         if (HasPopularityMetadata == false)
         {
             buffer[(int)FeatureIndex.PopularityScore] = means?.Count == FeatureCount ? Clamp01(means[(int)FeatureIndex.PopularityScore]) : 0.0;

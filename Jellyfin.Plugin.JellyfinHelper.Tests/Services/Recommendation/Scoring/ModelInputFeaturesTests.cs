@@ -46,7 +46,7 @@ public sealed class ModelInputFeaturesTests
         }
 
         Assert.Equal(originals, examples.Select(row => JsonSerializer.Serialize(row.Features)));
-        Assert.Equal(.7, means[(int)FeatureIndex.CombinedCriticScore]);
+        Assert.Equal(retainedMeans ? .7 : .5, means[(int)FeatureIndex.CombinedCriticScore]);
         Assert.Equal(observed.PeopleSimilarity, means[(int)FeatureIndex.PeopleSimilarity]);
         Assert.Equal(missing.GenreSimilarity * vectors[1][(int)FeatureIndex.CollaborativeScore], vectors[1][(int)FeatureIndex.GenreCollabInteraction]);
         Assert.Equal(missing.GenreSimilarity * vectors[1][(int)FeatureIndex.CombinedCriticScore], vectors[1][(int)FeatureIndex.GenreCriticInteraction]);

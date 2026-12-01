@@ -29,12 +29,6 @@ internal sealed class CreditPreferenceProfile
     /// <summary>Gets a value indicating whether missing personal writer matches can be established.</summary>
     internal bool WritersComplete { get; }
 
-    /// <summary>Gets a value indicating whether observed identities supplied a genuine personal actor/director preference.</summary>
-    internal bool HasPeoplePreferences => _people.Values.Any(weight => double.IsFinite(weight) && weight > 0);
-
-    /// <summary>Gets a value indicating whether observed identities supplied a genuine personal writer preference.</summary>
-    internal bool HasWriterPreferences => _writers.Values.Any(weight => double.IsFinite(weight) && weight > 0);
-
     /// <summary>Builds one boundary-owned identity/preference context; repeated episodes/copies are not extra titles.</summary>
     /// <param name="profile">The current or strictly cutoff-filtered personal history.</param>
     /// <param name="lookup">Already acquired current/cached library credit snapshots.</param>

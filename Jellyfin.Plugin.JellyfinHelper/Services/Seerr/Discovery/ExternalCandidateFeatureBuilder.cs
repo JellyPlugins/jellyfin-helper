@@ -93,14 +93,14 @@ internal static class ExternalCandidateFeatureBuilder
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(genres, genrePreferences),
             CombinedCriticScore = candidate.HasRatingMetadata ? Math.Clamp(candidate.VoteAverage / 10.0, 0.0, 1.0) : 0.5,
             HasRatingMetadata = candidate.HasRatingMetadata,
-            RecencyScore = !candidate.ReleaseDateFromYear && candidate.EffectiveReleaseDate is { } releaseDate && releaseDate != default
-                ? ContentScoring.ComputeRecencyScore(releaseDate)
-                : .5,
-            HasRecencyMetadata = !candidate.ReleaseDateFromYear && candidate.EffectiveReleaseDate is { } date && date != default,
-            HasYearMetadata = (candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear) is >= 1 and <= 9999,
-            HasLibraryAddedMetadata = false,
+            RecencyScore =
+                candidate.EffectiveReleaseDate is { } releaseDate
+                && releaseDate.Year is >= 1 and <= 9999
+                    ? ContentScoring.ComputeRecencyScore(
+                        new DateTime(releaseDate.Year, 7, 1, 0, 0, 0, DateTimeKind.Utc))
+                    : 0.5,
             YearProximityScore = ContentScoring.ComputeYearProximity(
-                candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear, context.AverageYear),
+                candidate.EffectiveReleaseDate?.Year, context.AverageYear),
             GenreCount = genres.Count,
             IsSeries = string.Equals(candidate.MediaType, "tv", StringComparison.OrdinalIgnoreCase),
             PopularityScore = NormalizePopularity(candidate.Popularity),
@@ -149,6 +149,8 @@ internal static class ExternalCandidateFeatureBuilder
         }
 
         userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences, candidate.TitleMetadata);
+        ApplyMeanImputation(features, context.FeatureMeans);
+
         return features;
     }
 
@@ -180,9 +182,7 @@ internal static class ExternalCandidateFeatureBuilder
     {
         ArgumentNullException.ThrowIfNull(features);
 
-        // Earlier callers may explicitly reconstruct legacy scalar placeholders.
-        // Current inputs retain raw evidence; each predictor owns its imputation.
-        if (features.FeatureDerivationVersion >= 3 || featureMeans is null || featureMeans.Count != CandidateFeatures.FeatureCount)
+        if (featureMeans is null || featureMeans.Count != CandidateFeatures.FeatureCount)
         {
             return;
         }
@@ -248,7 +248,6 @@ internal static class ExternalCandidateFeatureBuilder
     /// <returns>Detached lookup sets and cached engagement measurements.</returns>
     internal static UserContext PrepareUserContext(UserWatchProfile? profile)
     {
-        var credits = profile is null ? null : CreditPreferenceProfile.Create(profile);
         return new UserContext(
             profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildFranchisePreferenceVector(profile),
             profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : PreferenceBuilder.BuildTagPreferenceSet(profile, []),
@@ -256,10 +255,7 @@ internal static class ExternalCandidateFeatureBuilder
             profile is null ? null : ContentScoring.BuildGenreEngagementContext(profile))
         {
             ContentFit = ContentFitProfile.Create(profile),
-            CreditProfile = profile,
-            HasPeoplePreferences = credits?.HasPeoplePreferences == true,
-            HasWriterPreferences = credits?.HasWriterPreferences == true,
-            Countries = profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildProductionCountryPreferenceVector(profile)
+            CreditProfile = profile
         };
     }
 
@@ -303,28 +299,6 @@ internal static class ExternalCandidateFeatureBuilder
             features.StudioMatch = producers.Any(userContext.Studios.Contains);
             features.MarkExternalFeatureKnown(FeatureIndex.StudioMatch);
         }
-
-        if (ProductionCountries(candidate) is { } countries)
-        {
-            features.ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity(countries, userContext.Countries);
-            features.MarkExternalFeatureKnown(FeatureIndex.ProductionLocationAffinity);
-        }
-    }
-
-    private static string[]? ProductionCountries(TmdbDiscoverItem candidate)
-    {
-        var now = DateTime.UtcNow;
-        var metadata = candidate.TitleMetadata is { } supplied && supplied.TmdbId == candidate.Id && supplied.MediaType == candidate.MediaType
-            ? supplied.At(now, now.AddDays(-30))
-            : null;
-        var credits = candidate.Credits is { } captured && captured.TmdbId == candidate.Id && captured.MediaType == candidate.MediaType
-            ? captured.At(now, now.AddDays(-30))
-            : null;
-        var values = metadata?.ProductionCountries ?? credits?.ProductionCountries;
-        // Malformed/non-country tokens cannot establish a confirmed nonmatch.
-        return values is { IsDefault: false } countries && countries.All(country => CountryIdentity.Canonical(country) is not null)
-            ? CountryIdentity.Set(countries).ToArray()
-            : null;
     }
 
     /// <summary>
@@ -391,15 +365,6 @@ internal static class ExternalCandidateFeatureBuilder
 
         /// <summary>Gets current detached personal credits for identity-safe external affinity.</summary>
         public UserWatchProfile? CreditProfile { get; init; }
-
-        /// <summary>Gets or initializes a value indicating whether typed current history establishes actor/director preferences.</summary>
-        public bool HasPeoplePreferences { get; init; }
-
-        /// <summary>Gets or initializes a value indicating whether typed current history establishes writer preferences.</summary>
-        public bool HasWriterPreferences { get; init; }
-
-        /// <summary>Gets canonical production-country preferences, never language/origin guesses.</summary>
-        public Dictionary<string, double> Countries { get; init; } = [];
     }
 
     /// <summary>Inputs shared between pre-scoring and final scoring; only genre-derived values change after alias updates.</summary>

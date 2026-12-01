@@ -28,10 +28,6 @@ internal sealed class SeerrMediaDetailResponse
     [JsonPropertyName("releaseDate")]
     public string? ReleaseDate { get; set; }
 
-    /// <summary>Gets or sets an explicitly supplied first-air date for TV details.</summary>
-    [JsonPropertyName("firstAirDate")]
-    public string? FirstAirDate { get; set; }
-
     /// <summary>
     ///     Gets or sets the credits information containing cast and crew.
     /// </summary>
