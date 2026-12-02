@@ -170,7 +170,6 @@ internal static class TrainingFeatureComputer
             : 0.0;
 
         var collabScore = ContentScoring.ComputeCollaborativeScore(seriesId, coOccurrence, collaborativeMax);
-        var combinedCriticScore = ContentScoring.ComputeCombinedCriticScore(mostRecent?.CommunityRating, null);
 
         var peopleSimilarity = cachedPeopleLookup.TryGetValue(seriesId, out var seriesPeople)
             ? SimilarityComputer.ComputePeopleSimilarity(seriesPeople, preferredPeopleWeights)
@@ -192,7 +191,7 @@ internal static class TrainingFeatureComputer
             tagSimilarity = ComputeTagSimilarityFromCache(seriesTags, preferredTags);
         }
 
-        var allGenres = AggregateSeriesGenres(episodes, out var representativeYear);
+        var allGenres = AggregateSeriesGenres(episodes, out _);
 
         var genreList = allGenres.ToList();
         AggregateSeriesContentFields(
@@ -226,11 +225,6 @@ internal static class TrainingFeatureComputer
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(genreList, genrePreferences),
             HasGenreEvidence = genreList.Count > 0 && genrePreferences.Count > 0,
             CollaborativeScore = collabScore,
-            CombinedCriticScore = combinedCriticScore,
-            RecencyScore = representativeYear is { } recY and >= 1 and <= 9999
-                ? ContentScoring.ComputeRecencyScore(new DateTime(recY, 7, 1, 0, 0, 0, DateTimeKind.Utc), predictionTime)
-                : 0.5,
-            YearProximityScore = ContentScoring.ComputeYearProximity(representativeYear, avgYear),
             GenreCount = genreList.Count,
             IsSeries = true,
             UserRatingScore = userRatingScore3,
@@ -240,15 +234,10 @@ internal static class TrainingFeatureComputer
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
             SeriesAffinity = seriesAffinity,
-            PopularityScore = ContentScoring.ComputePopularityScore(collabScore, combinedCriticScore),
             DayOfWeekAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: true, predictionTimeUtc: predictionTime),
             HourOfDayAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: false, predictionTimeUtc: predictionTime),
             IsWeekend = TemporalFeatures.ResolveIsWeekend(userProfile, mostRecent?.LastPlayedDate ?? organicFallbackTimestamp),
             TagSimilarity = tagSimilarity,
-            LibraryAddedRecency =
-                episodes.Select(e => e.DateCreated).Where(d => d.HasValue).Min() is { } minDate
-                    ? ContentScoring.ComputeRecencyScore(minDate, predictionTime)
-                    : 0.5,
             LanguageAffinity = ComputeLanguageAffinityFromCache(mostRecent?.AudioLanguages ?? [], languageProfile),
             HasAudioLanguageEvidence = HasLanguageEvidence(mostRecent?.AudioLanguages, languageProfile.LanguageProfile, mostRecent?.HasAudioLanguageMetadata),
             SubtitleLanguageAffinity = ComputeSubtitleLanguageAffinityFromCache(mostRecent?.SubtitleLanguages ?? [], languageProfile),
@@ -269,6 +258,8 @@ internal static class TrainingFeatureComputer
                 preferredPeopleWeights),
             GenreStudioIdfPrior = SimilarityComputer.ComputeGenreStudioIdfPrior(genreList, producerKeys, genreStudioIdf)
         };
+
+        ApplyNumericMetadata(features, mostRecent?.ScoringMetadata, predictionTime, avgYear);
 
         // Genre exposure features
         var (underexp, domRatio, affGap) =
@@ -297,6 +288,7 @@ internal static class TrainingFeatureComputer
                 SampleWeight = 0.7,
                 UserId = userProfile.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, seriesId, seriesTmdbId, isSeries: true),
+                ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, seriesId)],
                 HasStableObservationId = true,
                 IsObserved = isObserved
             });
@@ -496,6 +488,53 @@ internal static class TrainingFeatureComputer
             watchedGenreSets,
             watchedPeopleSets,
             watchedStudioSets);
+    }
+
+    /// <summary>Reconstructs numeric inputs only from the original recommendation's captured metadata.</summary>
+    /// <param name="features">New current-contract features, never an existing prediction snapshot.</param>
+    /// <param name="recommendation">The original captured recommendation.</param>
+    /// <param name="predictionTime">Its original prediction boundary.</param>
+    /// <param name="averageYear">Historical user-year preference.</param>
+    internal static void ApplyRecommendationNumericMetadata(CandidateFeatures features, RecommendedItem recommendation, DateTime predictionTime, double averageYear)
+    {
+        var hasCommunityRating = recommendation.CommunityRating is { } community && float.IsFinite(community) && community >= 0;
+        var hasCriticRating = recommendation.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
+        var added = TitleScoringMetadataSnapshot.ValidAddedDate(recommendation.DateCreated);
+        var release = TitleScoringMetadataSnapshot.ValidDate(recommendation.PremiereDate) ?? added;
+        var hasYear = recommendation.Year is >= 1 and <= 9999;
+        features.HasRatingMetadata = hasCommunityRating || hasCriticRating;
+        features.CombinedCriticScore = ContentScoring.ComputeCombinedCriticScore(recommendation.CommunityRating, recommendation.CriticRating);
+        features.HasRecencyMetadata = release.HasValue;
+        features.RecencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, predictionTime) : .5;
+        features.HasLibraryAddedMetadata = added.HasValue;
+        features.LibraryAddedRecency = added.HasValue ? ContentScoring.ComputeRecencyScore(added.Value, predictionTime) : .5;
+        features.HasYearMetadata = hasYear;
+        features.YearProximityScore = hasYear ? ContentScoring.ComputeYearProximity(recommendation.Year, averageYear) : .5;
+        features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
+    }
+
+    /// <summary>Uses dated title observations, never a guessed release date or later provider rating.</summary>
+    /// <param name="features">New current-contract features.</param>
+    /// <param name="metadata">The owning title's captured numeric observation.</param>
+    /// <param name="predictionTime">The original prediction boundary.</param>
+    /// <param name="averageYear">Historical user-year preference.</param>
+    /// <param name="knownAddedAt">Optional original library-creation event, not a release-date guess.</param>
+    internal static void ApplyNumericMetadata(CandidateFeatures features, TitleScoringMetadataSnapshot? metadata, DateTime predictionTime, double averageYear, DateTime? knownAddedAt = null)
+    {
+        var available = metadata?.At(predictionTime);
+        var hasRating = available?.CommunityRating is { } community && float.IsFinite(community) && community >= 0;
+        hasRating |= available?.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
+        features.HasRatingMetadata = hasRating;
+        features.CombinedCriticScore = hasRating ? ContentScoring.ComputeCombinedCriticScore(available?.CommunityRating, available?.CriticRating) : .5;
+        var release = TitleScoringMetadataSnapshot.ValidDate(available?.PremiereDate) ?? TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated);
+        features.HasRecencyMetadata = release.HasValue;
+        features.RecencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, predictionTime) : .5;
+        var added = TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated) ?? (knownAddedAt is { } date && date > DateTime.UnixEpoch && date <= predictionTime ? date : null);
+        features.HasLibraryAddedMetadata = added.HasValue;
+        features.LibraryAddedRecency = added.HasValue ? ContentScoring.ComputeRecencyScore(added.Value, predictionTime) : .5;
+        features.HasYearMetadata = available?.Year is >= 1 and <= 9999;
+        features.YearProximityScore = features.HasYearMetadata == true ? ContentScoring.ComputeYearProximity(available!.Year, averageYear) : .5;
+        features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
     }
 
     /// <summary>

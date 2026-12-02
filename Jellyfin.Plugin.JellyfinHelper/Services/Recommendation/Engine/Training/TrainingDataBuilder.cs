@@ -179,7 +179,9 @@ internal static class TrainingDataBuilder
 
         var recommendedItemIdsByUser = BuildRecommendedItemIdsByUser(previousResults);
 
-        var organicFallbackTimestamp = ResolveOrganicFallbackTimestamp(previousResults, allProfiles);
+        // A generated list does not date an unrelated rating, favorite or undated watch.
+        // Unknown-age outcomes remain available to current preferences, not fresh fitting evidence.
+        var organicFallbackTimestamp = DateTime.UnixEpoch;
 
         // Bundle shared context so each phase needs only one argument.
         var ctx = new TrainingContext
@@ -253,25 +255,6 @@ internal static class TrainingDataBuilder
         var engaged = ctx.ProfileById.Values.SelectMany(profile => RecommendationChoiceBuilder.EngagedTitles(profile, ctx.Lookups.TmdbIds)
             .Select(title => (profile.UserId, title))).ToHashSet();
         RecommendationChoiceHistory.ApplyOpportunityContrasts(ctx.Examples, ctx.ReferenceTime, engaged);
-    }
-
-    /// <summary>Uses the earliest known source instant, never the training clock, for undated organic outcomes.</summary>
-    /// <param name="previous">The available prediction timestamps.</param>
-    /// <param name="profiles">The source playback histories.</param>
-    /// <returns>A stable conservative cutoff; the epoch marks unknown age and prevents fabricated recent training weight.</returns>
-    private static DateTime ResolveOrganicFallbackTimestamp(IReadOnlyList<RecommendationResult> previous, Collection<UserWatchProfile> profiles)
-    {
-        if (previous.Count > 0)
-        {
-            return previous.Min(result => DateTimeNormalization.ToUtc(result.GeneratedAt));
-        }
-
-        return profiles.SelectMany(profile => profile.WatchedItems)
-            .Select(row => row.LastPlayedDate)
-            .OfType<DateTime>()
-            .Select(DateTimeNormalization.ToUtc)
-            .DefaultIfEmpty(DateTime.UnixEpoch)
-            .Min();
     }
 
     private static Dictionary<Guid, int> BuildCollectionIdLookup(IReadOnlyList<RecommendationResult> previous, Collection<UserWatchProfile> profiles, LibraryItemMetadata? library)
@@ -636,9 +619,12 @@ internal static class TrainingDataBuilder
             PeopleWeights = row.PeopleWeights,
             Credits = CreditPreferenceProfile.Resolve(row),
             CommunityRating = row.CommunityRating,
+            ScoringMetadata = row.ScoringMetadata,
+            CriticRating = row.ScoringMetadata?.CriticRating,
+            PremiereDate = row.ScoringMetadata?.PremiereDate,
             OfficialRating = row.OfficialRating,
             Year = row.Year,
-            DateCreated = row.DateCreated ?? DateTime.UnixEpoch,
+            DateCreated = seriesId != Guid.Empty ? row.ScoringMetadata?.DateCreated : row.DateCreated,
             AudioLanguages = row.AudioLanguages ?? [],
             SubtitleLanguages = row.SubtitleLanguages ?? [],
             TmdbCollectionId = row.TmdbCollectionId,
@@ -654,11 +640,21 @@ internal static class TrainingDataBuilder
 
     private static void AttachRecommendationChoices(TrainingContext ctx)
     {
-        foreach (var pair in ctx.Examples.Where(example => example.IsObserved && example.Label > 0.5)
-            .Select(example => (Example: example, Choice: ctx.Choices.GetValueOrDefault((example.UserId, example.ObservationId, example.GeneratedAtUtc))))
-            .Where(pair => pair.Choice is not null))
+        if (ctx.Choices.Count == 0)
         {
-            pair.Example.Choice = pair.Choice!.Copy();
+            return;
+        }
+
+        var sources = CaptureChoiceSources(ctx);
+        for (var index = 0; index < ctx.Examples.Count; index++)
+        {
+            var example = ctx.Examples[index];
+            if (example.IsObserved && example.Label > .5 && ctx.Choices.TryGetValue((example.UserId, example.ObservationId, example.GeneratedAtUtc), out var choice))
+            {
+                var attached = WithChoiceSource(example, choice, sources);
+                attached.Choice = choice.Copy();
+                ctx.Examples[index] = attached;
+            }
         }
 
         var referenceTime = ctx.ReferenceTime;
@@ -676,13 +672,32 @@ internal static class TrainingDataBuilder
                 continue;
             }
 
-            var view = observed.Copy();
+            var view = WithChoiceSource(observed, choice, sources);
             view.Features = choice.ChosenFeatures.Copy();
             view.GeneratedAtUtc = choice.RecommendedAtUtc;
             view.Choice = choice.Copy();
             RecommendationChoiceHistory.AddChoiceView(ctx.Examples, view, referenceTime);
         }
     }
+
+    private static Dictionary<(Guid User, Guid Item), Guid> CaptureChoiceSources(TrainingContext ctx)
+    {
+        var needed = ctx.Choices.Select(pair => (pair.Key.User, Item: pair.Value.ChosenItemId.GetValueOrDefault())).ToHashSet();
+        var sources = new Dictionary<(Guid, Guid), Guid>();
+        foreach (var profile in ctx.ProfileById.Values)
+        {
+            foreach (var row in profile.WatchedItems.Where(row => needed.Contains((profile.UserId, row.ItemId))))
+            {
+                var title = row.SeriesId.GetValueOrDefault() != Guid.Empty ? row.SeriesId!.Value : row.ItemId;
+                sources.TryAdd((profile.UserId, row.ItemId), TrainingExample.CreateLibraryObservationId(profile.UserId, title));
+            }
+        }
+
+        return sources;
+    }
+
+    private static TrainingExample WithChoiceSource(TrainingExample row, RecommendationChoiceEvidence choice, Dictionary<(Guid User, Guid Item), Guid> sources)
+        => row.WithObservationBinding(row.ObservationId, [sources[(row.UserId, choice.ChosenItemId.GetValueOrDefault())]], row.IdentityQuarantined);
 
     private static Phase1UserContext BuildRecommendationFeedbackContext(TrainingContext ctx, UserWatchProfile userProfile, HashSet<Guid> watchedIds)
     {
@@ -863,6 +878,7 @@ internal static class TrainingDataBuilder
                 GeneratedAtUtc = prevResult.GeneratedAt,
                 UserId = prevResult.UserId,
                 ObservationId = observationId,
+                ObservationAliases = [TrainingExample.CreateLibraryObservationId(prevResult.UserId, rec.ItemId)],
                 HasStableObservationId = true,
                 IsObserved = outcome.IsObserved,
                 IsContrastSample = isChoiceContrast,
@@ -879,10 +895,6 @@ internal static class TrainingDataBuilder
         var hasUserInteraction = familiarity > 0.0;
         var userRatingScore = ContentScoring.ComputeGenreRatingScore(rec.Genres, userProfile, engagementExclude);
         var collabScore = ContentScoring.ComputeCollaborativeScore(rec.ItemId, coOccurrence, collaborativeMax);
-
-        var combinedCriticScore =
-            ContentScoring.ComputeCombinedCriticScore(rec.CommunityRating, rec.CriticRating);
-        var popularityScore = ContentScoring.ComputePopularityScore(collabScore, combinedCriticScore);
 
         // Compute actual SeriesAffinity (train/serve parity) using the per-user context built once in
         // EmitRecommendationFeedbackExamples. Exclude this candidate's own series: at inference a scored
@@ -905,29 +917,12 @@ internal static class TrainingDataBuilder
         var tagSimilarity = TrainingFeatureComputer.ComputeTagSimilarityFromCache(candidateTags, preferredTags);
         var recGenreSet = GenreNormalizer.Set(rec.Genres);
 
-        double recencyScore;
-        if (rec.PremiereDate.HasValue)
-        {
-            recencyScore = ContentScoring.ComputeRecencyScore(rec.PremiereDate.Value, predictionTime);
-        }
-        else if (rec.DateCreated.HasValue)
-        {
-            recencyScore = ContentScoring.ComputeRecencyScore(rec.DateCreated.Value, predictionTime);
-        }
-        else
-        {
-            recencyScore = 0.5;
-        }
-
         var features = new CandidateFeatures
         {
             FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion,
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(rec.Genres, genrePreferences),
             HasGenreEvidence = recGenreSet.Count > 0 && genrePreferences.Count > 0,
             CollaborativeScore = collabScore,
-            CombinedCriticScore = combinedCriticScore,
-            RecencyScore = recencyScore,
-            YearProximityScore = ContentScoring.ComputeYearProximity(rec.Year, avgYear),
             GenreCount = GenreNormalizer.Set(rec.Genres).Count,
             IsSeries = isSeries,
             UserRatingScore = userRatingScore,
@@ -937,7 +932,6 @@ internal static class TrainingDataBuilder
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
             SeriesAffinity = seriesAffinity,
-            PopularityScore = popularityScore,
             DayOfWeekAffinity = TrainingFeatureComputer.ComputeTrainingTemporalAffinity(
                 new WatchedItemInfo { ItemId = rec.ItemId, LastPlayedDate = prevResult.GeneratedAt },
                 recGenreSet,
@@ -952,9 +946,6 @@ internal static class TrainingDataBuilder
                 predictionTimeUtc: predictionTime),
             IsWeekend = TemporalFeatures.ResolveIsWeekend(userProfile, prevResult.GeneratedAt),
             TagSimilarity = tagSimilarity,
-            LibraryAddedRecency = rec.DateCreated.HasValue
-                ? ContentScoring.ComputeRecencyScore(rec.DateCreated.Value, predictionTime)
-                : ContentScoring.ComputeRecencyScore(default, predictionTime),
             ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
                 rec.Genres,
                 contentSets.CreditPreferences.Keys(candidateCredits).ToArray(),
@@ -979,6 +970,7 @@ internal static class TrainingDataBuilder
 
         var (underexposure, dominanceRatio, affinityGap) =
             PreferenceBuilder.ComputeGenreExposureFeatures(rec.Genres, genreExposure);
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, rec, predictionTime, avgYear);
         features.GenreUnderexposure = underexposure;
         features.GenreDominanceRatio = dominanceRatio;
         features.GenreAffinityGap = affinityGap;
@@ -994,6 +986,7 @@ internal static class TrainingDataBuilder
             GeneratedAtUtc = prevResult.GeneratedAt,
             UserId = userProfile.UserId,
             ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, rec.ItemId, lookups.TmdbIds.GetValueOrDefault(rec.ItemId), isSeries),
+            ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, rec.ItemId)],
             HasStableObservationId = true,
             IsObserved = outcome.IsObserved,
             IsContrastSample = isChoiceContrast,
@@ -1202,10 +1195,6 @@ internal static class TrainingDataBuilder
             return EmitOrganicSeriesExample(w.SeriesId.Value, userCtx, ctx);
         }
 
-        var combinedCriticScore =
-            ContentScoring.ComputeCombinedCriticScore(
-                w.CommunityRating,
-                null);
         // Favorites without playback should not count as fully watched.
         var completionRatio = ContentScoring.ComputeCompletionRatio(w);
 
@@ -1232,7 +1221,6 @@ internal static class TrainingDataBuilder
                 w,
                 userCtx,
                 ctx,
-                combinedCriticScore,
                 completionRatio,
                 isSeries));
         return 1;
@@ -1290,7 +1278,6 @@ internal static class TrainingDataBuilder
         WatchedItemInfo w,
         Phase2UserContext userCtx,
         TrainingContext ctx,
-        double combinedCriticScore,
         double completionRatio,
         bool isSeries)
     {
@@ -1348,11 +1335,6 @@ internal static class TrainingDataBuilder
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(wGenres, genrePreferences),
             HasGenreEvidence = GenreNormalizer.Set(wGenres).Count > 0 && genrePreferences.Count > 0,
             CollaborativeScore = collabScore,
-            CombinedCriticScore = combinedCriticScore,
-            RecencyScore = w.Year is { } recY and >= 1 and <= 9999
-                ? ContentScoring.ComputeRecencyScore(new DateTime(recY, 7, 1, 0, 0, 0, DateTimeKind.Utc), predictionTime)
-                : 0.5,
-            YearProximityScore = ContentScoring.ComputeYearProximity(w.Year, avgYear),
             GenreCount = GenreNormalizer.Set(wGenres).Count,
             IsSeries = isSeries,
             UserRatingScore = userRatingScore2,
@@ -1367,14 +1349,10 @@ internal static class TrainingDataBuilder
             CollectionProgressionBoost = lookups.ItemBoxSetIdsLookup.TryGetValue(w.ItemId, out var orgBoxSetIds2)
                 ? ComputeCollectionProgressionBoostWithCounts(orgBoxSetIds2, watchedBoxSetCountsOrganic)
                 : 0.0,
-            PopularityScore = ContentScoring.ComputePopularityScore(collabScore, combinedCriticScore),
             DayOfWeekAffinity = TrainingFeatureComputer.ComputeTrainingTemporalAffinity(w, wGenreSet, userProfile, isDay: true, predictionTimeUtc: predictionTime),
             HourOfDayAffinity = TrainingFeatureComputer.ComputeTrainingTemporalAffinity(w, wGenreSet, userProfile, isDay: false, predictionTimeUtc: predictionTime),
             IsWeekend = TemporalFeatures.ResolveIsWeekend(userProfile, w.LastPlayedDate ?? organicFallbackTimestamp),
             TagSimilarity = tagSimilarity,
-            LibraryAddedRecency = w.DateCreated.HasValue
-                ? ContentScoring.ComputeRecencyScore(w.DateCreated.Value, predictionTime)
-                : ContentScoring.ComputeRecencyScore(default, predictionTime),
             LanguageAffinity = TrainingFeatureComputer.ComputeLanguageAffinityFromCache(w.AudioLanguages ?? [], userProfile),
             HasAudioLanguageEvidence = TrainingFeatureComputer.HasLanguageEvidence(w.AudioLanguages, userProfile.LanguageProfile, w.HasAudioLanguageMetadata),
             SubtitleLanguageAffinity = TrainingFeatureComputer.ComputeSubtitleLanguageAffinityFromCache(w.SubtitleLanguages ?? [], userProfile),
@@ -1393,6 +1371,7 @@ internal static class TrainingDataBuilder
 
         var (organicUnderexp, organicDomRatio, organicAffGap) =
             PreferenceBuilder.ComputeGenreExposureFeatures(wGenres, genreExposureOrganic);
+        TrainingFeatureComputer.ApplyNumericMetadata(features, w.ScoringMetadata, predictionTime, avgYear, w.DateCreated);
         features.GenreUnderexposure = organicUnderexp;
         features.GenreDominanceRatio = organicDomRatio;
         features.GenreAffinityGap = organicAffGap;
@@ -1420,6 +1399,7 @@ internal static class TrainingDataBuilder
                 w.ItemId,
                 OrganicProviderId(w, lookups.TmdbIds.GetValueOrDefault(w.ItemId)),
                 isSeries),
+            ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, w.ItemId)],
             HasStableObservationId = true,
             IsObserved = HasReliableOutcome(w, isSeries)
         };
@@ -1561,6 +1541,7 @@ internal static class TrainingDataBuilder
                 SampleWeight = 0.5,
                 UserId = result.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(result.UserId, item.ItemId, ctx.Lookups.TmdbIds.GetValueOrDefault(item.ItemId), string.Equals(item.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase)),
+                ObservationAliases = [TrainingExample.CreateLibraryObservationId(result.UserId, item.ItemId)],
                 HasStableObservationId = true,
                 IsObserved = false,
                 IsContrastSample = true
@@ -1598,8 +1579,6 @@ internal static class TrainingDataBuilder
             neg.ItemId,
             coOccurrence,
             collaborativeMax);
-        var combinedCriticScore =
-            ContentScoring.ComputeCombinedCriticScore(neg.CommunityRating, neg.CriticRating);
         var isSeries = string.Equals(neg.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase);
 
         var negPeopleSimilarity = lookups.CachedPeopleLookup.TryGetValue(neg.ItemId, out var negPeople)
@@ -1613,20 +1592,6 @@ internal static class TrainingDataBuilder
                              && negStudios.Any(preferredStudiosNeg.Contains);
         var negTagSimilarity = TrainingFeatureComputer.ComputeTagSimilarityFromCache(negTags, preferredTagsNeg);
 
-        double negRecencyScore;
-        if (neg.PremiereDate.HasValue)
-        {
-            negRecencyScore = ContentScoring.ComputeRecencyScore(neg.PremiereDate.Value, predictionTime);
-        }
-        else if (neg.DateCreated.HasValue)
-        {
-            negRecencyScore = ContentScoring.ComputeRecencyScore(neg.DateCreated.Value, predictionTime);
-        }
-        else
-        {
-            negRecencyScore = 0.5;
-        }
-
         var (familiarityNeg, genreAvgCompletionNeg, genreAbandonRateNeg) = ContentScoring.ComputeGenreEngagement(negGenres, scoringContexts.GenreEngagement);
         var userRatingScoreNeg = ContentScoring.ComputeGenreRatingScore(negGenres, scoringContexts.GenreEngagement);
         var features = new CandidateFeatures
@@ -1635,9 +1600,6 @@ internal static class TrainingDataBuilder
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(negGenres, genrePreferences),
             HasGenreEvidence = GenreNormalizer.Set(negGenres).Count > 0 && genrePreferences.Count > 0,
             CollaborativeScore = collabScore,
-            CombinedCriticScore = combinedCriticScore,
-            RecencyScore = negRecencyScore,
-            YearProximityScore = ContentScoring.ComputeYearProximity(neg.Year, avgYear),
             GenreCount = GenreNormalizer.Set(negGenres).Count,
             IsSeries = isSeries,
             UserRatingScore = userRatingScoreNeg,
@@ -1649,14 +1611,10 @@ internal static class TrainingDataBuilder
             SeriesAffinity = scoringContexts.SeriesAffinity is not null
                 ? ContentScoring.ComputeSeriesAffinity(isSeries, neg.ItemId, negGenres, scoringContexts.SeriesAffinity, contentSets.TypedPeopleLookup)
                 : 0.0,
-            PopularityScore = ContentScoring.ComputePopularityScore(collabScore, combinedCriticScore),
             DayOfWeekAffinity = 0.5,
             HourOfDayAffinity = 0.5,
             IsWeekend = TemporalFeatures.ResolveIsWeekend(userProfile, predictionTime),
             TagSimilarity = negTagSimilarity,
-            LibraryAddedRecency = neg.DateCreated.HasValue
-                ? ContentScoring.ComputeRecencyScore(neg.DateCreated.Value, predictionTime)
-                : ContentScoring.ComputeRecencyScore(default, predictionTime),
             ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
                 negGenres,
                 neg.PeopleNames,
@@ -1681,6 +1639,7 @@ internal static class TrainingDataBuilder
 
         var (negUnderexp, negDomRatio, negAffGap) =
             PreferenceBuilder.ComputeGenreExposureFeatures(negGenres, genreExposureNeg);
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, neg, predictionTime, avgYear);
         features.GenreUnderexposure = negUnderexp;
         features.GenreDominanceRatio = negDomRatio;
         features.GenreAffinityGap = negAffGap;
@@ -1700,6 +1659,7 @@ internal static class TrainingDataBuilder
             SampleWeight = 0.5,
             UserId = userProfile.UserId,
             ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, neg.ItemId, lookups.TmdbIds.GetValueOrDefault(neg.ItemId), isSeries),
+            ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, neg.ItemId)],
             HasStableObservationId = true,
             IsObserved = false,
             IsContrastSample = true

@@ -521,7 +521,7 @@ public sealed class TrainingPipelineIntegrityTests
     [InlineData(true, false, true)]
     [InlineData(false, true, true)]
     [InlineData(true, true, true)]
-    public void UndatedOrganicWeekends_UseStableSourceCutoffsRatherThanTheTrainingClock(bool series, bool datedPlayback, bool cachedPrediction)
+    public void UndatedOrganicWeekends_DoNotBorrowPublicationOrAnotherPlaybacksClock(bool series, bool datedPlayback, bool cachedPrediction)
     {
         var user = Guid.NewGuid();
         var title = Guid.NewGuid();
@@ -541,11 +541,7 @@ public sealed class TrainingPipelineIntegrityTests
             previous.Add(new RecommendationResult { UserId = user, GeneratedAt = Prediction });
         }
 
-        var expected = datedPlayback ? priorPlayback : DateTime.UnixEpoch;
-        if (cachedPrediction)
-        {
-            expected = Prediction;
-        }
+        var expected = DateTime.UnixEpoch;
 
         var observation = TrainingExample.CreateLibraryObservationId(user, title);
         var first = Assert.Single(TrainingDataBuilder.BuildExamples(previous, [profile], CancellationToken.None).Examples, example => example.ObservationId == observation);
@@ -556,10 +552,7 @@ public sealed class TrainingPipelineIntegrityTests
         Assert.Equal(first.GeneratedAtUtc, repeated.GeneratedAtUtc);
         Assert.Equal(first.Features.IsWeekend, repeated.Features.IsWeekend);
         Assert.Null(undated.LastPlayedDate);
-        if (!cachedPrediction && !datedPlayback)
-        {
-            Assert.Empty(TrainingMath.FilterEffectiveExamples([first], Prediction, LearnedScoringStrategy.MinSampleWeight));
-        }
+        Assert.Empty(TrainingMath.FilterEffectiveExamples([first], Prediction, LearnedScoringStrategy.MinSampleWeight));
     }
 
     private static List<TrainingExample> Balanced(int count) => Enumerable.Range(0, count).Select(i => new TrainingExample

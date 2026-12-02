@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -67,7 +68,8 @@ public sealed class ExternalContentFitTests
         candidate.KnownKeywords = known ? [.. Tags] : null;
         var means = Enumerable.Repeat(.42, CandidateFeatures.FeatureCount).ToArray();
         var features = ExternalCandidateFeatureBuilder.Build(candidate, Genres, [], 2000, PreferenceBuilder.BuildGenreExposureAnalysis(Genres, profile), profile, means);
-        Assert.Equal(known ? 1 : .42, features.TagSimilarity, 12);
+        Assert.Equal(known ? 1 : 0, features.TagSimilarity, 12);
+        Assert.Equal(known ? 1 : .42, features.ToModelVector(means)[(int)FeatureIndex.TagSimilarity], 12);
         Assert.Equal(known, features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
         Assert.Equal(41, features.ToVector().Length);
         Assert.Equal(features.GenreSimilarity * features.CombinedCriticScore, features.ToVector()[(int)FeatureIndex.GenreCriticInteraction]);
@@ -134,6 +136,48 @@ public sealed class ExternalContentFitTests
         Assert.Equal(original.ToVector(), retained.ToVector());
         Assert.NotSame(original, retained);
         Assert.Equal(.001, retained.TagSimilarity);
+    }
+
+    [Theory]
+    [InlineData("Ended", "tv", true)]
+    [InlineData("Returning Series", "tv", true)]
+    [InlineData("Planned", "tv", true)]
+    [InlineData("unknown-status", "tv", false)]
+    [InlineData("Ended", "movie", false)]
+    public void SuppliedSeriesLifecycleReachesItsExistingCoordinateWithoutBecomingNarrativeOrAnEndDate(string status, string mediaType, bool known)
+    {
+        var detail = JsonSerializer.Deserialize<SeerrMediaDetailResponse>($$"""{"id":123,"type":"Scripted","status":"{{status}}","lastAirDate":"2020-01-01"}""")!;
+        var candidate = Candidate();
+        candidate.MediaType = mediaType;
+        candidate.TitleMetadata = TitleMetadataSnapshot.FromDetail(detail, mediaType, DateTime.UtcNow.AddMinutes(-1));
+        var profile = Profile();
+        var features = ExternalCandidateFeatureBuilder.Build(candidate, Genres, [], 2000, PreferenceBuilder.BuildGenreExposureAnalysis(Genres, profile), profile);
+        var normalized = status switch { "Ended" => "Ended", "Returning Series" => "Continuing", "Planned" => "Unreleased", _ => null };
+        var expected = known ? EngineConstants.ComputeSeriesCompletability(true, normalized, hasEndDate: false) : .5;
+        Assert.Equal(expected, features.SeriesCompletability);
+        Assert.Equal(known, features.IsExternalFeatureKnown(FeatureIndex.SeriesCompletability));
+        Assert.Equal("Scripted", candidate.TitleMetadata.SeriesType);
+        var vector = features.ToModelVector(Enumerable.Repeat(.73, CandidateFeatures.FeatureCount).ToArray());
+        Assert.Equal(known ? expected : .73, vector[(int)FeatureIndex.SeriesCompletability]);
+    }
+
+    [Theory]
+    [InlineData(-31, false, false)]
+    [InlineData(1, false, false)]
+    [InlineData(-1, true, false)]
+    [InlineData(-1, false, true)]
+    public void LifecycleRequiresCurrentSameTitleEvidenceRatherThanFreshParentOrForeignMetadata(int ageDays, bool foreign, bool known)
+    {
+        var candidate = Candidate();
+        candidate.TitleMetadata = new TitleMetadataSnapshot
+        {
+            TmdbId = foreign ? 999 : candidate.Id, MediaType = "tv", SeriesLifecycle = "Ended",
+            FetchedAtUtc = DateTime.UtcNow.AddDays(ageDays)
+        };
+        var profile = Profile();
+        var features = ExternalCandidateFeatureBuilder.Build(candidate, Genres, [], 2000, PreferenceBuilder.BuildGenreExposureAnalysis(Genres, profile), profile);
+        Assert.Equal(known, features.IsExternalFeatureKnown(FeatureIndex.SeriesCompletability));
+        Assert.Equal(known ? 1 : .5, features.SeriesCompletability);
     }
 
     private static TmdbDiscoverItem Candidate() => new() { Id = 123, MediaType = "tv", GenreIds = [16, 10759], VoteAverage = 8 };

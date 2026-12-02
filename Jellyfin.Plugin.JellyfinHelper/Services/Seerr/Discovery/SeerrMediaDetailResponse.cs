@@ -20,6 +20,25 @@ internal sealed class SeerrMediaDetailResponse
     [JsonPropertyName("id")]
     public int Id { get; set; }
 
+    /// <summary>Gets or sets the provider's typed external title links; malformed fields remain unavailable.</summary>
+    [JsonPropertyName("externalIds")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement ExternalIds { get; set; }
+
+    /// <summary>Gets the positive TVDB link supplied with the verified TMDb detail.</summary>
+    [JsonIgnore]
+    public int TvdbId => ExternalIds.ValueKind == JsonValueKind.Object && ExternalIds.TryGetProperty("tvdbId", out var value)
+        && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var id) && id > 0
+            ? id
+            : 0;
+
+    /// <summary>Gets a validated IMDb title link, never a person identity or a title-name guess.</summary>
+    [JsonIgnore]
+    public string? ImdbId => ExternalIds.ValueKind == JsonValueKind.Object && ExternalIds.TryGetProperty("imdbId", out var value)
+        && value.ValueKind == JsonValueKind.String
+            ? Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleProviderIdentity.NormalizeImdb(value.GetString())
+            : null;
+
     /// <summary>Gets or sets the movie title, distinguishing movie details from partial/search or TV payloads.</summary>
     [JsonPropertyName("title")]
     public string? Title { get; set; }
@@ -27,6 +46,10 @@ internal sealed class SeerrMediaDetailResponse
     /// <summary>Gets or sets the required movie release-date field; an empty value is valid for an unreleased movie.</summary>
     [JsonPropertyName("releaseDate")]
     public string? ReleaseDate { get; set; }
+
+    /// <summary>Gets or sets an explicitly supplied first-air date for TV details.</summary>
+    [JsonPropertyName("firstAirDate")]
+    public string? FirstAirDate { get; set; }
 
     /// <summary>
     ///     Gets or sets the credits information containing cast and crew.
@@ -129,6 +152,10 @@ internal sealed class SeerrMediaDetailResponse
     /// <summary>Gets or sets the TV narrative format (for example Reality or Scripted).</summary>
     [JsonPropertyName("type")]
     public string? SeriesType { get; set; }
+
+    /// <summary>Gets or sets the TV production lifecycle, distinct from its narrative format and last aired episode.</summary>
+    [JsonPropertyName("status")]
+    public string? SeriesStatus { get; set; }
 
     /// <summary>Gets or sets series origin-country codes, separate from production countries.</summary>
     [JsonPropertyName("originCountry")]

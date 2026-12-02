@@ -87,6 +87,9 @@ public sealed class RecommendedItem
     /// </summary>
     public float? CriticRating { get; set; }
 
+    /// <summary>Gets or sets the dated numeric observation captured with this prediction.</summary>
+    public Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleScoringMetadataSnapshot? ScoringMetadata { get; set; }
+
     /// <summary>
     ///     Gets or sets the primary image tag for poster display.
     /// </summary>

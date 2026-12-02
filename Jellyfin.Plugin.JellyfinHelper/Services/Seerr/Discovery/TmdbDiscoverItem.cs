@@ -124,6 +124,14 @@ internal sealed class TmdbDiscoverItem
     [JsonIgnore]
     public DateTime? EffectiveReleaseDate => ReleaseDate ?? FirstAirDate;
 
+    /// <summary>Gets or sets a value indicating whether the source supplied only a year, not an actual release date.</summary>
+    [JsonIgnore]
+    public bool ReleaseDateFromYear { get; set; }
+
+    /// <summary>Gets or sets a supplied production year without claiming release-date precision.</summary>
+    [JsonIgnore]
+    public int? SourceYear { get; set; }
+
     /// <summary>
     ///     Gets or sets the poster path (relative to TMDb CDN).
     /// </summary>

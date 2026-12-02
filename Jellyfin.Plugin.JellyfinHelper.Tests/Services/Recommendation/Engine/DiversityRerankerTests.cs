@@ -11,6 +11,59 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public class DiversityRerankerTests
 {
+    [Fact]
+    public void PublicationPenaltyRotatesComparableMatchesAndAllowsAMildReturnWithoutChangingModelScores()
+    {
+        var previous = new Movie { Id = Guid.NewGuid(), Genres = ["Action"] };
+        var fresh = new Movie { Id = Guid.NewGuid(), Genres = ["Action"] };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (previous, .90, "unchanged prediction", "genre", null), (fresh, .84, "unchanged prediction", "genre", null)
+        };
+        var supported = new HashSet<Guid> { previous.Id, fresh.Id };
+        var recent = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, new DiversityReranker.SelectionMetadata(Seed: 1, ContentSupported: supported,
+            ExposurePenalties: new Dictionary<Guid, double> { [previous.Id] = .30 }));
+        Assert.Equal(fresh.Id, Assert.Single(recent).Item.Id);
+        var returning = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, new DiversityReranker.SelectionMetadata(Seed: 1, ContentSupported: supported,
+            ExposurePenalties: new Dictionary<Guid, double> { [previous.Id] = .05 }));
+        Assert.Equal(previous.Id, Assert.Single(returning).Item.Id);
+        Assert.Equal(.90, returning[0].Score);
+        Assert.Equal(.90, candidates[0].Score);
+        Assert.Equal(.84, candidates[1].Score);
+    }
+
+    [Fact]
+    public void RepeatUtilityCannotForceAnUnsupportedReplacementOrEmptyASmallSuitableLibrary()
+    {
+        var supported = new Movie { Id = Guid.NewGuid(), Genres = ["Action"] };
+        var unsupported = new Movie { Id = Guid.NewGuid(), Genres = ["Family"] };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (supported, .9, string.Empty, string.Empty, null), (unsupported, 1, string.Empty, string.Empty, null)
+        };
+        var metadata = new DiversityReranker.SelectionMetadata(ContentSupported: new HashSet<Guid> { supported.Id }, ExposurePenalties: new Dictionary<Guid, double> { [supported.Id] = .30 });
+        Assert.Equal(supported.Id, Assert.Single(DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, metadata)).Item.Id);
+        Assert.Equal(2, DiversityReranker.ApplyDiversityWithMetadata(candidates, 3, metadata).Count);
+    }
+
+    [Theory]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(-1)]
+    public void InvalidExposureUtilityCannotCorruptAValidPrediction(double invalid)
+    {
+        var stronger = new Movie { Id = Guid.NewGuid() };
+        var weaker = new Movie { Id = Guid.NewGuid() };
+        var item = invalid < 0 ? weaker : stronger;
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (stronger, .9, string.Empty, string.Empty, null), (weaker, .8, string.Empty, string.Empty, null)
+        };
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, new DiversityReranker.SelectionMetadata(ExposurePenalties: new Dictionary<Guid, double> { [item.Id] = invalid }));
+        Assert.Equal(stronger.Id, Assert.Single(selected).Item.Id);
+        Assert.Equal(.9, Assert.Single(selected).Score);
+    }
+
     [Theory]
     [InlineData(19, true)]
     [InlineData(20, false)]

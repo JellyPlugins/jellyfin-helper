@@ -42,6 +42,8 @@ namespace Jellyfin.Plugin.JellyfinHelper;
 /// </summary>
 public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
+    private const string PluginApplicationName = "Jellyfin.Plugin.JellyfinHelper";
+
     /// <inheritdoc />
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
@@ -128,7 +130,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
                 ? new EphemeralDataProtectionProvider()
                 : DataProtectionProvider.Create(
                     keyRingDirectory,
-                    builder => builder.SetApplicationName("Jellyfin.Plugin.JellyfinHelper"));
+                    builder => builder.SetApplicationName(PluginApplicationName));
 
             return new SecretProtector(provider, logger);
         });
@@ -269,6 +271,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
                 fileSystem);
         });
         serviceCollection.AddSingleton<RecommendationChoiceHistory>(CreateRecommendationChoiceHistory);
+        serviceCollection.AddSingleton(sp => new TrainingObservationIdentityStore(
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "training-observation-identities.json"),
+            sp.GetRequiredService<IFileSystem>()));
         serviceCollection.AddSingleton<IRecommendationEngine>(sp => new Engine(
             sp.GetRequiredService<IWatchHistoryService>(),
             sp.GetRequiredService<ILibraryManager>(),
@@ -283,17 +288,26 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<TitleMetadataCache>())
         {
             ChoiceHistory = sp.GetRequiredService<RecommendationChoiceHistory>(),
+            ObservationIdentities = sp.GetRequiredService<TrainingObservationIdentityStore>(),
+            PublicationHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
             VirtualItems = sp.GetRequiredService<VirtualItemDetector>()
         });
         serviceCollection.AddSingleton<IRecommendationCacheService, RecommendationCacheService>();
         serviceCollection.AddSingleton<IUserActivityInsightsService, UserActivityInsightsService>();
         serviceCollection.AddSingleton<IUserActivityCacheService, UserActivityCacheService>();
         serviceCollection.AddSingleton(sp => new HostedPlaylistInventory(sp.GetRequiredService<ILibraryManager>(), sp.GetRequiredService<IDbContextFactory<JellyfinDbContext>>()));
+        serviceCollection.AddSingleton(sp => new PlaylistExposureHistory(
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "playlist-exposures-v1"),
+            sp.GetRequiredService<IFileSystem>())
+        {
+            RecoverPublished = owner => RecommendationPlaylistService.RecoverExposures(owner, sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned(owner), sp.GetRequiredService<ILibraryManager>(), sp.GetService<ILinkedChildrenService>(), sp.GetRequiredService<VirtualItemDetector>())
+        });
         serviceCollection.AddSingleton(sp => new PlaylistLibraryServices(sp.GetRequiredService<IPluginConfigurationService>(), sp.GetRequiredService<VirtualItemDetector>())
         {
             LinkedChildren = sp.GetService<ILinkedChildrenService>(),
+            ExposureHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
             OwnedPlaylists = sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned,
-            RecoveryDirectory = Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", "Jellyfin.Plugin.JellyfinHelper"), "jellyfin-helper-playlist-recovery")
+            RecoveryDirectory = Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "jellyfin-helper-playlist-recovery")
         });
         serviceCollection.AddSingleton<IRecommendationPlaylistService, RecommendationPlaylistService>();
         serviceCollection.AddSingleton<DiscoveryCacheService>();

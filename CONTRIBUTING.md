@@ -482,6 +482,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │   ├── EngineHelperTests.cs                   # Pure-static internal helpers untestable end-to-end
 │       │   ├── EngineFeatureSnapshotTests.cs           # Selected-only snapshots preserve exact scoring-time inputs without rescoring all candidates
 │       │   ├── EngineContentFitTests.cs               # Full-pipeline thematic ranking and long unseen series without private fixtures
+│       │   ├── RecommendationPrecisionScenarioTests.cs # Original Anime, children, mixed-interest and personal format-mix acceptance cases
 │       │   ├── MediaTypeBalanceTests.cs               # Completed-runtime mix, title-balanced fallback, sparse evidence and resume/duplicate invariance
 │       │   ├── MovieSequencePolicyTests.cs            # Verified movie prerequisites, selected-slot substitution, permission/progress boundaries and standalone exemptions
 │       │   ├── EngineRankingDiagnosticsTests.cs        # Bounded detached traces, never independent feedback
@@ -528,6 +529,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │       ├── TrainingDataBuilderMetadataParityTests.cs # Watched-item studios/tags resolve from the live library (merged over cache) so training matches the serve path; null-map back-compat; series self-exclusion
 │       │       └── TrainingFeatureComputerTests.cs    # Train/serve parity and prediction-time cutoffs for target and historical-series metadata
 │       ├── Playlist/              # Playlist sync tests
+│       │   ├── PlaylistExposureHistoryTests.cs # Dated publication, 14-day repeat utility and conservative persistence
 │       │   ├── RecommendationPlaylistServiceTests.cs
 │       │   ├── RecommendationPlaylistServiceDeletionFallbackTests.cs # Fallback delete path + OperationCanceled rethrow
 │       │   └── RecommendationPlaylistServiceSecurityTests.cs # SECURITY: path-escape guard on managed playlist folders
@@ -540,6 +542,8 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │   ├── ModelSnapshotTests.cs                     # Detached continuing fits, Adam isolation, immutable v6 predictors and inference parity
 │       │   ├── LanguageFeatureImputationTests.cs           # Learned/Neural fitting-only priors, legacy refits/restart and normalization isolation
 │       │   ├── FeatureDerivationContractTests.cs           # Forward-only cohort markers and retained legacy inputs
+│       │   ├── RecommendationAuditRegressionTests.cs       # Raw imputation, undated opinions and genuine per-user discovery evidence
+│       │   ├── TrainingObservationIdentityStoreTests.cs     # Durable alias/holdout roles and fail-closed migration
 │       │   ├── ModelInputFeaturesTests.cs                   # Exact v6 inputs, bounded missing coordinates and fitting-only context means
 │       │   ├── ContentFitConfidenceTests.cs               # Score-space confidence without extra ML coordinates or double application
 │       │   ├── EnsembleAdmissionEvaluatorTests.cs        # Compatible observation views, independent calibration/acceptance and minority/incumbent protections
@@ -591,6 +595,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       └── RecommendedItemTests.cs                     # Setter null-coalescing on the RecommendedItem DTO: SEVEN collection properties (Genres, PeopleNames, Studios, Tags, AudioLanguages, SubtitleLanguages, BoxSetIds) MUST swallow a null assignment and expose an empty list instead. Cache round-trips through JsonSerializer can null any of them; downstream training/scoring code iterates with foreach without null-guards. Reassignment (non-null → null) must actively replace the backing field so a re-clear doesn't leak the previous list.
 └── TestFixtures/                  # Shared test helpers
     ├── ControlledWaitTimeProvider.cs # Explicit test deadline control; cancellation cases cannot race the production two-second timeout
+    ├── RecommendationPrecisionScenarios.cs # Shared synthetic inputs for real-engine acceptance and source-identical before/after evaluation
     ├── EngineTestFactory.cs       # Centralised builder for a fully-mocked recommendation Engine (7 constructor dependencies wired to sensible empty-collection defaults + a strategy override hook). Returns an EngineHarness record bundling the engine with all Moq references so tests can override a single collaborator without re-wiring the other six; keeps the Engine-tests suite resilient to future constructor-signature changes (one-line fix here vs. shotgun surgery across N test files)
     ├── DirectoryLinkTestHelper.cs # Creates directory symlinks or Windows junctions for filesystem tests without requiring elevated symlink privileges
     └── PluginSingletonLifecycleTests.cs  # Verifies Plugin.Instance singleton lifecycle (InitializePluginInstance, TeardownPluginInstance, ResetPluginConfiguration): null/non-null state transitions, idempotency, and fresh-config guarantee after teardown+reinit
@@ -826,6 +831,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── HostedPlaylistInventory.cs # Host-side owner-filtered playlist IDs without viewer visibility
 │   │   │   ├── PlaylistOwnerOperations.cs # Bounded per-owner creation, recovery and cleanup leases
 │   │   │   ├── PlaylistCreationJournal.cs # Durable pre-create ownership inventory and marking state
+│   │   │   ├── PlaylistExposureHistory.cs # Publication-only repeat utility, bounded history and durable recovery
 │   │   │   └── PlaylistSyncResult.cs
 │   │   ├── IRecommendationEngine.cs
 │   │   ├── IRecommendationCacheService.cs
@@ -1170,6 +1176,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Playlist/`
 
+- `PlaylistExposureHistoryTests.cs`
 - `RecommendationPlaylistServiceTests.cs`
 
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Scoring/`
@@ -1548,6 +1555,7 @@ while the editor closes, including after Escape.
 - `HostedPlaylistInventory.cs`
 - `PlaylistOwnerOperations.cs`
 - `PlaylistCreationJournal.cs`
+- `PlaylistExposureHistory.cs`
 
 `Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Scoring/`
 
@@ -1571,7 +1579,17 @@ while the editor closes, including after Escape.
 - `ScoringHelper.cs`
 - `StrategySelector.cs`
 - `TrainingExample.cs`
+- `TrainingObservationIdentityStore.cs` - Durable, checksummed user/title bindings and conservative alias-conflict quarantine
 - `TrainingMath.cs` - Shared eligibility filtering, independent weighted validation loss and affine input-layer rebasing
+
+The current input derivation (v3, still 41 V6 coordinates) keeps external inputs
+independent of model means. Missing numeric fields use fitting-only model
+imputation; undated opinions never gain freshness from publication. Current
+fitting uses permanent alias bindings and cannot warm-start across changed input
+contracts. Existing predictions and spent acceptance receipts remain unchanged.
+
+- `TitleScoringMetadataSnapshot.cs` - Actual acquisition of owning-title ratings, premiere and library-addition dates
+- `TitleScoringMetadataSnapshotTests.cs` - Exact numeric capture, historical cutoffs and immutable recorded inputs
 
 Both learning strategies filter effective sample weights before minimum-data
 checks, normalization or optimizer updates. A batch below the optimizer's weight

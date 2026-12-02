@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.IO.Abstractions.TestingHelpers;
 using System.Reflection;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
@@ -62,6 +63,350 @@ public class TrainingServiceTests
     private TrainingService CreateSut()
         => new(_watchHistoryMock.Object, _feedbackStoreMock.Object, _pluginLogMock.Object, _loggerMock.Object);
 
+    [Fact]
+    public void ScheduledFittingPublishesAliasesFirstAndKeepsTheOriginalPartitionAfterProviderResolution()
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var item = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var now = DateTime.UtcNow;
+        var watched = new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = now.AddDays(-2), Genres = ["Drama"] };
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [watched] }]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "scheduled-title-identities.json"));
+        var recording = new RecordingStrategy();
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, (target, text) =>
+        {
+            Assert.Equal(0, recording.TrainInvocationCount);
+            files.File.WriteAllText(target, text);
+        });
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = now.AddDays(-3) };
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var first = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.False(first.IsPermanentHoldout);
+        Assert.True(files.File.Exists(path));
+        watched.TmdbId = 11;
+        recording = new RecordingStrategy();
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText);
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var second = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.Equal(first.ObservationId, second.ObservationId);
+        Assert.Equal(first.GeneratedAtUtc, second.GeneratedAtUtc);
+        Assert.Equal(first.Features.ToVector(), second.Features.ToVector());
+        Assert.Contains(TrainingExample.CreateProviderObservationId(user, 11, "movie"), second.ObservationAliases!);
+        Assert.Empty(recording.LastReceivedHeldOutSet ?? []);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void IdentityCapacityIsReportedWithoutStoppingTheFullyBoundFittingCohort(bool byteBudget, bool newObservedTitle)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var item = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var now = DateTime.UtcNow;
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = now.AddDays(-2), Genres = ["Drama"] }]
+        };
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "scheduled-capacity-identities.json"));
+        using var service = CreateSut();
+        service.ChoiceHistory = new RecommendationChoiceHistory();
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText, maximumAliases: 1);
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = now.AddDays(-1) };
+        var initial = new RecordingStrategy();
+        Assert.True(service.Train(initial, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var known = Assert.Single(initial.LastReceivedTrainSet!);
+        var before = files.File.ReadAllText(path);
+        service.ObservationIdentities = byteBudget
+            ? new(path, files, files.File.WriteAllText, maximumFileBytes: System.Text.Encoding.UTF8.GetByteCount(before))
+            : new(path, files, files.File.WriteAllText, maximumAliases: 1);
+        var added = Guid.NewGuid();
+        if (newObservedTitle)
+        {
+            profile.WatchedItems.Add(new WatchedItemInfo { ItemId = added, ItemType = "Movie", Played = true, LastPlayedDate = now.AddHours(-1), Genres = ["Drama"] });
+        }
+        else
+        {
+            previous = new RecommendationResult { UserId = user, GeneratedAt = previous.GeneratedAt, TrainingContrasts = [new RecommendedItem { ItemId = added, ItemType = "Movie", Genres = ["Drama"] }] };
+        }
+
+        var recording = new RecordingStrategy();
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(1, recording.TrainInvocationCount);
+        var fitted = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.Equal(known.ObservationId, fitted.ObservationId);
+        Assert.Equal(known.GeneratedAtUtc, fitted.GeneratedAtUtc);
+        Assert.Equal(known.Label, fitted.Label);
+        Assert.Equal(known.Features.ToVector(), fitted.Features.ToVector());
+        Assert.Equal(known.ObservationAliases, fitted.ObservationAliases);
+        Assert.Empty(recording.LastReceivedHeldOutSet ?? []);
+        Assert.Equal(before, files.File.ReadAllText(path));
+        Assert.True(service.ObservationIdentities.Capacity.Limited);
+        var addedAlias = TrainingExample.CreateLibraryObservationId(user, added);
+        Assert.False(service.ObservationIdentities.Matches(user, added, addedAlias, addedAlias));
+        var expected = $"{(newObservedTitle ? 1 : 0)} examples withheld, 1 aliases retained";
+        _pluginLogMock.Verify(log => log.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains(expected, StringComparison.Ordinal)
+            && message.Contains("without deleting required bindings", StringComparison.Ordinal)), null, _loggerMock.Object), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IdentityCapacityWithholdingCannotEraseAStoredChoiceWhileOtherBoundTitlesKeepFitting(bool boundCohort)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var chosenItem = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var alternativeItem = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(user, chosenItem);
+        var alternative = TrainingExample.CreateLibraryObservationId(user, alternativeItem);
+        var at = DateTime.UtcNow.AddDays(-3);
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7 };
+        var saved = new TrainingExample
+        {
+            UserId = user, ObservationId = chosen, HasStableObservationId = true, IsObserved = true, Label = .85,
+            SampleWeight = .7, GeneratedAtUtc = at, Features = features,
+            Choice = new RecommendationChoiceEvidence
+            {
+                ChosenObservationId = chosen, ChosenItemId = chosenItem, ChosenFeatures = features.Copy(), AvailableAtUtc = at.AddDays(-1),
+                RecommendedAtUtc = at, ChosenAtUtc = at.AddDays(1), Alternatives = [new(alternative, features.Copy()) { LibraryItemId = alternativeItem }]
+            }
+        };
+        var references = new List<TrainingObservationIdentityStore.Reference> { new(user, chosenItem, 0, false), new(user, alternativeItem, 0, false) };
+        var initialRows = new List<TrainingExample> { saved };
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = chosenItem, ItemType = "Movie", TmdbId = 11, Played = true, LastPlayedDate = at.AddDays(1), Genres = ["Drama"] }]
+        };
+        if (boundCohort)
+        {
+            Guid knownItem;
+            Guid known;
+            do { knownItem = Guid.NewGuid(); known = TrainingExample.CreateLibraryObservationId(user, knownItem); }
+            while (new TrainingExample { Features = features.Copy(), ObservationId = known, HasStableObservationId = true }.IsPermanentHoldout);
+            references.Add(new(user, knownItem, 0, false));
+            initialRows.Add(new TrainingExample { UserId = user, ObservationId = known, HasStableObservationId = true, IsObserved = true, Label = .85, GeneratedAtUtc = at, Features = features.Copy() });
+            profile.WatchedItems.Add(new WatchedItemInfo { ItemId = knownItem, ItemType = "Movie", Played = true, LastPlayedDate = at.AddDays(2), Genres = ["Drama"] });
+        }
+
+        var files = new MockFileSystem();
+        var identityPath = Path.GetFullPath(Path.Join(Path.GetTempPath(), "capacity-protected-choice-identities.json"));
+        var replayPath = identityPath + ".replay";
+        new TrainingObservationIdentityStore(identityPath, files, files.File.WriteAllText, maximumAliases: references.Count).Normalize(initialRows, references);
+        var history = new RecommendationChoiceHistory(files, replayPath);
+        history.Merge([saved], new HashSet<Guid> { user }, DateTime.UtcNow);
+        Assert.True(history.Save());
+        _watchHistoryMock.Setup(watch => watch.GetAllUserWatchProfiles()).Returns([profile]);
+        using var service = CreateSut();
+        service.ObservationIdentities = new(identityPath, files, files.File.WriteAllText, maximumAliases: references.Count);
+        service.ChoiceHistory = new RecommendationChoiceHistory(files, replayPath);
+        var recording = new RecordingStrategy();
+        Assert.Equal(boundCohort, service.Train(recording, [new RecommendationResult { UserId = user }], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(boundCohort ? 1 : 0, recording.TrainInvocationCount);
+        var restarted = new RecommendationChoiceHistory(files, replayPath);
+        var replayed = restarted.Merge([saved.Copy(null)], new HashSet<Guid> { user }, DateTime.UtcNow);
+        var retained = Assert.Single(replayed, row => row.Choice is not null).Choice!;
+        Assert.Equal(saved.Choice.RecommendedAtUtc, retained.RecommendedAtUtc);
+        Assert.Equal(saved.Choice.ChosenAtUtc, retained.ChosenAtUtc);
+        Assert.Equal(.7, retained.ChosenFeatures.GenreSimilarity);
+        Assert.Equal(alternative, Assert.Single(retained.Alternatives).ObservationId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProviderDuplicatesAtCapacityKeepTheBoundCopyFittingButNeverFitTheUnboundPhysicalSource(bool watchedDuplicate)
+    {
+        Guid user;
+        Guid provider;
+        do { user = Guid.NewGuid(); provider = TrainingExample.CreateProviderObservationId(user, 11, "movie"); }
+        while (new TrainingExample { Features = new CandidateFeatures(), ObservationId = provider, HasStableObservationId = true }.IsPermanentHoldout);
+        var item = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", TmdbId = 11, Played = true, LastPlayedDate = now.AddDays(-2), Genres = ["Drama"] }]
+        };
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "scheduled-provider-copy-capacity.json"));
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText, maximumAliases: 2);
+        service.ChoiceHistory = new RecommendationChoiceHistory();
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = now.AddDays(-1) };
+        var first = new RecordingStrategy();
+        Assert.True(service.Train(first, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var original = Assert.Single(first.LastReceivedTrainSet!);
+        var duplicate = Guid.NewGuid();
+        if (watchedDuplicate)
+        {
+            profile.WatchedItems.Add(new WatchedItemInfo { ItemId = duplicate, ItemType = "Movie", TmdbId = 11, Played = true, LastPlayedDate = now.AddHours(-1), Genres = ["Drama"] });
+        }
+        else
+        {
+            previous.Recommendations.Add(new RecommendedItem { ItemId = duplicate, ItemType = "Movie", TmdbId = 11, Genres = ["Drama"] });
+        }
+
+        var recording = new RecordingStrategy();
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var retained = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.Equal(provider, retained.ObservationId);
+        Assert.Equal(original.GeneratedAtUtc, retained.GeneratedAtUtc);
+        Assert.Equal(original.SampleWeight, retained.SampleWeight);
+        Assert.Equal(original.Features.ToVector(), retained.Features.ToVector());
+        Assert.DoesNotContain(TrainingExample.CreateLibraryObservationId(user, duplicate), retained.ObservationAliases!);
+        Assert.False(service.ObservationIdentities.Matches(user, duplicate, provider, provider));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetainedChosenSourcesOutsideTheLiveWatchProfileStillValidateCurrentProviderCorrections(bool corrected)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var item = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var chosen = TrainingExample.CreateLibraryObservationId(user, item);
+        Guid other;
+        Guid alternative;
+        do { other = Guid.NewGuid(); alternative = TrainingExample.CreateLibraryObservationId(user, other); }
+        while (new TrainingExample { Features = new CandidateFeatures(), ObservationId = alternative, HasStableObservationId = true }.IsPermanentHoldout);
+        var at = DateTime.UtcNow.AddDays(-3);
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7 };
+        var saved = new TrainingExample
+        {
+            UserId = user, ObservationId = chosen, HasStableObservationId = true, IsObserved = true, Label = .85, GeneratedAtUtc = at, Features = features,
+            Choice = new RecommendationChoiceEvidence
+            {
+                ChosenObservationId = chosen, ChosenItemId = item, ChosenFeatures = features.Copy(), AvailableAtUtc = at.AddDays(-1),
+                RecommendedAtUtc = at, ChosenAtUtc = at.AddDays(1), Alternatives = [new(alternative, features.Copy()) { LibraryItemId = other }]
+            }
+        };
+        var files = new MockFileSystem();
+        var identityPath = Path.GetFullPath(Path.Join(Path.GetTempPath(), "retained-selected-provider-identities.json"));
+        var identities = new TrainingObservationIdentityStore(identityPath, files, files.File.WriteAllText);
+        identities.Normalize([saved], [new(user, item, 0, false), new(user, other, 0, false)]);
+        identities.Normalize([], [new(user, item, 11, false), new(user, other, 0, false)], required: true);
+        var history = new RecommendationChoiceHistory(files, identityPath + ".replay");
+        history.Merge([saved], new HashSet<Guid> { user }, DateTime.UtcNow);
+        Assert.True(history.Save());
+        _watchHistoryMock.Setup(watch => watch.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user }]);
+        _feedbackStoreMock.Setup(store => store.LoadAll()).Returns([new DiscoveryFeedbackResult
+        {
+            UserId = user, Entries = [new DiscoveryFeedbackEntry
+            {
+                TmdbId = 11, MediaType = "movie", RequestedAtUtc = at.AddDays(1), ShownAtUtc = at, PredictionEvidenceAtUtc = at,
+                ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, GenreSimilarity = .8 }
+            }]
+        }]);
+        var currentProvider = corrected ? 12 : 11;
+        var metadata = new LibraryItemMetadata(new Dictionary<Guid, IReadOnlyList<string>>(), new Dictionary<Guid, IReadOnlyList<string>>(), new Dictionary<Guid, IReadOnlyList<Guid>>(), new Dictionary<Guid, int> { [item] = currentProvider })
+        {
+            AllowedItemIds = new HashSet<Guid> { item, other }, AllowedTitleKeys = new HashSet<(int, string)> { (currentProvider, "movie") },
+            TitleKeysByItemId = new Dictionary<Guid, (int, string)> { [item] = (currentProvider, "movie") }
+        };
+        using var service = CreateSut();
+        service.ObservationIdentities = identities;
+        service.ChoiceHistory = new RecommendationChoiceHistory(files, identityPath + ".replay");
+        var recording = new RecordingStrategy();
+        Assert.Equal(!corrected, service.Train(recording, [new RecommendationResult { UserId = user }], libraryItemMetadata: metadata, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(corrected ? 0 : 1, recording.TrainInvocationCount);
+        Assert.Equal(corrected, System.Text.Json.Nodes.JsonNode.Parse(files.File.ReadAllText(identityPath))!["Entries"]![chosen.ToString()]!["Quarantined"]!.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ScheduledFittingRetriesInitialPublicationWithoutChangingThePendingTitlePartition(bool markerFailure)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var item = Guid.Parse("00000001-0000-0000-0000-000000000000");
+        var at = DateTime.UtcNow.AddDays(-2);
+        var watched = new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = at, Genres = ["Drama"] };
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [watched] }]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "scheduled-pending-title-identities.json"));
+        var failWrite = true;
+        var recording = new RecordingStrategy();
+        var publicationTrainingCounts = new List<int>();
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, (target, text) =>
+        {
+            if (failWrite && target == (markerFailure ? path + ".required" : path))
+            {
+                failWrite = false;
+                throw new IOException("transient first publication failure");
+            }
+
+            files.File.WriteAllText(target, text);
+            publicationTrainingCounts.Add(recording.TrainInvocationCount);
+        });
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = at.AddDays(-1) };
+        Assert.False(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(0, recording.TrainInvocationCount);
+        Assert.False(files.File.Exists(path));
+        watched.TmdbId = 11;
+        Assert.True(service.Train(recording, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        var fitted = Assert.Single(recording.LastReceivedTrainSet!);
+        Assert.Equal(TrainingExample.CreateLibraryObservationId(user, item), fitted.ObservationId);
+        Assert.False(fitted.IsPermanentHoldout);
+        Assert.Equal(at, fitted.GeneratedAtUtc);
+        Assert.Contains(TrainingExample.CreateProviderObservationId(user, 11, "movie"), fitted.ObservationAliases!);
+        Assert.Equal(1, recording.TrainInvocationCount);
+        Assert.All(publicationTrainingCounts, count => Assert.Equal(0, count));
+        Assert.Empty(recording.LastReceivedHeldOutSet ?? []);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MissingBindingsRequiredByGlobalOrPersonalModelsDeferAllFitting(bool personalModel)
+    {
+        var user = Guid.NewGuid();
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) }]
+        }]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "missing-required-identities.json"));
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText);
+        using var global = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), ownsNeural: false);
+        var registry = new Mock<IPerUserEnsembleRegistry>();
+        registry.Setup(value => value.GetDiagnostics(user)).Returns(new EnsembleDiagnostics { ModelFeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion });
+        if (!personalModel)
+        {
+            global.InitializeOperatingPrior(new AcceptedPrediction(new HeuristicScoringStrategy(1), new LearnedScoringStrategy().CapturePredictionSnapshot(), null, new AdmissionMixture(.5, 0), 0, CandidateFeatures.CurrentFeatureDerivationVersion));
+        }
+
+        var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var batch = method.Invoke(service, [personalModel ? (IScoringStrategy)new HeuristicScoringStrategy() : global,
+            new[] { new RecommendationResult { UserId = user } }, null, null, null, TestContext.Current.CancellationToken, personalModel ? registry.Object : null])!;
+        Assert.Empty((IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!);
+        Assert.False(files.File.Exists(path));
+    }
+
+    [Fact]
+    public void IdentityFailureAfterChoiceReplayStillDefersFittingWithoutReplacingTheRegistry()
+    {
+        var user = Guid.NewGuid();
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) }]
+        }]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "failed-second-normalization.json"));
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, (target, text) => files.File.WriteAllText(target, target == path ? "{" : text));
+        var recording = new RecordingStrategy();
+        Assert.False(service.Train(recording, [new RecommendationResult { UserId = user }], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(0, recording.TrainInvocationCount);
+        Assert.Equal("{", files.File.ReadAllText(path));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -82,19 +427,19 @@ public class TrainingServiceTests
             await File.WriteAllTextAsync(Path.Join(recovery, Guid.NewGuid().ToString("N") + ".json"), "{", TestContext.Current.CancellationToken);
         }
 
-        using var restored = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
-        {
-            EnumerateRecoveryFiles = path => malformed ? Directory.EnumerateFiles(path, "*.json") : throw new UnauthorizedAccessException("Originals are inaccessible.")
-        };
-        var harness = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.EngineTestFactory.Create();
-        using var engine = harness.Engine;
-        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true }] }]);
-        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([new MediaBrowser.Controller.Entities.Movies.Movie { Id = item, Path = "/media/confirmed.mkv", ProviderIds = new() { ["Tmdb"] = "700" } }]);
-        harness.FeedbackStore.Setup(store => store.LoadAll()).Returns(() => restored.LoadAll());
-        harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(() => restored.LoadForUser(user));
-        harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlySet<(int, string)> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
         try
         {
+            using var restored = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
+            {
+                EnumerateRecoveryFiles = path => malformed ? Directory.EnumerateFiles(path, "*.json") : throw new UnauthorizedAccessException("Originals are inaccessible.")
+            };
+            var harness = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.EngineTestFactory.Create();
+            using var engine = harness.Engine;
+            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true }] }]);
+            harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([new MediaBrowser.Controller.Entities.Movies.Movie { Id = item, Path = "/media/confirmed.mkv", ProviderIds = new() { ["Tmdb"] = "700" } }]);
+            harness.FeedbackStore.Setup(store => store.LoadAll()).Returns(() => restored.LoadAll());
+            harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(() => restored.LoadForUser(user));
+            harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlySet<(int, string)> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
             var update = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("UpdateDiscoveryWatchedStatus", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Assert.False((bool)update.Invoke(engine, [TestContext.Current.CancellationToken])!);
             harness.FeedbackStore.Verify(store => store.LoadForUser(user), Times.Once);
@@ -104,7 +449,6 @@ public class TrainingServiceTests
         }
         finally
         {
-            restored.Dispose();
             if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
         }
     }
@@ -270,7 +614,7 @@ public class TrainingServiceTests
         using var service = CreateSut();
         service.ChoiceHistory = history;
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var choice = Assert.Single(examples, example => example.Choice is not null).Choice!;
         Assert.Equal(otherObservation, Assert.Single(choice.Alternatives).ObservationId);
@@ -397,7 +741,7 @@ public class TrainingServiceTests
         };
         using var service = CreateSut();
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), new[] { prior }, null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), new[] { prior }, null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var excludedProviderId = TrainingExample.CreateTitleObservationId(user, excluded, 700, false);
         Assert.NotEmpty(examples);
@@ -458,7 +802,7 @@ public class TrainingServiceTests
         using var service = CreateSut();
         service.ChoiceHistory = history;
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken])!;
+        var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
         var choice = Assert.Single(examples, row => row.Choice is not null).Choice!;
         Assert.DoesNotContain(choice.Alternatives, alternative => alternative.ObservationId == excludedId);

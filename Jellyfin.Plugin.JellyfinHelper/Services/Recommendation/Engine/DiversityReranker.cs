@@ -132,12 +132,12 @@ internal static class DiversityReranker
 
         if (candidates.Count <= count)
         {
-            return candidates.OrderByDescending(c => c.Score).DistinctBy(candidate => candidate.Item.Id).ToList();
+            return candidates.OrderByDescending(c => c.Score - ExposurePenalty(metadata.ExposurePenalties, c.Item.Id)).DistinctBy(candidate => candidate.Item.Id).ToList();
         }
 
         var selected = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>(count);
         // Rank the entire candidate list once and split into two disjoint pools: * mmrPool: top count·MmrPoolFactor for the diversity-aware relevance selection.
-        var ranked = candidates.OrderByDescending(c => c.Score).DistinctBy(candidate => candidate.Item.Id).ToList();
+        var ranked = candidates.OrderByDescending(c => c.Score - ExposurePenalty(metadata.ExposurePenalties, c.Item.Id)).DistinctBy(candidate => candidate.Item.Id).ToList();
         var suitable = ranked.Where(candidate => candidate.Score >= EngineConstants.MinimumPersonalSelectionScore).ToList();
         if (suitable.Count >= count)
         {
@@ -153,7 +153,7 @@ internal static class DiversityReranker
         var remaining = ranked.Where((candidate, rank) => rank < mmrPoolSize || contentSupported?.Contains(candidate.Item.Id) == true).ToList();
 
         // Multi-dimensional similarity caches: genre (50% weight), studio (30% weight), production year (20% weight).
-        var similarity = new SimilarityCache(producerMetadata);
+        var similarity = new SimilarityCache(producerMetadata, metadata.ExposurePenalties);
 
         // Fill most slots via MMR, reserving the last few slots for random exploration picks. This guarantees the model receives diverse feedback while keeping the list relevance-dominated.
         var proportionalCap = Math.Max(1, count / EngineConstants.ExplorationSlotDivisor);
@@ -167,7 +167,7 @@ internal static class DiversityReranker
         // Build the disjoint exploration pool: * Start with the widened band ranks[mmrPoolSize .. explorationPoolSize].
         if (selected.Count < count)
         {
-            FillExplorationSlots(ranked, remaining, selected, count, mmrPoolSize, explorationPoolSize, new ExplorationContext(seed, retainedInterests));
+            FillExplorationSlots(ranked, remaining, selected, count, mmrPoolSize, explorationPoolSize, new ExplorationContext(seed, retainedInterests, metadata.ExposurePenalties));
         }
 
         return selected;
@@ -242,7 +242,7 @@ internal static class DiversityReranker
 
         for (var i = 0; i < remaining.Count; i++)
         {
-            var relevance = remaining[i].Score;
+            var relevance = similarity.SelectionUtility(remaining[i].Item.Id, remaining[i].Score);
             var candidateItem = remaining[i].Item;
             // Keep this inner maximum allocation-free; comparisons also ignore NaN/nonpositive values.
             var maxSimilarity = 0.0;
@@ -319,19 +319,31 @@ internal static class DiversityReranker
         if (context.Seed.HasValue)
         {
             var seed = context.Seed.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            explorationPool = explorationPool.OrderBy(entry => TrainingExample.CreateObservationId(Guid.Empty, $"exploration:{seed}:{entry.Item.Id:N}")).ToList();
+            explorationPool = explorationPool.OrderBy(entry => ExposurePenalty(context.ExposurePenalties, entry.Item.Id))
+                .ThenBy(entry => TrainingExample.CreateObservationId(Guid.Empty, $"exploration:{seed}:{entry.Item.Id:N}")).ToList();
         }
 
         var explorationCount = Math.Min(count - selected.Count, explorationPool.Count);
         for (var e = 0; e < explorationCount; e++)
         {
-            var randIdx = context.Seed.HasValue ? 0 : RandomNumberGenerator.GetInt32(explorationPool.Count);
+            var randIdx = context.Seed.HasValue ? 0 : RandomExplorationIndex(explorationPool, context.ExposurePenalties);
             selected.Add(explorationPool[randIdx]);
             explorationPool.RemoveAt(randIdx);
         }
     }
 
-    private sealed record ExplorationContext(int? Seed, IReadOnlySet<Guid>? RetainedInterests);
+    private static int RandomExplorationIndex(IReadOnlyList<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> pool, IReadOnlyDictionary<Guid, double>? penalties)
+    {
+        var minimum = pool.Min(entry => ExposurePenalty(penalties, entry.Item.Id));
+        var preferred = pool.Select((entry, index) => (Entry: entry, Index: index))
+            .Where(entry => ExposurePenalty(penalties, entry.Entry.Item.Id) <= minimum + 1e-12).Select(entry => entry.Index).ToArray();
+        return preferred[RandomNumberGenerator.GetInt32(preferred.Length)];
+    }
+
+    private static double ExposurePenalty(IReadOnlyDictionary<Guid, double>? penalties, Guid item)
+        => penalties?.TryGetValue(item, out var value) == true && double.IsFinite(value) && value > 0 ? Math.Min(.30, value) : 0;
+
+    private sealed record ExplorationContext(int? Seed, IReadOnlySet<Guid>? RetainedInterests, IReadOnlyDictionary<Guid, double>? ExposurePenalties);
 
     /// <summary>
     ///     Caches per-item genre/studio/year metadata and computes multi-dimensional similarity between two items.
@@ -339,6 +351,7 @@ internal static class DiversityReranker
     private sealed class SimilarityCache
     {
         private readonly Func<BaseItem, TitleMetadataSnapshot?>? _producerMetadata;
+        private readonly IReadOnlyDictionary<Guid, double>? _exposurePenalties;
 
         private readonly Dictionary<Guid, HashSet<string>> _genreSetCache = new();
         private readonly Dictionary<Guid, HashSet<string>> _studioSetCache = new();
@@ -350,9 +363,17 @@ internal static class DiversityReranker
         }
 
         internal SimilarityCache(Func<BaseItem, TitleMetadataSnapshot?>? producerMetadata)
+            : this(producerMetadata, null)
+        {
+        }
+
+        internal SimilarityCache(Func<BaseItem, TitleMetadataSnapshot?>? producerMetadata, IReadOnlyDictionary<Guid, double>? exposurePenalties)
         {
             _producerMetadata = producerMetadata;
+            _exposurePenalties = exposurePenalties;
         }
+
+        internal double SelectionUtility(Guid item, double score) => score - ExposurePenalty(_exposurePenalties, item);
 
         /// <summary>
         ///     Multi-dimensional similarity between two items. Dimensions: genre (50%), studio (30%), era (20%, Gaussian with σ=10yr).
@@ -456,5 +477,5 @@ internal static class DiversityReranker
     }
 
     /// <summary>Groups captured interest and producer evidence without changing the selection algorithm.</summary>
-    internal sealed record SelectionMetadata(int? Seed = null, IReadOnlySet<Guid>? ContentSupported = null, IReadOnlyDictionary<Guid, Guid>? TasteLanes = null, double? TargetSeriesShare = null, IReadOnlySet<Guid>? RetainedInterests = null, Func<BaseItem, TitleMetadataSnapshot?>? ProducerMetadata = null);
+    internal sealed record SelectionMetadata(int? Seed = null, IReadOnlySet<Guid>? ContentSupported = null, IReadOnlyDictionary<Guid, Guid>? TasteLanes = null, double? TargetSeriesShare = null, IReadOnlySet<Guid>? RetainedInterests = null, Func<BaseItem, TitleMetadataSnapshot?>? ProducerMetadata = null, IReadOnlyDictionary<Guid, double>? ExposurePenalties = null);
 }

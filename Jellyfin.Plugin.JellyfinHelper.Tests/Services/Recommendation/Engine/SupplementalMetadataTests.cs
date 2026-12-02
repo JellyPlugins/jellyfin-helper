@@ -401,6 +401,37 @@ public sealed class SupplementalMetadataTests
         Assert.Null(TitleMetadataMerger.Combine([]));
     }
 
+    [Fact]
+    public void LifecyclePartialRefreshesRetainOnlyTheOriginalDatedFieldAndDoNotBecomeNarrative()
+    {
+        var config = Configuration();
+        var cache = new TitleMetadataCache();
+        var now = DateTime.UtcNow;
+        var acquired = now.AddDays(-10);
+        cache.Store(config, new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", SeriesLifecycle = "Ended", SeriesType = "Scripted", FetchedAtUtc = acquired });
+        cache.Store(config, new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", Overview = "new synopsis", FetchedAtUtc = now.AddMinutes(-1) });
+        var current = Assert.IsType<TitleMetadataSnapshot>(cache.Get(config, 123, "tv"));
+        Assert.Equal("Ended", current.SeriesLifecycle);
+        Assert.Equal(acquired, current.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.SeriesLifecycle)]);
+        Assert.Null(current.At(acquired.AddMinutes(-1))?.SeriesLifecycle);
+        Assert.Null(current.At(now.AddDays(21), now.AddDays(-9))?.SeriesLifecycle);
+        Assert.Equal("scripted", ContentDescriptor.Create([], [], current).Narrative);
+    }
+
+    [Fact]
+    public void ConflictingLifecycleValuesStayUnknownWithoutErasingOtherComplementaryFields()
+    {
+        var now = DateTime.UtcNow;
+        var snapshot = Assert.IsType<TitleMetadataSnapshot>(TitleMetadataMerger.Combine([
+            new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", SeriesLifecycle = "Ended", SeriesType = "Scripted", Source = "seerr", FetchedAtUtc = now.AddDays(-2) },
+            new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", SeriesLifecycle = "Returning Series", Overview = "complement", Source = "sonarr", FetchedAtUtc = now.AddDays(-1) }
+        ]));
+        Assert.Null(snapshot.SeriesLifecycle);
+        Assert.Equal(2, snapshot.ConflictingValues![nameof(TitleMetadataSnapshot.SeriesLifecycle)].Length);
+        Assert.Equal("scripted", snapshot.SeriesType);
+        Assert.Equal("complement", snapshot.Overview);
+    }
+
     private static PluginConfiguration Configuration()
         => new()
         {

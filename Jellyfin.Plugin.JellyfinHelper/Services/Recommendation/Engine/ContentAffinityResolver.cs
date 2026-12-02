@@ -149,13 +149,26 @@ internal static class ContentAffinityResolver
         }
     }
 
+    /// <summary>Maps explicit provider lifecycle states into the existing scoring units, never inferring an end date.</summary>
+    /// <param name="status">A production lifecycle, not the provider's narrative type.</param>
+    /// <returns>A known scoring state, or null for unsupported/absent values.</returns>
+    internal static string? NormalizeSeriesLifecycle(string? status)
+        => status?.Trim().ToUpperInvariant() switch
+        {
+            "ENDED" or "CANCELED" or "CANCELLED" => "Ended",
+            "CONTINUING" or "RETURNING SERIES" => "Continuing",
+            "UNRELEASED" or "PLANNED" => "Unreleased",
+            _ => null
+        };
+
     /// <summary>
     ///     Resolves the series lifecycle status string (e.g. "Continuing", "Ended", "Unreleased").
     ///     Non-series or items without a status return null.
     /// </summary>
     /// <param name="item">The item.</param>
+    /// <param name="metadata">Optional already scoped same-title provider lifecycle, used only when the native state is absent.</param>
     /// <returns>The series status name, or null.</returns>
-    internal static string? ResolveSeriesStatus(BaseItem item)
+    internal static string? ResolveSeriesStatus(BaseItem item, TitleMetadataSnapshot? metadata = null)
     {
         try
         {
@@ -164,7 +177,19 @@ internal static class ContentAffinityResolver
                 return series.Status.Value.ToString();
             }
 
-            return null;
+            if (item is not Series || metadata?.MediaType != "tv")
+            {
+                return null;
+            }
+
+            var identity = new TitleMetadataSnapshot
+            {
+                TmdbId = int.TryParse(item.ProviderIds.GetValueOrDefault("Tmdb"), out var id) ? id : 0,
+                TvdbId = TitleProviderIdentity.Tvdb(item), ImdbId = TitleProviderIdentity.Imdb(item), MediaType = "tv"
+            };
+            return TitleProviderIdentity.Compatible(identity, metadata) && TitleProviderIdentity.SharesIdentity(identity, metadata)
+                ? NormalizeSeriesLifecycle(TitleMetadataCache.FreshProjection(metadata, DateTime.UtcNow)?.SeriesLifecycle)
+                : null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {

@@ -33,6 +33,18 @@ public sealed class RecommendationResult
     /// </summary>
     public Collection<RecommendedItem> Recommendations { get; init; } = [];
 
+    /// <summary>Gets a bounded private publication pool; normal API/cache serialization never exposes or rotates it.</summary>
+    [JsonIgnore]
+    internal IReadOnlyList<RecommendedItem>? PlaylistCandidates { get; init; }
+
+    /// <summary>Gets the generation's bounded personal media mix, outside model scores and ordinary API responses.</summary>
+    [JsonIgnore]
+    internal double? PlaylistTargetSeriesShare { get; init; }
+
+    /// <summary>Gets the generation's stable exploration seed for its private publication selection.</summary>
+    [JsonIgnore]
+    internal int? PlaylistSelectionSeed { get; init; }
+
     /// <summary>Gets or initializes bounded, unshown contrast candidates scored with this user's actual serve-time feature basis.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Collection<RecommendedItem>? TrainingContrasts { get; init; }

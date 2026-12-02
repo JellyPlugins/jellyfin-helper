@@ -9,6 +9,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
@@ -373,37 +374,32 @@ public sealed class FeatureParityTests
     }
 
     [Fact]
-    public void LibraryAddedRecency_MissingDateCreated_TrainingMatchesLiveDefault()
+    public void LibraryAddedRecency_MissingDateCreated_IsUnknownInLiveAndHistoricalInputs()
     {
-        // Live scoring reads a candidate's non-nullable DateCreated, so an unset value resolves to
-        // the default date and scores as very old. The training builders see a nullable DateCreated
-        // and must impute the same default rather than a neutral midpoint, or a missing library-added
-        // date would score differently between training and serving.
-        var liveMissing = ContentScoring.ComputeRecencyScore(default);
+        var prediction = new DateTime(2026, 11, 30, 0, 0, 0, DateTimeKind.Utc);
+        var snapshot = TitleScoringMetadataSnapshot.Capture(new Movie { Id = Guid.NewGuid(), DateCreated = default }, prediction);
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        TrainingFeatureComputer.ApplyNumericMetadata(features, snapshot, prediction, 2026);
 
-        Assert.True(liveMissing < 0.01, $"A missing DateCreated must score as very old, not neutral; got {liveMissing}.");
-        Assert.NotEqual(0.5, liveMissing, 3);
+        Assert.Null(snapshot.DateCreated);
+        Assert.False(features.HasLibraryAddedMetadata);
+        Assert.Equal(.5, features.LibraryAddedRecency);
     }
 
     [Fact]
-    public void LibraryAddedRecency_MissingDateCreated_TrainingImputationEqualsLiveDefault()
+    public void LibraryAddedRecency_MissingDateCreated_UsesModelMeansWithoutChangingRawInputs()
     {
-        // The training builder sees a nullable DateCreated and, when it is missing, imputes the same default
-        // date the live path resolves from a candidate's non-nullable DateCreated. This pins that the imputed
-        // value equals the live default and is not the neutral 0.5 midpoint the separate premiere-date
-        // RecencyScore uses when a date is unknown, so a regression that swapped the null branch to 0.5 fails.
-        var trainingImputed = ImputeLibraryAddedRecency(dateCreated: null);
-        var liveDefault = ContentScoring.ComputeRecencyScore(default);
+        var prediction = new DateTime(2026, 11, 30, 0, 0, 0, DateTimeKind.Utc);
+        var recommendation = new RecommendedItem { DateCreated = default(DateTime) };
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, recommendation, prediction, 2026);
+        var original = features.ToVector();
+        var means = new double[CandidateFeatures.FeatureCount];
+        means[(int)FeatureIndex.LibraryAddedRecency] = .73;
 
-        Assert.Equal(liveDefault, trainingImputed);
-        Assert.NotEqual(0.5, trainingImputed, 3);
+        Assert.False(features.HasLibraryAddedMetadata);
+        Assert.Equal(.5, features.LibraryAddedRecency);
+        Assert.Equal(.73, features.ToModelVector(means)[(int)FeatureIndex.LibraryAddedRecency]);
+        Assert.Equal(original, features.ToVector());
     }
-
-    // Mirrors the training builders' library-added recency imputation: a present date scores from that date, a
-    // missing one falls back to the same default the live path uses. Kept as a helper so the null branch under
-    // test is a real conditional rather than a constant the analyzer folds away.
-    private static double ImputeLibraryAddedRecency(DateTime? dateCreated) =>
-        dateCreated.HasValue
-            ? ContentScoring.ComputeRecencyScore(dateCreated.Value)
-            : ContentScoring.ComputeRecencyScore(default);
 }

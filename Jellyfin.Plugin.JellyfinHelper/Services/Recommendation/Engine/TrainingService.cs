@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
@@ -54,6 +55,8 @@ internal sealed class TrainingService : IDisposable
     }
 
     internal RecommendationChoiceHistory? ChoiceHistory { get; set; }
+
+    internal TrainingObservationIdentityStore? ObservationIdentities { get; set; }
 
     /// <inheritdoc />
     public void Dispose()
@@ -168,7 +171,7 @@ internal sealed class TrainingService : IDisposable
             // Build the full pooled example set once. The global pass may subsample it for efficiency, but
             // the per-user passes must see each user's real example count, so they train on this full set.
             var batch = BuildTrainingExamples(
-                globalEnsemble, previousResults, seriesEpisodeCounts, genreStudioIdf, libraryItemMetadata, cancellationToken);
+                globalEnsemble, previousResults, seriesEpisodeCounts, genreStudioIdf, libraryItemMetadata, cancellationToken, registry);
             var pooled = batch.Examples;
             if (pooled.Count == 0)
             {
@@ -198,9 +201,10 @@ internal sealed class TrainingService : IDisposable
                 }
 
                 var personal = registry.GetOrCreateTrainableEnsembleForUser(group.Key);
-                personal.InitializeTrainingPrior(learnedPrior);
+                personal.InitializeTrainingPrior(learnedPrior, globalEnsemble.GetDiagnosticsSnapshot().ModelFeatureDerivationVersion);
                 personal.SetPinnedNeuralTrainingPrior(neuralPrior);
-                personal.SetSeedAcceptanceObservations(personalHoldout.Select(row => row.ObservationId).Distinct().Where(priorAcceptanceIds.Contains).ToArray());
+                personal.SetSeedAcceptanceObservations(personalHoldout.Where(row => priorAcceptanceIds.Contains(row.ObservationId)
+                    || (row.ObservationAliases?.Any(priorAcceptanceIds.Contains) ?? false)).Select(row => row.ObservationId).Distinct().ToArray());
                 preparedModels[group.Key] = personal;
             }
 
@@ -381,6 +385,7 @@ internal sealed class TrainingService : IDisposable
     /// <param name="genreStudioIdf">Library-wide genre/studio IDF rarity table.</param>
     /// <param name="libraryItemMetadata">Item metadata map from the live library.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="registry">Optional personal-model resolver for required identity-store integrity.</param>
     /// <returns>The pooled examples and the same live-account recommendation partition used to build them.</returns>
     private TrainingBatch BuildTrainingExamples(
         IScoringStrategy strategy,
@@ -388,7 +393,8 @@ internal sealed class TrainingService : IDisposable
         IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts,
         IReadOnlyDictionary<string, double>? genreStudioIdf,
         LibraryItemMetadata? libraryItemMetadata,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IPerUserEnsembleRegistry? registry = null)
     {
         var inputs = PrepareTrainingInputs(previousResults, libraryItemMetadata, cancellationToken);
         if (inputs is null)
@@ -414,7 +420,38 @@ internal sealed class TrainingService : IDisposable
             _ => null
         };
         var (examples, organicCount, _, discoveryCount) = TrainingDataBuilder.BuildExamples(scopedResults, allProfiles, discoveryFeedback, seriesEpisodeCounts, genreStudioIdf, libraryItemMetadata, featureMeans, cancellationToken);
-        examples = MergeChoiceHistory(examples, scopedResults, allProfiles, libraryItemMetadata, cancellationToken);
+        var captures = examples.Where(row => row.Choice is not null).ToArray();
+        var deferredIdentities = 0;
+        try
+        {
+            if (ObservationIdentities is not null)
+            {
+                var required = strategy is EnsembleScoringStrategy scoring && scoring.GetDiagnosticsSnapshot().ModelFeatureDerivationVersion >= 3;
+                required |= registry is not null && allProfiles.Any(profile => registry.GetDiagnostics(profile.UserId).ModelFeatureDerivationVersion >= 3);
+                examples = ObservationIdentities.Normalize(examples, IdentityReferences(examples, scopedResults, allProfiles, libraryItemMetadata), required);
+                captures = ObservationIdentities.NormalizeCapturedChoices(captures).ToArray();
+                deferredIdentities += ObservationIdentities.Capacity.DeferredExamples;
+            }
+
+            examples = captures.Length == 0
+                ? MergeChoiceHistory(examples, scopedResults, allProfiles, libraryItemMetadata, cancellationToken)
+                : MergeChoiceHistoryWithCaptures(examples, scopedResults, allProfiles, libraryItemMetadata, captures, cancellationToken);
+            if (ObservationIdentities is not null)
+            {
+                examples = ObservationIdentities.Normalize(examples, IdentityReferences(examples, scopedResults, allProfiles, libraryItemMetadata));
+                deferredIdentities += ObservationIdentities.Capacity.DeferredExamples;
+                // Older captures remain intact in replay, but cannot pad the new input/binding contract.
+                examples = examples.Where(row => row.Features.FeatureDerivationVersion == CandidateFeatures.CurrentFeatureDerivationVersion).ToList();
+                RequalifyBoundChoiceContrasts(examples);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            _pluginLog.LogWarning(LogSource, "Training deferred: permanent observation or choice bindings are unavailable; existing models retained.", exception, _logger);
+            return new TrainingBatch([], scopedResults);
+        }
+
+        ReportIdentityCapacity(deferredIdentities);
         examples = TrainingMath.FilterEffectiveExamples(examples, DateTime.UtcNow, LearnedScoringStrategy.MinSampleWeight).ToList();
         var positiveCount = examples.Count(example => example.Label > .5);
         var contrastCount = examples.Count(example => example.IsContrastSample);
@@ -424,6 +461,26 @@ internal sealed class TrainingService : IDisposable
             + $"({organicCount} organic, {contrastCount} qualified fitting contrasts, {discoveryCount} discovery).",
             _logger);
         return new TrainingBatch(examples, scopedResults);
+    }
+
+    private static void RequalifyBoundChoiceContrasts(List<TrainingExample> examples)
+    {
+        var engaged = examples.Where(row => row.IsObserved && row.HasStableObservationId)
+            .Select(row => (row.UserId, row.ObservationId)).ToHashSet();
+        // Binding conflicts can invalidate a replayed choice after its contrasts were built.
+        // Such orphaned comparisons must not become a negative-only fitting cohort.
+        RecommendationChoiceHistory.ApplyOpportunityContrasts(examples, DateTime.UtcNow, engaged);
+    }
+
+    private void ReportIdentityCapacity(int deferred)
+    {
+        if (ObservationIdentities is { } identities && (identities.Capacity.Limited || deferred > 0))
+        {
+            _pluginLog.LogWarning(
+                LogSource,
+                $"Observation identity capacity limited: {deferred} examples withheld, {identities.Capacity.Aliases} aliases retained. Existing bound evidence remains trainable; unused bindings are compacted automatically. Retire obsolete reference-only titles or migrate/increase identity-store capacity without deleting required bindings.",
+                logger: _logger);
+        }
     }
 
     private TrainingInputs? PrepareTrainingInputs(IReadOnlyList<RecommendationResult> previousResults, LibraryItemMetadata? metadata, CancellationToken cancellationToken)
@@ -452,6 +509,60 @@ internal sealed class TrainingService : IDisposable
         return new TrainingInputs(allProfiles, previousResults);
     }
 
+    private static TrainingObservationIdentityStore.Reference[] IdentityReferences(IReadOnlyList<TrainingExample> examples, IReadOnlyList<RecommendationResult> previous, Collection<UserWatchProfile> profiles, LibraryItemMetadata? metadata)
+    {
+        var ids = TrainingDataBuilder.BuildTitleIdLookup(previous, profiles, metadata);
+        var references = new HashSet<TrainingObservationIdentityStore.Reference>();
+        var chosen = examples.Where(row => row.Choice?.ChosenItemId is { } item && item != Guid.Empty).ToArray();
+        var needed = chosen.Select(row => (row.UserId, row.Choice!.ChosenItemId!.Value)).ToHashSet();
+        var selectedSources = new Dictionary<(Guid User, Guid Item), TrainingObservationIdentityStore.Reference>();
+        foreach (var profile in profiles)
+        {
+            foreach (var row in profile.WatchedItems)
+            {
+                var reference = WatchedIdentityReference(profile.UserId, row, ids);
+                references.Add(reference);
+                if (needed.Contains((profile.UserId, row.ItemId)))
+                {
+                    selectedSources.TryAdd((profile.UserId, row.ItemId), reference);
+                }
+            }
+        }
+
+        foreach (var result in previous)
+        {
+            foreach (var item in result.Recommendations.Concat(result.TrainingContrasts ?? []))
+            {
+                references.Add(new(result.UserId, item.ItemId, ids.GetValueOrDefault(item.ItemId), string.Equals(item.ItemType, "Series", StringComparison.OrdinalIgnoreCase)));
+            }
+        }
+
+        foreach (var row in chosen)
+        {
+            var item = row.Choice!.ChosenItemId!.Value;
+            references.Add(selectedSources.GetValueOrDefault((row.UserId, item), new(row.UserId, item, ids.GetValueOrDefault(item), row.Features.IsSeries)));
+        }
+
+        foreach (var row in examples.Where(row => row.Choice is { Alternatives.IsDefaultOrEmpty: false }))
+        {
+            foreach (var alternative in row.Choice!.Alternatives.Where(alternative => alternative?.LibraryItemId is { } item && item != Guid.Empty))
+            {
+                var item = alternative.LibraryItemId!.Value;
+                references.Add(new(row.UserId, item, ids.GetValueOrDefault(item), alternative.Features.IsSeries));
+            }
+        }
+
+        return references.ToArray();
+    }
+
+    private static TrainingObservationIdentityStore.Reference WatchedIdentityReference(Guid user, WatchedItemInfo row, IReadOnlyDictionary<Guid, int> titleIds)
+    {
+        var parent = row.SeriesId.GetValueOrDefault();
+        var title = parent != Guid.Empty ? parent : row.ItemId;
+        var provider = parent == Guid.Empty && string.Equals(row.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) ? 0 : titleIds.GetValueOrDefault(title);
+        return new(user, title, provider, parent != Guid.Empty || string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase));
+    }
+
     internal static IReadOnlyList<RecommendationResult> ScopePreviousResultsByUser(IReadOnlyList<RecommendationResult> previousResults, Collection<UserWatchProfile> profiles)
     {
         var profilesByUser = profiles.ToDictionary(profile => profile.UserId);
@@ -461,6 +572,9 @@ internal sealed class TrainingService : IDisposable
     }
 
     private List<TrainingExample> MergeChoiceHistory(List<TrainingExample> examples, IReadOnlyList<RecommendationResult> previousResults, Collection<UserWatchProfile> allProfiles, LibraryItemMetadata? libraryItemMetadata, CancellationToken cancellationToken)
+        => MergeChoiceHistoryWithCaptures(examples, previousResults, allProfiles, libraryItemMetadata, null, cancellationToken);
+
+    private List<TrainingExample> MergeChoiceHistoryWithCaptures(List<TrainingExample> examples, IReadOnlyList<RecommendationResult> previousResults, Collection<UserWatchProfile> allProfiles, LibraryItemMetadata? libraryItemMetadata, IReadOnlyList<TrainingExample>? captures, CancellationToken cancellationToken)
     {
         if (ChoiceHistory is null)
         {
@@ -474,11 +588,21 @@ internal sealed class TrainingService : IDisposable
             .Select(title => (User: profile.UserId, Title: title))).ToHashSet();
 
         var canUseLibraryItem = ReplayItemPermission(profilesByUser, libraryItemMetadata);
-        var canUseCapturedItem = CapturedItemPermission(profilesByUser, libraryItemMetadata, cancellationToken);
+        var originalPermission = CapturedItemPermission(profilesByUser, libraryItemMetadata, cancellationToken);
+        var canUseCapturedItem = originalPermission;
+        if (ObservationIdentities is not null)
+        {
+            var currentTitles = ReplayTitleKeys(libraryItemMetadata, cancellationToken);
+            canUseCapturedItem = (user, item, observation) => originalPermission?.Invoke(user, item, observation) == true
+                || ObservationIdentities.Matches(user, item, observation, currentTitles?.TryGetValue(item, out var title) == true
+                    ? TrainingExample.CreateProviderObservationId(user, title.TmdbId, title.MediaType)
+                    : TrainingExample.CreateLibraryObservationId(user, item));
+        }
+
         var eligible = libraryItemMetadata?.AllowedItemIds is not null && libraryItemMetadata.Value.AllowedTitleKeys is not null
             ? ChoiceHistory.CaptureEligibleReplayTitles(examples, activeUserIds, canUseLibraryItem!, canUseCapturedItem ?? ((user, item, observation) => observation == TrainingExample.CreateLibraryObservationId(user, item)), cancellationToken)
             : null;
-        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, eligible, canUseLibraryItem, canUseCapturedItem);
+        examples = ChoiceHistory.Merge(examples, activeUserIds, DateTime.UtcNow, engaged, new RecommendationChoiceHistory.ReplayScope(eligible, canUseLibraryItem, canUseCapturedItem), ObservationIdentities?.Capacity.WithheldIdentities, captures);
         // Only the bounded caller wait belongs to fitting; atomic I/O remains managed.
         if (!ChoiceHistory.SaveAsync(cancellationToken).GetAwaiter().GetResult())
         {

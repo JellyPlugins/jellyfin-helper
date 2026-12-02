@@ -11,6 +11,9 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 /// <param name="VirtualItems">Shared virtual-media detector.</param>
 public sealed record PlaylistLibraryServices(IPluginConfigurationService? Configuration, VirtualItemDetector? VirtualItems)
 {
+    /// <summary>Gets the shared publication-only history for the fourteen-day repeat policy.</summary>
+    internal PlaylistExposureHistory? ExposureHistory { get; init; }
+
     /// <summary>Gets the optional authoritative linked-child service used for collection-only movie identities.</summary>
     public ILinkedChildrenService? LinkedChildren { get; init; }
 

@@ -15,6 +15,12 @@ public sealed class HistoricalRecencyTests
     private static readonly DateTime Release = new(2026, 7, 1, 0, 0, 0, DateTimeKind.Utc);
     private static readonly DateTime Added = Prediction.AddDays(-7);
 
+    private static TitleScoringMetadataSnapshot Numeric(Guid item, bool series = false) => new()
+    {
+        SourceItemId = item, IsSeries = series, AcquiredAtUtc = Added,
+        PremiereDate = Release, DateCreated = Added, Year = 2026
+    };
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -38,6 +44,169 @@ public sealed class HistoricalRecencyTests
         AssertRecency(positive, hasPremiere ? Release : Added, Added, Prediction);
     }
 
+    [Fact]
+    public void LegacyColdStartWithoutNumericMetadataMarksEveryNumericCoordinateUnknown()
+    {
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var recommendation = new RecommendedItem { ItemId = item, ItemType = "Movie", Genres = ["Drama"] };
+        var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [recommendation] };
+        var profile = new UserWatchProfile
+        {
+            UserId = user,
+            WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = Prediction.AddDays(2), Genres = ["Drama"] }]
+        };
+
+        var example = Assert.Single(TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples);
+
+        Assert.False(example.Features.HasRatingMetadata);
+        Assert.False(example.Features.HasRecencyMetadata);
+        Assert.False(example.Features.HasLibraryAddedMetadata);
+        Assert.False(example.Features.HasYearMetadata);
+        Assert.Equal(.5, example.Features.CombinedCriticScore);
+        Assert.Equal(.5, example.Features.RecencyScore);
+        Assert.Equal(.5, example.Features.LibraryAddedRecency);
+        Assert.Equal(.5, example.Features.YearProximityScore);
+    }
+
+    [Theory]
+    [InlineData("premiere")]
+    [InlineData("added")]
+    [InlineData("both")]
+    [InlineData("premiere-with-added")]
+    public void LegacyColdStartTreatsDefaultDateSentinelsAsMissing(string state)
+    {
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var recommendation = new RecommendedItem { ItemId = item, ItemType = "Movie", Genres = ["Drama"] };
+        if (state != "added") recommendation.PremiereDate = default(DateTime);
+        if (state is "added" or "both") recommendation.DateCreated = default(DateTime);
+        if (state == "premiere-with-added") recommendation.DateCreated = Added;
+        var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [recommendation] };
+        var profile = new UserWatchProfile
+        {
+            UserId = user,
+            WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = Prediction.AddDays(2) }]
+        };
+
+        var features = Assert.Single(TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples).Features;
+        var hasAdded = state == "premiere-with-added";
+        Assert.Equal(hasAdded, features.HasRecencyMetadata);
+        Assert.Equal(hasAdded, features.HasLibraryAddedMetadata);
+        var expected = hasAdded ? ContentScoring.ComputeRecencyScore(Added, Prediction) : .5;
+        Assert.Equal(expected, features.RecencyScore);
+        Assert.Equal(expected, features.LibraryAddedRecency);
+    }
+
+    [Theory]
+    [InlineData(null, null, false)]
+    [InlineData(float.NaN, float.PositiveInfinity, false)]
+    [InlineData(-1f, -1f, false)]
+    [InlineData(0f, null, true)]
+    [InlineData(null, 0f, true)]
+    [InlineData(8f, 20f, true)]
+    [InlineData(float.NaN, 20f, true)]
+    public void ReconstructedRatingsPreserveKnownZeroAndImputeOnlyUnavailableNumericInputs(float? community, float? critic, bool known)
+    {
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var recommendation = new RecommendedItem { ItemId = item, ItemType = "Movie", CommunityRating = community, CriticRating = critic };
+        var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [recommendation] };
+        var profile = new UserWatchProfile
+        {
+            UserId = user,
+            WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = "Movie", Played = true, LastPlayedDate = Prediction.AddDays(2) }]
+        };
+        var features = Assert.Single(TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples).Features;
+        var observed = ContentScoring.ComputeCombinedCriticScore(community, critic);
+        Assert.Equal(known, features.HasRatingMetadata);
+        Assert.Equal(observed, features.CombinedCriticScore);
+        var raw = features.ToVector();
+        var means = Enumerable.Repeat(.73, CandidateFeatures.FeatureCount).ToArray();
+        var model = features.ToModelVector(means);
+        Assert.Equal(known ? observed : .73, model[(int)FeatureIndex.CombinedCriticScore]);
+        Assert.Equal(.73, model[(int)FeatureIndex.RecencyScore]);
+        Assert.Equal(.73, model[(int)FeatureIndex.LibraryAddedRecency]);
+        Assert.Equal(.73, model[(int)FeatureIndex.YearProximityScore]);
+        Assert.Equal(raw, features.ToVector());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EpochCreationSentinelsStayUnknownWithoutDiscardingAGenuinePremiereDate(bool premiere)
+    {
+        var recommendation = new RecommendedItem { DateCreated = DateTime.UnixEpoch, PremiereDate = premiere ? Release : null };
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, recommendation, Prediction, 2026);
+        Assert.False(features.HasLibraryAddedMetadata);
+        Assert.Equal(premiere, features.HasRecencyMetadata);
+        var means = Enumerable.Repeat(.73, CandidateFeatures.FeatureCount).ToArray();
+        var model = features.ToModelVector(means);
+        Assert.Equal(.73, model[(int)FeatureIndex.LibraryAddedRecency]);
+        Assert.Equal(premiere ? ContentScoring.ComputeRecencyScore(Release, Prediction) : .73, model[(int)FeatureIndex.RecencyScore]);
+    }
+
+    [Fact]
+    public void HistoricalChoiceProjectionPreservesAMissingCreationDateRatherThanInventingAnEpochObservation()
+    {
+        var method = typeof(TrainingDataBuilder).GetMethod("ProjectHistoricalChoice", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true };
+        var recommendation = Assert.IsType<RecommendedItem>(method.Invoke(null, [row, Prediction]));
+        Assert.Null(recommendation.DateCreated);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void EpisodeChoicesUseOnlyTheAcceptedParentsCreationDateIncludingUnknownDates(bool accepted, bool dated)
+    {
+        var parent = Guid.NewGuid();
+        var numeric = Numeric(parent, series: true) with { AcquiredAtUtc = accepted ? Added : Prediction.AddTicks(1), DateCreated = dated ? Added : null, CommunityRating = 8 };
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = parent, Played = true, DateCreated = Added.AddDays(1), Year = 2026, CommunityRating = 1, ScoringMetadata = numeric };
+        var method = typeof(TrainingDataBuilder).GetMethod("ProjectHistoricalChoice", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var recommendation = Assert.IsType<RecommendedItem>(method.Invoke(null, [row, Prediction]));
+        Assert.Equal(accepted && dated ? Added : (DateTime?)null, recommendation.DateCreated);
+        var reconstructed = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        var aggregated = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
+        TrainingFeatureComputer.ApplyRecommendationNumericMetadata(reconstructed, recommendation, Prediction, 2026);
+        TrainingFeatureComputer.ApplyNumericMetadata(aggregated, numeric, Prediction, 2026);
+        Assert.Equal(aggregated.HasLibraryAddedMetadata, reconstructed.HasLibraryAddedMetadata);
+        Assert.Equal(aggregated.LibraryAddedRecency, reconstructed.LibraryAddedRecency);
+        Assert.Equal(aggregated.RecencyScore, reconstructed.RecencyScore);
+        Assert.Equal(aggregated.HasRatingMetadata, reconstructed.HasRatingMetadata);
+        Assert.Equal(aggregated.CombinedCriticScore, reconstructed.CombinedCriticScore);
+        Assert.Equal(accepted ? 8 : (float?)null, recommendation.CommunityRating);
+        Assert.Equal(1, row.CommunityRating);
+        Assert.Equal(Added.AddDays(1), row.DateCreated);
+    }
+
+    [Fact]
+    public void ASeriesChoiceRetainsItsSelectedPhysicalParentRatherThanTheLaterWatchedDuplicate()
+    {
+        var user = Guid.NewGuid();
+        var selectedParent = Guid.NewGuid();
+        var laterParent = Guid.NewGuid();
+        var selectedEpisode = Guid.NewGuid();
+        var alternative = Guid.NewGuid();
+        var profile = new UserWatchProfile
+        {
+            UserId = user, WatchedItems =
+            [
+                new WatchedItemInfo { ItemId = selectedEpisode, ItemType = "Episode", SeriesId = selectedParent, SeriesTmdbId = 11, Played = true, LastPlayedDate = Prediction.AddDays(1), DateCreated = Added, ScoringMetadata = Numeric(selectedParent, true) },
+                new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = laterParent, SeriesTmdbId = 11, Played = true, LastPlayedDate = Prediction.AddDays(2), DateCreated = Added, ScoringMetadata = Numeric(laterParent, true) }
+            ]
+        };
+        var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [new RecommendedItem { ItemId = alternative, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion } }] };
+        var examples = TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples;
+        var chosen = Assert.Single(examples, row => row.Choice is not null);
+        Assert.Equal(selectedEpisode, chosen.Choice!.ChosenItemId);
+        Assert.Equal(TrainingExample.CreateLibraryObservationId(user, selectedParent), Assert.Single(chosen.ObservationAliases!));
+        Assert.DoesNotContain(TrainingExample.CreateLibraryObservationId(user, laterParent), chosen.ObservationAliases!);
+    }
+
     [Theory]
     [InlineData("Movie", true)]
     [InlineData("Movie", false)]
@@ -45,13 +214,25 @@ public sealed class HistoricalRecencyTests
     public void OrganicStandalone_UsesDatedWatchOrStableHistoricalFallback(string type, bool dated)
     {
         var user = Guid.NewGuid();
-        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = type, Played = true, Year = 2026, DateCreated = Added, LastPlayedDate = dated ? Prediction : null }] };
+        var item = Guid.NewGuid();
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = item, ItemType = type, Played = true, Year = 2026, DateCreated = Added, LastPlayedDate = dated ? Prediction : null, ScoringMetadata = Numeric(item, type == "Series") }] };
         var fallback = new RecommendationResult { UserId = user, GeneratedAt = Prediction };
 
         var built = TrainingDataBuilder.BuildExamples(dated ? [] : [fallback], [profile], TestContext.Current.CancellationToken);
 
         Assert.Equal(1, built.OrganicCount);
-        AssertRecency(Assert.Single(built.Examples), Release, Added, Prediction);
+        var example = Assert.Single(built.Examples);
+        if (dated)
+        {
+            AssertRecency(example, Release, Added, Prediction);
+        }
+        else
+        {
+            Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
+            Assert.False(example.Features.HasRecencyMetadata);
+            Assert.Equal(.5, example.Features.RecencyScore);
+            Assert.Empty(TrainingMath.FilterEffectiveExamples([example], Prediction, LearnedScoringStrategy.MinSampleWeight));
+        }
     }
 
     [Fact]
@@ -61,8 +242,8 @@ public sealed class HistoricalRecencyTests
         var series = Guid.NewGuid();
         var profile = new UserWatchProfile { UserId = user, WatchedItems =
         [
-            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction.AddDays(-3), DateCreated = Added },
-            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction, DateCreated = Added.AddDays(1) }
+            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction.AddDays(-3), DateCreated = Added, ScoringMetadata = Numeric(series, true) },
+            new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, Year = 2026, LastPlayedDate = Prediction, DateCreated = Added.AddDays(1), ScoringMetadata = Numeric(series, true) }
         ] };
 
         var built = TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken);
@@ -111,7 +292,8 @@ public sealed class HistoricalRecencyTests
 
         var example = Assert.Single(built.Examples);
         Assert.Equal(interaction, example.GeneratedAtUtc); // Example weight follows the outcome; the feature does not.
-        Assert.Equal(recorded ? stored.RecencyScore : ContentScoring.ComputeRecencyScore(Release, Prediction), example.Features.RecencyScore);
+        Assert.Equal(recorded ? stored.RecencyScore : .5, example.Features.RecencyScore);
+        if (!recorded) Assert.False(example.Features.HasRecencyMetadata);
         Assert.Equal(recorded ? stored.LibraryAddedRecency : 0.5, example.Features.LibraryAddedRecency);
         if (recorded)
         {

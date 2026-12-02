@@ -273,11 +273,12 @@ internal static class DiscoveryFeedbackExampleBuilder
 
         var genreSimilarity = SimilarityComputer.ComputeGenreSimilarity(genres, genrePreferences);
 
-        var combinedCriticScore = ContentScoring.ComputeCombinedCriticScore(entry.HasRatingMetadata == false ? null : (float?)entry.TmdbRating, null);
+        var hasRating = entry.HasRatingMetadata ?? (double.IsFinite(entry.TmdbRating) && entry.TmdbRating > 0);
+        var hasPopularity = entry.HasPopularityMetadata ?? (double.IsFinite(entry.Popularity) && entry.Popularity > 0);
+        var combinedCriticScore = ContentScoring.ComputeCombinedCriticScore(hasRating ? (float?)entry.TmdbRating : null, null);
 
-        var recencyScore = entry.Year is { } year and >= 1 and <= 9999
-            ? ContentScoring.ComputeRecencyScore(new DateTime(year, 7, 1, 0, 0, 0, DateTimeKind.Utc), DateTimeNormalization.ToUtc(entry.ShownAtUtc))
-            : 0.5;
+        // Unrecorded legacy feedback retained a year, not the original release date.
+        var recencyScore = .5;
 
         var yearProximityScore = ContentScoring.ComputeYearProximity(entry.Year, avgYear);
 
@@ -300,15 +301,18 @@ internal static class DiscoveryFeedbackExampleBuilder
             HasGenreEvidence = genreSet.Count > 0 && genrePreferences.Count > 0,
             GenreSimilarity = genreSimilarity,
             CombinedCriticScore = combinedCriticScore,
-            HasRatingMetadata = entry.HasRatingMetadata,
+            HasRatingMetadata = hasRating,
             RecencyScore = recencyScore,
+            HasRecencyMetadata = false,
+            HasLibraryAddedMetadata = false,
+            HasYearMetadata = entry.Year is >= 1 and <= 9999,
             YearProximityScore = yearProximityScore,
             GenreCount = genreSet.Count,
             IsSeries = isSeries,
             PeopleSimilarity = peopleSimilarity,
             HasPeopleMetadata = entry.KnownPeople is not null,
             PopularityScore = popularityScore,
-            HasPopularityMetadata = entry.HasPopularityMetadata,
+            HasPopularityMetadata = hasPopularity,
 
             CollaborativeScore = 0.5,
             StudioMatch = false,
@@ -338,19 +342,18 @@ internal static class DiscoveryFeedbackExampleBuilder
         features.GenreDominanceRatio = dominanceRatio;
         features.GenreAffinityGap = affinityGap;
 
-        // Impute the uncomputable placeholders to the training-set means, identically to discovery
-        // inference (ExternalCandidateFeatureBuilder.Build), so discovery train/serve stay in parity.
+        // Preserve observed fields; each model imputes only its own vector copy.
         if (entry.KnownPeople is not null)
         {
             features.MarkExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
         }
 
-        if (entry.HasRatingMetadata == true)
+        if (hasRating)
         {
             features.MarkExternalFeatureKnown(FeatureIndex.CombinedCriticScore);
         }
 
-        if (entry.HasPopularityMetadata == true)
+        if (hasPopularity)
         {
             features.MarkExternalFeatureKnown(FeatureIndex.PopularityScore);
         }

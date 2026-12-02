@@ -4,6 +4,7 @@ using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
@@ -19,6 +20,127 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// <summary>Real ranking-pipeline counterprobes with synthetic v6 predictors, never private production fixtures.</summary>
 public sealed class EngineContentFitTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MissingOrDamagedOwnerPublicationCannotBecomeSyntheticPlaylistFeedback(bool damaged)
+    {
+        var missing = Guid.NewGuid();
+        var published = Guid.NewGuid();
+        var exposure = new PlaylistExposureHistory
+        {
+            RecoverPublished = owner => owner == missing && damaged ? throw new IOException("owner publication unavailable") : []
+        };
+        var publishedItem = new RecommendedItem
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", Score = .84,
+            ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .8 }
+        };
+        var actual = new RecommendationResult { UserId = published, GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [publishedItem] };
+        exposure.ReplayPublished(published, new PlaylistExposureHistory.Publication(Guid.NewGuid(), actual.GeneratedAt,
+            [new(publishedItem.ItemId, 0, false)], [publishedItem.ItemId], actual));
+        var harness = EngineTestFactory.Create(publicationHistory: exposure);
+        using var engine = harness.Engine;
+        harness.ConfigService.Setup(config => config.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SyncRecommendationsToPlaylist = true });
+        var unshown = new RecommendationResult { UserId = missing, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .9 }], TrainingContrasts = [new() { ItemId = Guid.NewGuid() }] };
+        var generic = new RecommendationResult { UserId = published, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .95 }] };
+        var sources = Assert.IsType<IReadOnlyList<RecommendationResult>>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+            .GetMethod("ResolvePublishedTrainingSources", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [new[] { unshown, generic }]), exactMatch: false);
+        var missingSource = Assert.Single(sources, source => source.UserId == missing);
+        Assert.Empty(missingSource.Recommendations);
+        Assert.Null(missingSource.TrainingContrasts);
+        Assert.Equal(unshown.GeneratedAt, missingSource.GeneratedAt);
+        var actualSource = Assert.Single(sources, source => source.UserId == published);
+        var retained = Assert.Single(actualSource.Recommendations);
+        Assert.Equal(publishedItem.ItemId, retained.ItemId);
+        Assert.Equal(publishedItem.Score, retained.Score);
+        Assert.Equal(publishedItem.ScoringFeatures!.ToVector(), retained.ScoringFeatures!.ToVector());
+        Assert.Equal(actual.GeneratedAt, actualSource.GeneratedAt);
+        Assert.Single(unshown.Recommendations);
+        Assert.Single(generic.Recommendations);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GenericApiAndMultiOwnerBatchesNeverReadPlaylistExposureOrRotateForItsFailures(bool hasHistory)
+    {
+        var reads = 0;
+        var exposure = new PlaylistExposureHistory
+        {
+            RecoverPublished = _ => { reads++; throw new IOException("one owner's exposure history is unavailable"); }
+        };
+        var harness = EngineTestFactory.Create(publicationHistory: exposure);
+        using var engine = harness.Engine;
+        var first = new UserWatchProfile { UserId = Guid.NewGuid(), UserName = "first" };
+        var second = new UserWatchProfile { UserId = Guid.NewGuid(), UserName = "second" };
+        var watched = new Movie { Id = Guid.NewGuid(), Path = "/media/watched.mkv", Genres = ["Drama"] };
+        if (hasHistory)
+        {
+            foreach (var profile in new[] { first, second }) profile.WatchedItems.Add(new WatchedItemInfo { ItemId = watched.Id, ItemType = "Movie", Genres = ["Drama"], Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        }
+
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([first, second]);
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(first.UserId)).Returns(first);
+        harness.ConfigService.Setup(config => config.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SyncRecommendationsToPlaylist = true });
+        var movies = Enumerable.Range(0, 10).Select(index => new Movie { Id = Guid.NewGuid(), Name = "Candidate " + index, Path = "/media/" + index + ".mkv", Genres = ["Drama"], CommunityRating = 9 - (index * .1f), DateCreated = DateTime.UtcNow.AddDays(-2) }).Cast<BaseItem>().ToList();
+        movies.Add(watched);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? movies : []);
+        var one = engine.GetRecommendations(first.UserId, 2, TestContext.Current.CancellationToken);
+        Assert.NotNull(one);
+        Assert.Equal(2, one.Recommendations.Count);
+        Assert.Null(one.PlaylistCandidates);
+        Assert.DoesNotContain("PlaylistCandidates", JsonSerializer.Serialize(one), StringComparison.Ordinal);
+        var batch = engine.GetAllRecommendations(2, TestContext.Current.CancellationToken);
+        Assert.Equal(2, batch.Count);
+        Assert.All(batch, result => Assert.Equal(2, result.Recommendations.Count));
+        Assert.All(batch, result =>
+        {
+            Assert.NotNull(result.PlaylistCandidates);
+            Assert.NotNull(result.PlaylistSelectionSeed);
+            Assert.Equal(hasHistory, result.PlaylistTargetSeriesShare.HasValue);
+            Assert.DoesNotContain("PlaylistCandidates", JsonSerializer.Serialize(result), StringComparison.Ordinal);
+            Assert.DoesNotContain("PlaylistSelectionSeed", JsonSerializer.Serialize(result), StringComparison.Ordinal);
+            Assert.DoesNotContain("PlaylistTargetSeriesShare", JsonSerializer.Serialize(result), StringComparison.Ordinal);
+        });
+        Assert.Equal(0, reads);
+    }
+
+    [Fact]
+    public void APlaylistEnabledBatchReusesSelectedAndContrastPredictionsWithoutRescoringThem()
+    {
+        var scoreCalls = new Dictionary<double, int>();
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("capture");
+        strategy.SetupGet(value => value.NameKey).Returns("capture");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns((CandidateFeatures features) =>
+        {
+            scoreCalls[features.CombinedCriticScore] = scoreCalls.GetValueOrDefault(features.CombinedCriticScore) + 1;
+            return .9;
+        });
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(new ScoreExplanation { FinalScore = .9, StrategyName = "capture" });
+        var harness = EngineTestFactory.Create(strategy.Object);
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"], LastPlayedDate = DateTime.UtcNow.AddDays(-1) }] };
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.ConfigService.Setup(config => config.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SyncRecommendationsToPlaylist = true });
+        var movies = Enumerable.Range(0, 20).Select(index => (BaseItem)new Movie { Id = Guid.NewGuid(), Name = "Candidate " + index, Path = "/media/" + index + ".mkv", Genres = ["Drama"], CommunityRating = 7 + (index * .1f) }).ToList();
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? movies : []);
+        var result = Assert.Single(engine.GetAllRecommendations(3, TestContext.Current.CancellationToken));
+        Assert.NotNull(result.PlaylistCandidates);
+        Assert.Equal(15, result.PlaylistCandidates.Count);
+        Assert.All(result.Recommendations, item =>
+        {
+            Assert.Equal(1, scoreCalls[item.ScoringFeatures!.CombinedCriticScore]);
+            Assert.Same(item, Assert.Single(result.PlaylistCandidates, candidate => candidate.ItemId == item.ItemId));
+        });
+        Assert.NotNull(result.TrainingContrasts);
+        Assert.All(result.TrainingContrasts, item => Assert.Equal(2, scoreCalls[item.ScoringFeatures!.CombinedCriticScore]));
+        Assert.All(result.PlaylistCandidates, item => Assert.Equal(.9, item.Score));
+        Assert.Equal(movies.Count, scoreCalls.Count);
+    }
+
     private static readonly string[] StoryTags = ["anime", "shounen", "pirate", "friendship", "super power"];
     private static readonly string[] Genres = ["Animation", "Action & Adventure"];
 
@@ -640,7 +762,7 @@ public sealed class EngineContentFitTests
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1);
         var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), heuristic);
         typeof(EnsembleScoringStrategy).GetField("_acceptedPrediction", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(ensemble, new AcceptedPrediction(heuristic, learned, neural.CapturePredictionSnapshot(), new AdmissionMixture(.66, .09), .3));
+            .SetValue(ensemble, new AcceptedPrediction(heuristic, learned, neural.CapturePredictionSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion), new AdmissionMixture(.66, .09), .3, CandidateFeatures.CurrentFeatureDerivationVersion));
         var harness = EngineTestFactory.Create(ensemble);
         using var lifetime = harness.Engine;
         var user = Guid.NewGuid();
@@ -663,6 +785,7 @@ public sealed class EngineContentFitTests
             : harness.Engine.GetRecommendations(user, 3, TestContext.Current.CancellationToken)!;
         var chosen = Assert.Single(result.Recommendations, item => item.ItemId == story.Id);
         var broad = Assert.Single(result.Recommendations, item => item.ItemId == family.Id);
+        Assert.Equal(.75, ensemble.GetDiagnosticsSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion).EffectiveAlpha, precision: 12);
         Assert.True(learned.Score(chosen.ScoringFeatures!) < learned.Score(broad.ScoringFeatures!));
         Assert.True(chosen.Score > broad.Score);
         Assert.Equal(story.Id, result.Recommendations[0].ItemId);

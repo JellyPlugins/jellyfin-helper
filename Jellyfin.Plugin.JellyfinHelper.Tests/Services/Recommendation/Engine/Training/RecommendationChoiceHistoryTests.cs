@@ -14,6 +14,109 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Tr
 public sealed class RecommendationChoiceHistoryTests
 {
     [Fact]
+    public void AChoiceFirstCapturedDuringCapacityWithholdingRetainsAllOriginalAlternatives()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        var withheld = original.Choice!.Alternatives[0];
+        var available = new RecommendationChoiceAlternative(Identity(false), withheld.Features.Copy());
+        original.Choice = original.Choice with { Alternatives = [withheld, available] };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("first-capture-during-capacity.json");
+        var active = new HashSet<Guid> { user };
+        var history = new RecommendationChoiceHistory(files, path);
+        var limited = history.Merge([original], active, now, unavailableIdentities: new HashSet<Guid> { withheld.ObservationId });
+        Assert.Equal(available.ObservationId, Assert.Single(Assert.Single(limited, row => row.Choice is not null).Choice!.Alternatives).ObservationId);
+        Assert.True(history.Save());
+        var restored = new RecommendationChoiceHistory(files, path).Merge([original.Copy(null)], active, now);
+        var choice = Assert.Single(restored, row => row.Choice is not null).Choice!;
+        Assert.Equal(2, choice.Alternatives.Length);
+        Assert.Contains(choice.Alternatives, alternative => alternative.ObservationId == withheld.ObservationId);
+        Assert.Equal(original.Choice.RecommendedAtUtc, choice.RecommendedAtUtc);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnavailableAlternativesStayInSavedOriginalsWhileOnlyVerifiedComparisonsReachFitting(bool physicalAlias)
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        var chosenItem = Guid.NewGuid();
+        var blockedItem = Guid.NewGuid();
+        var safeItem = Guid.NewGuid();
+        var blocked = original.Choice!.Alternatives[0] with { LibraryItemId = blockedItem };
+        var safe = new RecommendationChoiceAlternative(Identity(false), blocked.Features.Copy()) { LibraryItemId = safeItem };
+        original.Choice = original.Choice with { ChosenItemId = chosenItem, Alternatives = [blocked, safe] };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("capacity-dormant-comparisons.json");
+        var history = new RecommendationChoiceHistory(files, path);
+        var active = new HashSet<Guid> { user };
+        history.Merge([original], active, now);
+        Assert.True(history.Save());
+        var unavailable = new HashSet<Guid> { physicalAlias ? TrainingExample.CreateLibraryObservationId(user, blockedItem) : blocked.ObservationId };
+        var current = original.Copy(null);
+        var fitting = history.Merge([current], active, now,
+            scope: new RecommendationChoiceHistory.ReplayScope(new HashSet<(Guid, Guid)> { (user, original.ObservationId), (user, safe.ObservationId) }, (_, _) => true, (_, item, _) => item != blockedItem), unavailableIdentities: unavailable);
+        Assert.Equal(safe.ObservationId, Assert.Single(Assert.Single(fitting, row => row.Choice is not null).Choice!.Alternatives).ObservationId);
+        Assert.DoesNotContain(fitting, row => row.IsContrastSample && row.ObservationId == blocked.ObservationId);
+        Assert.True(history.Save());
+        var restored = new RecommendationChoiceHistory(files, path).Merge([current], active, now);
+        var choice = Assert.Single(restored, row => row.Choice is not null).Choice!;
+        Assert.Equal(2, choice.Alternatives.Length);
+        Assert.Equal(original.Choice.RecommendedAtUtc, choice.RecommendedAtUtc);
+        Assert.Equal(original.Choice.ChosenAtUtc, choice.ChosenAtUtc);
+        Assert.Contains(choice.Alternatives, alternative => alternative.ObservationId == blocked.ObservationId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CapacityProtectionDoesNotOverrideKnownNegativeFeedbackOrADeletedOwner(bool removed)
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        var history = new RecommendationChoiceHistory();
+        history.Merge([original], new HashSet<Guid> { user }, now);
+        var negative = original.Copy(null);
+        negative.Label = .1;
+        history.Merge(removed ? [] : [negative], removed ? new HashSet<Guid>() : new HashSet<Guid> { user }, now,
+            unavailableIdentities: new HashSet<Guid> { original.ObservationId });
+        Assert.DoesNotContain(history.Merge([original.Copy(null)], new HashSet<Guid> { user }, now), row => row.Choice is not null || row.IsContrastSample);
+    }
+
+    [Fact]
+    public void EngagementDuringAnIdentityCapacityFailureCannotReviveAfterTheLiveHistoryChanges()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        var unavailable = original.Choice!.Alternatives[0];
+        var engaged = new RecommendationChoiceAlternative(Identity(false), unavailable.Features.Copy());
+        original.Choice = original.Choice with { Alternatives = [unavailable, engaged] };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("engagement-during-capacity.json");
+        var history = new RecommendationChoiceHistory(files, path);
+        var active = new HashSet<Guid> { user };
+        var withheld = new HashSet<Guid> { unavailable.ObservationId };
+        history.Merge([original], active, now);
+        var current = original.Copy(null);
+        history.Merge([current], active, now, engagedTitles: new HashSet<(Guid, Guid)> { (user, engaged.ObservationId) }, unavailableIdentities: withheld);
+        Assert.True(history.Save());
+        var restarted = new RecommendationChoiceHistory(files, path);
+        var later = restarted.Merge([current], active, now, unavailableIdentities: withheld);
+        Assert.DoesNotContain(later, row => row.IsContrastSample && row.ObservationId == engaged.ObservationId);
+        Assert.DoesNotContain(later, row => row.Choice?.Alternatives.Any(alternative => alternative.ObservationId == engaged.ObservationId) == true);
+        var recovered = restarted.Merge([current], active, now);
+        var choice = Assert.Single(recovered, row => row.Choice is not null).Choice!;
+        Assert.Equal(unavailable.ObservationId, Assert.Single(choice.Alternatives).ObservationId);
+        Assert.Equal(original.Choice.RecommendedAtUtc, choice.RecommendedAtUtc);
+    }
+
+    [Fact]
     public void ReplayEligibilityChecksReferencedCopiesRatherThanHashingEveryUsersEntireCatalog()
     {
         var catalog = Enumerable.Range(0, 100_000).Select(_ => Guid.NewGuid()).ToHashSet();
@@ -72,7 +175,7 @@ public sealed class RecommendationChoiceHistoryTests
         var eligible = history.CaptureEligibleReplayTitles([row], new HashSet<Guid> { user }, Physical, Identity, TestContext.Current.CancellationToken);
         Assert.DoesNotContain((user, chosen), eligible);
         Assert.Contains((user, ignored), eligible);
-        Assert.DoesNotContain(history.Merge([row], new HashSet<Guid> { user }, now, eligibleTitles: eligible, canUseLibraryItem: Physical, canUseCapturedItem: Identity), example => example.Choice is not null || example.IsContrastSample);
+        Assert.DoesNotContain(history.Merge([row], new HashSet<Guid> { user }, now, scope: new RecommendationChoiceHistory.ReplayScope(eligible, Physical, Identity)), example => example.Choice is not null || example.IsContrastSample);
         Assert.Equal(original, row.Choice!.ChosenItemId);
     }
 
@@ -98,8 +201,7 @@ public sealed class RecommendationChoiceHistoryTests
             [],
             new HashSet<Guid> { active },
             now,
-            canUseLibraryItem: (user, item) => permissions[user].Contains(item),
-            canUseCapturedItem: (user, item, _) => permissions[user].Contains(item)));
+            scope: new RecommendationChoiceHistory.ReplayScope(CanUseLibraryItem: (user, item) => permissions[user].Contains(item), CanUseCapturedItem: (user, item, _) => permissions[user].Contains(item))));
         Assert.True(history.Save());
         var restarted = new RecommendationChoiceHistory(fs, path);
         var current = original.Copy();
@@ -122,12 +224,12 @@ public sealed class RecommendationChoiceHistoryTests
         var current = original.Copy();
         current.Choice = null;
         var eligible = new HashSet<(Guid User, Guid Title)> { (user, original.ObservationId), (user, original.Choice!.Alternatives[0].ObservationId) };
-        var fitting = history.Merge([current], new HashSet<Guid> { user }, now, eligibleTitles: eligible, canUseLibraryItem: (_, _) => true);
+        var fitting = history.Merge([current], new HashSet<Guid> { user }, now, scope: new RecommendationChoiceHistory.ReplayScope(eligible, (_, _) => true));
         Assert.DoesNotContain(fitting, row => row.Choice is not null || row.IsContrastSample);
         Assert.True(history.Save());
         Assert.Equal(before, fs.File.ReadAllText(path));
         var restarted = new RecommendationChoiceHistory(fs, path);
-        Assert.DoesNotContain(restarted.Merge([current], new HashSet<Guid> { user }, now, eligibleTitles: eligible, canUseLibraryItem: (_, _) => true), row => row.Choice is not null || row.IsContrastSample);
+        Assert.DoesNotContain(restarted.Merge([current], new HashSet<Guid> { user }, now, scope: new RecommendationChoiceHistory.ReplayScope(eligible, (_, _) => true)), row => row.Choice is not null || row.IsContrastSample);
     }
     [Fact]
     public void UnchosenPlaylistAlternativeKeepsItsRelativeSignalAcrossLaterRunsWithoutBecomingAPermanentBan()

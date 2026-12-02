@@ -67,7 +67,7 @@ public sealed class DiscoveryCacheServiceTests : IDisposable
     [Fact]
     public async Task DisposeClosesNewOperationsButAdmittedReadersAndWriterCanFinishWithoutSemaphoreRaces()
     {
-        var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath)
+        using var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath)
         {
             WaitTimeProvider = new ControlledWaitTimeProvider()
         };
@@ -95,11 +95,7 @@ public sealed class DiscoveryCacheServiceTests : IDisposable
         finally
         {
             if (!released) gate.Release();
-            try
-            {
-                await Task.WhenAll(save, read, removal).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-            }
-            finally { cache.Dispose(); }
+            await Task.WhenAll(save, read, removal).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         }
     }
 

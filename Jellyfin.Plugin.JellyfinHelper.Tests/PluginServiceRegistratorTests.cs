@@ -221,7 +221,7 @@ public class PluginServiceRegistratorTests : IDisposable
         sc.AddSingleton(new Mock<ILibraryManager>().Object);
         sc.AddSingleton(new Mock<IUserDataManager>().Object);
         sc.AddSingleton(new Mock<Microsoft.EntityFrameworkCore.IDbContextFactory<Jellyfin.Database.Implementations.JellyfinDbContext>>().Object);
-        sc.AddSingleton(TestMockFactory.CreateAppPaths().Object);
+        sc.AddSingleton(TestMockFactory.CreateAppPaths(Path.GetFullPath(Path.Join(Path.GetTempPath(), "registered-playlist-data"))).Object);
 
         var provider = sc.BuildServiceProvider(validateScopes: true);
 
@@ -279,7 +279,7 @@ public class PluginServiceRegistratorTests : IDisposable
         sc.AddSingleton(new Mock<IUserManager>().Object);
         sc.AddSingleton(new Mock<IUserDataManager>().Object);
         sc.AddSingleton(new Mock<ILinkedChildrenService>().Object);
-        sc.AddSingleton(TestMockFactory.CreateAppPaths().Object);
+        sc.AddSingleton(TestMockFactory.CreateAppPaths(Path.GetFullPath(Path.Join(Path.GetTempPath(), "registered-watch-history-data"))).Object);
         sc.AddSingleton(new Mock<IDiscoveryFeedbackStore>().Object);
         sc.AddSingleton<IFileSystem>(new System.IO.Abstractions.TestingHelpers.MockFileSystem());
         using var provider = sc.BuildServiceProvider(validateScopes: true);
