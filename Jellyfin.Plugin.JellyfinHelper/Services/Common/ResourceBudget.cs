@@ -1,0 +1,54 @@
+using System;
+using System.Threading;
+
+namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
+
+/// <summary>Read-only runtime pressure admission; defers new work without truncating candidate populations or deleting data.</summary>
+public sealed class ResourceBudget
+{
+    private readonly Func<ResourceUsage> _capture;
+    private long _deferrals;
+
+    /// <summary>Initializes a new instance of the <see cref="ResourceBudget"/> class without forcing garbage collection.</summary>
+    public ResourceBudget()
+        : this(CaptureRuntimeUsage)
+    {
+    }
+
+    internal ResourceBudget(Func<ResourceUsage> capture)
+    {
+        ArgumentNullException.ThrowIfNull(capture);
+        _capture = capture;
+    }
+
+    internal long Deferrals => Interlocked.Read(ref _deferrals);
+
+    internal int ResponseLimit => Capture().AvailableMemoryBytes is > 0 and < 1_073_741_824 ? 1 : 4;
+
+    internal int WorkerLimit
+    {
+        get
+        {
+            var usage = Capture();
+            return usage.AvailableMemoryBytes is > 0 and < 536_870_912 ? 1 : Math.Clamp(usage.ProcessorCount / 2, 1, 4);
+        }
+    }
+
+    internal ResourceUsage Capture() => _capture();
+
+    internal void RequireCapacity()
+    {
+        var usage = Capture();
+        if (usage.IsPressured)
+        {
+            Interlocked.Increment(ref _deferrals);
+            throw new InvalidOperationException("New recommendation/provider work deferred under runtime memory pressure; existing results and evidence remain retained.");
+        }
+    }
+
+    private static ResourceUsage CaptureRuntimeUsage()
+    {
+        var memory = GC.GetGCMemoryInfo();
+        return new(memory.MemoryLoadBytes, memory.HighMemoryLoadThresholdBytes, GC.GetTotalMemory(forceFullCollection: false), memory.TotalAvailableMemoryBytes, Environment.ProcessorCount);
+    }
+}

@@ -1649,6 +1649,7 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
 
         try
         {
+            using var mutation = Plugin.Instance?.EnterDataMutation(_statePath);
             var dir = Path.GetDirectoryName(_statePath);
             if (!string.IsNullOrEmpty(dir) && dir != ".")
             {

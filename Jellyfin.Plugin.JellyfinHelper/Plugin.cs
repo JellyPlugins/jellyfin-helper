@@ -1,11 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
-using System.Text.RegularExpressions;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
+using MediaBrowser.Common;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Model.Plugins;
@@ -19,19 +18,9 @@ namespace Jellyfin.Plugin.JellyfinHelper;
 /// </summary>
 public partial class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
-    /// <summary>
-    ///     Data files this plugin persists to DataPath that do <b>not</b> follow the jellyfin-helper-*.json naming convention and therefore would not be matched by the prefix glob in CleanupDataFiles.
-    /// </summary>
-    private static readonly string[] UnprefixedDataFiles =
-    [
-        "ml_weights.json",
-        "neural_weights.json",
-        "ensemble_state.json",
-        "jellyfin-helper-batch-generation.txt",
-    ];
-
     private readonly IApplicationPaths _applicationPaths;
     private readonly ILogger<Plugin> _logger;
+    private readonly IApplicationHost? _host;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="Plugin" /> class.
@@ -40,10 +29,21 @@ public partial class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <param name="xmlSerializer">Instance of the <see cref="IXmlSerializer" /> interface.</param>
     /// <param name="logger">Logger instance for diagnostic output.</param>
     public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer, ILogger<Plugin> logger)
+        : this(applicationPaths, xmlSerializer, logger, null)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="Plugin"/> class with native uninstall services.</summary>
+    /// <param name="applicationPaths">Host-owned application paths.</param>
+    /// <param name="xmlSerializer">Host configuration serializer.</param>
+    /// <param name="logger">Diagnostic logger.</param>
+    /// <param name="host">Native service resolver; absent hosts never authorize name-based playlist deletion.</param>
+    public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer, ILogger<Plugin> logger, IApplicationHost? host)
         : base(applicationPaths, xmlSerializer)
     {
         _applicationPaths = applicationPaths;
         _logger = logger;
+        _host = host;
         Instance = this;
         Api.UserDiscoveryController.ClearRateLimitState();
         ReportClampedConfigValues();
@@ -69,9 +69,34 @@ public partial class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// </summary>
     internal ILogger<Plugin> Logger => _logger;
 
+    internal PluginDataLifecycle DataLifecycle { get; } = new();
+
+    internal IDisposable? EnterDataMutation(string path)
+    {
+        if (!Path.IsPathFullyQualified(path))
+        {
+            return null;
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var configuration = Path.IsPathFullyQualified(ConfigurationFilePath) && string.Equals(Path.GetFullPath(path), Path.GetFullPath(ConfigurationFilePath), comparison);
+        var data = _applicationPaths.DataPath;
+        var owned = configuration || PluginDataManifest.IsOwnedDataPath(path, data) || PluginDataManifest.IsUnder(path, DataFolderPath)
+            || (Path.IsPathFullyQualified(data) && PluginDataManifest.IsUnder(path, Path.Join(data, "plugins", PluginDataManifest.PluginDirectoryName)));
+        return owned ? DataLifecycle.Enter() : null;
+    }
+
+    /// <inheritdoc />
+    public override void SaveConfiguration(PluginConfiguration config)
+    {
+        using var mutation = DataLifecycle.Enter();
+        base.SaveConfiguration(config);
+    }
+
     /// <inheritdoc />
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
     {
+        using var mutation = DataLifecycle.Enter();
         if (configuration is PluginConfiguration config)
         {
             config.NormalizeAlphaRange();
@@ -83,11 +108,21 @@ public partial class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <inheritdoc />
     public override void OnUninstalling()
     {
-        CleanupDataFiles();
-        CleanupRecommendationPlaylists();
-        Api.UserDiscoveryController.ClearRateLimitState();
-
-        base.OnUninstalling();
+        try
+        {
+            DataLifecycle.CloseAndDrainAsync().WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
+            CleanupRecommendationPlaylists();
+            CleanupDataFiles();
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            _logger.LogWarning(exception, "Uninstall cleanup could not safely complete; unresolved data is retained");
+        }
+        finally
+        {
+            Api.UserDiscoveryController.ClearRateLimitState();
+            base.OnUninstalling();
+        }
     }
 
     /// <inheritdoc />
@@ -158,118 +193,22 @@ public partial class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// </summary>
     private void CleanupDataFiles()
     {
-        try
-        {
-            var dataPath = _applicationPaths.DataPath;
-            if (!Directory.Exists(dataPath))
-            {
-                return;
-            }
-
-            // Match all files created by this plugin: jellyfin-helper-* Only delete known extensions (.json data files and .tmp atomic-write leftovers) to avoid accidental deletion of unrelated files sharing the prefix.
-            foreach (var file in Directory.GetFiles(dataPath, "jellyfin-helper-*"))
-            {
-                var extension = Path.GetExtension(file);
-                if (!extension.Equals(".json", StringComparison.OrdinalIgnoreCase) &&
-                    !extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                DeleteDataFile(file);
-            }
-
-            // Recommendation ML/state artifacts that don't match the prefix+extension glob above (unprefixed .json weights, and the .txt batch-generation counter).
-            foreach (var file in UnprefixedDataFiles.Select(name => Path.Join(dataPath, name)).Where(File.Exists))
-            {
-                DeleteDataFile(file);
-            }
-
-            // Per-user recommendation model/state files (ml_weights_{id}.json / ensemble_state_{id}.json).
-            // These share no jellyfin-helper- prefix and are not in the fixed list above, so they need their
-            // own sweep or an uninstall would leave one pair per user behind. Matched on the exact id-suffixed
-            // shape so only files this plugin writes are removed.
-            DeletePerUserDataFiles(dataPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            // Best effort - if the data directory is inaccessible, nothing we can do.
-        }
-    }
-
-    private void DeleteDataFile(string file)
-    {
-        try
-        {
-            File.Delete(file);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            _logger.LogWarning(ex, "Failed to clean up data file");
-        }
-    }
-
-    // Deletes only the per-user recommendation files whose full name matches the id-suffixed shape this plugin
-    // writes. A glob like ml_weights_*.json would also sweep up a file that merely shares the stem, so the name
-    // is checked against the anchored pattern rather than a wildcard.
-    // Deletes only the per-user recommendation files whose full name matches the id-suffixed shape this plugin
-    // writes. A glob like ml_weights_*.json would also sweep up a file that merely shares the stem, so the name
-    // is checked against the anchored pattern rather than a wildcard.
-    private void DeletePerUserDataFiles(string dataPath)
-    {
-        foreach (var file in Directory.GetFiles(dataPath).Where(f => PerUserDataFilePattern().IsMatch(Path.GetFileName(f))))
-        {
-            DeleteDataFile(file);
-        }
+        new PluginDataCleaner(_logger).Clean(_applicationPaths.DataPath, DataFolderPath, ConfigurationFilePath, _applicationPaths.PluginsPath);
     }
 
     /// <summary>
-    ///     Matches only the per-user recommendation model/state files this plugin writes
-    ///     (<c>ml_weights_{id:N}.json</c> and <c>ensemble_state_{id:N}.json</c>, where the id is the 32-hex
-    ///     user id). Anchored on the full name so uninstall cleanup deletes exactly these and never an
-    ///     unrelated file that merely shares the stem (for example a user-made <c>ml_weights_backup.json</c>)
-    ///     nor the unsuffixed global files.
-    /// </summary>
-    /// <returns>The compiled regex.</returns>
-    [GeneratedRegex(@"^(?:ml_weights|ensemble_state)_[0-9a-fA-F]{32}\.json$", RegexOptions.CultureInvariant)]
-    private static partial Regex PerUserDataFilePattern();
-
-    /// <summary>
-    ///     Removes all recommendation playlist folders created by this plugin. Jellyfin stores playlists as subdirectories under {DataPath}/playlists/.
+    ///     Removes verified native recommendation playlists before their durable recovery evidence is cleaned.
     /// </summary>
     private void CleanupRecommendationPlaylists()
     {
-        try
+        if (_host?.Resolve<IRecommendationPlaylistService>() is RecommendationPlaylistService native)
         {
-            var playlistsPath = Path.Join(_applicationPaths.DataPath, "playlists");
-            if (!Directory.Exists(playlistsPath))
-            {
-                return;
-            }
-
-            foreach (var dir in Directory.GetDirectories(playlistsPath))
-            {
-                var folderName = Path.GetFileName(dir);
-                if (!folderName.StartsWith(
-                        RecommendationPlaylistService.PlaylistNamePrefix + " for ",
-                        StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    Directory.Delete(dir, recursive: true);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // Best effort - folder may be locked or permission-restricted.
-                }
-            }
+            using var deadline = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+            native.RemoveVerifiedForUninstallAsync(deadline.Token).GetAwaiter().GetResult();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        else
         {
-            // Best effort - if the playlists directory is inaccessible, nothing we can do.
+            _logger.LogWarning("Native playlist uninstall inventory is unavailable; name-only folders and manual playlists remain untouched");
         }
     }
 }

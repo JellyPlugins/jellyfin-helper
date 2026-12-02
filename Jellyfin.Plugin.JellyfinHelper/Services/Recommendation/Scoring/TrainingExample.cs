@@ -59,6 +59,10 @@ public sealed class TrainingExample
         set => _generatedAtUtc = DateTimeNormalization.ToUtc(value);
     }
 
+    /// <summary>Gets or initializes current candidate acquisition for an undated opinion; never an outcome or decay timestamp.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? FeatureEvidenceAtUtc { get; init; }
+
     /// <summary>Gets or sets the owning user. Used to compute per-user ranking metrics.</summary>
     public Guid UserId { get; set; }
 
@@ -168,6 +172,7 @@ public sealed class TrainingExample
             Label = Label,
             SampleWeight = SampleWeight,
             GeneratedAtUtc = GeneratedAtUtc,
+            FeatureEvidenceAtUtc = FeatureEvidenceAtUtc,
             Features = Features.Copy(),
             Choice = choice?.Copy()
         };

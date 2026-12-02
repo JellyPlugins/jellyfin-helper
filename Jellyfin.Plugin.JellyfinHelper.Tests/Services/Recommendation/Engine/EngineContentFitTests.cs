@@ -136,6 +136,7 @@ public sealed class EngineContentFitTests
             Assert.Same(item, Assert.Single(result.PlaylistCandidates, candidate => candidate.ItemId == item.ItemId));
         });
         Assert.NotNull(result.TrainingContrasts);
+        Assert.NotEmpty(result.TrainingContrasts);
         Assert.All(result.TrainingContrasts, item => Assert.Equal(2, scoreCalls[item.ScoringFeatures!.CombinedCriticScore]));
         Assert.All(result.PlaylistCandidates, item => Assert.Equal(.9, item.Score));
         Assert.Equal(movies.Count, scoreCalls.Count);

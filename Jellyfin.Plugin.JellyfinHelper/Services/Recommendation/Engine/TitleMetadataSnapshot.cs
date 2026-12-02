@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json.Serialization;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
@@ -70,6 +71,18 @@ public sealed record TitleMetadataSnapshot
 
     /// <summary>Gets the localized synopsis. It is metadata, never executable classification instructions.</summary>
     public string? Overview { get; init; }
+
+    /// <summary>Gets an observed provider year, never a fabricated premiere date.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Year { get; init; }
+
+    /// <summary>Gets an observed provider community rating in the shared zero-to-ten units.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public float? CommunityRating { get; init; }
+
+    /// <summary>Gets an explicitly supplied release/first-air date, independent of local library addition.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? PremiereDate { get; init; }
 
     /// <summary>Gets the time this metadata was obtained, in UTC.</summary>
     public DateTime FetchedAtUtc { get; init; }
@@ -153,6 +166,9 @@ public sealed record TitleMetadataSnapshot
             ProductionCompanies = Field(ProductionCompanies, nameof(ProductionCompanies)),
             Networks = Field(Networks, nameof(Networks)),
             Overview = Field(Overview, nameof(Overview)),
+            Year = Field(Year, nameof(Year)),
+            CommunityRating = Field(CommunityRating, nameof(CommunityRating)),
+            PremiereDate = Field(PremiereDate, nameof(PremiereDate)),
             Credits = credits,
             SourceObservations = null
         };
@@ -186,8 +202,20 @@ public sealed record TitleMetadataSnapshot
             Networks = ProducerEvidence.Capture(detail.Networks, ProducerEvidence.NetworkKind),
             Credits = detail.Credits is null ? null : CreditMetadataCapture.External(detail.Credits, fetchedAtUtc, detail.Id, mediaType),
             Overview = detail.Overview,
+            Year = ProviderPremiere(detail, mediaType)?.Year,
+            CommunityRating = ProviderRating(detail.VoteAverageValue),
+            PremiereDate = ProviderPremiere(detail, mediaType),
             FetchedAtUtc = fetchedAtUtc
         };
+
+    internal static float? ProviderRating(double? value)
+        => value is { } rating && double.IsFinite(rating) && rating >= 0 ? (float)Math.Clamp(rating, 0, 10) : null;
+
+    private static DateTime? ProviderPremiere(SeerrMediaDetailResponse detail, string mediaType)
+    {
+        var value = mediaType == "tv" ? detail.FirstAirDate : detail.ReleaseDate;
+        return DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var date) ? date : null;
+    }
 
     /// <summary>Distinguishes a validated explicit list from an omitted or malformed provider field.</summary>
     /// <param name="genres">The actual detail field, not a filtered projection.</param>

@@ -18,6 +18,53 @@ public sealed class TitleMetadataCacheTests
     private readonly Clock _clock = new();
     private readonly PluginConfiguration _config = new() { SeerrUrl = "https://seerr.example.test", SeerrApiKey = "encrypted-test-key" };
 
+    [Fact]
+    public void LargeSupplementalCatalogCannotEvictRichPrimaryMetadata()
+    {
+        _config.RadarrInstances = [new ArrInstanceConfig { Url = "https://radarr.example.test", ApiKey = "arr-key" }];
+        var source = new MetadataSourceScope("radarr", _config.RadarrInstances[0].Url, _config.RadarrInstances[0].ApiKey);
+        var cache = new TitleMetadataCache(clock: _clock);
+        cache.Store(_config, Snapshot() with { Keywords = ["irreplaceable original keyword"], FetchedAtUtc = _clock.Now.AddDays(-1) });
+        for (var id = 1; id <= 5000; id++)
+        {
+            cache.StoreSupplemental(_config, new TitleMetadataSnapshot { TmdbId = id, MediaType = "movie", SourceGenres = ["Drama"], Overview = "narrow ARR observation", FetchedAtUtc = _clock.Now }, source, null);
+        }
+
+        var retained = Assert.IsType<TitleMetadataSnapshot>(cache.Get(_config, 123, "movie"));
+        Assert.Equal("irreplaceable original keyword", Assert.Single(retained.Keywords!.Value));
+        Assert.Equal(_clock.Now.AddDays(-1), retained.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Keywords)]);
+    }
+
+    [Fact]
+    public void OversizedIndividualObservationCannotReplacePreviouslyPersistedGoodMetadata()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("bounded-title-admission.json");
+        var cache = new TitleMetadataCache(fileSystem: files, cachePath: path, clock: _clock);
+        cache.Store(_config, Snapshot() with { Overview = "original complete metadata" });
+        Assert.True(cache.Save());
+        var acquired = _clock.Now;
+        _clock.Now = _clock.Now.AddMinutes(1);
+        cache.Store(_config, Snapshot() with { Overview = new string('x', 300 * 1024) });
+        Assert.Equal("original complete metadata", cache.Get(_config, 123, "movie")!.Overview);
+        Assert.Equal(acquired, cache.Get(_config, 123, "movie")!.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Overview)]);
+        Assert.True(cache.Save());
+        Assert.Equal("original complete metadata", new TitleMetadataCache(fileSystem: files, cachePath: path, clock: _clock).Get(_config, 123, "movie")!.Overview);
+    }
+
+    [Fact]
+    public void RejectedCorrectedIdentityCannotKeepServingTheOldIncompatibleAliases()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        cache.Store(_config, new TitleMetadataSnapshot { TmdbId = 123, TvdbId = 456, MediaType = "tv", Keywords = ["old title"], FetchedAtUtc = _clock.Now });
+        _clock.Now = _clock.Now.AddMinutes(1);
+        cache.Store(_config, new TitleMetadataSnapshot { TmdbId = 123, TvdbId = 789, MediaType = "tv", Overview = new string('x', 300 * 1024), FetchedAtUtc = _clock.Now });
+        Assert.Null(cache.Get(_config, 0, "tv", 456));
+        Assert.Null(cache.Get(_config, 123, "tv"));
+        Assert.InRange(cache.CaptureStatistics().SerializedBytes, 0, 16 * 1024 * 1024);
+        Assert.Equal(1, cache.CaptureStatistics().CapacityRejections);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -695,21 +742,20 @@ public sealed class TitleMetadataCacheTests
     }
 
     [Fact]
-    public void OversizedSaveRetainsThePreviousRestartReadableFileAndTheInMemoryCache()
+    public void ByteBoundedAdmissionPersistsTheLatestAcceptedMetadataWithoutDroppingTheWholeSave()
     {
         var fs = new MockFileSystem();
         var path = Path.GetFullPath("oversized-titles.json");
         var cache = new TitleMetadataCache(fileSystem: fs, cachePath: path, clock: _clock);
         cache.Store(_config, Snapshot());
         Assert.True(cache.Save());
-        var previous = fs.File.ReadAllText(path);
         var overview = new string('x', 4096);
         for (var id = 1; id <= 4096; id++) cache.Store(_config, Snapshot() with { TmdbId = id, Overview = overview });
-        Assert.False(cache.Save());
-        Assert.Equal(previous, fs.File.ReadAllText(path));
+        Assert.True(cache.Save());
+        Assert.InRange(fs.FileInfo.New(path).Length, 1, 16 * 1024 * 1024);
         Assert.False(fs.File.Exists(path + ".tmp"));
         Assert.Equal(overview, cache.Get(_config, 4096, "movie")!.Overview);
-        Assert.NotNull(new TitleMetadataCache(fileSystem: fs, cachePath: path, clock: _clock).Get(_config, 123, "movie"));
+        Assert.Equal(overview, new TitleMetadataCache(fileSystem: fs, cachePath: path, clock: _clock).Get(_config, 4096, "movie")!.Overview);
     }
 
     [Fact]
@@ -1014,7 +1060,7 @@ public sealed class TitleMetadataCacheTests
         var acquired = _clock.Now;
         var overview = new string('x', 4096);
         for (var id = 1; id <= 4096; id++) cache.Store(_config, Snapshot() with { TmdbId = id, Overview = overview });
-        Assert.False(cache.Save());
+        Assert.True(cache.Save());
         _clock.Now = acquired.AddDays(31);
         cache.Store(_config, Snapshot() with { TmdbId = 4096, Overview = "fresh" });
         Assert.True(cache.Save());

@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,9 +15,88 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
 internal static class HttpResponseReader
 {
     /// <summary>
-    ///     Default maximum response size (100 MiB), matching the Arr integration cap.
+    ///     Legacy/general-purpose default (100 MiB); provider paths pass their smaller explicit budgets.
     /// </summary>
     public const int DefaultMaxBytes = 100 * 1024 * 1024;
+
+    /// <summary>Small metadata/list responses never need the bulk-catalog allowance.</summary>
+    internal const int MetadataMaxBytes = 2 * 1024 * 1024;
+
+    /// <summary>Bulk catalogs are streamed within this body budget, without a full JSON string or DTO-list copy.</summary>
+    internal const int CatalogMaxBytes = 16 * 1024 * 1024;
+
+    /// <summary>Bounds mapped bulk objects as well as wire bytes; a larger catalog is an explicit incomplete fetch.</summary>
+    internal const int CatalogMaxItems = 50_000;
+
+    internal static Task<T?> ReadJsonAsync<T>(HttpContent content, JsonSerializerOptions options, CancellationToken cancellationToken, long maxBytes = MetadataMaxBytes)
+        => ReadJsonCoreAsync(content, maxBytes, (stream, token) => JsonSerializer.DeserializeAsync<T>(stream, options, token).AsTask(), cancellationToken);
+
+    internal static Task<List<TOut>> ReadJsonArrayAsync<TIn, TOut>(HttpContent content, JsonSerializerOptions options, Func<TIn, TOut> project, CancellationToken cancellationToken)
+        where TIn : class
+        => ReadJsonCoreAsync(
+            content,
+            CatalogMaxBytes,
+            async (stream, token) =>
+            {
+                var items = new List<TOut>();
+                await foreach (var item in JsonSerializer.DeserializeAsyncEnumerable<TIn>(stream, options, token).ConfigureAwait(false))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (item is null || items.Count >= CatalogMaxItems)
+                    {
+                        throw new JsonException("Bulk catalog is malformed or exceeds the bounded item budget; no partial catalog is returned.");
+                    }
+
+                    items.Add(project(item));
+                }
+
+                return items;
+            },
+            cancellationToken);
+
+    private static async Task<T> ReadJsonCoreAsync<T>(HttpContent content, long maxBytes, Func<Stream, CancellationToken, Task<T>> read, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+        if (content.Headers.ContentLength is long length && length > maxBytes)
+        {
+            throw new ResponseTooLargeException();
+        }
+
+        using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var limited = new LimitedStream(source, maxBytes, leaveOpen: true);
+        var prefix = new byte[4];
+        var count = await limited.ReadAtLeastAsync(prefix, 4, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+        using var replay = new PrefixStream(limited, prefix.AsMemory(0, count));
+        var encoding = BomEncoding(prefix.AsSpan(0, count)) ?? ResolveEncoding(content);
+        using var json = encoding.CodePage == Encoding.UTF8.CodePage ? (Stream)replay : Encoding.CreateTranscodingStream(replay, encoding, Encoding.UTF8, leaveOpen: true);
+        return await read(json, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static Encoding? BomEncoding(ReadOnlySpan<byte> prefix)
+    {
+        if (prefix.StartsWith(new byte[] { 255, 254, 0, 0 }))
+        {
+            return Encoding.UTF32;
+        }
+
+        if (prefix.StartsWith(new byte[] { 0, 0, 254, 255 }))
+        {
+            return new UTF32Encoding(bigEndian: true, byteOrderMark: true);
+        }
+
+        if (prefix.StartsWith(new byte[] { 255, 254 }))
+        {
+            return Encoding.Unicode;
+        }
+
+        if (prefix.StartsWith(new byte[] { 254, 255 }))
+        {
+            return Encoding.BigEndianUnicode;
+        }
+
+        return null;
+    }
 
     /// <summary>
     ///     Reads the response body as a string, throwing <see cref="ResponseTooLargeException"/>
@@ -80,6 +161,70 @@ internal static class HttpResponseReader
         catch (ArgumentException)
         {
             return Encoding.UTF8;
+        }
+    }
+
+    private sealed class PrefixStream(Stream inner, ReadOnlyMemory<byte> prefix) : Stream
+    {
+        private int _offset;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ArgumentNullException.ThrowIfNull(buffer);
+            if (_offset >= prefix.Length)
+            {
+                return inner.Read(buffer, offset, count);
+            }
+
+            var copied = Math.Min(count, prefix.Length - _offset);
+            prefix.Span.Slice(_offset, copied).CopyTo(buffer.AsSpan(offset, copied));
+            _offset += copied;
+            return copied;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_offset >= prefix.Length)
+            {
+                return inner.ReadAsync(buffer, cancellationToken);
+            }
+
+            var copied = Math.Min(buffer.Length, prefix.Length - _offset);
+            prefix.Slice(_offset, copied).CopyTo(buffer);
+            _offset += copied;
+            return ValueTask.FromResult(copied);
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
     }
 }

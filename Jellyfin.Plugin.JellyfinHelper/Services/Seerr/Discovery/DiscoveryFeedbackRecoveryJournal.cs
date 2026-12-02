@@ -175,6 +175,7 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
 
     private (Ticket Ticket, string Contents) ReserveOrderedAdmission(Ticket ticket, byte[] payload)
     {
+        using var mutation = Plugin.Instance?.EnterDataMutation(CounterPath());
         Directory.CreateDirectory(_directory);
         Directory.CreateDirectory(_counterDirectory);
         using var admission = OpenAdmissionLease();

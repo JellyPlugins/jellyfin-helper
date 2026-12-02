@@ -520,6 +520,7 @@ internal sealed class PlaylistExposureHistory
     {
         if (_directory is not null)
         {
+            using var mutation = Plugin.Instance?.EnterDataMutation(OwnerPath(owner));
             _files.Directory.CreateDirectory(_directory);
             var path = OwnerPath(owner);
             var stored = _files.File.Exists(path) ? Read(owner) : null;

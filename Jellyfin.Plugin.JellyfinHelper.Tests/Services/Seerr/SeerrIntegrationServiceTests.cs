@@ -255,14 +255,14 @@ public partial class SeerrIntegrationServiceTests : IDisposable
     [Fact]
     public async Task TestConnection_OversizedResponse_ReturnsFalseWithTooLargeMessage()
     {
-        // A 200 OK whose declared Content-Length exceeds the 100 MiB cap must be rejected by the
+        // A 200 OK whose declared Content-Length exceeds the metadata cap must be rejected by the
         // bounded reader (fast-reject via header) and surfaced as a failed connection, not thrown.
         var response = new HttpResponseMessage
         {
             StatusCode = HttpStatusCode.OK,
             Content = new StringContent("{}", Encoding.UTF8, "application/json")
         };
-        response.Content.Headers.ContentLength = 101L * 1024 * 1024; // > 100 MiB cap
+        response.Content.Headers.ContentLength = Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes + 1L;
         _trackedResponses.Add(response);
 
         var mock = new Mock<HttpMessageHandler>();

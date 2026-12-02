@@ -12,6 +12,23 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt;
 /// </summary>
 public sealed class TraktCacheServiceTests
 {
+    [Fact]
+    public void InvalidatedTrendingRevisionCannotBeRepublishedByAnOlderFetch()
+    {
+        var cache = new TraktCacheService();
+        var revision = cache.CaptureTrendingRevision();
+        var old = new[] { new Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.ExternalDiscoveryCandidate { TmdbId = 77 } };
+        cache.InvalidateTrendingPool();
+        Assert.False(cache.TrySetTrendingPool(old, revision));
+        Assert.Null(cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        var current = cache.CaptureTrendingRevision();
+        Assert.True(cache.TrySetTrendingPool(old, current));
+        Assert.Same(old, cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        cache.RequestTrendingRefresh();
+        Assert.False(cache.TrySetTrendingPool(old, current));
+        Assert.Same(old, cache.GetLastGoodTrendingPool(TimeSpan.FromHours(12)));
+    }
+
     private readonly TimeSpan _ttl = TimeSpan.FromHours(1);
     private DateTime _now = new(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 

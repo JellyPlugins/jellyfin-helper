@@ -50,6 +50,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     // callers may each allocate a Lazy wrapper, but only the dictionary winner's Value is ever evaluated;
     // the losing wrappers are discarded without constructing (and leaking) a second ensemble.
     private readonly ConcurrentDictionary<Guid, Lazy<EnsembleScoringStrategy>> _perUser = new();
+    private readonly Lock _modelAdmissionGate = new();
 
     // Mutable so a configuration change can retune per-user ensembles without a restart; guarded by
     // _blendBoundsLock. See Reconfigure.
@@ -89,6 +90,22 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         _fileSystem = fileSystem ?? new FileSystem();
         _logger = logger;
     }
+
+    /// <summary>Gets the resident-model bound; exhausting it defers new materialization without deleting model files.</summary>
+    internal int MaximumResidentModels
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
+            field = value;
+        }
+    } = 256;
+
+    /// <summary>Gets shared runtime pressure admission for model materialization.</summary>
+    internal ResourceBudget Resources { get; init; } = new();
+
+    internal int ResidentModelCount => _perUser.Count;
 
     /// <inheritdoc />
     public EnsembleScoringStrategy GlobalEnsemble => _globalEnsemble;
@@ -177,7 +194,27 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     // Lazy value factory is what actually constructs the ensemble, so a losing GetOrAdd wrapper never runs it.
     private EnsembleScoringStrategy GetOrAddPerUser(Guid userId)
     {
-        var cached = _perUser.GetOrAdd(userId, id => new Lazy<EnsembleScoringStrategy>(() => BuildPerUserEnsemble(id)));
+        Lazy<EnsembleScoringStrategy> cached;
+        lock (_modelAdmissionGate)
+        {
+            if (!_perUser.TryGetValue(userId, out cached!))
+            {
+                Resources.RequireCapacity();
+                if (_perUser.Count >= MaximumResidentModels)
+                {
+                    throw new InvalidOperationException("Resident personal-model capacity is full; new work deferred without removing models or history.");
+                }
+
+                cached = new Lazy<EnsembleScoringStrategy>(() => BuildPerUserEnsemble(userId));
+                _perUser[userId] = cached;
+            }
+        }
+
+        if (!cached.IsValueCreated)
+        {
+            Resources.RequireCapacity();
+        }
+
         var ensemble = cached.Value;
         if (!_perUser.TryGetValue(userId, out var current) || !ReferenceEquals(cached, current))
         {

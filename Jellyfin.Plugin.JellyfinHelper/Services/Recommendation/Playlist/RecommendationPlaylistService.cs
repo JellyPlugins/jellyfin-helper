@@ -47,6 +47,11 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     private const string LogCategory = "PlaylistSync";
     private const int MaximumCreationRecoveryPasses = 4;
     private const int MaximumDeliveryAdmissionPasses = 3;
+    private static readonly HashSet<string> UninstallPlaylistArtifacts = new(StringComparer.Ordinal)
+    {
+        "playlist.xml", "playlist.nfo", "folder.jpg", "folder.png", "folder.webp",
+        "poster.jpg", "poster.png", "poster.webp", "backdrop.jpg", "backdrop.png", "backdrop.webp"
+    };
 
     private readonly IPlaylistManager _playlistManager;
     private readonly IUserManager _userManager;
@@ -146,6 +151,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     {
         ArgumentNullException.ThrowIfNull(results);
         cancellationToken.ThrowIfCancellationRequested();
+        using var mutation = RecoveryDirectory is { } root ? Plugin.Instance?.EnterDataMutation(Path.Join(root, ".playlist-operation")) : null;
         EnsureCreationRecovery();
 
         var syncResult = new PlaylistSyncResult();
@@ -219,6 +225,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
+            using var mutation = RecoveryDirectory is { } root ? Plugin.Instance?.EnterDataMutation(Path.Join(root, ".playlist-operation")) : null;
             EnsureCreationRecovery();
             using var lease = await _ownerOperations.EnterAsync(userId, cancellationToken).ConfigureAwait(false);
             if (!_uncertainCreations.TryGetValue(userId, out var before))
@@ -702,8 +709,8 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             throw new IOException("Marked playlist exposure has no dated owner-verified receipt; another creation is deferred.");
         }
 
-        var items = RecoveredExposureItems(playlist, _linkedChildren);
-        return new PlaylistExposureHistory.Publication(id, DateTimeNormalization.ToUtc(playlist.DateCreated), CaptureExposureTitles(items, _libraryManager, _virtualItems), items);
+        return PlaylistPublicationProof.Read(playlist, attempt.Owner)
+            ?? throw new IOException("Marked playlist has no original publication membership; current manual links cannot supply it.");
     }
 
     private void PersistReplacementMark(Guid owner, Guid replacement)
@@ -775,6 +782,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     public async Task<int> RemoveAllRecommendationPlaylistsAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        using var mutation = RecoveryDirectory is { } root ? Plugin.Instance?.EnterDataMutation(Path.Join(root, ".playlist-operation")) : null;
         EnsureCreationRecovery();
         var totalRemoved = 0;
         var users = _userManager.GetUsers().ToList();
@@ -826,6 +834,103 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
         return totalRemoved;
     }
+
+    /// <summary>Uninstall-only native removal; a name never authorizes deletion and changed identities/paths stop cleanup.</summary>
+    /// <param name="cancellationToken">Bounded uninstall owner-lifecycle wait.</param>
+    /// <returns>Confirmed removed native playlists.</returns>
+    internal async Task<int> RemoveVerifiedForUninstallAsync(CancellationToken cancellationToken)
+    {
+        var items = _libraryManager.GetItemList(new InternalItemsQuery { IncludeItemTypes = [BaseItemKind.Playlist], Recursive = true, GroupByPresentationUniqueKey = false })
+            ?? throw new IOException("Native uninstall playlist inventory is unavailable.");
+        var removed = 0;
+        foreach (var owner in items.OfType<MediaBrowser.Controller.Playlists.Playlist>().GroupBy(playlist => playlist.OwnerUserId))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (owner.Key == Guid.Empty)
+            {
+                continue;
+            }
+
+            using var lease = await _ownerOperations.EnterAsync(owner.Key, cancellationToken).ConfigureAwait(false);
+            foreach (var playlist in owner.DistinctBy(playlist => playlist.Id))
+            {
+                try
+                {
+                    if (TryRemoveVerifiedForUninstall(playlist, owner.Key, cancellationToken))
+                    {
+                        removed++;
+                    }
+                }
+                catch (Exception exception) when (!exception.IsFatal() && exception is not OperationCanceledException)
+                {
+                    _pluginLog.LogWarning(LogCategory, "Uninstall playlist provenance or path is unavailable; that playlist is retained.", exception, _logger);
+                }
+            }
+        }
+
+        return removed;
+    }
+
+    private bool TryRemoveVerifiedForUninstall(MediaBrowser.Controller.Playlists.Playlist playlist, Guid owner, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!HasManagedOwner(playlist, owner) || !Guid.TryParseExact(playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey), "N", out var attempt) || attempt == Guid.Empty)
+        {
+            return false;
+        }
+
+        var proof = playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey);
+        if (proof is not null)
+        {
+            PlaylistPublicationProof.Read(playlist, owner);
+        }
+
+        var id = playlist.Id;
+        var path = playlist.Path;
+        bool Guard()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var safePath = IsSafeUninstallPlaylistPath(path, owner);
+            return safePath && id != Guid.Empty && ReferenceEquals(_libraryManager.GetItemById(id), playlist) && playlist.Id == id
+                && HasManagedOwner(playlist, owner) && playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) == attempt.ToString("N")
+                && playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey) == proof && playlist.Path == path;
+        }
+
+        return TryRemovePlaylistCore(playlist, owner, Guard, removeOrphanedFolder: false);
+    }
+
+    private bool IsSafeUninstallPlaylistPath(string? path, Guid owner)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return true; // No file location: native DB removal has no media target.
+        }
+
+        var root = (_playlistManager.GetPlaylistsFolder(owner) ?? _playlistManager.GetPlaylistsFolder())?.Path;
+        return root is not null && PluginDataManifest.IsUnder(path, root) && PluginDataManifest.HasNoReparseParents(path, root)
+            && IsExclusiveUninstallPlaylistLocation(path, root);
+    }
+
+    private static bool IsExclusiveUninstallPlaylistLocation(string path, string root)
+    {
+        if (Directory.Exists(path))
+        {
+            return ContainsOnlyPlaylistArtifacts(path);
+        }
+
+        if (!File.Exists(path))
+        {
+            return true;
+        }
+
+        var parent = Path.GetDirectoryName(path)!;
+        return PluginDataManifest.IsUnder(parent, root) && ContainsOnlyPlaylistArtifacts(parent);
+    }
+
+    private static bool ContainsOnlyPlaylistArtifacts(string directory)
+        // Native folder deletion is recursive too; mixed folders must remain intact.
+        => Directory.EnumerateFileSystemEntries(directory).All(path => File.Exists(path)
+            && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0 && UninstallPlaylistArtifacts.Contains(Path.GetFileName(path)));
 
     /// <summary>
     ///     Builds the playlist name with the user's display name so each user gets a uniquely named playlist on disk.
@@ -1084,7 +1189,20 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         var permitted = LibraryUserAccess.GetAllowedIds(_libraryManager, owner, origins.SelectMany(origin => new[] { origin.Resolved, origin.Original }).Distinct().ToArray());
         var sequence = new Lazy<MovieSequenceSnapshot>(() => LoadSequenceMovies(owner, scope, cancellationToken));
         var context = new DeliveryContext(owner, scope, true, sequence);
-        return origins.Select(origin => RecheckDeliveryItem(origin.Resolved, origin.Original, context, permitted, cancellationToken)).OfType<Guid>().Distinct().ToArray();
+        var verified = new List<(Guid Resolved, Guid Original)>();
+        var seenOrigins = new HashSet<Guid>();
+        foreach (var origin in origins)
+        {
+            var resolved = RecheckDeliveryItem(origin.Resolved, origin.Original, context, permitted, cancellationToken);
+            if (resolved is { } id && seenOrigins.Add(origin.Original))
+            {
+                verified.Add((id, origin.Original));
+            }
+        }
+
+        originatingItems.Clear();
+        originatingItems.AddRange(verified);
+        return verified.Select(origin => origin.Resolved).Distinct().ToArray();
     }
 
     private Guid[] RecheckPublicationDelivery(Guid[] items, Jellyfin.Database.Implementations.Entities.User owner, List<(Guid Resolved, Guid Original)> origins, RecommendationResult publication, CancellationToken cancellationToken)
@@ -1101,8 +1219,8 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         var excluded = CleanupConfigHelper.ParseCommaSeparated(_configService?.GetConfiguration().ExcludedLibraries ?? string.Empty);
         var scope = excluded.Count > 0 ? LibraryPathResolver.GetLibraryRootScope(_libraryManager, excluded) : null;
         var additionalOrigins = new List<(Guid Resolved, Guid Original)>();
-        var backfill = ResolvePlaylistItemIds(DeliveryCandidates(publication), maximum, owner, scope, additionalOrigins, cancellationToken);
         var knownOrigins = origins.Select(origin => origin.Original).ToHashSet();
+        var backfill = ResolvePlaylistItemIds(DeliveryCandidates(publication).Where(candidate => !knownOrigins.Contains(candidate.ItemId)), maximum - verified.Length, owner, scope, additionalOrigins, cancellationToken);
         foreach (var origin in additionalOrigins.Where(origin => knownOrigins.Add(origin.Original)))
         {
             origins.Add(origin);
@@ -1378,11 +1496,17 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             var attempt = EnsureCreationRecovery().Get(userId)!;
             var previousOwner = playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey);
             var previousAttempt = playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey);
+            var previousPublication = playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey);
             var saved = false;
             try
             {
                 playlist.ProviderIds[ManagedOwnerProviderKey] = userId.ToString("N");
                 playlist.ProviderIds[CreationAttemptProviderKey] = attempt.Id.ToString("N");
+                if (attempt.Exposure is { } publication)
+                {
+                    playlist.ProviderIds[PlaylistPublicationProof.ProviderKey] = PlaylistPublicationProof.Capture(userId, attempt.Id, publication);
+                }
+
                 await _libraryManager.UpdateItemAsync(playlist, parent, ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
                 saved = true;
                 return true;
@@ -1393,6 +1517,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 {
                     RestoreProviderId(playlist, ManagedOwnerProviderKey, previousOwner);
                     RestoreProviderId(playlist, CreationAttemptProviderKey, previousAttempt);
+                    RestoreProviderId(playlist, PlaylistPublicationProof.ProviderKey, previousPublication);
                 }
             }
         }
@@ -1620,23 +1745,10 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         return titles.Distinct().ToArray();
     }
 
-    internal static IReadOnlyList<PlaylistExposureHistory.Publication> RecoverExposures(Guid owner, IReadOnlyList<BaseItem> owned, ILibraryManager library, ILinkedChildrenService? linked, VirtualItemDetector? virtualItems)
-        => owned.OfType<MediaBrowser.Controller.Playlists.Playlist>().Where(playlist => HasManagedOwner(playlist, owner) && playlist.DateCreated > DateTime.UnixEpoch)
-            .OrderByDescending(playlist => playlist.DateCreated).Take(64)
-            .Select(playlist => new PlaylistExposureHistory.Publication(playlist.Id, DateTimeNormalization.ToUtc(playlist.DateCreated), CaptureExposureTitles(RecoveredExposureItems(playlist, linked), library, virtualItems))).ToArray();
-
-    private static Guid[] RecoveredExposureItems(MediaBrowser.Controller.Playlists.Playlist playlist, ILinkedChildrenService? linked)
-    {
-        var ids = linked is null
-            ? playlist.LinkedChildren.Where(child => child.Type == LinkedChildType.Manual && child.ItemId.HasValue).Select(child => child.ItemId.GetValueOrDefault()).ToArray()
-            : linked.GetLinkedChildrenIds(playlist.Id, (int)LinkedChildType.Manual)?.ToArray() ?? throw new IOException("Managed playlist exposure entries are unavailable.");
-        if (ids.Length > 4096)
-        {
-            throw new IOException("Managed playlist exposure entries exceed their bounded inventory.");
-        }
-
-        return ids;
-    }
+    internal static IReadOnlyList<PlaylistExposureHistory.Publication> RecoverExposures(Guid owner, IReadOnlyList<BaseItem> owned)
+        => owned.OfType<MediaBrowser.Controller.Playlists.Playlist>().Where(playlist => HasManagedOwner(playlist, owner))
+            .Select(playlist => PlaylistPublicationProof.Read(playlist, owner)).OfType<PlaylistExposureHistory.Publication>()
+            .OrderByDescending(publication => publication.PublishedAtUtc).Take(64).ToArray();
 
     private void PruneInactiveExposures(IReadOnlySet<Guid> enabled)
     {
@@ -1948,7 +2060,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     private bool TryRemovePlaylist(BaseItem playlist, Guid userId)
         => TryRemovePlaylistCore(playlist, userId, null);
 
-    private bool TryRemovePlaylistCore(BaseItem playlist, Guid userId, Func<bool>? canDelete)
+    private bool TryRemovePlaylistCore(BaseItem playlist, Guid userId, Func<bool>? canDelete, bool removeOrphanedFolder = true)
     {
         if (canDelete?.Invoke() == false)
         {
@@ -1983,7 +2095,10 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 // re-imported; then best-effort remove the orphaned folder.
                 _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = false });
                 fellBack = true;
-                RemoveOrphanedPlaylistFolder(playlist);
+                if (removeOrphanedFolder)
+                {
+                    RemoveOrphanedPlaylistFolder(playlist);
+                }
             }
             catch (Exception inner) when (!inner.IsFatal() && inner is not OperationCanceledException)
             {

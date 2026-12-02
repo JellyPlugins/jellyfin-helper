@@ -1372,13 +1372,13 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     }
 
     [Fact]
-    public async Task InvalidSeerrConfigurationCannotScoreExternalCandidates()
+    public async Task InvalidOptionalSeerrConfigurationDoesNotBlockPureScoringOrAuthorizeARequest()
     {
         var user = Guid.NewGuid();
         SetupProfile(user);
         Plugin.Instance!.Configuration.SeerrUrl = "http://[invalid";
         var result = await CreateService().ScoreExternalCandidatesAsync(user, [Candidate(101)], TestContext.Current.CancellationToken);
-        Assert.Null(result);
+        Assert.False(Assert.Single(result!.Recommendations).AvailabilityVerified);
         Assert.Equal(0, _detailCalls);
     }
 
@@ -2058,9 +2058,24 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         timer.Stop();
         Assert.Null(result); // An expired optional budget cannot verify the availability of these titles.
         Assert.InRange(_maxConcurrentDelayedDetails, 1, 3);
-        Assert.InRange(_detailCalls, 1, 20);
-        Assert.True(timer.Elapsed >= TimeSpan.FromSeconds(14), "Trakt's optional pass must share the new fifteen-second per-user deadline.");
-        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(26), "The fifteen-second optional pass and separate eight-second status check must not become a forty-candidate pre-enrichment pass.");
+        Assert.InRange(_detailCalls, 1, SeerrDiscoveryService.CreditsEnrichmentBudget + candidates.Count);
+        Assert.True(timer.Elapsed >= TimeSpan.FromMilliseconds(SeerrDiscoveryService.OptionalMetadataBudgetMs - 1000), "Trakt's optional pass uses the complete shared budget.");
+        Assert.True(timer.Elapsed < TimeSpan.FromMilliseconds(SeerrDiscoveryService.OptionalMetadataBudgetMs + SeerrDiscoveryService.RequiredMetadataBudgetMs + 3000), "Optional and status deadlines cannot become an unbounded pre-enrichment pass.");
+    }
+
+    [Fact]
+    public async Task SlowButSuccessfulDetailsHaveEnoughTimeForMultipleFinalStatusWaves()
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        _detailDelay = TimeSpan.FromSeconds(7);
+        var candidates = Enumerable.Range(1000, 4).Select((id, rank) => RankedCandidate(id, rank)).ToArray();
+        var result = await CreateService().ScoreExternalCandidatesAsync(user, candidates, TestContext.Current.CancellationToken);
+        Assert.NotNull(result);
+        Assert.Equal(4, result.Recommendations.Count);
+        Assert.All(result.Recommendations, recommendation => Assert.True(recommendation.AvailabilityVerified));
+        Assert.InRange(_maxConcurrentDelayedDetails, 1, 3);
+        Assert.Equal(8, _detailCalls); // Four acquisitions plus four independent final status checks.
     }
 
     [Theory]
@@ -2281,6 +2296,80 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         Plugin.Instance!.Configuration.SeerrApiKey = string.Empty;
         var result = await CreateService().ScoreExternalCandidatesAsync(Guid.NewGuid(), [Candidate(1)], CancellationToken.None);
         Assert.Null(result);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExternalDiscoveryWithoutSeerrUsesAvailableEvidenceButNeverBypassesRequiredCertifications(bool restricted)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user, maxParentalRating: restricted ? 6 : null);
+        Plugin.Instance!.Configuration.SeerrUrl = string.Empty;
+        Plugin.Instance.Configuration.SeerrApiKey = string.Empty;
+        var service = CreateService();
+        var result = await service.ScoreExternalCandidatesAsync(user, [Candidate(101), Candidate(102)], TestContext.Current.CancellationToken);
+        Assert.Equal(0, _detailCalls);
+        if (restricted)
+        {
+            Assert.Null(result);
+        }
+        else
+        {
+            Assert.NotNull(result);
+            Assert.Equal(new[] { 101, 102 }, result.Recommendations.Select(item => item.TmdbId));
+            Assert.All(result.Recommendations, item =>
+            {
+                Assert.False(item.AvailabilityVerified);
+                Assert.Equal(41, item.ScoringFeatures!.ToVector().Length);
+                Assert.Equal(3, item.ScoringFeatures.FeatureDerivationVersion);
+            });
+        }
+    }
+
+    [Fact]
+    public async Task SharedMetadataFetchKeepsOneAcquisitionAndSurvivesAnIndividualWaitersCancellation()
+    {
+        var service = CreateService();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        using var client = new HttpClient(new MetadataHandler(async (_, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":77,\"genres\":[{\"id\":28,\"name\":\"Action\"}],\"keywords\":[]}") };
+        }));
+        var method = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Task<bool> Enrich(TmdbDiscoverItem candidate, CancellationToken token) => Assert.IsAssignableFrom<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", candidate, token, false]));
+        var first = new TmdbDiscoverItem { Id = 77, MediaType = "movie" };
+        var initial = Enrich(first, TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var second = Enrich(new TmdbDiscoverItem { Id = 77, MediaType = "movie" }, cancelled.Token);
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second);
+        Assert.Equal(1, calls);
+        release.TrySetResult();
+        Assert.True(await initial);
+        var third = new TmdbDiscoverItem { Id = 77, MediaType = "movie" };
+        Assert.True(await Enrich(third, TestContext.Current.CancellationToken));
+        Assert.Equal(first.SeerrTitleMetadata!.FetchedAtUtc, third.SeerrTitleMetadata!.FetchedAtUtc);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void RawMetadataCacheIsByteBoundedAsWellAsEntryBounded()
+    {
+        var service = CreateService();
+        var cache = typeof(SeerrDiscoveryService).GetMethod("CacheDetail", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (var id = 1; id <= 100; id++) cache.Invoke(service, ["key-" + id, new SeerrMediaDetailResponse { Id = id, Overview = new string('x', 100 * 1024) }, DateTime.UtcNow]);
+        var state = service.CaptureMetadataStatistics();
+        Assert.InRange(state.CachedBytes, 1, 8 * 1024 * 1024);
+        Assert.InRange(state.CachedDetails, 1, 99);
+        var oversized = Assert.Throws<TargetInvocationException>(() => cache.Invoke(service, ["oversized", new SeerrMediaDetailResponse { Id = 101, Overview = new string('x', 300 * 1024) }, DateTime.UtcNow]));
+        Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Common.ResponseTooLargeException>(oversized.InnerException);
     }
 
     [Fact]
@@ -2953,5 +3042,10 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var result = service.FilterConsumedItems(userId, input);
 
         Assert.Equal(2, result.Recommendations.Count);
+    }
+
+    private sealed class MetadataHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request, cancellationToken);
     }
 }

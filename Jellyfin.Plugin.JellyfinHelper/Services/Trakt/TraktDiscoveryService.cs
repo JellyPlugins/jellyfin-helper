@@ -37,7 +37,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
     // Overall ceiling on one shared fetch (personal or trending). A hung Trakt socket must not pin the
     // in-flight slot forever and starve every subsequent request for that user.
-    private static readonly TimeSpan PersonalFetchTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan PersonalFetchTimeout = TimeSpan.FromSeconds(120);
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ITraktPersonalSourceService _personalSources;
@@ -64,6 +64,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // empty logs at Debug so opening the tab repeatedly does not spam the admin log for the whole empty cohort.
     // A user is removed when they next produce a non-empty result, so a later recurrence is reported again.
     private readonly ConcurrentDictionary<Guid, byte> _loggedEmptyUsers = new();
+    private Task<IReadOnlyList<ExternalDiscoveryCandidate>>? _inflightTrendingPool;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="TraktDiscoveryService"/> class.
@@ -158,6 +159,12 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             // start exactly-once per burst.
             if (!_inflightPersonal.TryGetValue(userId, out var existing) || existing.Task.IsCompleted)
             {
+                if (_cache.ReservePersonal(userId) is not { } reservation)
+                {
+                    _pluginLog.LogDebug(LogSource, "Personal discovery deferred: bounded active-fetch/backoff capacity is full.", _logger);
+                    return null;
+                }
+
                 // The flight's own cancellation source represents its validity: an invalidation cancels it so the
                 // surviving fetch skips its cache/backoff write. The completion continuation (wired below under
                 // this same lock) owns and disposes the source once the shared task settles.
@@ -168,7 +175,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 // also takes this lock, so even a synchronously-completing fetch cannot run its slot-cleanup until
                 // this block releases the lock, by which point the slot is published.
                 _inflightPersonal[userId] = new PersonalFlight(flightCts, fetch);
-                WirePersonalFlightCleanup(userId, fetch, flightCts);
+                WirePersonalFlightCleanup(userId, fetch, flightCts, reservation);
             }
             else
             {
@@ -184,7 +191,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // waiter that cancels never strands the fetch or lets a later caller spawn a second live fetch. Everything
     // touching flightCts (this dispose and InvalidatePersonal's cancel) runs under _personalFlightLock, so a
     // cancel never hits a disposed source; the ReferenceEquals guard leaves a replacement slot untouched.
-    private void WirePersonalFlightCleanup(Guid userId, Task<DiscoveryResult?> fetch, CancellationTokenSource flightCts)
+    private void WirePersonalFlightCleanup(Guid userId, Task<DiscoveryResult?> fetch, CancellationTokenSource flightCts, Guid reservation)
     {
         _ = fetch.ContinueWith(
             _ =>
@@ -197,6 +204,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                     }
 
                     flightCts.Dispose();
+                    _cache.ReleasePersonal(reservation);
                 }
             },
             CancellationToken.None,
@@ -283,21 +291,19 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         var candidates = new List<ExternalDiscoveryCandidate>();
-        var (movies, officialAuthFailed, retryAfter) = await FetchPersonalAsync("/recommendations/movies", MediaTypeMovie, source, TraktLimit, rankOffset: 0, userId, cancellationToken).ConfigureAwait(false);
-        candidates.AddRange(movies);
+        var movieFetch = await FetchPersonalAsync("/recommendations/movies", MediaTypeMovie, source, TraktLimit, rankOffset: 0, userId, cancellationToken).ConfigureAwait(false);
+        candidates.AddRange(movieFetch.Items);
 
         // A revoked/stale official token fails the movies call and would fail the shows call identically (same
         // dead token, same app). Stop here instead of firing a second doomed request; only the official plugin
         // can re-link this user. A failure backoff is set below so the next request waits rather than re-hitting
         // the dead token on every tab load.
-        if (officialAuthFailed)
+        if (!movieFetch.Succeeded)
         {
-            var reason = retryAfter is { } wait
-                ? $"official token auth failed, rate-limited for {(int)wait.TotalSeconds}s"
-                : "official token auth failed (re-link required)";
+            var reason = PersonalFailureReason(movieFetch);
             // A failed fetch backs off further live attempts (Retry-After when given, else the default) so a
             // dead token or a rate limit is not re-hit on every tab load.
-            MarkPersonalFailedIfValid(userId, flightCts, retryAfter);
+            MarkPersonalFailedIfValid(userId, flightCts, movieFetch.RetryAfter);
             LogPersonalOutcome(userId, startedAt, candidates.Count, final: 0, reason);
             return null;
         }
@@ -315,8 +321,15 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
         // Continue the ranking after the movies so personal shows rank below personal movies, matching
         // the fetch order.
-        var (shows, _, _) = await FetchPersonalAsync("/recommendations/shows", MediaTypeTv, showsSource, TraktLimit, candidates.Count, userId, cancellationToken).ConfigureAwait(false);
-        candidates.AddRange(shows);
+        var showFetch = await FetchPersonalAsync("/recommendations/shows", MediaTypeTv, showsSource, TraktLimit, candidates.Count, userId, cancellationToken).ConfigureAwait(false);
+        if (!showFetch.Succeeded)
+        {
+            MarkPersonalFailedIfValid(userId, flightCts, showFetch.RetryAfter);
+            LogPersonalOutcome(userId, startedAt, candidates.Count, final: 0, $"shows fetch unavailable (HTTP {(int)showFetch.Status}); incomplete result not published");
+            return null;
+        }
+
+        candidates.AddRange(showFetch.Items);
         if (candidates.Count == 0)
         {
             // Trakt itself returned nothing: a stable empty result, so a short dampener absorbs duplicate tab
@@ -400,15 +413,20 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         var pool = _cache.GetTrendingPool(CacheTtl);
         if (pool is null)
         {
-            var candidates = await FetchTrendingAsync(cancellationToken).ConfigureAwait(false);
+            var candidates = await FetchTrendingPoolSingleFlightAsync(cancellationToken).ConfigureAwait(false);
             if (candidates.Count == 0)
             {
                 _pluginLog.LogDebug(LogSource, "Trending fetch returned no candidates.", _logger);
-                return null;
+                pool = _cache.GetLastGoodTrendingPool(CacheTtl);
+                if (pool is null)
+                {
+                    return null;
+                }
             }
-
-            _cache.SetTrendingPool(candidates);
-            pool = candidates;
+            else
+            {
+                pool = candidates;
+            }
         }
 
         // The raw pool is shared; the per-user scoring replays the full Seerr enrichment (~seconds), so a preload
@@ -481,8 +499,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             }
 
             // The scored ranking is cached per user and never served across users.
-            _cache.SetTrending(userId, scored);
-            return scored;
+            return _cache.TrySetTrending(userId, scored, pool) ? scored : null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
@@ -514,7 +531,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // leave users worse off than before the task ran.
         if (config.RecommendationsTaskMode != TaskMode.DryRun)
         {
-            _cache.InvalidateTrendingPool();
+            _cache.RequestTrendingRefresh();
         }
 
         // Warm every user the official plugin holds a usable token for. The population comes from the
@@ -552,7 +569,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         _pluginLog.LogInfo(LogSource, $"Personal refresh warmed {warmed}/{attempted} linked users.", _logger);
     }
 
-    private async Task<(List<ExternalDiscoveryCandidate> Items, bool OfficialAuthFailed, TimeSpan? RetryAfter)> FetchPersonalAsync(
+    private async Task<PersonalFetchResult> FetchPersonalAsync(
         string relPath, string mediaType, TraktPersonalSource source, int limit, int rankOffset, Guid userId, CancellationToken cancellationToken)
     {
         using var request = BuildRequest(relPath, source.ClientId, limit, source.AccessToken);
@@ -561,15 +578,91 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // A revoked/stale official token answers 401 OR 403 ("unapproved app" when the token predates the current
         // official client id). We are read-only on it (the official plugin owns refresh/re-link), and the next
         // fetch would fail identically, so signal the caller to skip the remaining calls for this user.
-        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        if (!IsSuccessful(status))
         {
-            return ([], true, retryAfter);
+            return new([], status, retryAfter);
         }
 
         var mapped = TraktMapper.MapMediaItems(items, mediaType, out var dropped, rankOffset, acquiredAtUtc);
         PublishMetadata(items ?? [], mediaType, acquiredAtUtc);
         LogDropped(dropped, mediaType, "personal");
-        return (mapped, false, retryAfter);
+        return new(mapped, status, retryAfter);
+    }
+
+    private static bool IsSuccessful(HttpStatusCode status) => (int)status is >= 200 and < 300;
+
+    private static string PersonalFailureReason(PersonalFetchResult result)
+    {
+        if (result.Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            return result.RetryAfter is { } wait ? $"official token auth failed, rate-limited for {(int)wait.TotalSeconds}s" : "official token auth failed (re-link required)";
+        }
+
+        return $"movies fetch unavailable (HTTP {(int)result.Status})";
+    }
+
+    private async Task<IReadOnlyList<ExternalDiscoveryCandidate>> FetchTrendingPoolSingleFlightAsync(CancellationToken cancellationToken)
+    {
+        Task<IReadOnlyList<ExternalDiscoveryCandidate>> fetch;
+        lock (_trendingFlightLock)
+        {
+            if (_cache.GetTrendingPool(CacheTtl) is { } cached)
+            {
+                return cached;
+            }
+
+            if (_cache.IsTrendingBackoffActive())
+            {
+                return [];
+            }
+
+            if (_inflightTrendingPool is not { IsCompleted: false } active)
+            {
+                fetch = FetchAndCacheTrendingPoolAsync(_cache.CaptureTrendingRevision());
+                _inflightTrendingPool = fetch;
+                _ = fetch.ContinueWith(
+                    _ =>
+                    {
+                        lock (_trendingFlightLock)
+                        {
+                            if (ReferenceEquals(_inflightTrendingPool, fetch))
+                            {
+                                _inflightTrendingPool = null;
+                            }
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+            else
+            {
+                fetch = active;
+            }
+        }
+
+        return await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<ExternalDiscoveryCandidate>> FetchAndCacheTrendingPoolAsync(long revision)
+    {
+        using var timeout = new CancellationTokenSource(PersonalFetchTimeout);
+        try
+        {
+            var candidates = await FetchTrendingAsync(timeout.Token).ConfigureAwait(false);
+            if (candidates.Count > 0 && !_cache.TrySetTrendingPool(candidates, revision))
+            {
+                return [];
+            }
+
+            return candidates;
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            _cache.MarkTrendingFailed(null);
+            _pluginLog.LogWarning(LogSource, "Trending refresh unavailable; last-good pool retained.", exception, _logger);
+            return [];
+        }
     }
 
     private async Task<List<ExternalDiscoveryCandidate>> FetchTrendingAsync(CancellationToken cancellationToken)
@@ -582,7 +675,13 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
         using (var movieReq = BuildRequest("/movies/trending", clientId, TraktLimit, accessToken: null))
         {
-            var (movies, _, _, acquiredAtUtc) = await SendAndReadAsync<List<TraktTrendingItem>>(movieReq, "/movies/trending", hasBearer: false, userId: null, cancellationToken).ConfigureAwait(false);
+            var (movies, status, retryAfter, acquiredAtUtc) = await SendAndReadAsync<List<TraktTrendingItem>>(movieReq, "/movies/trending", hasBearer: false, userId: null, cancellationToken).ConfigureAwait(false);
+            if (!IsSuccessful(status))
+            {
+                _cache.MarkTrendingFailed(retryAfter);
+                return [];
+            }
+
             PublishMetadata((movies ?? []).Select(item => item.Movie).OfType<TraktMediaItem>(), MediaTypeMovie, acquiredAtUtc);
             all.AddRange(TraktMapper.MapTrendingItems(movies, MediaTypeMovie, out var droppedMovies, acquiredAtUtc: acquiredAtUtc));
             LogDropped(droppedMovies, MediaTypeMovie, "trending");
@@ -590,13 +689,24 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
         using (var showReq = BuildRequest("/shows/trending", clientId, TraktLimit, accessToken: null))
         {
-            var (shows, _, _, acquiredAtUtc) = await SendAndReadAsync<List<TraktTrendingItem>>(showReq, "/shows/trending", hasBearer: false, userId: null, cancellationToken).ConfigureAwait(false);
+            var (shows, status, retryAfter, acquiredAtUtc) = await SendAndReadAsync<List<TraktTrendingItem>>(showReq, "/shows/trending", hasBearer: false, userId: null, cancellationToken).ConfigureAwait(false);
+            if (!IsSuccessful(status))
+            {
+                _cache.MarkTrendingFailed(retryAfter);
+                return [];
+            }
+
             PublishMetadata((shows ?? []).Select(item => item.Show).OfType<TraktMediaItem>(), MediaTypeTv, acquiredAtUtc);
 
             // Continue the ranking after the movies so trending shows rank below trending movies, matching
             // the fetch order the user sees.
             all.AddRange(TraktMapper.MapTrendingItems(shows, MediaTypeTv, out var droppedShows, all.Count, acquiredAtUtc));
             LogDropped(droppedShows, MediaTypeTv, "trending");
+        }
+
+        if (all.Count == 0)
+        {
+            _cache.MarkTrendingEmpty();
         }
 
         return all;
@@ -621,8 +731,10 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     {
         try
         {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(GetConfig()?.TraktTimeoutSeconds ?? 30));
             using var response = await _httpClientFactory.CreateClient("Trakt")
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 var retryAfter = ExtractRetryAfter(response);
@@ -630,9 +742,24 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 return (default, response.StatusCode, retryAfter, default);
             }
 
-            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            var data = await HttpResponseReader.ReadJsonAsync<T>(response.Content, JsonDefaults.Options, deadline.Token).ConfigureAwait(false);
+            if (data is null)
+            {
+                return (default, HttpStatusCode.ServiceUnavailable, null, default);
+            }
+
+            if (data is System.Collections.ICollection rows && rows.Count > TraktLimit)
+            {
+                throw new JsonException("Trakt list exceeds the requested bounded item limit; incomplete result not published.");
+            }
+
             var acquiredAtUtc = UtcNow().UtcDateTime;
-            return (JsonSerializer.Deserialize<T>(json), response.StatusCode, null, acquiredAtUtc);
+            return (data, response.StatusCode, null, acquiredAtUtc);
+        }
+        catch (ProviderDeferredException exception)
+        {
+            _pluginLog.LogDebug(LogSource, $"Trakt request deferred: {exception.Message}", _logger);
+            return (default, exception.StatusCode ?? HttpStatusCode.ServiceUnavailable, exception.RetryAfter, default);
         }
         catch (Exception ex) when (!ex.IsFatal() && !cancellationToken.IsCancellationRequested)
         {
@@ -761,6 +888,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     }
 
     private static PluginConfiguration? GetConfig() => Plugin.Instance?.Configuration;
+
+    private sealed record PersonalFetchResult(List<ExternalDiscoveryCandidate> Items, HttpStatusCode Status, TimeSpan? RetryAfter)
+    {
+        internal bool Succeeded => IsSuccessful(Status);
+    }
 
     // A personal single-flight slot: the shared fetch task plus the cancellation source that represents its
     // validity. Invalidation (switch-off or unlink on a concurrent call) cancels the source, so the surviving

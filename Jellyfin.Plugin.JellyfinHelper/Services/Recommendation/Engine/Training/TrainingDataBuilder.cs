@@ -961,7 +961,7 @@ internal static class TrainingDataBuilder
             FranchiseAffinity = SimilarityComputer.ComputeFranchiseAffinity(lookups.TmdbCollectionIds.GetValueOrDefault(rec.ItemId, rec.TmdbCollectionId), rec.TmdbCollectionName, preferredFranchises),
             ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity(rec.ProductionCountries, preferredCountries),
             InheritedTagSimilarity = SimilarityComputer.ComputeInheritedTagSimilarity(rec.InheritedTags, preferredInheritedTags),
-            SeriesCompletability = EngineConstants.ComputeSeriesCompletability(isSeries, rec.SeriesStatus, rec.EndDate.HasValue),
+            SeriesCompletability = TrainingFeatureComputer.ComputeSeriesCompletability(rec, predictionTime),
             WriterAffinity = SimilarityComputer.ComputeWriterAffinity(rec.WriterNames, preferredWriterWeights),
             BillingWeightedPeople = SimilarityComputer.ComputeBillingWeightedPeople(
                 TrainingFeatureComputer.BuildBillingMapFromCache(rec.PeopleNames, rec.PeopleWeights), preferredPeopleWeights),
@@ -1283,7 +1283,15 @@ internal static class TrainingDataBuilder
     {
         var excluded = isSeries ? ContentScoring.BuildSeriesExcludeSet(w.ItemId, userCtx.UserProfile) : new HashSet<Guid> { w.ItemId };
         var predictionTime = DateTimeNormalization.ToUtc(w.LastPlayedDate ?? ctx.OrganicFallbackTimestamp);
-        w = w.AtMetadataCutoff(predictionTime);
+        // An undated current opinion has no historical prediction. Its candidate
+        // metadata can be observed now without inventing an earlier favorite/watch
+        // time or borrowing current personal history into the epoch context.
+        var metadataTime = !w.HasPlaybackActivity() && !w.LastPlayedDate.HasValue
+            && w.ScoringMetadata is { } capture && capture.SourceItemId == w.ItemId && capture.IsSeries == isSeries
+            && capture.AcquiredAtUtc > DateTime.UnixEpoch && capture.AcquiredAtUtc <= DateTime.UtcNow
+                ? capture.AcquiredAtUtc
+                : predictionTime;
+        w = w.AtMetadataCutoff(metadataTime);
         var history = HistoricalInputs(ctx, userCtx.UserProfile.UserId, predictionTime, excluded);
         var userProfile = history.Profile;
         var watchedBoxSetCountsOrganic = history.Content.WatchedBoxSetCounts;
@@ -1362,7 +1370,7 @@ internal static class TrainingDataBuilder
             FranchiseAffinity = SimilarityComputer.ComputeFranchiseAffinity(lookups.TmdbCollectionIds.GetValueOrDefault(w.ItemId, w.TmdbCollectionId), w.TmdbCollectionName, preferredFranchisesOrganic),
             ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity(w.ProductionCountries, preferredCountriesOrganic),
             InheritedTagSimilarity = SimilarityComputer.ComputeInheritedTagSimilarity(w.InheritedTags, preferredInheritedTagsOrganic),
-            SeriesCompletability = EngineConstants.ComputeSeriesCompletability(isSeries, w.SeriesStatus, w.EndDate.HasValue),
+            SeriesCompletability = TrainingFeatureComputer.ComputeSeriesCompletability(w, metadataTime),
             WriterAffinity = SimilarityComputer.ComputeWriterAffinity(w.WriterNames, preferredWriterWeightsOrganic),
             BillingWeightedPeople = SimilarityComputer.ComputeBillingWeightedPeople(
                 TrainingFeatureComputer.BuildBillingMapFromCache(w.PeopleNames, w.PeopleWeights), preferredPeopleWeightsOrganic),
@@ -1371,7 +1379,7 @@ internal static class TrainingDataBuilder
 
         var (organicUnderexp, organicDomRatio, organicAffGap) =
             PreferenceBuilder.ComputeGenreExposureFeatures(wGenres, genreExposureOrganic);
-        TrainingFeatureComputer.ApplyNumericMetadata(features, w.ScoringMetadata, predictionTime, avgYear, w.DateCreated);
+        TrainingFeatureComputer.ApplyNumericMetadata(features, w.ScoringMetadata, metadataTime, avgYear, w.DateCreated);
         features.GenreUnderexposure = organicUnderexp;
         features.GenreDominanceRatio = organicDomRatio;
         features.GenreAffinityGap = organicAffGap;
@@ -1380,7 +1388,7 @@ internal static class TrainingDataBuilder
         features.ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
             wGenres, history.Content.CreditPreferences.Keys(organicCredits).ToArray(), organicStudios ?? [], history.Content.WatchedGenreSets, history.Content.WatchedPeopleSets, history.Content.WatchedStudioSets);
 
-        var metadataAtPrediction = w.TitleMetadata is { } metadata && metadata.FetchedAtUtc <= predictionTime ? metadata : null;
+        var metadataAtPrediction = w.TitleMetadata is { } metadata && metadata.FetchedAtUtc <= metadataTime ? metadata : null;
         history.Content.ContentFit.Apply(features, wGenres, organicTags ?? w.Tags, w.OfficialRating, genrePreferences, metadataAtPrediction);
         features.CollectionContinuationSupport = history.Content.CollectionContinuation.TryGetValue(w.ItemId, out var continuation) ? continuation : null;
 
@@ -1392,6 +1400,7 @@ internal static class TrainingDataBuilder
             Features = features,
             Label = label,
             GeneratedAtUtc = w.LastPlayedDate ?? organicFallbackTimestamp,
+            FeatureEvidenceAtUtc = metadataTime != predictionTime ? metadataTime : null,
             SampleWeight = 0.7,
             UserId = userProfile.UserId,
             ObservationId = TrainingExample.CreateTitleObservationId(
@@ -1630,7 +1639,7 @@ internal static class TrainingDataBuilder
             FranchiseAffinity = SimilarityComputer.ComputeFranchiseAffinity(lookups.TmdbCollectionIds.GetValueOrDefault(neg.ItemId, neg.TmdbCollectionId), neg.TmdbCollectionName, preferredFranchisesNeg),
             ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity(neg.ProductionCountries, preferredCountriesNeg),
             InheritedTagSimilarity = SimilarityComputer.ComputeInheritedTagSimilarity(neg.InheritedTags, preferredInheritedTagsNeg),
-            SeriesCompletability = EngineConstants.ComputeSeriesCompletability(isSeries, neg.SeriesStatus, neg.EndDate.HasValue),
+            SeriesCompletability = TrainingFeatureComputer.ComputeSeriesCompletability(neg, predictionTime),
             WriterAffinity = SimilarityComputer.ComputeWriterAffinity(neg.WriterNames, preferredWriterWeightsNeg),
             BillingWeightedPeople = SimilarityComputer.ComputeBillingWeightedPeople(
                 TrainingFeatureComputer.BuildBillingMapFromCache(neg.PeopleNames, neg.PeopleWeights), preferredPeopleWeightsNeg),

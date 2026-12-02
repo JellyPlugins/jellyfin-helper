@@ -1,7 +1,9 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Abstractions;
 using System.Net.Http;
+using System.Xml.Linq;
 using Jellyfin.Database.Implementations;
 using Jellyfin.Plugin.JellyfinHelper.Api;
 using Jellyfin.Plugin.JellyfinHelper.Services;
@@ -9,6 +11,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Activity;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
 using Jellyfin.Plugin.JellyfinHelper.Services.Backup;
 using Jellyfin.Plugin.JellyfinHelper.Services.Cleanup;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.FolderBrowser;
 using Jellyfin.Plugin.JellyfinHelper.Services.Link;
@@ -30,6 +33,8 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.Repositories;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -49,8 +54,13 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         _ = applicationHost; // Required by interface but unused
 
-        // Hardening for all outbound named clients (Arr / Seerr): MaxResponseContentBufferSize caps how much a response body can buffer, so a compromised or MITM'd upstream cannot stream a multi-GB body into a single string and OOM the Jellyfin process. Seerr reads were previously unbounded.
-        const long maxResponseBytes = 100L * 1024 * 1024; // 100 MB, matching ArrIntegration's LimitedStream cap
+        // Normal responses have the small metadata buffer budget. Bulk ARR catalogs
+        // bypass buffering with ResponseHeadersRead and enforce their own streamed cap.
+        const long maxResponseBytes = HttpResponseReader.MetadataMaxBytes;
+
+        serviceCollection.AddSingleton<ResourceBudget>();
+        serviceCollection.AddSingleton<ProviderRequestCoordinator>();
+        serviceCollection.AddSingleton<MetadataCoverage>();
 
         static HttpMessageHandler NoRedirectHandler() =>
             new SocketsHttpHandler { AllowAutoRedirect = false };
@@ -73,26 +83,30 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             {
                 client.Timeout = timeout;
                 client.MaxResponseContentBufferSize = maxResponseBytes;
-            }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler);
+            }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
+                .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), name.StartsWith("Arr", StringComparison.Ordinal) ? "arr" : "seerr"));
 
-        AddHardenedClient("ArrIntegration", TimeSpan.FromSeconds(15));
+        AddHardenedClient("ArrIntegration", TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds));
         serviceCollection.AddHttpClient("ArrIntegrationInsecure", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(15);
+            client.Timeout = TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds);
             client.MaxResponseContentBufferSize = maxResponseBytes;
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "arr"));
         AddHardenedClient("SeerrIntegration", TimeSpan.FromSeconds(30));
         AddHardenedClient("SeerrDiscovery", TimeSpan.FromSeconds(30));
         serviceCollection.AddHttpClient("SeerrIntegrationInsecure", client =>
         {
             client.Timeout = TimeSpan.FromSeconds(30);
             client.MaxResponseContentBufferSize = maxResponseBytes;
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr"));
         serviceCollection.AddHttpClient("SeerrDiscoveryInsecure", client =>
         {
             client.Timeout = TimeSpan.FromSeconds(30);
             client.MaxResponseContentBufferSize = maxResponseBytes;
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr"));
 
         // Trakt timeout is admin-configurable (already clamped by the config setter). The delegate runs on
         // every CreateClient, so a saved change applies to the next request without a restart; falls back to
@@ -106,34 +120,13 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             // explicit identifying UA so Cloudflare lets the request through.
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
                 $"JellyfinHelper/{Plugin.Instance?.Version?.ToString() ?? "3.0"} (+https://github.com/JellyPlugins/jellyfin-helper)");
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "trakt"));
 
         // The provider stays private to this plugin so keyrings can neither affect nor be affected by
         // Jellyfin's or other plugins' providers. Ring files are unencrypted at rest on Linux, locked
         // down to the service account (0700) - same trust boundary as Jellyfin's own config and database.
-        serviceCollection.AddSingleton<ISecretProtector>(sp =>
-        {
-            // Resolved lazily: Jellyfin 12 runs RegisterServices before plugin instances exist, so
-            // Plugin.Instance is null during eager DI construction and would force the ephemeral provider
-            // (secrets unreadable after restart). The factory runs on first resolution, by which point the
-            // data path is available.
-            var keyRingDirectory = ResolveKeyRingDirectory(Plugin.Instance?.DataFolderPath);
-            var logger = sp.GetRequiredService<ILogger<SecretProtector>>();
-            if (keyRingDirectory is null)
-            {
-                // No persisted ring means secrets die with the restart. Startup itself must still succeed.
-                logger.LogWarning(
-                    "[DataProtection] No usable keyring directory under the plugin data path - encrypted secrets will not survive restarts until this is fixed.");
-            }
-
-            IDataProtectionProvider provider = keyRingDirectory is null
-                ? new EphemeralDataProtectionProvider()
-                : DataProtectionProvider.Create(
-                    keyRingDirectory,
-                    builder => builder.SetApplicationName(PluginApplicationName));
-
-            return new SecretProtector(provider, logger);
-        });
+        serviceCollection.AddSingleton<ISecretProtector>(CreateSecretProtector);
 
         serviceCollection.AddSingleton<Services.Trakt.External.IOfficialTraktPluginReader>(CreateOfficialTraktPluginReader);
 
@@ -268,7 +261,10 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
                 blendBounds,
                 pluginLog,
                 logger,
-                fileSystem);
+                fileSystem)
+            {
+                Resources = sp.GetRequiredService<ResourceBudget>()
+            };
         });
         serviceCollection.AddSingleton<RecommendationChoiceHistory>(CreateRecommendationChoiceHistory);
         serviceCollection.AddSingleton(sp => new TrainingObservationIdentityStore(
@@ -290,7 +286,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             ChoiceHistory = sp.GetRequiredService<RecommendationChoiceHistory>(),
             ObservationIdentities = sp.GetRequiredService<TrainingObservationIdentityStore>(),
             PublicationHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
-            VirtualItems = sp.GetRequiredService<VirtualItemDetector>()
+            VirtualItems = sp.GetRequiredService<VirtualItemDetector>(),
+            Resources = sp.GetRequiredService<ResourceBudget>(),
+            Coverage = sp.GetRequiredService<MetadataCoverage>()
         });
         serviceCollection.AddSingleton<IRecommendationCacheService, RecommendationCacheService>();
         serviceCollection.AddSingleton<IUserActivityInsightsService, UserActivityInsightsService>();
@@ -300,7 +298,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "playlist-exposures-v1"),
             sp.GetRequiredService<IFileSystem>())
         {
-            RecoverPublished = owner => RecommendationPlaylistService.RecoverExposures(owner, sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned(owner), sp.GetRequiredService<ILibraryManager>(), sp.GetService<ILinkedChildrenService>(), sp.GetRequiredService<VirtualItemDetector>())
+            RecoverPublished = owner => RecommendationPlaylistService.RecoverExposures(owner, sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned(owner))
         });
         serviceCollection.AddSingleton(sp => new PlaylistLibraryServices(sp.GetRequiredService<IPluginConfigurationService>(), sp.GetRequiredService<VirtualItemDetector>())
         {
@@ -339,7 +337,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetService<ILinkedChildrenService>(),
             sp.GetRequiredService<TitleMetadataCache>())
         {
-            SupplementalMetadata = sp.GetRequiredService<SupplementaryTitleMetadataService>()
+            SupplementalMetadata = sp.GetRequiredService<SupplementaryTitleMetadataService>(),
+            Resources = sp.GetRequiredService<ResourceBudget>(),
+            Coverage = sp.GetRequiredService<MetadataCoverage>()
         });
 
         // Action filter for surfacing model-binding failures into the plugin log before [ApiController]'s auto-400 short-circuits the request.
@@ -347,6 +347,34 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
 
         // Rewrites the served index.html so the Discovery script loads without touching the web directory.
         serviceCollection.AddSingleton<IStartupFilter, ScriptInjectionStartupFilter>();
+    }
+
+    private static ISecretProtector CreateSecretProtector(IServiceProvider serviceProvider)
+    {
+        // Registration precedes plugin creation in Jellyfin 12; the persisted path
+        // must be resolved lazily rather than accidentally selecting ephemeral keys.
+        var plugin = Plugin.Instance;
+        using var mutation = plugin?.DataLifecycle.Enter();
+        var keyRingDirectory = ResolveKeyRingDirectory(plugin?.DataFolderPath);
+        var logger = serviceProvider.GetRequiredService<ILogger<SecretProtector>>();
+        if (keyRingDirectory is null)
+        {
+            logger.LogWarning(
+                "[DataProtection] No usable keyring directory under the plugin data path - encrypted secrets will not survive restarts until this is fixed.");
+        }
+
+        IDataProtectionProvider provider = keyRingDirectory is null
+            ? new EphemeralDataProtectionProvider()
+            : DataProtectionProvider.Create(
+                keyRingDirectory,
+                builder =>
+                {
+                    builder.SetApplicationName(PluginApplicationName);
+                    builder.Services.Configure<KeyManagementOptions>(options => options.XmlRepository = new LifecycleKeyRepository(
+                        new FileSystemXmlRepository(keyRingDirectory, serviceProvider.GetRequiredService<ILoggerFactory>()), plugin?.DataLifecycle));
+                });
+
+        return new SecretProtector(provider, logger);
     }
 
     /// <summary>Creates bounded observed-choice replay without depending on external providers.</summary>
@@ -414,6 +442,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         DirectoryInfo directory;
         try
         {
+            using var mutation = Plugin.Instance?.EnterDataMutation(Path.Join(dataFolderPath, keyRingSubdirectory, ".key-operation"));
             directory = new DirectoryInfo(Path.Join(dataFolderPath, keyRingSubdirectory));
             directory.Create();
         }
@@ -451,5 +480,30 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         }
 
         return directory;
+    }
+
+    internal sealed class LifecycleKeyRepository(IDeletableXmlRepository inner, PluginDataLifecycle? lifecycle) : IDeletableXmlRepository
+    {
+        /// <inheritdoc />
+        public IReadOnlyCollection<XElement> GetAllElements()
+        {
+            // FileSystemXmlRepository also creates its directory during a read.
+            using var mutation = lifecycle?.Enter();
+            return inner.GetAllElements();
+        }
+
+        /// <inheritdoc />
+        public void StoreElement(XElement element, string friendlyName)
+        {
+            using var mutation = lifecycle?.Enter();
+            inner.StoreElement(element, friendlyName);
+        }
+
+        /// <inheritdoc />
+        public bool DeleteElements(Action<IReadOnlyCollection<IDeletableElement>> chooseElements)
+        {
+            using var mutation = lifecycle?.Enter();
+            return inner.DeleteElements(chooseElements);
+        }
     }
 }

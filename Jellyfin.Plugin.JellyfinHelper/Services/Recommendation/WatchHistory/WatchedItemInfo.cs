@@ -306,7 +306,7 @@ public sealed class WatchedItemInfo
         var title = episode ? SeriesId.GetValueOrDefault() : ItemId;
         var series = episode || string.Equals(ItemType, "Series", StringComparison.OrdinalIgnoreCase);
         var numeric = ScoringMetadata?.SourceItemId == title && ScoringMetadata.IsSeries == series ? ScoringMetadata.At(cutoff) : null;
-        if (HasUnchangedMetadata(metadata, numeric, episode))
+        if (HasUnchangedMetadata(metadata, numeric, episode, cutoff))
         {
             // Training's detached rows are immutable. A metadata-free prefix
             // needs no second row allocation for every historical cutoff.
@@ -315,10 +315,16 @@ public sealed class WatchedItemInfo
 
         var copy = (WatchedItemInfo)MemberwiseClone();
         copy.ScoringMetadata = numeric;
+        if (ScoringMetadata is not null)
+        {
+            copy.SeriesStatus = numeric?.SeriesStatus;
+            copy.EndDate = numeric?.EndDate;
+        }
+
         if (episode || ScoringMetadata is not null)
         {
-            copy.Year = numeric?.Year;
-            copy.CommunityRating = numeric?.CommunityRating;
+            copy.Year = numeric?.ObservedYear(cutoff);
+            copy.CommunityRating = numeric?.ObservedCommunityRating(cutoff);
         }
 
         copy.Credits = Credits?.At(cutoff);
@@ -345,8 +351,9 @@ public sealed class WatchedItemInfo
         return copy;
     }
 
-    private bool HasUnchangedMetadata(TitleMetadataSnapshot? metadata, TitleScoringMetadataSnapshot? numeric, bool episode)
+    private bool HasUnchangedMetadata(TitleMetadataSnapshot? metadata, TitleScoringMetadataSnapshot? numeric, bool episode, DateTime cutoff)
         => Credits is null && SeriesCredits is null && ProductionCountries.Count == 0
             && ReferenceEquals(metadata, TitleMetadata) && ReferenceEquals(numeric, ScoringMetadata)
-            && (!episode || (Year == numeric?.Year && Nullable.Equals(CommunityRating, numeric?.CommunityRating)));
+            && (ScoringMetadata is null || (SeriesStatus == numeric?.SeriesStatus && Nullable.Equals(EndDate, numeric?.EndDate)))
+            && ((!episode && ScoringMetadata is null) || (Year == numeric?.ObservedYear(cutoff) && Nullable.Equals(CommunityRating, numeric?.ObservedCommunityRating(cutoff))));
 }

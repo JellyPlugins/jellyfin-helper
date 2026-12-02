@@ -711,6 +711,9 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         }
 
         watchedItem.TitleMetadata = CachedWatchedTitleMetadata(item, watchedItem, metadata);
+        watchedItem.ScoringMetadata = numeric.WithSupplement(watchedItem.TitleMetadata);
+        watchedItem.Year = watchedItem.ScoringMetadata.ObservedYear(numeric.AcquiredAtUtc);
+        watchedItem.CommunityRating = watchedItem.ScoringMetadata.ObservedCommunityRating(numeric.AcquiredAtUtc);
         if (item is not Episode)
         {
             watchedItem.Credits = CreditMetadataCapture.WithAvailableTitleMetadata(item, ownCredits, watchedItem.TitleMetadata);
@@ -924,6 +927,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         // because the favorite IS the series, not an episode of one.
         var favoriteSeriesTmdbId = TmdbLibraryMapper.TryGetTmdbId(series, out var resolvedTmdbId) ? resolvedTmdbId : 0;
 
+        var acquired = DateTime.UtcNow;
         var favorite = new WatchedItemInfo
         {
             ItemId = series.Id,
@@ -949,6 +953,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             PeopleNames = favBilledNames,
             PeopleWeights = favBilledWeights,
             Credits = credits,
+            ScoringMetadata = TitleScoringMetadataSnapshot.Capture(series, acquired),
 
             // Content-affinity source fields for the favorited series, using the same shared resolvers as the primary loop so a favorited series contributes franchise/country/ inherited-tag/writer/completability preference signal identically to a watched item.
             TmdbCollectionName = ContentAffinityResolver.ResolveTmdbCollectionName(series),
@@ -963,6 +968,9 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             WriterNames = credits?.People(writers: true).Select(person => person.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() ?? []
         };
         ApplyCachedGenres(favorite);
+        favorite.ScoringMetadata = favorite.ScoringMetadata.WithSupplement(favorite.TitleMetadata);
+        favorite.Year = favorite.ScoringMetadata.ObservedYear(acquired);
+        favorite.CommunityRating = favorite.ScoringMetadata.ObservedCommunityRating(acquired);
         profile.WatchedItems.Add(favorite);
 
         // Also accumulate genre distribution for series-level favorites

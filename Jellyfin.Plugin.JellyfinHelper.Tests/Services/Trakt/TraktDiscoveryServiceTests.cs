@@ -549,7 +549,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task GetTrending_MoviesFailure_StillServesShows()
+    public async Task GetTrending_MoviesFailure_DoesNotPublishOrCacheAnIncompletePool()
     {
         var userId = Guid.NewGuid();
         var calls = 0;
@@ -574,11 +574,14 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
                 Scored(u, c.Select(x => (x.TmdbId, x.MediaType, x.Title ?? string.Empty)).ToArray()));
         var sut = CreateServiceWithFactory(flakyFactory.Object);
 
-        // A failed movies fetch no longer aborts the shows fetch: the partial pool is served.
+        // A failed list is not a complete empty or personal discovery pool.
         var result = await sut.GetTrendingAsync(userId, CancellationToken.None);
 
-        Assert.NotNull(result);
-        Assert.Contains(result!.Recommendations, r => r.TmdbId == 44);
+        Assert.Null(result);
+        Assert.Equal(1, calls);
+        Assert.Null(_cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        Assert.True(_cache.IsTrendingBackoffActive());
+        _discovery.Verify(service => service.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -1090,6 +1093,44 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
 
         Assert.Contains(_pluginLog.GetEntries(source: "Trakt"), e =>
             e.Level == "WARN" && e.Message.Contains("Retry-After=42s", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(429, false)]
+    [InlineData(429, true)]
+    [InlineData(503, false)]
+    [InlineData(503, true)]
+    [InlineData(401, true)]
+    public async Task FailedPersonalListDoesNotBecomeAnEmptyOrTwelveHourPartialResultAndHonorsRetryAfter(int status, bool failShows)
+    {
+        var user = Guid.NewGuid();
+        var calls = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup("Dispose", ItExpr.IsAny<bool>());
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() =>
+            {
+                calls++;
+                var failed = calls == (failShows ? 2 : 1);
+                var response = new HttpResponseMessage(failed ? (HttpStatusCode)status : HttpStatusCode.OK) { Content = new StringContent(calls == 1 ? MoviesJson : ShowsJson) };
+                if (failed) response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(90));
+                return response;
+            });
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(value => value.CreateClient("Trakt")).Returns(() => new HttpClient(handler.Object));
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Scored(user, (11, "movie", "Alpha"), (22, "tv", "Beta")));
+        var service = CreateServiceWithFactory(factory.Object, () => new DateTimeOffset(_cacheNow));
+        Assert.Null(await service.GetPersonalAsync(user, TestContext.Current.CancellationToken));
+        Assert.Equal(failShows ? 2 : 1, calls);
+        Assert.Null(_cache.GetPersonal(user, TimeSpan.FromHours(12)));
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Never);
+        _cacheNow = _cacheNow.AddSeconds(30);
+        Assert.True(_cache.IsPersonalBackoffActive(user));
+        Assert.Null(await service.GetPersonalAsync(user, TestContext.Current.CancellationToken));
+        Assert.Equal(failShows ? 2 : 1, calls);
+        _cacheNow = _cacheNow.AddSeconds(61);
+        Assert.False(_cache.IsPersonalBackoffActive(user));
     }
 
     [Fact]

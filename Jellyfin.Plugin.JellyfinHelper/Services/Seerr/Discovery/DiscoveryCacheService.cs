@@ -612,6 +612,7 @@ public sealed class DiscoveryCacheService : IDisposable
         {
             try
             {
+                using var mutation = Plugin.Instance?.EnterDataMutation(_filePath);
                 var directory = Path.GetDirectoryName(_filePath);
                 if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
                 {

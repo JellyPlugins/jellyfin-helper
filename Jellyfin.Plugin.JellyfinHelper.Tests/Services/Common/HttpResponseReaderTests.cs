@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
@@ -15,6 +16,27 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 public sealed class HttpResponseReaderTests
 {
     private const string TooLarge = "Response too large";
+
+    [Theory]
+    [InlineData("utf-8", false)]
+    [InlineData("utf-8", true)]
+    [InlineData("utf-16", false)]
+    [InlineData("utf-16", true)]
+    [InlineData("utf-16BE", false)]
+    [InlineData("utf-16BE", true)]
+    [InlineData("utf-32", true)]
+    public async Task StreamingJsonPreservesCharsetBomAndExactByteLimit(string charset, bool bom)
+    {
+        var encoding = charset == "utf-16BE" ? Encoding.BigEndianUnicode : Encoding.GetEncoding(charset);
+        var bytes = (bom ? encoding.GetPreamble() : []).Concat(encoding.GetBytes("{\"value\":\"Grüße 🎬\"}")).ToArray();
+        using var content = new UnknownLengthContent(bytes);
+        if (!bom) content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = charset };
+        var parsed = await HttpResponseReader.ReadJsonAsync<Dictionary<string, string>>(content, new JsonSerializerOptions(), TestContext.Current.CancellationToken, bytes.Length);
+        Assert.Equal("Grüße 🎬", parsed!["value"]);
+        using var over = new UnknownLengthContent(bytes);
+        if (!bom) over.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = charset };
+        await Assert.ThrowsAsync<ResponseTooLargeException>(() => HttpResponseReader.ReadJsonAsync<Dictionary<string, string>>(over, new JsonSerializerOptions(), TestContext.Current.CancellationToken, bytes.Length - 1));
+    }
 
     // HttpContent whose stream deliberately does NOT expose a Content-Length, so the size limit
     // must be enforced by the streaming byte counter rather than the header fast-path.

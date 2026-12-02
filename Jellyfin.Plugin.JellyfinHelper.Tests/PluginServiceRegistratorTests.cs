@@ -1,4 +1,5 @@
 using System.IO.Abstractions;
+using System.Xml.Linq;
 using Jellyfin.Plugin.JellyfinHelper.Api;
 using Jellyfin.Plugin.JellyfinHelper.Services.Activity;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
@@ -30,6 +31,7 @@ using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Plugins;
+using Microsoft.AspNetCore.DataProtection.Repositories;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -305,13 +307,16 @@ public class PluginServiceRegistratorTests : IDisposable
         var factory = provider.GetRequiredService<System.Net.Http.IHttpClientFactory>();
 
         var arr = factory.CreateClient("ArrIntegration");
-        Assert.Equal(TimeSpan.FromSeconds(15), arr.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(Jellyfin.Plugin.JellyfinHelper.Services.Arr.ArrIntegrationService.CatalogTimeoutSeconds), arr.Timeout);
+        Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes, arr.MaxResponseContentBufferSize);
 
         var seerr = factory.CreateClient("SeerrIntegration");
         Assert.Equal(TimeSpan.FromSeconds(30), seerr.Timeout);
+        Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes, seerr.MaxResponseContentBufferSize);
 
         var seerrDiscovery = factory.CreateClient("SeerrDiscovery");
         Assert.Equal(TimeSpan.FromSeconds(30), seerrDiscovery.Timeout);
+        Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes, seerrDiscovery.MaxResponseContentBufferSize);
     }
 
     [Fact]
@@ -508,6 +513,27 @@ public class PluginServiceRegistratorTests : IDisposable
         const string secret = "s3cret";
         Assert.Equal(secret, protector.Unprotect(protector.Protect(secret)));
         Assert.True(Directory.Exists(Path.Join(dataPath, "keys")));
+    }
+
+    [Fact]
+    public async Task KeyRepositoryClosesReadsWritesAndDeletesForUninstallWithoutChangingTheirNormalBehavior()
+    {
+        var lifecycle = new Jellyfin.Plugin.JellyfinHelper.Services.Common.PluginDataLifecycle();
+        var inner = new Mock<IDeletableXmlRepository>();
+        var key = new XElement("key");
+        inner.Setup(value => value.GetAllElements()).Returns([key]);
+        inner.Setup(value => value.DeleteElements(It.IsAny<Action<IReadOnlyCollection<IDeletableElement>>>())).Returns(true);
+        var repository = new PluginServiceRegistrator.LifecycleKeyRepository(inner.Object, lifecycle);
+        Assert.Same(key, Assert.Single(repository.GetAllElements()));
+        repository.StoreElement(key, "key-original");
+        Assert.True(repository.DeleteElements(_ => { }));
+        await lifecycle.CloseAndDrainAsync().WaitAsync(TestContext.Current.CancellationToken);
+        Assert.Throws<IOException>(() => repository.GetAllElements());
+        Assert.Throws<IOException>(() => repository.StoreElement(key, "key-late"));
+        Assert.Throws<IOException>(() => repository.DeleteElements(_ => { }));
+        inner.Verify(value => value.GetAllElements(), Times.Once);
+        inner.Verify(value => value.StoreElement(It.IsAny<XElement>(), It.IsAny<string>()), Times.Once);
+        inner.Verify(value => value.DeleteElements(It.IsAny<Action<IReadOnlyCollection<IDeletableElement>>>()), Times.Once);
     }
 
     [Fact]

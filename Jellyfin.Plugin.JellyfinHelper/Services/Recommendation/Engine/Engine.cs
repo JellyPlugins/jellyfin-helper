@@ -133,6 +133,12 @@ public sealed class Engine : IRecommendationEngine, IDisposable
     /// <summary>Gets actual publication snapshots for scheduled feedback only; ordinary recommendation reads never access it.</summary>
     internal PlaylistExposureHistory? PublicationHistory { get; init; }
 
+    /// <summary>Gets shared admission for new full-population computation; no candidate truncation or data deletion.</summary>
+    internal ResourceBudget Resources { get; init; } = new();
+
+    /// <summary>Gets optional process-local selection-input diagnostics, never historical precision storage.</summary>
+    internal MetadataCoverage? Coverage { get; init; }
+
     /// <inheritdoc />
     public RecommendationResult? GetRecommendations(
         Guid userId,
@@ -140,6 +146,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        Resources.RequireCapacity();
         maxResults = Math.Clamp(maxResults, 1, EngineConstants.MaxRecommendationsPerUserLimit);
 
         var userProfile = _watchHistoryService.GetUserWatchProfile(userId);
@@ -400,6 +407,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        Resources.RequireCapacity();
         maxResultsPerUser = Math.Clamp(maxResultsPerUser, 1, EngineConstants.MaxRecommendationsPerUserLimit);
 
         // Bump the batch counter once per invocation and snapshot it so every user in this batch shares the same exploration seed context.
@@ -476,12 +484,13 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             new ParallelOptions
             {
                 CancellationToken = cancellationToken,
-                MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2)
+                MaxDegreeOfParallelism = Resources.WorkerLimit
             },
             profile =>
             {
                 try
                 {
+                    Resources.RequireCapacity();
                     // Combine per-user id with the shared batch generation counter for a fresh but user-stable exploration seed.
                     var batchSeed = ComputeStableSeed(profile.UserId, batchGeneration);
                     var result = !profile.WatchedItems.Any(w => w.HasMeaningfulInteraction()) && !HasOperatingUserPrior(profile.UserId)
@@ -535,6 +544,8 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         {
             throw new InvalidOperationException("A user's recommendation generation failed; incomplete batch publication is deferred.");
         }
+
+        Coverage?.RecordLibrary(results.SelectMany(result => result.Recommendations).Select(item => item.ScoringFeatures).OfType<CandidateFeatures>());
 
         _pluginLog.LogInfo(
             LogCategory,
@@ -622,7 +633,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
                 continue;
             }
 
-            var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow);
+            var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow).WithSupplement(GetCapturedOrLiveContent(candidate, contentAffinityLookup).TitleMetadata);
             numericSnapshots[candidate.Id] = numeric;
             var score = ComputeColdStartScore(numeric, useCommunityPrior, maxLogPopularity, communityPopularity);
             scored.Add((candidate, score, "Popular and highly rated", "reasonPopular", null));
@@ -640,12 +651,12 @@ public sealed class Engine : IRecommendationEngine, IDisposable
                 ReasonKey = s.ReasonKey,
                 Genres = GetCapturedOrLiveContent(s.Item, contentAffinityLookup).EffectiveGenres.ToArray(),
                 TitleMetadata = GetCapturedOrLiveContent(s.Item, contentAffinityLookup).TitleMetadata,
-                Year = numericSnapshots[s.Item.Id].Year,
-                CommunityRating = numericSnapshots[s.Item.Id].CommunityRating,
+                Year = numericSnapshots[s.Item.Id].ObservedYear(numericSnapshots[s.Item.Id].AcquiredAtUtc),
+                CommunityRating = numericSnapshots[s.Item.Id].ObservedCommunityRating(numericSnapshots[s.Item.Id].AcquiredAtUtc),
                 CriticRating = numericSnapshots[s.Item.Id].CriticRating,
                 ScoringMetadata = numericSnapshots[s.Item.Id],
                 OfficialRating = s.Item.OfficialRating,
-                PremiereDate = numericSnapshots[s.Item.Id].PremiereDate,
+                PremiereDate = numericSnapshots[s.Item.Id].ObservedPremiere(numericSnapshots[s.Item.Id].AcquiredAtUtc),
                 PrimaryImageTag = s.Item.HasImage(ImageType.Primary) ? s.Item.Id.ToString("N") : null,
                 PeopleNames = [],
                 Studios = s.Item.Studios ?? [],
@@ -714,11 +725,12 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         IReadOnlyDictionary<Guid, int>? communityPopularity)
     {
         // Cold-start rating term.
-        var isUnrated = !HasUsableRating(candidate.CommunityRating) && !HasUsableRating(candidate.CriticRating);
+        var community = candidate.ObservedCommunityRating(candidate.AcquiredAtUtc);
+        var isUnrated = !HasUsableRating(community) && !HasUsableRating(candidate.CriticRating);
         var ratingScore = isUnrated
             ? EngineConstants.ColdStartUnratedRatingPrior
-            : ContentScoring.ComputeCombinedCriticScore(candidate.CommunityRating, candidate.CriticRating);
-        var recencyScore = ContentScoring.ComputeRecencyScore(candidate.PremiereDate ?? candidate.DateCreated ?? DateTime.UnixEpoch, candidate.RecencyReferenceAtUtc);
+            : ContentScoring.ComputeCombinedCriticScore(community, candidate.CriticRating);
+        var recencyScore = ContentScoring.ComputeRecencyScore(candidate.ObservedPremiere(candidate.AcquiredAtUtc) ?? candidate.DateCreated ?? DateTime.UnixEpoch, candidate.RecencyReferenceAtUtc);
 
         if (useCommunityPrior && maxLogPopularity > 0.0)
         {
@@ -1479,12 +1491,12 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             ReasonKey = s.ReasonKey,
             RelatedItemName = s.RelatedItem,
             Genres = content.EffectiveGenres,
-            Year = snapshot.ScoringMetadata.Year,
-            CommunityRating = snapshot.ScoringMetadata.CommunityRating,
+            Year = snapshot.ScoringMetadata.ObservedYear(snapshot.ScoringMetadata.AcquiredAtUtc),
+            CommunityRating = snapshot.ScoringMetadata.ObservedCommunityRating(snapshot.ScoringMetadata.AcquiredAtUtc),
             CriticRating = snapshot.ScoringMetadata.CriticRating,
             ScoringMetadata = snapshot.ScoringMetadata,
             OfficialRating = s.Item.OfficialRating,
-            PremiereDate = snapshot.ScoringMetadata.PremiereDate,
+            PremiereDate = snapshot.ScoringMetadata.ObservedPremiere(snapshot.ScoringMetadata.AcquiredAtUtc),
             PrimaryImageTag = s.Item.HasImage(ImageType.Primary) ? s.Item.Id.ToString("N") : null,
             PeopleNames = peopleLookup.TryGetValue(s.Item.Id, out var people) ? [.. people] : [],
             Studios = s.Item.Studios ?? [],
@@ -1646,16 +1658,19 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         CancellationToken cancellationToken = default)
     {
         var content = GetCapturedOrLiveContent(candidate, context.ContentAffinityLookup);
-        var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow, context.ScoringAt);
+        var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow, context.ScoringAt).WithSupplement(content.TitleMetadata);
+        var observedRating = numeric.ObservedCommunityRating(numeric.AcquiredAtUtc);
+        var observedYear = numeric.ObservedYear(numeric.AcquiredAtUtc);
+        var observedPremiere = numeric.ObservedPremiere(numeric.AcquiredAtUtc);
         var genres = content.EffectiveGenres;
         var genreScore = SimilarityComputer.ComputeGenreSimilarity(genres, context.GenrePreferences, context.GenreNormSq);
         var collabScore = ContentScoring.ComputeCollaborativeScore(candidate.Id, context.CoOccurrence, context.CollaborativeMax);
         var combinedCriticScore =
-            ContentScoring.ComputeCombinedCriticScore(numeric.CommunityRating, numeric.CriticRating);
-        var release = numeric.PremiereDate ?? numeric.DateCreated;
+            ContentScoring.ComputeCombinedCriticScore(observedRating, numeric.CriticRating);
+        var release = observedPremiere ?? numeric.DateCreated;
         var recencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, context.ScoringAt) : .5;
         var libraryAddedRecency = numeric.DateCreated.HasValue ? ContentScoring.ComputeRecencyScore(numeric.DateCreated.Value, context.ScoringAt) : .5;
-        var yearScore = ContentScoring.ComputeYearProximity(numeric.Year, context.AverageYear);
+        var yearScore = ContentScoring.ComputeYearProximity(observedYear, context.AverageYear);
 
         // Genre level engagement package for the three interaction features.
         var candidateGenresForEngagement = genres;
@@ -1712,10 +1727,10 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             HasGenreEvidence = content.GenreSet.Count > 0 && context.GenrePreferences.Count > 0,
             CollaborativeScore = collabScore,
             CombinedCriticScore = combinedCriticScore,
-            HasRatingMetadata = numeric.CommunityRating.HasValue || numeric.CriticRating.HasValue,
-            HasRecencyMetadata = numeric.PremiereDate.HasValue || numeric.DateCreated.HasValue,
+            HasRatingMetadata = observedRating.HasValue || numeric.CriticRating.HasValue,
+            HasRecencyMetadata = observedPremiere.HasValue || numeric.DateCreated.HasValue,
             HasLibraryAddedMetadata = numeric.DateCreated.HasValue,
-            HasYearMetadata = numeric.Year.HasValue,
+            HasYearMetadata = observedYear.HasValue,
             RecencyScore = recencyScore,
             YearProximityScore = yearScore,
             GenreCount = content.GenreSet.Count,
@@ -2156,6 +2171,11 @@ public sealed class Engine : IRecommendationEngine, IDisposable
 
         foreach (var candidate in candidates)
         {
+            if ((lookup.Count & 255) == 0)
+            {
+                Resources.RequireCapacity();
+            }
+
             var titleMetadata = CachedTitleMetadata(candidate);
             var effectiveGenres = ResolveEffectiveGenres(candidate, titleMetadata);
             IReadOnlyList<PersonInfo>? people;

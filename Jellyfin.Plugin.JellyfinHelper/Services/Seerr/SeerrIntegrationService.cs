@@ -28,6 +28,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
     private const string LogCategory = "SeerrCleanup";
 
     private const string UnknownTitle = "Unknown";
+    private const int MetadataTimeoutSeconds = 30;
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<SeerrIntegrationService> _logger;
@@ -66,8 +67,10 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
         try
         {
             var (client, baseUri, key) = ValidateAndGetClient(baseUrl, apiKey, skipCertificateValidation);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
             using var req = BuildRequest(HttpMethod.Get, baseUri, "api/v1/settings/main", key);
-            using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
 
             // A 3xx means the server wants a different URL (commonly a missing trailing slash, http->https,
             // or a canonical host). We intentionally do not follow redirects (SSRF/MITM hardening), so turn
@@ -82,7 +85,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
                 return (false, $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}");
             }
 
-            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, deadline.Token, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
             var settings = JsonSerializer.Deserialize<SeerrMainSettings>(json, JsonOptions);
 
             var title = !string.IsNullOrWhiteSpace(settings?.ApplicationTitle)
@@ -105,7 +108,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
             _pluginLog.LogWarning(LogCategory, $"Seerr settings response exceeded the size limit: {ex.Message}", ex, _logger);
             return (false, "Connection failed: the Seerr response was too large.");
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException or UriFormatException or JsonException or ArgumentException or FormatException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or TimeoutException or UriFormatException or JsonException or ArgumentException or FormatException)
         {
             if (!skipCertificateValidation && HasCertificateError(ex))
             {
@@ -438,19 +441,21 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
         SeerrRequestPage? page;
         try
         {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
             using var pageReq = BuildRequest(HttpMethod.Get, baseUri, requestUrl, key);
-            using var response = await client.SendAsync(pageReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            using var response = await client.SendAsync(pageReq, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
 
             response.EnsureSuccessStatusCode();
 
-            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, deadline.Token, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
             page = JsonSerializer.Deserialize<SeerrRequestPage>(json, JsonOptions);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
-        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             result.Failed++;
             _pluginLog.LogWarning(
@@ -535,15 +540,17 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
                 ? $"api/v1/tv/{media.TmdbId}"
                 : $"api/v1/movie/{media.TmdbId}";
 
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
             using var req = BuildRequest(HttpMethod.Get, baseUri, endpoint, apiKey);
-            using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {
                 return UnknownTitle;
             }
 
-            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, deadline.Token, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
             var details = JsonSerializer.Deserialize<SeerrMediaDetails>(json, JsonOptions);
 
             return details?.DisplayTitle ?? UnknownTitle;
@@ -552,7 +559,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException or JsonException or ResponseTooLargeException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or TimeoutException or JsonException or ResponseTooLargeException)
         {
             _pluginLog.LogDebug(
                 LogCategory,

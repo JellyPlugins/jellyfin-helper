@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Text.Json.Serialization;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
@@ -35,6 +37,45 @@ public sealed record TitleScoringMetadataSnapshot
     /// <summary>Gets the observed production year.</summary>
     public int? Year { get; init; }
 
+    /// <summary>Gets independently captured title links for same-title lifecycle fallback.</summary>
+    public int TmdbId { get; init; }
+
+    /// <summary>Gets the independently captured television link.</summary>
+    public int TvdbId { get; init; }
+
+    /// <summary>Gets the independently captured IMDb title link.</summary>
+    public string? ImdbId { get; init; }
+
+    /// <summary>Gets the native lifecycle at this acquisition, never a later provider projection.</summary>
+    public string? SeriesStatus { get; init; }
+
+    /// <summary>Gets the native series end date observed at this acquisition.</summary>
+    public DateTime? EndDate { get; init; }
+
+    /// <summary>Gets independently dated supplemental year without overwriting the native observation.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? SupplementalYear { get; init; }
+
+    /// <summary>Gets the original provider acquisition of the supplemental year.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public DateTime SupplementalYearAtUtc { get; init; }
+
+    /// <summary>Gets independently dated supplemental community rating; native zero remains authoritative.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public float? SupplementalCommunityRating { get; init; }
+
+    /// <summary>Gets the original provider acquisition of the supplemental rating.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public DateTime SupplementalRatingAtUtc { get; init; }
+
+    /// <summary>Gets an explicit same-title provider premiere, never a year midpoint or library-added date.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? SupplementalPremiereDate { get; init; }
+
+    /// <summary>Gets the original provider acquisition of the supplemental premiere.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public DateTime SupplementalPremiereAtUtc { get; init; }
+
     /// <summary>Captures the already-read owning title without an additional library or network lookup.</summary>
     /// <param name="item">The allowed physical movie or series.</param>
     /// <param name="acquiredAtUtc">The actual read instant.</param>
@@ -50,8 +91,49 @@ public sealed record TitleScoringMetadataSnapshot
         CriticRating = ValidRating(item.CriticRating),
         PremiereDate = ValidDate(item.PremiereDate),
         DateCreated = ValidAddedDate(item.DateCreated),
-        Year = item.ProductionYear is >= 1 and <= 9999 ? item.ProductionYear : null
+        Year = item.ProductionYear is >= 1 and <= 9999 ? item.ProductionYear : null,
+        TmdbId = int.TryParse(item.ProviderIds.GetValueOrDefault("Tmdb"), out var id) && id > 0 ? id : 0,
+        TvdbId = TitleProviderIdentity.Tvdb(item),
+        ImdbId = TitleProviderIdentity.Imdb(item),
+        SeriesStatus = item is Series series && series.Status.HasValue ? series.Status.Value.ToString() : null,
+        EndDate = item is Series owningSeries ? ValidDate(owningSeries.EndDate) : null
     };
+
+    internal TitleMetadataSnapshot TitleIdentity() => new() { TmdbId = TmdbId, TvdbId = TvdbId, ImdbId = ImdbId, MediaType = IsSeries ? "tv" : "movie" };
+
+    internal TitleScoringMetadataSnapshot WithSupplement(TitleMetadataSnapshot? metadata)
+    {
+        var identity = TitleIdentity();
+        if (AcquiredAtUtc <= DateTime.UnixEpoch || metadata is null || !TitleProviderIdentity.Compatible(identity, metadata) || !TitleProviderIdentity.SharesIdentity(identity, metadata))
+        {
+            return this;
+        }
+
+        var available = metadata.At(AcquiredAtUtc, AcquiredAtUtc.AddDays(-30));
+        if (available is null)
+        {
+            return this;
+        }
+
+        DateTime Acquired(string field) => available.FieldFetchedAtUtc?.GetValueOrDefault(field, available.FetchedAtUtc) ?? available.FetchedAtUtc;
+        return this with
+        {
+            SupplementalYear = Year is null && available.Year is >= 1 and <= 9999 ? available.Year : null,
+            SupplementalYearAtUtc = Year is null && available.Year is >= 1 and <= 9999 ? Acquired(nameof(TitleMetadataSnapshot.Year)) : default,
+            SupplementalCommunityRating = CommunityRating is null ? ValidRating(available.CommunityRating) : null,
+            SupplementalRatingAtUtc = CommunityRating is null && ValidRating(available.CommunityRating).HasValue ? Acquired(nameof(TitleMetadataSnapshot.CommunityRating)) : default,
+            SupplementalPremiereDate = PremiereDate is null ? ValidDate(available.PremiereDate) : null,
+            SupplementalPremiereAtUtc = PremiereDate is null && ValidDate(available.PremiereDate).HasValue ? Acquired(nameof(TitleMetadataSnapshot.PremiereDate)) : default
+        };
+    }
+
+    internal int? ObservedYear(DateTime cutoff) => Year ?? (SupplementAvailable(SupplementalYearAtUtc, cutoff) && SupplementalYear is >= 1 and <= 9999 ? SupplementalYear : null);
+
+    internal float? ObservedCommunityRating(DateTime cutoff) => CommunityRating ?? (SupplementAvailable(SupplementalRatingAtUtc, cutoff) ? ValidRating(SupplementalCommunityRating) : null);
+
+    internal DateTime? ObservedPremiere(DateTime cutoff) => PremiereDate ?? (SupplementAvailable(SupplementalPremiereAtUtc, cutoff) ? ValidDate(SupplementalPremiereDate) : null);
+
+    private static bool SupplementAvailable(DateTime acquired, DateTime cutoff) => acquired != default && acquired <= cutoff && acquired > cutoff.AddDays(-30);
 
     /// <summary>Projects only numeric metadata actually acquired by the requested prediction boundary.</summary>
     /// <param name="cutoff">The original prediction time.</param>

@@ -114,11 +114,27 @@ internal static class TitleMetadataMerger
             Networks = Union(snapshot => snapshot.Networks, nameof(TitleMetadataSnapshot.Networks)),
             Credits = Select(snapshot => snapshot.Credits, nameof(TitleMetadataSnapshot.Credits)),
             Overview = Select(snapshot => snapshot.Overview, nameof(TitleMetadataSnapshot.Overview)),
+            Year = Scalar(ordered, snapshot => snapshot.Year, nameof(TitleMetadataSnapshot.Year), times),
+            CommunityRating = Scalar(ordered, snapshot => snapshot.CommunityRating, nameof(TitleMetadataSnapshot.CommunityRating), times),
+            PremiereDate = Scalar(ordered, snapshot => snapshot.PremiereDate, nameof(TitleMetadataSnapshot.PremiereDate), times),
             FetchedAtUtc = ordered.Max(snapshot => snapshot.FetchedAtUtc),
             Source = string.Join('+', ordered.Select(snapshot => snapshot.Source).Distinct(StringComparer.Ordinal)),
             SourceObservations = ordered.Select(snapshot => snapshot with { SourceObservations = null }).ToImmutableArray()
         };
         return merged with { FieldFetchedAtUtc = times.ToImmutable(), ConflictingValues = NonEmptyConflicts(conflicts.ToImmutable()) };
+    }
+
+    private static T? Scalar<T>(IReadOnlyList<TitleMetadataSnapshot> ordered, Func<TitleMetadataSnapshot, T?> selector, string name, ImmutableDictionary<string, DateTime>.Builder times)
+        where T : struct
+    {
+        var source = ordered.FirstOrDefault(snapshot => selector(snapshot).HasValue);
+        if (source is null)
+        {
+            return null;
+        }
+
+        times[name] = AcquiredAt(source, name);
+        return selector(source);
     }
 
     internal static IEnumerable<TitleMetadataSnapshot> Observations(TitleMetadataSnapshot snapshot)

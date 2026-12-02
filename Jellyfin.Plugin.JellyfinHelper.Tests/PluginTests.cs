@@ -1,8 +1,17 @@
 using System.Text.RegularExpressions;
 using Jellyfin.Plugin.JellyfinHelper.Api;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
+using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
+using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
+using MediaBrowser.Common;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Model.Serialization;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -30,6 +39,7 @@ public sealed class PluginTests : IDisposable
 
     public void Dispose()
     {
+        ControllerTestFactory.TeardownPluginInstance();
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -43,11 +53,12 @@ public sealed class PluginTests : IDisposable
         }
     }
 
-    private Plugin CreatePlugin()
+    private Plugin CreatePlugin(string? pluginsPath = null)
     {
         // TestMockFactory sets DataPath, PluginConfigurationsPath, PluginsPath, LogDirectoryPath and ConfigurationDirectoryPath.
         var appPathsMock = TestMockFactory.CreateAppPaths(dataPath: _dataPath, configPath: _dataPath);
         appPathsMock.Setup(p => p.WebPath).Returns(_webPath);
+        if (pluginsPath is not null) appPathsMock.Setup(p => p.PluginsPath).Returns(pluginsPath);
 
         var xmlSerializerMock = new Mock<IXmlSerializer>();
         var loggerMock = new Mock<ILogger<Plugin>>();
@@ -351,7 +362,7 @@ public sealed class PluginTests : IDisposable
     }
 
     [Fact]
-    public void OnUninstalling_DeletesRecommendationPlaylistFolders()
+    public void OnUninstalling_PreservesNameOnlyPlaylistFoldersWithoutNativeOwnershipProof()
     {
         var playlistsRoot = Path.Join(_dataPath, "playlists");
         Directory.CreateDirectory(playlistsRoot);
@@ -365,8 +376,199 @@ public sealed class PluginTests : IDisposable
         var plugin = CreatePlugin();
         plugin.OnUninstalling();
 
-        Assert.False(Directory.Exists(managed));
+        Assert.True(Directory.Exists(managed));
         Assert.True(Directory.Exists(userOwned));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnUninstalling_CleansCurrentFallbackAndLegacyArtifactsButPreservesForeignDataAndHistoryDuringNormalOperation(bool separatePluginsRoot)
+    {
+        var plugin = CreatePlugin(separatePluginsRoot ? Path.Join(_tempRoot, "plugin-installation") : null);
+        var roots = new[] { _dataPath, plugin.DataFolderPath, Path.Join(_dataPath, "plugins", PluginDataManifest.PluginDirectoryName) }.Distinct().ToArray();
+        var files = new List<string>();
+        var foreign = new List<string>();
+        foreach (var root in roots)
+        {
+            Directory.CreateDirectory(root);
+            foreach (var name in new[]
+            {
+                "title-metadata-v1.json", "recommendation-choice-history-v1.json", "training-observation-identities.json", "training-observation-identities.json.required",
+                "jellyfin-helper-growth-timeline.json", "jellyfin-helper-growth-baseline.json", "jellyfin-helper-discovery-feedback.json",
+                "ensemble_state.json.accepted-model.json", "ensemble_state.json.accepted-model.json.history.0.json",
+                "ensemble_state.json.assessment.json", "ensemble_state.json.acceptance-ledger.txt",
+                $"ensemble_state_{Guid.NewGuid():N}.json.accepted-model.json.history.1.json", $"title-metadata-v1.json.{Guid.NewGuid():N}.tmp"
+            })
+            {
+                var path = Path.Join(root, name);
+                File.WriteAllText(path, "owned historical data");
+                files.Add(path);
+            }
+
+            foreach (var directory in PluginDataManifest.Directories)
+            {
+                var path = Path.Join(root, directory);
+                Directory.CreateDirectory(path);
+                var name = directory == "keys" ? $"key-{Guid.NewGuid():D}.xml" : $"{Guid.NewGuid():N}.json";
+                var data = Path.Join(path, name);
+                File.WriteAllText(data, "owned recovery/key data");
+                files.Add(data);
+                var temporary = Path.Join(path, directory == "keys" ? $"{Guid.NewGuid():D}.tmp" : $"{Guid.NewGuid():N}.json.{Guid.NewGuid():N}.tmp");
+                File.WriteAllText(temporary, "owned atomic remainder");
+                files.Add(temporary);
+                var manual = Path.Join(path, "manual-note.txt");
+                File.WriteAllText(manual, "preserve");
+                foreign.Add(manual);
+            }
+
+            foreach (var name in new[] { "jellyfin-helper-user-export.json", "jellyfin-helper-cleanup-tracking.json" })
+            {
+                var unrelated = Path.Join(root, name);
+                File.WriteAllText(unrelated, "preserve");
+                foreign.Add(unrelated);
+            }
+        }
+
+        var official = Path.Join(_dataPath, "Trakt.xml");
+        File.WriteAllText(official, "foreign tokens");
+        Assert.All(files, file => Assert.True(File.Exists(file))); // No normal-operation retention was introduced.
+        plugin.OnUninstalling();
+        Assert.All(files, file => Assert.False(File.Exists(file), file));
+        Assert.All(foreign, file => Assert.True(File.Exists(file), file));
+        Assert.Equal("foreign tokens", File.ReadAllText(official));
+    }
+
+    [Theory]
+    [InlineData("training-observation-identities.json.required")]
+    [InlineData("jellyfin-helper-feedback-recovery/.admission-order")]
+    [InlineData("jellyfin-helper-request-intents/00000000000000000000000000000001.json")]
+    public async Task UninstallClosesLegacyJournalAndRequiredMarkerWritesBeforeTheyCreateDirectories(string relativePath)
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(_dataPath, relativePath);
+        using (var mutation = Assert.IsAssignableFrom<IDisposable>(plugin.EnterDataMutation(path)))
+        {
+            Assert.False(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
+        }
+
+        await plugin.DataLifecycle.CloseAndDrainAsync().WaitAsync(TestContext.Current.CancellationToken);
+        Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late original"));
+        Assert.False(File.Exists(path));
+        Assert.False(Directory.Exists(Path.Join(_dataPath, "jellyfin-helper-feedback-recovery")));
+    }
+
+    [Fact]
+    public void UninstallClosesNativeConfigurationSerializationAndPreservesOtherPluginTokens()
+    {
+        var paths = TestMockFactory.CreateAppPaths(_dataPath, _dataPath);
+        var serializer = new Mock<IXmlSerializer>();
+        var config = new global::Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration();
+        serializer.Setup(value => value.DeserializeFromFile(It.IsAny<Type>(), It.IsAny<string>())).Returns(config);
+        serializer.Setup(value => value.SerializeToFile(It.IsAny<object>(), It.IsAny<string>())).Callback<object, string>((_, path) => File.WriteAllText(path, "owned configuration"));
+        var plugin = new Plugin(paths.Object, serializer.Object, Mock.Of<ILogger<Plugin>>());
+        var official = Path.Join(_dataPath, "Trakt.xml");
+        File.WriteAllText(official, "official tokens");
+        plugin.SaveConfiguration(config);
+        Assert.True(File.Exists(plugin.ConfigurationFilePath));
+        plugin.OnUninstalling();
+        Assert.False(File.Exists(plugin.ConfigurationFilePath));
+        Assert.Throws<IOException>(() => plugin.SaveConfiguration(config));
+        Assert.Throws<IOException>(() => plugin.UpdateConfiguration(config));
+        serializer.Verify(value => value.SerializeToFile(It.IsAny<object>(), It.IsAny<string>()), Times.Once);
+        Assert.Equal("official tokens", File.ReadAllText(official));
+    }
+
+    [Theory]
+    [InlineData("learned")]
+    [InlineData("neural")]
+    [InlineData("ensemble")]
+    [InlineData("discovery")]
+    public void LateModelAndDiscoveryPersistenceCannotResurrectUninstalledPluginDirectories(string writer)
+    {
+        var plugin = CreatePlugin();
+        var root = plugin.DataFolderPath;
+        var learned = new LearnedScoringStrategy(Path.Join(root, "ml_weights.json"));
+        using var neural = new NeuralScoringStrategy(Path.Join(root, "neural_weights.json"));
+        var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(genrePenaltyFloor: 1.0), neural, Path.Join(root, "ensemble_state.json"));
+        using var discovery = new DiscoveryCacheService(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryCacheService>>(), Path.Join(root, "jellyfin-helper-discovery-results.json"));
+        plugin.OnUninstalling();
+        if (writer == "discovery")
+        {
+            Assert.False(discovery.Save([]));
+        }
+        else
+        {
+            object strategy = writer switch { "learned" => learned, "neural" => neural, _ => ensemble };
+            var method = strategy.GetType().GetMethod(writer == "ensemble" ? "TrySaveState" : "TrySaveWeights", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(method);
+            Assert.Null(Record.Exception(() => method.Invoke(strategy, null)));
+        }
+
+        Assert.False(Directory.Exists(root));
+    }
+
+    [Fact]
+    public void NativeHostConstructorResolvesPlaylistInventoryAfterWriteDrainAndBeforeArtifactCleanup()
+    {
+        var path = Path.Join(_dataPath, "title-metadata-v1.json");
+        File.WriteAllText(path, "owned metadata");
+        var library = new Mock<ILibraryManager>();
+        library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Callback(() =>
+        {
+            Assert.True(File.Exists(path));
+            Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late metadata"));
+        }).Returns([]);
+        var native = new RecommendationPlaylistService(Mock.Of<IPlaylistManager>(), Mock.Of<IUserManager>(), library.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationPlaylistService>>());
+        var host = new Mock<IApplicationHost>();
+        host.Setup(value => value.Resolve<IRecommendationPlaylistService>()).Returns(native);
+        var services = new ServiceCollection();
+        services.AddSingleton(host.Object);
+        services.AddSingleton(TestMockFactory.CreateAppPaths(_dataPath, _dataPath).Object);
+        services.AddSingleton(Mock.Of<IXmlSerializer>());
+        services.AddSingleton(Mock.Of<ILogger<Plugin>>());
+        using var provider = services.BuildServiceProvider();
+        var plugin = ActivatorUtilities.CreateInstance<Plugin>(provider);
+        plugin.OnUninstalling();
+        host.Verify(value => value.Resolve<IRecommendationPlaylistService>(), Times.Once);
+        library.Verify(value => value.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Once);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public void UninstallRejectsRedirectedForeignPluginRootsAndOwnKeyringRecreation()
+    {
+        var plugin = CreatePlugin();
+        var foreignRoot = Path.Join(_dataPath, "plugins", "AnotherPlugin");
+        Directory.CreateDirectory(foreignRoot);
+        var foreign = Path.Join(foreignRoot, "title-metadata-v1.json");
+        File.WriteAllText(foreign, "foreign plugin data");
+        var ownedRoot = plugin.DataFolderPath;
+        Assert.NotNull(PluginServiceRegistrator.ResolveKeyRingDirectory(ownedRoot));
+        plugin.SetAttributes(plugin.AssemblyFilePath, foreignRoot, plugin.Version);
+        plugin.OnUninstalling();
+        Assert.Equal("foreign plugin data", File.ReadAllText(foreign));
+        Assert.Null(PluginServiceRegistrator.ResolveKeyRingDirectory(foreignRoot));
+        Assert.False(Directory.Exists(Path.Join(foreignRoot, "keys")));
+    }
+
+    [Fact]
+    public async Task UninstallClosesNewOwnedWritesAndDrainsExistingWritersBeforeCleanup()
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        Directory.CreateDirectory(plugin.DataFolderPath);
+        File.WriteAllText(path, "original");
+        var lease = Assert.IsAssignableFrom<IDisposable>(plugin.EnterDataMutation(path));
+        var drain = plugin.DataLifecycle.CloseAndDrainAsync();
+        Assert.False(drain.IsCompleted);
+        Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late writer"));
+        lease.Dispose();
+        await drain.WaitAsync(TestContext.Current.CancellationToken);
+        plugin.OnUninstalling();
+        Assert.False(File.Exists(path));
+        Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "resurrected"));
+        Assert.False(Directory.Exists(plugin.DataFolderPath));
     }
 
     [Fact]
@@ -455,7 +657,7 @@ public sealed class PluginTests : IDisposable
 
                 Assert.Null(ex);
                 Assert.True(Directory.Exists(lockedManaged), "the locked managed folder must survive - the per-folder catch skips it");
-                Assert.False(Directory.Exists(freeManaged), "the unlocked managed folder must still be deleted after the locked one is skipped");
+                Assert.True(Directory.Exists(freeManaged), "an unlocked name-only folder is not proof of plugin ownership");
             }
         }
         else
@@ -463,8 +665,8 @@ public sealed class PluginTests : IDisposable
             var ex = Record.Exception(() => plugin.OnUninstalling());
 
             Assert.Null(ex);
-            Assert.False(Directory.Exists(lockedManaged), "every managed playlist folder must be purged on uninstall");
-            Assert.False(Directory.Exists(freeManaged), "every managed playlist folder must be purged on uninstall");
+            Assert.True(Directory.Exists(lockedManaged), "name-only folders are not plugin ownership proof");
+            Assert.True(Directory.Exists(freeManaged), "name-only folders are not plugin ownership proof");
         }
     }
 

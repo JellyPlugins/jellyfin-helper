@@ -55,7 +55,7 @@ public sealed class SupplementaryTitleMetadataService
         await Parallel.ForEachAsync(sources, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = cancellationToken }, async (source, token) =>
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(15));
+            deadline.CancelAfter(TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds));
             await FetchAsync(
                 () => source.Movie
                     ? FetchRadarrAsync(configuration, source.Instance, language, isEligible, deadline.Token)
@@ -80,6 +80,9 @@ public sealed class SupplementaryTitleMetadataService
                 MediaType = "movie",
                 SourceGenres = item.Genres?.Distinct(StringComparer.OrdinalIgnoreCase).ToImmutableArray(),
                 Overview = item.Overview,
+                Year = item.Year is >= 1 and <= 9999 ? item.Year : null,
+                CommunityRating = item.CommunityRating,
+                PremiereDate = item.PremiereDate,
                 FetchedAtUtc = DateTime.UtcNow
             };
             if (isEligible?.Invoke(snapshot) != false)
@@ -104,6 +107,10 @@ public sealed class SupplementaryTitleMetadataService
                 AnimeHint = item.SeriesType is null ? null : string.Equals(item.SeriesType, "anime", StringComparison.OrdinalIgnoreCase),
                 SourceGenres = item.Genres?.Distinct(StringComparer.OrdinalIgnoreCase).ToImmutableArray(),
                 Overview = item.Overview,
+                Year = item.Year is >= 1 and <= 9999 ? item.Year : null,
+                CommunityRating = item.CommunityRating,
+                PremiereDate = item.PremiereDate,
+                SeriesLifecycle = ContentAffinityResolver.NormalizeSeriesLifecycle(item.Status),
                 FetchedAtUtc = DateTime.UtcNow
             };
             if (isEligible?.Invoke(snapshot) != false)

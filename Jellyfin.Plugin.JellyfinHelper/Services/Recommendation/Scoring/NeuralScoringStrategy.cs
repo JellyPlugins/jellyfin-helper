@@ -2144,6 +2144,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
         try
         {
+            using var mutation = Plugin.Instance?.EnterDataMutation(_weightsPath);
             var dir = Path.GetDirectoryName(_weightsPath);
             if (!string.IsNullOrEmpty(dir))
             {
