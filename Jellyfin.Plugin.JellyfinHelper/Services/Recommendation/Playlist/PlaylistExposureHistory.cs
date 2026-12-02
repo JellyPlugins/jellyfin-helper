@@ -21,6 +21,7 @@ internal sealed class PlaylistExposureHistory
     private const int MaximumBytes = 2 * 1024 * 1024;
     private const int RetentionDays = 90;
     private const string PruningSuffix = ".pruning";
+    private const string RetiredSuffix = ".retired";
     private const string PendingSuffix = ".pending";
     private const string RequiredSuffix = ".required";
     private readonly Lock _gate = new();
@@ -28,11 +29,12 @@ internal sealed class PlaylistExposureHistory
     private readonly IFileSystem _files;
     private readonly Action<string, string> _write;
     private readonly Action<string> _delete;
+    private readonly Action<string, string> _move;
     private readonly int _maximumEntries;
     private readonly int _maximumBytes;
     private readonly Dictionary<Guid, OwnerState> _owners = [];
 
-    internal PlaylistExposureHistory(string? directory = null, IFileSystem? files = null, Action<string, string>? write = null, int maximumEntries = MaximumEntries, int maximumBytes = MaximumBytes, Action<string>? delete = null)
+    internal PlaylistExposureHistory(string? directory = null, IFileSystem? files = null, Action<string, string>? write = null, int maximumEntries = MaximumEntries, int maximumBytes = MaximumBytes, Action<string>? delete = null, Action<string, string>? move = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
@@ -45,8 +47,16 @@ internal sealed class PlaylistExposureHistory
         _files = files ?? new FileSystem();
         _write = write ?? ((path, text) => AtomicFile.WriteAllText(path, text));
         _delete = delete ?? _files.File.Delete;
+        _move = move ?? _files.File.Move;
         _maximumEntries = Math.Min(maximumEntries, MaximumEntries);
         _maximumBytes = Math.Min(maximumBytes, MaximumBytes);
+    }
+
+    private enum PruneSource
+    {
+        Committed,
+        Pending,
+        Required
     }
 
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
@@ -163,8 +173,8 @@ internal sealed class PlaylistExposureHistory
             var owners = _owners.Keys.ToHashSet();
             if (_directory is not null && _files.Directory.Exists(_directory))
             {
-                var paths = _files.Directory.EnumerateFiles(_directory, "*.json*").Take((MaximumOwners * 4) + 1).ToArray();
-                if (paths.Length > MaximumOwners * 4)
+                var paths = _files.Directory.EnumerateFiles(_directory, "*.json*").Take((MaximumOwners * 5) + 1).ToArray();
+                if (paths.Length > MaximumOwners * 5)
                 {
                     throw new IOException("The bounded playlist exposure inventory is full.");
                 }
@@ -181,17 +191,9 @@ internal sealed class PlaylistExposureHistory
                     continue;
                 }
 
-                if (_directory is not null)
+                if (!TryPruneOwner(owner, isCurrentlyInactive))
                 {
-                    _write(OwnerPath(owner) + PruningSuffix, JsonSerializer.Serialize(new PruneIntent(owner, Confirmed: false)));
-                    if (!isCurrentlyInactive(owner))
-                    {
-                        _delete(OwnerPath(owner) + PruningSuffix);
-                        continue;
-                    }
-
-                    _write(OwnerPath(owner) + PruningSuffix, JsonSerializer.Serialize(new PruneIntent(owner, Confirmed: true)));
-                    FinishPrune(owner);
+                    continue;
                 }
 
                 _owners.Remove(owner);
@@ -201,6 +203,73 @@ internal sealed class PlaylistExposureHistory
             return removed;
         }
     }
+
+    private bool TryPruneOwner(Guid owner, Func<Guid, bool> isCurrentlyInactive)
+    {
+        if (_directory is null)
+        {
+            return isCurrentlyInactive(owner);
+        }
+
+        RecoverInterruptedPrune(owner);
+        var source = PruneSourcePath(owner);
+        if (source is null)
+        {
+            return isCurrentlyInactive(owner);
+        }
+
+        var intent = new PruneIntent(owner, Confirmed: false, Source: source.Value);
+        _write(OwnerPath(owner) + PruningSuffix, JsonSerializer.Serialize(intent));
+        if (!isCurrentlyInactive(owner))
+        {
+            _delete(OwnerPath(owner) + PruningSuffix);
+            return false;
+        }
+
+        intent = intent with { Confirmed = true };
+        _write(OwnerPath(owner) + PruningSuffix, JsonSerializer.Serialize(intent));
+        // Complete every preparatory filesystem read before the last live check.
+        // Only the following atomic retirement starts deletion. A confirmed marker
+        // without a retired file never authorizes recovery, including veto cleanup failures.
+        if (ReadPruneIntent(owner) != intent || _files.File.Exists(OwnerPath(owner) + RetiredSuffix))
+        {
+            throw new IOException("Playlist prune preparation changed before retirement.");
+        }
+
+        if (!isCurrentlyInactive(owner))
+        {
+            _delete(OwnerPath(owner) + PruningSuffix);
+            return false;
+        }
+
+        _move(PruneArtifactPath(owner, source.Value), OwnerPath(owner) + RetiredSuffix);
+        FinishPrune(owner);
+        return true;
+    }
+
+    private PruneSource? PruneSourcePath(Guid owner)
+    {
+        if (_files.File.Exists(OwnerPath(owner)))
+        {
+            return PruneSource.Committed;
+        }
+
+        if (_files.File.Exists(OwnerPath(owner) + PendingSuffix))
+        {
+            return PruneSource.Pending;
+        }
+
+        return _files.File.Exists(OwnerPath(owner) + RequiredSuffix) ? PruneSource.Required : null;
+    }
+
+    private string PruneArtifactPath(Guid owner, PruneSource source)
+        => source switch
+        {
+            PruneSource.Committed => OwnerPath(owner),
+            PruneSource.Pending => OwnerPath(owner) + PendingSuffix,
+            PruneSource.Required => OwnerPath(owner) + RequiredSuffix,
+            _ => throw new IOException("Playlist prune source is invalid.")
+        };
 
     private OwnerState Load(Guid owner)
     {
@@ -241,22 +310,50 @@ internal sealed class PlaylistExposureHistory
 
     private void RecoverInterruptedPrune(Guid owner)
     {
-        if (_directory is null || !_files.File.Exists(OwnerPath(owner) + PruningSuffix))
+        if (_directory is null)
         {
             return;
         }
 
-        if (!IsConfirmedPrune(owner))
+        var retired = _files.File.Exists(OwnerPath(owner) + RetiredSuffix);
+        if (!_files.File.Exists(OwnerPath(owner) + PruningSuffix))
+        {
+            if (retired)
+            {
+                throw new IOException("Retired playlist exposure has no owner-validated prune intent.");
+            }
+
+            return;
+        }
+
+        var intent = ReadPruneIntent(owner);
+        if (!retired)
         {
             DiscardProvisionalPrune(owner);
             return;
         }
 
+        if (!intent.Confirmed || !intent.Source.HasValue)
+        {
+            throw new IOException("Retired playlist exposure has no confirmed retirement provenance.");
+        }
+
         if (_files.File.Exists(OwnerPath(owner)))
         {
-            // No destructive step completed: a re-enabled owner's valid history wins.
+            // Independently restored valid history takes precedence over the retired
+            // copy. Restore its required sentinel when that was the retired artifact.
             Read(owner);
+            if (intent.Source == PruneSource.Required && !_files.File.Exists(OwnerPath(owner) + RequiredSuffix))
+            {
+                _move(OwnerPath(owner) + RetiredSuffix, OwnerPath(owner) + RequiredSuffix);
+            }
+            else
+            {
+                _delete(OwnerPath(owner) + RetiredSuffix);
+            }
+
             _delete(OwnerPath(owner) + PruningSuffix);
+            _owners.Remove(owner);
             return;
         }
 
@@ -264,7 +361,7 @@ internal sealed class PlaylistExposureHistory
         _owners.Remove(owner);
     }
 
-    private bool IsConfirmedPrune(Guid owner)
+    private PruneIntent ReadPruneIntent(Guid owner)
     {
         var path = OwnerPath(owner) + PruningSuffix;
         if (!_files.File.Exists(path) || _files.FileInfo.New(path).Length > 128)
@@ -277,13 +374,15 @@ internal sealed class PlaylistExposureHistory
         {
             // The previous marker format preceded the final owner lookup. It cannot
             // distinguish a cancelled lookup from confirmed destructive intent.
-            return false;
+            return new PruneIntent(owner, Confirmed: false);
         }
 
         try
         {
             var intent = JsonSerializer.Deserialize<PruneIntent>(contents);
-            return intent?.Owner == owner ? intent.Confirmed : throw new IOException("Playlist exposure prune ownership is invalid.");
+            return intent?.Owner == owner && (!intent.Source.HasValue || Enum.IsDefined(intent.Source.Value))
+                ? intent
+                : throw new IOException("Playlist exposure prune ownership or source is invalid.");
         }
         catch (JsonException exception)
         {
@@ -306,14 +405,14 @@ internal sealed class PlaylistExposureHistory
 
     private void FinishPrune(Guid owner)
     {
-        if (!IsConfirmedPrune(owner))
-        {
-            throw new IOException("Playlist exposure deletion has no confirmed inactivity intent.");
-        }
-
+        // Callers have validated retirement provenance. Clear cached expectations
+        // before deletion, so a fault after the final physical delete cannot strand
+        // this process on a checksum whose intentional cleanup has already finished.
+        _owners.Remove(owner);
         _delete(OwnerPath(owner));
         _delete(OwnerPath(owner) + PendingSuffix);
         _delete(OwnerPath(owner) + RequiredSuffix);
+        _delete(OwnerPath(owner) + RetiredSuffix);
         _delete(OwnerPath(owner) + PruningSuffix);
     }
 
@@ -492,7 +591,7 @@ internal sealed class PlaylistExposureHistory
 
     private sealed record Envelope(int Version, Guid Owner, string Checksum, Dictionary<Guid, Exposure> Entries, string? PreviousChecksum, RecommendationResult? Selection = null);
 
-    private sealed record PruneIntent(Guid Owner, bool Confirmed);
+    private sealed record PruneIntent(Guid Owner, bool Confirmed, PruneSource? Source = null);
 
     private sealed class OwnerState
     {

@@ -46,6 +46,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
     private const string LogCategory = "PlaylistSync";
     private const int MaximumCreationRecoveryPasses = 4;
+    private const int MaximumDeliveryAdmissionPasses = 3;
 
     private readonly IPlaylistManager _playlistManager;
     private readonly IUserManager _userManager;
@@ -487,23 +488,17 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             }
 
             PersistReplacementMark(result.UserId, Guid.Parse(playlistResult.Id));
+            var cleanup = new ReplacementCleanupGuard(Guid.Parse(playlistResult.Id), EnsureCreationRecovery().Get(result.UserId)!.Id);
             CommitPublicationExposure(result.UserId, exposure);
 
-            if (!CanReconcileUncertainCreation(result.UserId))
+            if (!FinishPublishedReplacement(result.UserId, cleanup, legacyCleanupIds, syncResult, cancellationToken))
             {
-                syncResult.PlaylistsFailed++;
                 return;
             }
 
-            // New playlist created - now safe to remove old playlists.
-            var removed = RemoveUserPlaylistsExcept(result.UserId, playlistResult.Id, cancellationToken, legacyDeletionIds: legacyCleanupIds);
-            syncResult.OldPlaylistsRemoved += removed;
-            syncResult.PlaylistsCreated++;
-            syncResult.TotalItemsAdded += addedItems;
-
             _pluginLog.LogDebug(
                 LogCategory,
-                $"Created playlist '{playlistName}' for user '{result.UserName}' with {addedItems} items.",
+                $"Created playlist '{playlistName}' for user '{result.UserName}' with {cleanup.ItemCount} items.",
                 _logger);
         }
         catch (OperationCanceledException)
@@ -519,6 +514,25 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 ex,
                 _logger);
         }
+    }
+
+    private bool FinishPublishedReplacement(Guid owner, ReplacementCleanupGuard cleanup, IReadOnlySet<Guid> legacyCleanupIds, PlaylistSyncResult sync, CancellationToken cancellationToken)
+    {
+        if (!CanReconcileUncertainCreation(owner))
+        {
+            sync.PlaylistsFailed++;
+            return false;
+        }
+
+        sync.OldPlaylistsRemoved += RemoveUserPlaylistsCore(owner, new CleanupPolicy(cleanup.PlaylistId, LegacyDeletionIds: legacyCleanupIds, Replacement: cleanup), cancellationToken);
+        if (cleanup.ItemCount == 0)
+        {
+            return false;
+        }
+
+        sync.PlaylistsCreated++;
+        sync.TotalItemsAdded += cleanup.ItemCount;
+        return true;
     }
 
     private bool PrepareExposurePublication(Guid owner, PlaylistSyncResult sync, CancellationToken cancellationToken)
@@ -648,7 +662,12 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
         var item = _libraryManager.GetItemById(receipt.Playlist);
         var retainedReplacement = item is not null && HasCreationProof(receipt.Playlist, owner, item) && HasManagedOwner(item, owner);
-        var currentEntries = retainedReplacement ? ReadCurrentReplacementItems(receipt.Playlist, owner) : [];
+        if (retainedReplacement)
+        {
+            // This is readiness only; journal completion can block and change membership.
+            ReadCurrentReplacementItems(receipt.Playlist, owner);
+        }
+
         var legacyCleanupIds = attempt.BeforeIds.Where(id => journal.AllowsLegacyDeletion(owner, id)).ToHashSet();
         if (!CanReconcileUncertainCreation(owner))
         {
@@ -661,16 +680,17 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             return false;
         }
 
-        if (currentEntries.Length == 0)
+        var cleanup = new ReplacementCleanupGuard(receipt.Playlist, attempt.Id);
+        sync.OldPlaylistsRemoved += RemoveUserPlaylistsCore(owner, new CleanupPolicy(receipt.Playlist, LegacyDeletionIds: legacyCleanupIds, Replacement: cleanup), cancellationToken);
+        if (cleanup.ItemCount == 0)
         {
-            // Release the reconciled attempt, but keep the incumbent this cycle.
-            // The next sync can create one fresh replacement rather than endorsing an empty edit.
+            // The old receipt remains committed, but an empty/reidentified replacement
+            // cannot supersede the incumbent. A later sync may create a new replacement.
             return true;
         }
 
-        sync.OldPlaylistsRemoved += RemoveUserPlaylistsExcept(owner, receipt.Playlist.ToString(), cancellationToken, legacyDeletionIds: legacyCleanupIds);
         sync.PlaylistsCreated++;
-        sync.TotalItemsAdded += currentEntries.Length;
+        sync.TotalItemsAdded += cleanup.ItemCount;
         return true;
     }
 
@@ -1220,15 +1240,18 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         bool onlyIfDisabled = false,
         IReadOnlySet<Guid>? legacyDeletionIds = null,
         bool removeAll = false)
+        => RemoveUserPlaylistsCore(userId, new CleanupPolicy(ParseExcludedPlaylistId(excludePlaylistId), onlyIfDisabled, legacyDeletionIds, removeAll), cancellationToken);
+
+    private int RemoveUserPlaylistsCore(Guid userId, CleanupPolicy policy, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var user = _userManager.GetUserById(userId);
-        if (user is null || (onlyIfDisabled && !IsDisabled(user)))
+        if (user is null || (policy.OnlyIfDisabled && !IsDisabled(user)))
         {
             return 0;
         }
 
-        if (!CanReconcileUncertainCreation(userId, abandonExposure: removeAll))
+        if (!CanReconcileUncertainCreation(userId, abandonExposure: policy.RemoveAll))
         {
             return 0;
         }
@@ -1243,35 +1266,71 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 User = user
             });
 
+        Func<bool>? canDelete = policy.Replacement is { } replacement ? () => CheckReplacementAtCleanup(userId, replacement) : null;
+        if (canDelete?.Invoke() == false)
+        {
+            return 0;
+        }
+
+        return RemoveMatchingPlaylists(existingPlaylists, userId, expectedName, policy, canDelete, cancellationToken);
+    }
+
+    private int RemoveMatchingPlaylists(IReadOnlyList<BaseItem> existingPlaylists, Guid userId, string expectedName, CleanupPolicy policy, Func<bool>? canDelete, CancellationToken cancellationToken)
+    {
         var removed = 0;
-        var parsedExcludeId = ParseExcludedPlaylistId(excludePlaylistId);
         foreach (var playlist in existingPlaylists)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!IsUserManagedPlaylist(playlist, userId, expectedName, legacyDeletionIds, removeAll))
+            if (!IsUserManagedPlaylist(playlist, userId, expectedName, policy.LegacyDeletionIds, policy.RemoveAll))
             {
                 continue;
             }
 
             // Skip the just-created replacement playlist
-            if (parsedExcludeId is not null && playlist.Id == parsedExcludeId.Value)
+            if (policy.ExcludedPlaylist.HasValue && playlist.Id == policy.ExcludedPlaylist.Value)
             {
                 continue;
             }
 
-            if (onlyIfDisabled && !IsCurrentlyDisabled(userId))
+            if (policy.OnlyIfDisabled && !IsCurrentlyDisabled(userId))
             {
                 break;
             }
 
-            if (TryRemovePlaylist(playlist, userId))
+            if (TryRemovePlaylistCore(playlist, userId, canDelete))
             {
                 removed++;
+            }
+
+            if (policy.Replacement?.ItemCount == 0)
+            {
+                break;
             }
         }
 
         return removed;
+    }
+
+    private bool CheckReplacementAtCleanup(Guid owner, ReplacementCleanupGuard guard)
+    {
+        guard.ItemCount = 0;
+        if (_libraryManager.GetItemById(guard.PlaylistId) is not MediaBrowser.Controller.Playlists.Playlist playlist
+            || !HasManagedOwner(playlist, owner) || playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) != guard.AttemptId.ToString("N"))
+        {
+            return false;
+        }
+
+        var entries = ReadReplacementMembership(playlist);
+        // Membership reads can block too. Recheck the held item's owner/markers without
+        // another filesystem operation before the guarded delete starts.
+        if (!HasManagedOwner(playlist, owner) || playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) != guard.AttemptId.ToString("N"))
+        {
+            return false;
+        }
+
+        guard.ItemCount = entries.Length;
+        return guard.ItemCount > 0;
     }
 
     private bool IsUserManagedPlaylist(BaseItem item, Guid userId, string expectedName, IReadOnlySet<Guid>? legacyDeletionIds, bool removeAll)
@@ -1499,12 +1558,12 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     {
         var entries = ReadCurrentReplacementItems(id, owner);
         var expected = requested.ToHashSet();
-        if (entries.Length > expected.Count || entries.Any(entry => !expected.Contains(entry)))
+        if (entries.Length > expected.Count || entries.Distinct().Count() != entries.Length || entries.Any(entry => !expected.Contains(entry)))
         {
             throw new IOException("The returned playlist contains entries not established by this creation attempt.");
         }
 
-        return entries.Distinct().ToArray();
+        return entries;
     }
 
     private Guid[] ReadCurrentReplacementItems(Guid id, Guid owner)
@@ -1514,9 +1573,14 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             throw new IOException("The returned playlist no longer matches its creation receipt.");
         }
 
+        return ReadReplacementMembership(playlist);
+    }
+
+    private Guid[] ReadReplacementMembership(MediaBrowser.Controller.Playlists.Playlist playlist)
+    {
         var entries = _linkedChildren is null
             ? playlist.LinkedChildren.Where(child => child.Type == LinkedChildType.Manual && child.ItemId.HasValue).Select(child => child.ItemId.GetValueOrDefault()).ToArray()
-            : _linkedChildren.GetLinkedChildrenIds(id, (int)LinkedChildType.Manual) ?? throw new IOException("Persisted playlist entries are unavailable.");
+            : _linkedChildren.GetLinkedChildrenIds(playlist.Id, (int)LinkedChildType.Manual) ?? throw new IOException("Persisted playlist entries are unavailable.");
         if (entries.Count > 4096 || entries.Contains(Guid.Empty))
         {
             throw new IOException("Current playlist entries exceed their bounded identity inventory.");
@@ -1624,28 +1688,14 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 throw new IOException("The playlist owner is unavailable after durable creation admission.");
             }
 
-            if (VerifyLiveDelivery)
+            if (!PrepareStableDelivery(request, attempt, journal, owner, origins, publication, cancellationToken))
             {
-                // Durable admission itself can wait on I/O. Revalidate physical
-                // items against current access/playback after that final wait.
-                request.ItemIdList = RecheckPublicationDelivery(request.ItemIdList.ToArray(), owner, origins, publication, cancellationToken);
-                if (request.ItemIdList.Count == 0)
+                if (!CanReconcileUncertainCreation(request.UserId))
                 {
-                    if (!CanReconcileUncertainCreation(request.UserId))
-                    {
-                        throw new IOException("Confirmed-empty creation could not be reconciled safely.");
-                    }
-
-                    return null;
+                    throw new IOException("Confirmed-empty creation could not be reconciled safely.");
                 }
-            }
 
-            if (_exposureHistory is not null)
-            {
-                // Admission covers the final physical IDs and their exact captured
-                // predictions, including any vacancy backfill or origin expansion.
-                var proposed = CapturePublication(request.UserId, attempt.Id, request.ItemIdList.ToArray(), publication);
-                journal.CheckExposureSize(request.UserId, attempt.Id, proposed);
+                return null;
             }
 
             var registration = await CreateWithRegistrationReceiptAsync(request, attempt, before).ConfigureAwait(false);
@@ -1673,6 +1723,53 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             _uncertainCreations.TryAdd(request.UserId, before);
             throw;
         }
+    }
+
+    private bool PrepareStableDelivery(PlaylistCreationRequest request, PlaylistCreationJournal.Attempt attempt, PlaylistCreationJournal journal, Jellyfin.Database.Implementations.Entities.User owner, List<(Guid Resolved, Guid Original)> origins, RecommendationResult publication, CancellationToken cancellationToken)
+    {
+        if (VerifyLiveDelivery)
+        {
+            request.ItemIdList = RecheckPublicationDelivery(request.ItemIdList.ToArray(), owner, origins, publication, cancellationToken);
+        }
+
+        for (var pass = 0; pass < MaximumDeliveryAdmissionPasses; pass++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (request.ItemIdList.Count == 0)
+            {
+                return false;
+            }
+
+            if (_exposureHistory is null)
+            {
+                return true;
+            }
+
+            var proposed = CapturePublication(request.UserId, attempt.Id, request.ItemIdList.ToArray(), publication);
+            journal.CheckExposureSize(request.UserId, attempt.Id, proposed);
+            if (!VerifyLiveDelivery)
+            {
+                return true;
+            }
+
+            owner = GetEnabledOwner(request.UserId) ?? throw new IOException("Playlist owner became unavailable during receipt admission.");
+            var checkedItems = RecheckPublicationDelivery(request.ItemIdList.ToArray(), owner, origins, publication, cancellationToken);
+            if (checkedItems.Length == 0)
+            {
+                request.ItemIdList = checkedItems;
+                return false;
+            }
+
+            if (checkedItems.SequenceEqual(request.ItemIdList))
+            {
+                request.ItemIdList = checkedItems;
+                return true;
+            }
+
+            request.ItemIdList = checkedItems;
+        }
+
+        throw new IOException("Playlist delivery changed throughout bounded receipt admission; incumbent retained.");
     }
 
     private async Task<(PlaylistCreationResult Result, MediaBrowser.Controller.Playlists.Playlist? Registered)> CreateWithRegistrationReceiptAsync(
@@ -1845,7 +1942,15 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     /// <param name="userId">The owning user id (for logging).</param>
     /// <returns><c>true</c> when the playlist was removed (directly or via fallback).</returns>
     private bool TryRemovePlaylist(BaseItem playlist, Guid userId)
+        => TryRemovePlaylistCore(playlist, userId, null);
+
+    private bool TryRemovePlaylistCore(BaseItem playlist, Guid userId, Func<bool>? canDelete)
     {
+        if (canDelete?.Invoke() == false)
+        {
+            return false;
+        }
+
         // Delete the playlist resiliently. Two hardening points learned from an orphaned-folder.
         try
         {
@@ -1862,6 +1967,11 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
+            if (canDelete?.Invoke() == false)
+            {
+                return false;
+            }
+
             var fellBack = false;
             try
             {
@@ -1869,29 +1979,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 // re-imported; then best-effort remove the orphaned folder.
                 _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = false });
                 fellBack = true;
-                var path = playlist.Path;
-
-                // playlist.Path is DB-sourced and, when a playlist's on-disk folder has drifted, may not point where we expect.
-                var playlistsRoot = _playlistManager.GetPlaylistsFolder()?.Path;
-                if (!string.IsNullOrEmpty(path)
-                    && !string.IsNullOrEmpty(playlistsRoot)
-                    && PathValidator.IsSafePath(path, playlistsRoot, _pluginLog)
-                    && !string.Equals(
-                        Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                        Path.GetFullPath(playlistsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
-                    && Directory.Exists(path))
-                {
-                    Directory.Delete(path, recursive: true);
-                }
-                else if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
-                {
-                    _pluginLog.LogWarning(
-                        LogCategory,
-                        $"Skipped recursive delete of playlist folder '{path}' (ID: {playlist.Id}): "
-                        + "path is outside the playlists root or is a sensitive location.",
-                        logger: _logger);
-                }
+                RemoveOrphanedPlaylistFolder(playlist);
             }
             catch (Exception inner) when (!inner.IsFatal() && inner is not OperationCanceledException)
             {
@@ -1919,6 +2007,39 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             return false;
         }
     }
+
+    private void RemoveOrphanedPlaylistFolder(BaseItem playlist)
+    {
+        var path = playlist.Path;
+        // The DB-sourced path must stay strictly inside the host's playlist root.
+        var playlistsRoot = _playlistManager.GetPlaylistsFolder()?.Path;
+        if (!string.IsNullOrEmpty(path)
+            && !string.IsNullOrEmpty(playlistsRoot)
+            && PathValidator.IsSafePath(path, playlistsRoot, _pluginLog)
+            && !string.Equals(
+                Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                Path.GetFullPath(playlistsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+            && Directory.Exists(path))
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        else if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
+        {
+            _pluginLog.LogWarning(LogCategory, $"Skipped recursive delete of playlist folder '{path}' (ID: {playlist.Id}): path is outside the playlists root or is a sensitive location.", logger: _logger);
+        }
+    }
+
+    private sealed class ReplacementCleanupGuard(Guid playlistId, Guid attemptId)
+    {
+        internal Guid PlaylistId { get; } = playlistId;
+
+        internal Guid AttemptId { get; } = attemptId;
+
+        internal int ItemCount { get; set; }
+    }
+
+    private sealed record CleanupPolicy(Guid? ExcludedPlaylist, bool OnlyIfDisabled = false, IReadOnlySet<Guid>? LegacyDeletionIds = null, bool RemoveAll = false, ReplacementCleanupGuard? Replacement = null);
 
     private sealed record MovieSequenceSnapshot(Dictionary<int, Movie> Unseen, HashSet<int> Completed, Dictionary<Guid, int> CollectionIds);
 
