@@ -420,6 +420,60 @@ public sealed class PlaylistExposureHistoryTests
     }
 
     [Theory]
+    [InlineData("none")]
+    [InlineData("before")]
+    [InlineData("after")]
+    public void CommittedSourceRecoveryRestoresRequiredSentinelBeforeDiscardingRetirementEvidence(string writeFailure)
+    {
+        ArgumentNullException.ThrowIfNull(writeFailure);
+        var files = new MockFileSystem();
+        var clock = new Clock(Start);
+        var first = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = clock };
+        first.RecordPublished(Owner, Guid.NewGuid(), [First]);
+        var committed = files.File.ReadAllText(OwnerPath);
+        var pruning = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText, delete: path =>
+        {
+            if (path == OwnerPath + ".retired")
+            {
+                files.File.WriteAllText(OwnerPath, committed);
+                throw new IOException("committed history restored before retirement cleanup");
+            }
+
+            files.File.Delete(path);
+        }) { Clock = clock };
+        Assert.Throws<IOException>(() => pruning.PruneInactive(new HashSet<Guid>(), _ => true));
+        Assert.False(files.File.Exists(OwnerPath + ".required"));
+        Assert.True(files.File.Exists(OwnerPath + ".retired"));
+        var fails = writeFailure != "none";
+        var recovered = new PlaylistExposureHistory(DirectoryPath, files, (path, text) =>
+        {
+            if (fails && path == OwnerPath + ".required")
+            {
+                if (writeFailure == "after") files.File.WriteAllText(path, text);
+                throw new IOException("required sentinel write unavailable");
+            }
+
+            files.File.WriteAllText(path, text);
+        }) { Clock = clock };
+        clock.Now = Start.AddDays(7);
+        if (fails)
+        {
+            Assert.Throws<IOException>(() => recovered.CapturePenalties(Owner, [First]));
+            Assert.True(files.File.Exists(OwnerPath + ".retired"));
+            Assert.True(files.File.Exists(OwnerPath + ".pruning"));
+            Assert.Equal(committed, files.File.ReadAllText(OwnerPath));
+            fails = false;
+        }
+
+        Assert.Equal(.175, recovered.CapturePenalties(Owner, [First])[First.LibraryId], 12);
+        Assert.Equal(Owner.ToString("N"), files.File.ReadAllText(OwnerPath + ".required"));
+        Assert.False(files.File.Exists(OwnerPath + ".retired"));
+        Assert.False(files.File.Exists(OwnerPath + ".pruning"));
+        files.File.Delete(OwnerPath);
+        Assert.Throws<IOException>(() => new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText) { Clock = clock }.CapturePenalties(Owner, [First]));
+    }
+
+    [Theory]
     [InlineData("cancel")]
     [InlineData("failure")]
     [InlineData("veto")]

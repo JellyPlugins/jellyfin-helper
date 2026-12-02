@@ -341,17 +341,15 @@ internal sealed class PlaylistExposureHistory
         if (_files.File.Exists(OwnerPath(owner)))
         {
             // Independently restored valid history takes precedence over the retired
-            // copy. Restore its required sentinel when that was the retired artifact.
+            // copy. Every retained committed history needs its loss-detection sentinel,
+            // regardless of which artifact started retirement. Keep proof until it exists.
             Read(owner);
-            if (intent.Source == PruneSource.Required && !_files.File.Exists(OwnerPath(owner) + RequiredSuffix))
+            if (!_files.File.Exists(OwnerPath(owner) + RequiredSuffix))
             {
-                _move(OwnerPath(owner) + RetiredSuffix, OwnerPath(owner) + RequiredSuffix);
-            }
-            else
-            {
-                _delete(OwnerPath(owner) + RetiredSuffix);
+                _write(OwnerPath(owner) + RequiredSuffix, owner.ToString("N"));
             }
 
+            _delete(OwnerPath(owner) + RetiredSuffix);
             _delete(OwnerPath(owner) + PruningSuffix);
             _owners.Remove(owner);
             return;

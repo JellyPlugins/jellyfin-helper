@@ -524,7 +524,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             return false;
         }
 
-        sync.OldPlaylistsRemoved += RemoveUserPlaylistsCore(owner, new CleanupPolicy(cleanup.PlaylistId, LegacyDeletionIds: legacyCleanupIds, Replacement: cleanup), cancellationToken);
+        RemoveUserPlaylistsCore(owner, new CleanupPolicy(cleanup.PlaylistId, LegacyDeletionIds: legacyCleanupIds, Replacement: cleanup, ConfirmedDeletion: () => sync.OldPlaylistsRemoved++), cancellationToken);
         if (cleanup.ItemCount == 0)
         {
             return false;
@@ -681,7 +681,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
 
         var cleanup = new ReplacementCleanupGuard(receipt.Playlist, attempt.Id);
-        sync.OldPlaylistsRemoved += RemoveUserPlaylistsCore(owner, new CleanupPolicy(receipt.Playlist, LegacyDeletionIds: legacyCleanupIds, Replacement: cleanup), cancellationToken);
+        RemoveUserPlaylistsCore(owner, new CleanupPolicy(receipt.Playlist, LegacyDeletionIds: legacyCleanupIds, Replacement: cleanup, ConfirmedDeletion: () => sync.OldPlaylistsRemoved++), cancellationToken);
         if (cleanup.ItemCount == 0)
         {
             // The old receipt remains committed, but an empty/reidentified replacement
@@ -1301,6 +1301,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             if (TryRemovePlaylistCore(playlist, userId, canDelete))
             {
                 removed++;
+                policy.ConfirmedDeletion?.Invoke();
             }
 
             if (policy.Replacement?.ItemCount == 0)
@@ -1316,15 +1317,18 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     {
         guard.ItemCount = 0;
         if (_libraryManager.GetItemById(guard.PlaylistId) is not MediaBrowser.Controller.Playlists.Playlist playlist
-            || !HasManagedOwner(playlist, owner) || playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) != guard.AttemptId.ToString("N"))
+            || playlist.Id != guard.PlaylistId || !HasManagedOwner(playlist, owner) || playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) != guard.AttemptId.ToString("N"))
         {
             return false;
         }
 
+        var nativeLinks = playlist.LinkedChildren;
         var entries = ReadReplacementMembership(playlist);
-        // Membership reads can block too. Recheck the held item's owner/markers without
-        // another filesystem operation before the guarded delete starts.
-        if (!HasManagedOwner(playlist, owner) || playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) != guard.AttemptId.ToString("N"))
+        // Membership belongs only to the exact item observed before that read. A
+        // reused ID or a new instance with copied markers cannot borrow the observation.
+        var current = _libraryManager.GetItemById(guard.PlaylistId);
+        if (!ReferenceEquals(current, playlist) || playlist.Id != guard.PlaylistId || !ReferenceEquals(nativeLinks, playlist.LinkedChildren) || !HasManagedOwner(playlist, owner)
+            || playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) != guard.AttemptId.ToString("N"))
         {
             return false;
         }
@@ -2039,7 +2043,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         internal int ItemCount { get; set; }
     }
 
-    private sealed record CleanupPolicy(Guid? ExcludedPlaylist, bool OnlyIfDisabled = false, IReadOnlySet<Guid>? LegacyDeletionIds = null, bool RemoveAll = false, ReplacementCleanupGuard? Replacement = null);
+    private sealed record CleanupPolicy(Guid? ExcludedPlaylist, bool OnlyIfDisabled = false, IReadOnlySet<Guid>? LegacyDeletionIds = null, bool RemoveAll = false, ReplacementCleanupGuard? Replacement = null, Action? ConfirmedDeletion = null);
 
     private sealed record MovieSequenceSnapshot(Dictionary<int, Movie> Unseen, HashSet<int> Completed, Dictionary<Guid, int> CollectionIds);
 
