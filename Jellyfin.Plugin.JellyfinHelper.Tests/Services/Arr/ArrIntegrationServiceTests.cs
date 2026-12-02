@@ -2,6 +2,7 @@
 using System.Security.Authentication;
 using System.Text;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using Microsoft.Extensions.Logging;
@@ -32,7 +33,7 @@ public class ArrIntegrationServiceTests : IDisposable
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient(clientName)).Returns(httpClient);
         var logger = TestMockFactory.CreateLogger<ArrIntegrationService>();
-        return new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object);
+        return new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object, new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)));
     }
 
     // Variant that exposes the pluginLog mock so tests can verify log calls.
@@ -46,7 +47,7 @@ public class ArrIntegrationServiceTests : IDisposable
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient("ArrIntegration")).Returns(httpClient);
         var logger = TestMockFactory.CreateLogger<ArrIntegrationService>();
-        return new ArrIntegrationService(factoryMock.Object, pluginLogMock.Object, logger.Object);
+        return new ArrIntegrationService(factoryMock.Object, pluginLogMock.Object, logger.Object, new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)));
     }
 
     private static Mock<HttpMessageHandler> CreateMockHandler(HttpStatusCode statusCode, string content)

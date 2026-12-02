@@ -14,6 +14,87 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 public sealed class ResourceBudgetTests
 {
     [Fact]
+    public void APressuredConcurrentWaiterCannotRemoveAModelAlreadyBeingBuilt()
+    {
+        using var entered = new ManualResetEventSlim();
+        var samples = 0;
+        var pressured = 0;
+        var resources = new ResourceBudget(() =>
+        {
+            var load = Volatile.Read(ref pressured) == 0 ? 0 : 99;
+            if (Interlocked.Increment(ref samples) == 2) entered.Set();
+            return new ResourceUsage(load, 100, 0, 2_147_483_648, 8);
+        });
+        using var global = new EnsembleScoringStrategy();
+        using var registry = new PerUserEnsembleRegistry(global, null, null, new(.15, .65, .1), Mock.Of<IPluginLogService>()) { MaximumResidentModels = 1, Resources = resources };
+        var owner = Guid.NewGuid();
+        EnsembleScoringStrategy? first = null;
+        EnsembleScoringStrategy? second = null;
+        Exception? firstError = null;
+        Exception? secondError = null;
+        var initial = new Thread(() => { try { first = registry.GetOrCreateTrainableEnsembleForUser(owner); } catch (Exception exception) { firstError = exception; } }) { IsBackground = true };
+        var joining = new Thread(() => { try { second = registry.GetOrCreateTrainableEnsembleForUser(owner); } catch (Exception exception) { secondError = exception; } }) { IsBackground = true };
+        var bounds = Assert.IsType<Lock>(typeof(PerUserEnsembleRegistry).GetField("_blendBoundsLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
+        try
+        {
+            using (bounds.EnterScope())
+            {
+                initial.Start();
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+                Volatile.Write(ref pressured, 1);
+                joining.Start();
+                Assert.True(SpinWait.SpinUntil(() => (joining.ThreadState & (ThreadState.WaitSleepJoin | ThreadState.Stopped)) != 0, TimeSpan.FromSeconds(5)));
+            }
+
+            Assert.True(initial.Join(TimeSpan.FromSeconds(5)));
+            Assert.True(joining.Join(TimeSpan.FromSeconds(5)));
+            Assert.Null(firstError);
+            Assert.Null(secondError);
+            Assert.NotNull(first);
+            Assert.Same(first, second);
+            Assert.Equal(1, registry.ResidentModelCount);
+            Assert.Same(first, registry.GetOrCreateTrainableEnsembleForUser(owner));
+            Assert.Throws<InvalidOperationException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
+            Assert.Equal(1, registry.ResidentModelCount);
+        }
+        finally
+        {
+            if (initial.IsAlive) initial.Join(TimeSpan.FromSeconds(5));
+            if (joining.IsAlive) joining.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public void RejectedLazyMaterializationReleasesItsReservationForAnotherUser()
+    {
+        var samples = 0;
+        var pressured = true;
+        var resources = new ResourceBudget(() => new ResourceUsage(++samples == 1 || !pressured ? 0 : 99, 100, 0, 2_147_483_648, 8));
+        using var global = new EnsembleScoringStrategy();
+        using var registry = new PerUserEnsembleRegistry(global, null, null, new(.15, .65, .1), Mock.Of<IPluginLogService>()) { MaximumResidentModels = 1, Resources = resources };
+        var first = Guid.NewGuid();
+        Assert.Throws<InvalidOperationException>(() => registry.GetOrCreateTrainableEnsembleForUser(first));
+        Assert.Equal(0, registry.ResidentModelCount);
+        pressured = false;
+        var recovered = registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
+        Assert.NotNull(recovered);
+        Assert.Equal(1, registry.ResidentModelCount);
+    }
+
+    [Fact]
+    public void EngineFactoryDefaultBudgetIsStableAndExplicitPressureOverridesStillApply()
+    {
+        var defaults = EngineTestFactory.Create();
+        using var engine = defaults.Engine;
+        Assert.False(engine.Resources.Capture().IsPressured);
+        Assert.Equal(4, engine.Resources.WorkerLimit);
+        var pressure = new ResourceBudget(() => new ResourceUsage(99, 100, 0, 2_147_483_648, 8));
+        var overridden = EngineTestFactory.Create(resources: pressure);
+        using var pressuredEngine = overridden.Engine;
+        Assert.Same(pressure, pressuredEngine.Resources);
+        Assert.Throws<InvalidOperationException>(() => pressuredEngine.GetAllRecommendations(20, TestContext.Current.CancellationToken));
+    }
+    [Fact]
     public void PressureDefersAFullBatchBeforeInventoryReadsOrGenerationSeedWrites()
     {
         var resources = new ResourceBudget(() => new ResourceUsage(99, 100, 0, 2_147_483_648, 8));

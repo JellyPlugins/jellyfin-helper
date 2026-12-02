@@ -33,6 +33,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ArrIntegrationService> _logger;
     private readonly IPluginLogService _pluginLog;
+    private readonly ResourceBudget _resources;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="ArrIntegrationService" /> class.
@@ -40,14 +41,17 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     /// <param name="httpClientFactory">The HTTP client factory for creating named HTTP clients.</param>
     /// <param name="pluginLog">The plugin log service.</param>
     /// <param name="logger">The logger.</param>
+    /// <param name="resources">Current resource admission for complete streamed catalogs.</param>
     public ArrIntegrationService(
         IHttpClientFactory httpClientFactory,
         IPluginLogService pluginLog,
-        ILogger<ArrIntegrationService> logger)
+        ILogger<ArrIntegrationService> logger,
+        ResourceBudget? resources = null)
     {
         _httpClientFactory = httpClientFactory;
         _pluginLog = pluginLog;
         _logger = logger;
+        _resources = resources ?? new ResourceBudget();
     }
 
     /// <summary>
@@ -493,7 +497,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(CatalogTimeoutSeconds));
-        using var response = await FetchResponseAsync(baseUrl, apiKey, relPath, skipCertificateValidation, deadline.Token).ConfigureAwait(false);
+        using var response = await FetchResponseAsync(baseUrl, apiKey, relPath, skipCertificateValidation, cancellationToken, deadline.Token).ConfigureAwait(false);
         return await HttpResponseReader.ReadLimitedAsync(response.Content, deadline.Token, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
     }
 
@@ -502,11 +506,11 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(CatalogTimeoutSeconds));
-        using var response = await FetchResponseAsync(baseUrl, apiKey, relPath, skipCertificateValidation, deadline.Token).ConfigureAwait(false);
-        return await HttpResponseReader.ReadJsonArrayAsync(response.Content, JsonOptions, project, deadline.Token).ConfigureAwait(false);
+        using var response = await FetchResponseAsync(baseUrl, apiKey, relPath, skipCertificateValidation, cancellationToken, deadline.Token).ConfigureAwait(false);
+        return await HttpResponseReader.ReadJsonArrayAsync(response.Content, JsonOptions, project, _resources, deadline.Token).ConfigureAwait(false);
     }
 
-    private async Task<HttpResponseMessage> FetchResponseAsync(string baseUrl, string apiKey, string relPath, bool skipCertificateValidation, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> FetchResponseAsync(string baseUrl, string apiKey, string relPath, bool skipCertificateValidation, CancellationToken callerCancellation, CancellationToken cancellationToken)
     {
         ValidateArrUrl(baseUrl);
         var url = new Uri(new Uri(baseUrl.TrimEnd('/', '\\') + '/'), relPath);
@@ -515,6 +519,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
         var httpClient = _httpClientFactory.CreateClient(skipCertificateValidation ? InsecureClientName : LogSource);
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("X-Api-Key", apiKey);
+        request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, callerCancellation);
 
         // ResponseHeadersRead: return as soon as headers arrive so HttpResponseReader's LimitedStream enforces the size cap while streaming the body, instead of HttpClient first buffering the whole body (up to MaxResponseContentBufferSize) and then reading it a second time.
         var response = await httpClient.SendAsync(

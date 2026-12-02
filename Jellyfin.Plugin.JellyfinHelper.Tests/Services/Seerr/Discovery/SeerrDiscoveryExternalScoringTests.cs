@@ -40,6 +40,88 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
 {
     private static readonly string TraktScope = TitleMetadataCache.SourceDigest(new("trakt", "https://api.trakt.tv", "public-metadata"), null);
 
+    [Fact]
+    public async Task MissingPluginConfigurationSkipsExternalScoringBeforeProfilesOrHttpAreRead()
+    {
+        var service = CreateService();
+        ControllerTestFactory.TeardownPluginInstance();
+        Assert.Null(await service.ScoreExternalCandidatesAsync(Guid.NewGuid(), [Candidate(101)], TestContext.Current.CancellationToken));
+        _history.Verify(value => value.GetUserWatchProfile(It.IsAny<Guid>()), Times.Never);
+        Assert.Equal(0, _detailCalls);
+        _lastPluginLog!.Verify(value => value.LogDebug(It.IsAny<string>(), It.Is<string>(message => message.Contains("configuration is unavailable", StringComparison.Ordinal)), It.IsAny<ILogger>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CachedSourceMetadataWithoutASeerrConnectionNeverAuthorizesMissingAgeCertificates(bool restricted)
+    {
+        var owner = Guid.NewGuid();
+        SetupProfile(owner, restricted ? 6 : null);
+        var config = Plugin.Instance!.Configuration;
+        config.TraktSourcingEnabled = true;
+        config.SeerrUrl = string.Empty;
+        config.SeerrApiKey = string.Empty;
+        var cache = new TitleMetadataCache();
+        cache.StoreSupplemental(config, new TitleMetadataSnapshot { TmdbId = 101, MediaType = "movie", Keywords = [], SourceGenres = ["Action"], FetchedAtUtc = DateTime.UtcNow }, new("trakt", "https://api.trakt.tv", "public-metadata"), null);
+        var result = await CreateService(titleMetadataCache: cache).ScoreExternalCandidatesAsync(owner, [Candidate(101)], TestContext.Current.CancellationToken);
+        Assert.Equal(restricted, result is null);
+        Assert.Equal(0, _detailCalls);
+        if (!restricted)
+        {
+            Assert.Equal(101, Assert.Single(result!.Recommendations).TmdbId);
+            Assert.False(result.Recommendations[0].AvailabilityVerified);
+        }
+    }
+
+    [Fact]
+    public async Task MetadataFlightCapacityRejectsOnlyNewAcquisitionsAndAllAdmittedFlightsDrainWithinThreeHttpSlots()
+    {
+        var service = CreateService();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var active = 0;
+        var maximum = 0;
+        var counters = new Lock();
+        using var client = new HttpClient(new MetadataHandler(async (request, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            var concurrent = Interlocked.Increment(ref active);
+            lock (counters) maximum = Math.Max(maximum, concurrent);
+            try
+            {
+                await release.Task.WaitAsync(token);
+                var id = int.Parse(request.RequestUri!.Segments[^1], System.Globalization.CultureInfo.InvariantCulture);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":" + id + "}") };
+            }
+            finally
+            {
+                Interlocked.Decrement(ref active);
+            }
+        }));
+        var method = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Task<bool> Enrich(int id) => Assert.IsAssignableFrom<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", new TmdbDiscoverItem { Id = id, MediaType = "movie" }, TestContext.Current.CancellationToken, false]));
+        var admitted = Enumerable.Range(1, 64).Select(Enrich).ToArray();
+        try
+        {
+            Assert.Equal(64, service.CaptureMetadataStatistics().ActiveFlights);
+            Assert.False(await Enrich(65));
+            Assert.Equal(64, service.CaptureMetadataStatistics().ActiveFlights);
+            Assert.Equal(3, calls);
+            release.TrySetResult();
+            Assert.All(await Task.WhenAll(admitted).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken), completed => Assert.True(completed));
+            Assert.Equal(64, calls);
+            Assert.InRange(maximum, 1, 3);
+            Assert.Equal(0, service.CaptureMetadataStatistics().ActiveFlights);
+            Assert.Equal(64, service.CaptureMetadataStatistics().CachedDetails);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await Task.WhenAll(admitted).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -2097,7 +2179,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var handler = TestMockFactory.CreateHttpMessageHandler(HttpStatusCode.OK, """{"id":101,"mediaInfo":null}""");
         using var client = new System.Net.Http.HttpClient(handler.Object);
         var fetch = typeof(SeerrDiscoveryService).GetMethod("FetchTitleStatusAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var read = Assert.IsType<Task<SeerrTitleStatus>>(fetch.Invoke(service, [client, new Uri("https://seerr.example.com/"), "test-key", 101, "movie", budget.Token]), exactMatch: false);
+        var read = Assert.IsType<Task<SeerrTitleStatus>>(fetch.Invoke(service, [client, new Uri("https://seerr.example.com/"), "test-key", 101, "movie", TestContext.Current.CancellationToken, budget.Token]), exactMatch: false);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
         handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<System.Net.Http.HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }

@@ -26,6 +26,9 @@ internal static class PluginDataManifest
         "jellyfin-helper-feedback-recovery", "jellyfin-helper-request-intents", "jellyfin-helper-deferred-request-intents"
     ];
 
+    internal static bool IsPlaylistEvidenceDirectory(string name)
+        => name is "playlist-exposures-v1" or "jellyfin-helper-playlist-recovery";
+
     internal static bool IsOwnedFile(string name)
     {
         var original = name;
@@ -129,7 +132,7 @@ internal static class PluginDataManifest
         var parent = Path.GetDirectoryName(Path.GetFullPath(path));
         return (string.Equals(Path.TrimEndingDirectorySeparator(parent ?? string.Empty), Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), comparison)
                 && IsOwnedFile(Path.GetFileName(path)))
-            || Directories.Any(directory => IsUnder(path, Path.Join(root, directory)));
+            || Directories.Any(directory => directory != "keys" && IsUnder(path, Path.Join(root, directory)));
     }
 
     internal static bool IsUnder(string path, string root)

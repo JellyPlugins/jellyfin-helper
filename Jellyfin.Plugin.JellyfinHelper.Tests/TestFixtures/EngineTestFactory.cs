@@ -129,7 +129,7 @@ internal static class EngineTestFactory
             VirtualItems = virtualItems,
             ChoiceHistory = choiceHistory,
             PublicationHistory = publicationHistory,
-            Resources = resources ?? new ResourceBudget()
+            Resources = resources ?? new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8))
         };
 
         return new EngineHarness(

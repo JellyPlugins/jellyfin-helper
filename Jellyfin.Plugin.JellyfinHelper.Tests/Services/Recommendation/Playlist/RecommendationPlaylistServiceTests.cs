@@ -2781,6 +2781,39 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(prerequisiteCompletes ? sequel.Id : first.Id, Assert.Single(delivered!));
     }
 
+    [Fact]
+    public void VacantSlotBackfillSkipsPrerequisitesAlreadyVerifiedAndContinuesToDistinctPlayableCandidates()
+    {
+        var owner = new User("viewer", "p", "r");
+        var first = new Movie { Id = Guid.NewGuid(), Path = "/media/first.mkv", InheritedParentalRatingValue = 0, ProviderIds = new() { ["Tmdb"] = "9737", ["TmdbCollection"] = "14890" } };
+        var lost = new Movie { Id = Guid.NewGuid(), Path = "/media/lost.mkv", IsVirtualItem = true, InheritedParentalRatingValue = 0 };
+        var later = new Movie { Id = Guid.NewGuid(), Path = "/media/distinct.mkv", InheritedParentalRatingValue = 0 };
+        var copies = Enumerable.Range(0, 3).Select(index => new Movie
+        {
+            Id = Guid.NewGuid(), Path = "/media/sequel-copy-" + index + ".mkv", InheritedParentalRatingValue = 0,
+            ProviderIds = new() { ["Tmdb"] = "8961", ["TmdbCollection"] = "14890" }
+        }).ToArray();
+        var movies = copies.Concat([first, lost, later]).ToDictionary(movie => movie.Id);
+        _libraryManagerMock.Setup(value => value.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => movies.GetValueOrDefault(id));
+        _libraryManagerMock.Setup(value => value.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns(movies.Keys.ToArray());
+        _libraryManagerMock.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? movies.Values.Cast<BaseItem>().ToArray() : []);
+        var playback = new Mock<IUserDataManager>();
+        playback.Setup(value => value.GetUserData(owner, It.IsAny<BaseItem>())).Returns(new UserItemData { Key = "unseen", Played = false });
+        static RecommendedItem Candidate(Movie movie) => new() { ItemId = movie.Id, ItemType = "Movie" };
+        var publication = new RecommendationResult
+        {
+            UserId = owner.Id, Recommendations = [Candidate(first), Candidate(lost)],
+            PlaylistCandidates = new[] { first, lost }.Concat(copies).Append(later).Select(Candidate).ToArray()
+        };
+        var origins = new List<(Guid Resolved, Guid Original)> { (first.Id, first.Id), (lost.Id, lost.Id) };
+        var service = CreateSut(playback.Object);
+        var recheck = typeof(RecommendationPlaylistService).GetMethod("RecheckPublicationDelivery", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var delivery = Assert.IsType<Guid[]>(recheck.Invoke(service, [new[] { first.Id, lost.Id }, owner, origins, publication, TestContext.Current.CancellationToken]));
+        Assert.Equal(new[] { first.Id, later.Id }, delivery);
+        Assert.Contains(origins, origin => origin.Resolved == later.Id && origin.Original == later.Id);
+        Assert.DoesNotContain(origins, origin => copies.Any(copy => copy.Id == origin.Original));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

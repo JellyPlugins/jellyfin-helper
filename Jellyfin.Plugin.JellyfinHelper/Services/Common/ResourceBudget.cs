@@ -11,7 +11,7 @@ public sealed class ResourceBudget
 
     /// <summary>Initializes a new instance of the <see cref="ResourceBudget"/> class without forcing garbage collection.</summary>
     public ResourceBudget()
-        : this(CaptureRuntimeUsage)
+        : this(new RuntimeResourceSampler().Capture)
     {
     }
 
@@ -44,11 +44,5 @@ public sealed class ResourceBudget
             Interlocked.Increment(ref _deferrals);
             throw new InvalidOperationException("New recommendation/provider work deferred under runtime memory pressure; existing results and evidence remain retained.");
         }
-    }
-
-    private static ResourceUsage CaptureRuntimeUsage()
-    {
-        var memory = GC.GetGCMemoryInfo();
-        return new(memory.MemoryLoadBytes, memory.HighMemoryLoadThresholdBytes, GC.GetTotalMemory(forceFullCollection: false), memory.TotalAvailableMemoryBytes, Environment.ProcessorCount);
     }
 }

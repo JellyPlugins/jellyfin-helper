@@ -16,6 +16,27 @@ public sealed class TrainingDataBuilderOrganicTests
     private static readonly DateTime Anchor = new(2025, 1, 1, 12, 0, 0, DateTimeKind.Utc);
 
     [Theory]
+    [InlineData(-1, true)]
+    [InlineData(1, false)]
+    public void UndatedOpinionCaptureAdmissionUsesTheSuppliedBuildClock(int acquisitionDays, bool expected)
+    {
+        var item = Guid.NewGuid();
+        var profile = new UserWatchProfile
+        {
+            UserId = Guid.NewGuid(), WatchedItems = [new WatchedItemInfo
+            {
+                ItemId = item, ItemType = "Movie", IsFavorite = true,
+                ScoringMetadata = new() { SourceItemId = item, AcquiredAtUtc = Anchor.AddDays(acquisitionDays), CommunityRating = 8, Year = 2010 }
+            }]
+        };
+        var example = Assert.Single(TrainingDataBuilder.BuildExamples([], [profile], Anchor, TestContext.Current.CancellationToken).Examples);
+        Assert.Equal(expected, example.Features.HasRatingMetadata);
+        Assert.Equal(expected ? Anchor.AddDays(acquisitionDays) : null, example.FeatureEvidenceAtUtc);
+        Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
+        Assert.Equal(Anchor.AddDays(acquisitionDays), Assert.Single(profile.WatchedItems).ScoringMetadata!.AcquiredAtUtc);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void CanonicalCollectionTrainingExcludesTargetAliasesAndCountsSiblingCopiesOnce(bool targetAlias)

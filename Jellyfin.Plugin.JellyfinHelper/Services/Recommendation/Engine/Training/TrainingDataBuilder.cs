@@ -1288,7 +1288,7 @@ internal static class TrainingDataBuilder
         // time or borrowing current personal history into the epoch context.
         var metadataTime = !w.HasPlaybackActivity() && !w.LastPlayedDate.HasValue
             && w.ScoringMetadata is { } capture && capture.SourceItemId == w.ItemId && capture.IsSeries == isSeries
-            && capture.AcquiredAtUtc > DateTime.UnixEpoch && capture.AcquiredAtUtc <= DateTime.UtcNow
+            && capture.AcquiredAtUtc > DateTime.UnixEpoch && capture.AcquiredAtUtc <= ctx.ReferenceTime
                 ? capture.AcquiredAtUtc
                 : predictionTime;
         w = w.AtMetadataCutoff(metadataTime);

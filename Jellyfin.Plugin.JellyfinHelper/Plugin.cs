@@ -111,8 +111,17 @@ public partial class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         try
         {
             DataLifecycle.CloseAndDrainAsync().WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
-            CleanupRecommendationPlaylists();
-            CleanupDataFiles();
+            IReadOnlySet<Guid>? retainedOwners = null;
+            try
+            {
+                retainedOwners = CleanupRecommendationPlaylists();
+            }
+            catch (Exception exception) when (!exception.IsFatal())
+            {
+                _logger.LogWarning(exception, "Native playlist inventory cleanup is unresolved; playlist evidence is retained while independent data can be removed");
+            }
+
+            CleanupDataFiles(retainedOwners);
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
@@ -191,24 +200,25 @@ public partial class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <summary>
     ///     Deletes all persistent data files created by this plugin from the Jellyfin data directory.
     /// </summary>
-    private void CleanupDataFiles()
+    private void CleanupDataFiles(IReadOnlySet<Guid>? retainedPlaylistOwners)
     {
-        new PluginDataCleaner(_logger).Clean(_applicationPaths.DataPath, DataFolderPath, ConfigurationFilePath, _applicationPaths.PluginsPath);
+        new PluginDataCleaner(_logger).Clean(_applicationPaths.DataPath, DataFolderPath, ConfigurationFilePath, _applicationPaths.PluginsPath, retainedPlaylistOwners);
     }
 
     /// <summary>
     ///     Removes verified native recommendation playlists before their durable recovery evidence is cleaned.
     /// </summary>
-    private void CleanupRecommendationPlaylists()
+    private IReadOnlySet<Guid>? CleanupRecommendationPlaylists()
     {
         if (_host?.Resolve<IRecommendationPlaylistService>() is RecommendationPlaylistService native)
         {
             using var deadline = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
-            native.RemoveVerifiedForUninstallAsync(deadline.Token).GetAwaiter().GetResult();
+            return native.RemoveVerifiedForUninstallWithRetentionAsync(deadline.Token).GetAwaiter().GetResult().RetainedOwners;
         }
         else
         {
             _logger.LogWarning("Native playlist uninstall inventory is unavailable; name-only folders and manual playlists remain untouched");
+            return null;
         }
     }
 }

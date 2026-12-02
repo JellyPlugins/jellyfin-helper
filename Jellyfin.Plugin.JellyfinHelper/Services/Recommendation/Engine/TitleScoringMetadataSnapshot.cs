@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
 using System.Text.Json.Serialization;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using MediaBrowser.Controller.Entities;
@@ -76,6 +78,10 @@ public sealed record TitleScoringMetadataSnapshot
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public DateTime SupplementalPremiereAtUtc { get; init; }
 
+    /// <summary>Gets lean, originally dated provider evidence for a cutoff earlier than the native capture.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TitleMetadataSnapshot? SupplementalEvidence { get; init; }
+
     /// <summary>Captures the already-read owning title without an additional library or network lookup.</summary>
     /// <param name="item">The allowed physical movie or series.</param>
     /// <param name="acquiredAtUtc">The actual read instant.</param>
@@ -110,11 +116,16 @@ public sealed record TitleScoringMetadataSnapshot
         }
 
         var available = metadata.At(AcquiredAtUtc, AcquiredAtUtc.AddDays(-30));
-        if (available is null)
+        if (available is null || !TitleProviderIdentity.Compatible(identity, available) || !TitleProviderIdentity.SharesIdentity(identity, available))
         {
             return this;
         }
 
+        return WithSupplementFields(available) with { SupplementalEvidence = NumericEvidence(available) };
+    }
+
+    private TitleScoringMetadataSnapshot WithSupplementFields(TitleMetadataSnapshot available)
+    {
         DateTime Acquired(string field) => available.FieldFetchedAtUtc?.GetValueOrDefault(field, available.FetchedAtUtc) ?? available.FetchedAtUtc;
         return this with
         {
@@ -127,19 +138,86 @@ public sealed record TitleScoringMetadataSnapshot
         };
     }
 
-    internal int? ObservedYear(DateTime cutoff) => Year ?? (SupplementAvailable(SupplementalYearAtUtc, cutoff) && SupplementalYear is >= 1 and <= 9999 ? SupplementalYear : null);
+    private static TitleMetadataSnapshot NumericEvidence(TitleMetadataSnapshot source)
+    {
+        var numeric = NumericFields(source);
+        return source.NumericSourceObservations is { IsDefaultOrEmpty: false } || source.SourceObservations is { IsDefaultOrEmpty: false }
+            ? numeric with { SourceObservations = NumericObservations(source).Select(NumericFields).ToImmutableArray() }
+            : numeric;
+    }
 
-    internal float? ObservedCommunityRating(DateTime cutoff) => CommunityRating ?? (SupplementAvailable(SupplementalRatingAtUtc, cutoff) ? ValidRating(SupplementalCommunityRating) : null);
+    internal static IEnumerable<TitleMetadataSnapshot> NumericObservations(TitleMetadataSnapshot source)
+    {
+        if (source.NumericSourceObservations is { IsDefaultOrEmpty: false } numeric)
+        {
+            return numeric;
+        }
 
-    internal DateTime? ObservedPremiere(DateTime cutoff) => PremiereDate ?? (SupplementAvailable(SupplementalPremiereAtUtc, cutoff) ? ValidDate(SupplementalPremiereDate) : null);
+        return TitleMetadataMerger.Observations(source).SelectMany(NumericWitnesses);
+    }
+
+    private static IEnumerable<TitleMetadataSnapshot> NumericWitnesses(TitleMetadataSnapshot observation)
+        => observation.NumericSourceObservations is { IsDefaultOrEmpty: false } numeric ? numeric : new[] { observation };
+
+    internal static TitleMetadataSnapshot NumericFields(TitleMetadataSnapshot source) => new()
+    {
+        TmdbId = source.TmdbId, TvdbId = source.TvdbId, ImdbId = source.ImdbId, MediaType = source.MediaType,
+        Year = source.Year, CommunityRating = source.CommunityRating, PremiereDate = source.PremiereDate,
+        FetchedAtUtc = source.FetchedAtUtc, Source = source.Source, ObservationScope = source.ObservationScope,
+        FieldFetchedAtUtc = source.FieldFetchedAtUtc?.Where(pair => pair.Key is nameof(TitleMetadataSnapshot.TmdbId) or nameof(TitleMetadataSnapshot.TvdbId)
+            or nameof(TitleMetadataSnapshot.ImdbId) or nameof(TitleMetadataSnapshot.Year)
+            or nameof(TitleMetadataSnapshot.CommunityRating) or nameof(TitleMetadataSnapshot.PremiereDate)).ToImmutableDictionary()
+    };
+
+    internal int? ObservedYear(DateTime cutoff)
+    {
+        var available = At(cutoff);
+        return available?.Year ?? (available is not null && SupplementAvailable(available.SupplementalYearAtUtc, cutoff) && available.SupplementalYear is >= 1 and <= 9999 ? available.SupplementalYear : null);
+    }
+
+    internal float? ObservedCommunityRating(DateTime cutoff)
+    {
+        var available = At(cutoff);
+        return available?.CommunityRating ?? (available is not null && SupplementAvailable(available.SupplementalRatingAtUtc, cutoff) ? ValidRating(available.SupplementalCommunityRating) : null);
+    }
+
+    internal DateTime? ObservedPremiere(DateTime cutoff)
+    {
+        var available = At(cutoff);
+        return available?.PremiereDate ?? (available is not null && SupplementAvailable(available.SupplementalPremiereAtUtc, cutoff) ? ValidDate(available.SupplementalPremiereDate) : null);
+    }
 
     private static bool SupplementAvailable(DateTime acquired, DateTime cutoff) => acquired != default && acquired <= cutoff && acquired > cutoff.AddDays(-30);
 
     /// <summary>Projects only numeric metadata actually acquired by the requested prediction boundary.</summary>
     /// <param name="cutoff">The original prediction time.</param>
-    /// <returns>The unchanged observation, or unknown when acquisition was undated or later.</returns>
+    /// <returns>Available native or originally dated same-title supplemental inputs; otherwise null.</returns>
     internal TitleScoringMetadataSnapshot? At(DateTime cutoff)
-        => SourceItemId != Guid.Empty && AcquiredAtUtc != default && DateTimeNormalization.ToUtc(AcquiredAtUtc) <= DateTimeNormalization.ToUtc(cutoff) ? this : null;
+    {
+        if (SourceItemId == Guid.Empty || AcquiredAtUtc == default)
+        {
+            return null;
+        }
+
+        if (DateTimeNormalization.ToUtc(AcquiredAtUtc) <= DateTimeNormalization.ToUtc(cutoff))
+        {
+            return this;
+        }
+
+        var evidence = SupplementalEvidence?.At(cutoff, cutoff.AddDays(-30));
+        var identity = TitleIdentity();
+        if (evidence is null || !TitleProviderIdentity.Compatible(identity, evidence) || !TitleProviderIdentity.SharesIdentity(identity, evidence))
+        {
+            return null;
+        }
+
+        var projected = (this with
+        {
+            Year = null, CommunityRating = null, CriticRating = null, PremiereDate = null, DateCreated = null,
+            SeriesStatus = null, EndDate = null
+        }).WithSupplementFields(evidence);
+        return projected.SupplementalYear.HasValue || projected.SupplementalCommunityRating.HasValue || projected.SupplementalPremiereDate.HasValue ? projected : null;
+    }
 
     private static float? ValidRating(float? rating) => rating is { } value && float.IsFinite(value) && value >= 0 ? value : null;
 

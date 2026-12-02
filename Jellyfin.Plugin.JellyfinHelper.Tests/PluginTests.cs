@@ -120,6 +120,26 @@ public sealed class PluginTests : IDisposable
     }
 
     [Fact]
+    public void UninstallCannotCleanArtifactsWhenAnExistingWriterDoesNotDrainWithinItsBoundedWait()
+    {
+        var plugin = CreatePlugin();
+        var cache = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        Directory.CreateDirectory(plugin.DataFolderPath);
+        File.WriteAllText(cache, "original data still owned by a writer");
+        File.WriteAllText(plugin.ConfigurationFilePath, "original configuration");
+        using var writer = Assert.IsAssignableFrom<IDisposable>(plugin.EnterDataMutation(cache));
+
+        plugin.OnUninstalling();
+
+        Assert.Equal("original data still owned by a writer", File.ReadAllText(cache));
+        Assert.Equal("original configuration", File.ReadAllText(plugin.ConfigurationFilePath));
+        Assert.Throws<IOException>(() => plugin.EnterDataMutation(cache));
+        Assert.False(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
+        writer.Dispose();
+        Assert.True(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
+    }
+
+    [Fact]
     public void OnUninstalling_InvalidatesRateLimitAndReconcileKeys()
     {
         var plugin = CreatePlugin();
@@ -413,10 +433,11 @@ public sealed class PluginTests : IDisposable
                 var name = directory == "keys" ? $"key-{Guid.NewGuid():D}.xml" : $"{Guid.NewGuid():N}.json";
                 var data = Path.Join(path, name);
                 File.WriteAllText(data, "owned recovery/key data");
-                files.Add(data);
                 var temporary = Path.Join(path, directory == "keys" ? $"{Guid.NewGuid():D}.tmp" : $"{Guid.NewGuid():N}.json.{Guid.NewGuid():N}.tmp");
                 File.WriteAllText(temporary, "owned atomic remainder");
-                files.Add(temporary);
+                var retainedWithoutInventory = PluginDataManifest.IsPlaylistEvidenceDirectory(directory) || (root == _dataPath && directory == "keys");
+                (retainedWithoutInventory ? foreign : files).Add(data);
+                (retainedWithoutInventory ? foreign : files).Add(temporary);
                 var manual = Path.Join(path, "manual-note.txt");
                 File.WriteAllText(manual, "preserve");
                 foreign.Add(manual);
@@ -533,6 +554,137 @@ public sealed class PluginTests : IDisposable
         host.Verify(value => value.Resolve<IRecommendationPlaylistService>(), Times.Once);
         library.Verify(value => value.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Once);
         Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public void UninstallNeverDeletesASeparateDataProtectionRingInTheSharedDataRoot()
+    {
+        var plugin = CreatePlugin();
+        var shared = Path.Join(_dataPath, "keys");
+        var own = Path.Join(plugin.DataFolderPath, "keys");
+        Directory.CreateDirectory(shared);
+        Directory.CreateDirectory(own);
+        var foreign = Path.Join(shared, $"key-{Guid.NewGuid():D}.xml");
+        var foreignTemp = Path.Join(shared, $"{Guid.NewGuid():D}.tmp");
+        var owned = Path.Join(own, $"key-{Guid.NewGuid():D}.xml");
+        File.WriteAllText(foreign, "another application's key");
+        File.WriteAllText(foreignTemp, "another application's pending key");
+        File.WriteAllText(owned, "this plugin's key");
+        plugin.OnUninstalling();
+        Assert.Equal("another application's key", File.ReadAllText(foreign));
+        Assert.Equal("another application's pending key", File.ReadAllText(foreignTemp));
+        Assert.False(File.Exists(owned));
+    }
+
+    [Fact]
+    public void UninstallDirectoryEnumerationFailureDoesNotStopIndependentLaterDirectories()
+    {
+        var plugin = CreatePlugin();
+        var keys = Path.Join(plugin.DataFolderPath, "keys");
+        var dismissals = Path.Join(plugin.DataFolderPath, "jellyfin-helper-discovery-dismissals");
+        Directory.CreateDirectory(keys);
+        Directory.CreateDirectory(dismissals);
+        var locked = Path.Join(keys, $"key-{Guid.NewGuid():D}.xml");
+        var readable = Path.Join(dismissals, $"{Guid.NewGuid():N}.json");
+        File.WriteAllText(locked, "unreadable ring");
+        File.WriteAllText(readable, "owned dismissal identity");
+        var cleaner = new PluginDataCleaner(Mock.Of<ILogger>())
+        {
+            EnumerateFiles = path => path == keys ? throw new UnauthorizedAccessException("key directory cannot be enumerated") : Directory.EnumerateFiles(path)
+        };
+        cleaner.Clean(_dataPath, plugin.DataFolderPath, plugin.ConfigurationFilePath, Path.Join(_dataPath, "plugins"), new HashSet<Guid>());
+        Assert.True(File.Exists(locked));
+        Assert.False(File.Exists(readable));
+    }
+
+    [Fact]
+    public void UninstallFailedArtifactDeletionKeepsThatFileButRemovesOtherOwnedFiles()
+    {
+        var plugin = CreatePlugin();
+        Directory.CreateDirectory(plugin.DataFolderPath);
+        var locked = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        var readable = Path.Join(plugin.DataFolderPath, "ml_weights.json");
+        File.WriteAllText(locked, "locked metadata");
+        File.WriteAllText(readable, "owned weights");
+        var cleaner = new PluginDataCleaner(Mock.Of<ILogger>())
+        {
+            DeleteArtifact = path => { if (path == locked) throw new IOException("file remains locked"); File.Delete(path); }
+        };
+        cleaner.Clean(_dataPath, plugin.DataFolderPath, plugin.ConfigurationFilePath, Path.Join(_dataPath, "plugins"), new HashSet<Guid>());
+        Assert.True(File.Exists(locked));
+        Assert.False(File.Exists(readable));
+    }
+
+    [Fact]
+    public void UninstallInventoryFailureRetainsOriginalPlaylistEvidenceButCleansIndependentArtifacts()
+    {
+        var paths = TestMockFactory.CreateAppPaths(_dataPath, _dataPath);
+        var library = new Mock<ILibraryManager>();
+        library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Throws(new IOException("native inventory unavailable"));
+        var host = new Mock<IApplicationHost>();
+        var native = new RecommendationPlaylistService(Mock.Of<IPlaylistManager>(), Mock.Of<IUserManager>(), library.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationPlaylistService>>());
+        host.Setup(value => value.Resolve<IRecommendationPlaylistService>()).Returns(native);
+        var plugin = new Plugin(paths.Object, Mock.Of<IXmlSerializer>(), Mock.Of<ILogger<Plugin>>(), host.Object);
+        var owner = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var journalPath = Path.Join(plugin.DataFolderPath, "jellyfin-helper-playlist-recovery");
+        var historyPath = Path.Join(plugin.DataFolderPath, "playlist-exposures-v1");
+        var journal = new PlaylistCreationJournal(journalPath);
+        var attempt = journal.Begin(owner, new HashSet<Guid>());
+        var history = new PlaylistExposureHistory(historyPath);
+        history.RecordPublished(owner, Guid.NewGuid(), [new(item, 77, false)]);
+        var cache = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        var keys = Path.Join(plugin.DataFolderPath, "keys");
+        Directory.CreateDirectory(keys);
+        var key = Path.Join(keys, $"key-{Guid.NewGuid():D}.xml");
+        File.WriteAllText(key, "own key");
+        File.WriteAllText(cache, "own cache");
+        File.WriteAllText(plugin.ConfigurationFilePath, "own configuration");
+        Assert.Null(Record.Exception(() => plugin.OnUninstalling()));
+        Assert.Equal(attempt.Id, new PlaylistCreationJournal(journalPath).Get(owner)!.Id);
+        Assert.True(new PlaylistExposureHistory(historyPath).CapturePenalties(owner, [new(item, 77, false)])[item] > 0);
+        Assert.False(File.Exists(cache));
+        Assert.False(File.Exists(key));
+        Assert.False(File.Exists(plugin.ConfigurationFilePath));
+    }
+
+    [Fact]
+    public void UninstallRetainedPlaylistKeepsItsValidJournalReceiptForReinstallation()
+    {
+        var paths = TestMockFactory.CreateAppPaths(_dataPath, _dataPath);
+        var library = new Mock<ILibraryManager>();
+        var host = new Mock<IApplicationHost>();
+        var native = new RecommendationPlaylistService(Mock.Of<IPlaylistManager>(), Mock.Of<IUserManager>(), library.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationPlaylistService>>());
+        host.Setup(value => value.Resolve<IRecommendationPlaylistService>()).Returns(native);
+        var plugin = new Plugin(paths.Object, Mock.Of<IXmlSerializer>(), Mock.Of<ILogger<Plugin>>(), host.Object);
+        var owner = Guid.NewGuid();
+        var movie = Guid.NewGuid();
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner };
+        var journalPath = Path.Join(plugin.DataFolderPath, "jellyfin-helper-playlist-recovery");
+        var journal = new PlaylistCreationJournal(journalPath);
+        var attempt = journal.Begin(owner, new HashSet<Guid>(), requireExposure: true);
+        journal.RecordReturned(owner, attempt.Id, playlist.Id);
+        journal.RecordMarked(owner, attempt.Id);
+        var prediction = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult
+        {
+            UserId = owner, GeneratedAt = DateTime.UtcNow, Recommendations = [new()
+            {
+                ItemId = movie, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion }
+            }]
+        };
+        journal.RecordExposure(owner, attempt.Id, new PlaylistExposureHistory.Publication(playlist.Id, prediction.GeneratedAt, [new(movie, 77, false)], [movie], prediction));
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = attempt.Id.ToString("N");
+        playlist.ProviderIds[PlaylistPublicationProof.ProviderKey] = "corrupt proof";
+        library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([playlist]);
+        library.Setup(value => value.GetItemById(playlist.Id)).Returns(playlist);
+        plugin.OnUninstalling();
+        library.Verify(value => value.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+        var recovered = new PlaylistCreationJournal(journalPath).Get(owner);
+        Assert.NotNull(recovered);
+        Assert.Equal(attempt.Id, recovered.Id);
+        Assert.Equal(movie, Assert.Single(recovered.Exposure!.Titles).LibraryId);
+        Assert.Equal(movie, Assert.Single(recovered.Exposure.PublishedItems!));
     }
 
     [Fact]

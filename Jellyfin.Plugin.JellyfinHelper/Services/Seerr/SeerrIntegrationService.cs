@@ -70,6 +70,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
             using var req = BuildRequest(HttpMethod.Get, baseUri, "api/v1/settings/main", key);
+            req.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, cancellationToken);
             using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
 
             // A 3xx means the server wants a different URL (commonly a missing trailing slash, http->https,
@@ -444,6 +445,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
             using var pageReq = BuildRequest(HttpMethod.Get, baseUri, requestUrl, key);
+            pageReq.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, cancellationToken);
             using var response = await client.SendAsync(pageReq, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
 
             response.EnsureSuccessStatusCode();
@@ -543,6 +545,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
             using var req = BuildRequest(HttpMethod.Get, baseUri, endpoint, apiKey);
+            req.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, cancellationToken);
             using var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)

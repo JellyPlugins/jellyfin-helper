@@ -205,17 +205,35 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
                     throw new InvalidOperationException("Resident personal-model capacity is full; new work deferred without removing models or history.");
                 }
 
-                cached = new Lazy<EnsembleScoringStrategy>(() => BuildPerUserEnsemble(userId));
+                cached = new Lazy<EnsembleScoringStrategy>(() =>
+                {
+                    Resources.RequireCapacity();
+                    return BuildPerUserEnsemble(userId);
+                });
                 _perUser[userId] = cached;
             }
         }
 
-        if (!cached.IsValueCreated)
+        EnsembleScoringStrategy ensemble;
+        try
         {
-            Resources.RequireCapacity();
+            // Only the elected lazy factory admits materialization. A joining caller
+            // must not remove a reservation whose factory is already constructing a model.
+            ensemble = cached.Value;
+        }
+        catch (InvalidOperationException)
+        {
+            lock (_modelAdmissionGate)
+            {
+                if (!cached.IsValueCreated && _perUser.TryGetValue(userId, out var reserved) && ReferenceEquals(cached, reserved))
+                {
+                    _perUser.TryRemove(userId, out _);
+                }
+            }
+
+            throw;
         }
 
-        var ensemble = cached.Value;
         if (!_perUser.TryGetValue(userId, out var current) || !ReferenceEquals(cached, current))
         {
             // An eviction that won during lazy construction also stops a late training caller.

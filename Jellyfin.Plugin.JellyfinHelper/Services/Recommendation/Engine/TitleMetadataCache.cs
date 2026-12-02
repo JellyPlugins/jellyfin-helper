@@ -151,6 +151,7 @@ public sealed class TitleMetadataCache
             var identity = new TitleMetadataSnapshot { TmdbId = tmdbId, TvdbId = tvdbId, ImdbId = imdbId, MediaType = mediaType };
             if (tmdbId <= 0 && keys.Any(key => AliasIsAmbiguous(key, identity, now)))
             {
+                _misses++;
                 return null;
             }
 
@@ -169,10 +170,11 @@ public sealed class TitleMetadataCache
                     return null;
                 }
 
-                return ReconcileSourceObservations(observations.Select(snapshot => LinkSuppliedIdentity(snapshot, identity)).ToArray(), now);
+                return ReconcileSourceObservations(observations.Select(snapshot => LinkSuppliedIdentity(snapshot, identity, now)).ToArray(), now);
             }).OfType<TitleMetadataSnapshot>().ToArray();
             if (tmdbId <= 0 && ConflictingIdentities(snapshots))
             {
+                _misses++;
                 return null;
             }
 
@@ -201,7 +203,7 @@ public sealed class TitleMetadataCache
         return keys;
     }
 
-    private static TitleMetadataSnapshot LinkSuppliedIdentity(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot identity)
+    private static TitleMetadataSnapshot LinkSuppliedIdentity(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot identity, DateTime linkedAtUtc)
     {
         if ((snapshot.TmdbId <= 0 && identity.TmdbId > 0) || (snapshot.TvdbId <= 0 && identity.TvdbId > 0)
             || (snapshot.ImdbId is null && identity.ImdbId is not null))
@@ -210,11 +212,33 @@ public sealed class TitleMetadataCache
             {
                 TmdbId = snapshot.TmdbId > 0 ? snapshot.TmdbId : identity.TmdbId,
                 TvdbId = snapshot.TvdbId > 0 ? snapshot.TvdbId : identity.TvdbId,
-                ImdbId = snapshot.ImdbId ?? identity.ImdbId
+                ImdbId = snapshot.ImdbId ?? identity.ImdbId,
+                FieldFetchedAtUtc = SuppliedIdentityTimes(snapshot, identity, linkedAtUtc)
             };
         }
 
         return snapshot;
+    }
+
+    private static ImmutableDictionary<string, DateTime> SuppliedIdentityTimes(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot identity, DateTime linkedAtUtc)
+    {
+        var times = snapshot.FieldFetchedAtUtc ?? ImmutableDictionary<string, DateTime>.Empty;
+        if (snapshot.TmdbId <= 0 && identity.TmdbId > 0)
+        {
+            times = times.SetItem(nameof(TitleMetadataSnapshot.TmdbId), linkedAtUtc);
+        }
+
+        if (snapshot.TvdbId <= 0 && identity.TvdbId > 0)
+        {
+            times = times.SetItem(nameof(TitleMetadataSnapshot.TvdbId), linkedAtUtc);
+        }
+
+        if (snapshot.ImdbId is null && identity.ImdbId is not null)
+        {
+            times = times.SetItem(nameof(TitleMetadataSnapshot.ImdbId), linkedAtUtc);
+        }
+
+        return times;
     }
 
     private TitleMetadataSnapshot? ReadEntry(string key, DateTime now, TitleMetadataSnapshot identity)
@@ -285,7 +309,7 @@ public sealed class TitleMetadataCache
             // copying them into the incoming observation would falsely renew them.
             var anchored = current.TmdbId > 0 || combined is null || !TitleProviderIdentity.Compatible(current, combined)
                 ? current
-                : current with { TmdbId = combined.TmdbId };
+                : InheritTmdbIdentity(current, combined);
             if (combined is not null && !TitleProviderIdentity.Compatible(anchored, combined))
             {
                 combined = null;
@@ -294,7 +318,25 @@ public sealed class TitleMetadataCache
             combined = MergeFields(anchored, combined, now, preferNewerFields: true);
         }
 
-        return combined is null ? null : combined with { SourceObservations = null, ObservationScope = snapshots[0].ObservationScope };
+        if (combined is null)
+        {
+            return null;
+        }
+
+        var numeric = snapshots.Where(snapshot => TitleProviderIdentity.Compatible(combined, snapshot) && TitleProviderIdentity.SharesIdentity(combined, snapshot))
+            .SelectMany(TitleScoringMetadataSnapshot.NumericObservations).Select(TitleScoringMetadataSnapshot.NumericFields).ToImmutableArray();
+        return combined with { SourceObservations = null, ObservationScope = snapshots[0].ObservationScope, NumericSourceObservations = numeric };
+    }
+
+    private static TitleMetadataSnapshot InheritTmdbIdentity(TitleMetadataSnapshot current, TitleMetadataSnapshot previous)
+    {
+        var times = current.FieldFetchedAtUtc;
+        if (previous.FieldFetchedAtUtc is { } inherited && inherited.TryGetValue(nameof(TitleMetadataSnapshot.TmdbId), out var acquired))
+        {
+            times = (times ?? ImmutableDictionary<string, DateTime>.Empty).SetItem(nameof(TitleMetadataSnapshot.TmdbId), acquired);
+        }
+
+        return current with { TmdbId = previous.TmdbId, FieldFetchedAtUtc = times };
     }
 
     private TitleMetadataSnapshot? ReadUsableEntry(string key, DateTime now)
@@ -704,6 +746,7 @@ public sealed class TitleMetadataCache
     private static TitleMetadataSnapshot MergeFields(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot? previous, DateTime now, bool preferNewerFields = false)
     {
         var times = ImmutableDictionary.CreateBuilder<string, DateTime>(StringComparer.Ordinal);
+        CopyTmdbAcquisition(snapshot, times);
         T Field<T>(T incoming, T retained, string name)
         {
             var keepRetained = preferNewerFields && incoming is not null && retained is not null && previous is not null
@@ -750,6 +793,14 @@ public sealed class TitleMetadataCache
             PremiereDate = Field(snapshot.PremiereDate, previous?.PremiereDate, nameof(TitleMetadataSnapshot.PremiereDate))
         };
         return merged with { FieldFetchedAtUtc = times.ToImmutable() };
+    }
+
+    private static void CopyTmdbAcquisition(TitleMetadataSnapshot snapshot, ImmutableDictionary<string, DateTime>.Builder times)
+    {
+        if (snapshot.FieldFetchedAtUtc is { } supplied && supplied.TryGetValue(nameof(TitleMetadataSnapshot.TmdbId), out var linkedAt))
+        {
+            times[nameof(TitleMetadataSnapshot.TmdbId)] = linkedAt;
+        }
     }
 
     /// <summary>Saves only metadata during an active scheduled pass, using atomic replacement.</summary>

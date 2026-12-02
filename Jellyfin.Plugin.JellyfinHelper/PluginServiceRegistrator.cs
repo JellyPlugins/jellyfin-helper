@@ -81,39 +81,39 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         void AddHardenedClient(string name, TimeSpan timeout) =>
             serviceCollection.AddHttpClient(name, client =>
             {
-                client.Timeout = timeout;
+                client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
                 client.MaxResponseContentBufferSize = maxResponseBytes;
             }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
-                .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), name.StartsWith("Arr", StringComparison.Ordinal) ? "arr" : "seerr"));
+                .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), name.StartsWith("Arr", StringComparison.Ordinal) ? "arr" : "seerr", () => timeout));
 
         AddHardenedClient("ArrIntegration", TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds));
         serviceCollection.AddHttpClient("ArrIntegrationInsecure", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
         }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
-            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "arr"));
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "arr", () => TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds)));
         AddHardenedClient("SeerrIntegration", TimeSpan.FromSeconds(30));
         AddHardenedClient("SeerrDiscovery", TimeSpan.FromSeconds(30));
         serviceCollection.AddHttpClient("SeerrIntegrationInsecure", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
         }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
-            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr"));
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr", () => TimeSpan.FromSeconds(30)));
         serviceCollection.AddHttpClient("SeerrDiscoveryInsecure", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
         }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
-            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr"));
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr", () => TimeSpan.FromSeconds(30)));
 
         // Trakt timeout is admin-configurable (already clamped by the config setter). The delegate runs on
-        // every CreateClient, so a saved change applies to the next request without a restart; falls back to
+        // every request, so a saved change applies without a restart; falls back to
         // the default when the plugin instance is not yet available during early DI construction.
         serviceCollection.AddHttpClient("Trakt", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(Plugin.Instance?.Configuration?.TraktTimeoutSeconds ?? 30);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
             // Trakt sits behind Cloudflare, which 403s requests that carry no User-Agent. HttpClient sends none
             // by default, so every Trakt call failed with 403 regardless of a valid token/client id. Send an
@@ -121,7 +121,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
                 $"JellyfinHelper/{Plugin.Instance?.Version?.ToString() ?? "3.0"} (+https://github.com/JellyPlugins/jellyfin-helper)");
         }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
-            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "trakt"));
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "trakt", () => TimeSpan.FromSeconds(Plugin.Instance?.Configuration?.TraktTimeoutSeconds ?? 30)));
 
         // The provider stays private to this plugin so keyrings can neither affect nor be affected by
         // Jellyfin's or other plugins' providers. Ring files are unencrypted at rest on Linux, locked

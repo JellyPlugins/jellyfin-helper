@@ -13,6 +13,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
 /// <summary>Shared provider/app cooldown and bounded response lifetime admission, independent of user bearer tokens.</summary>
 public sealed class ProviderRequestCoordinator : IDisposable
 {
+    internal static readonly HttpRequestOptionsKey<CancellationToken> CallerCancellationKey = new("JellyfinHelper.ProviderCallerCancellation");
     private readonly Lock _gate = new();
     private readonly Dictionary<string, ScopeState> _scopes = new(StringComparer.Ordinal);
     private readonly ResourceBudget _resources;
@@ -119,6 +120,7 @@ public sealed class ProviderRequestCoordinator : IDisposable
             globalAcquired = true;
             lock (_gate)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 CheckCooldown(state); // A queued waiter must observe a preceding 429 before sending.
                 _active++;
                 state.Requests++;
@@ -141,6 +143,7 @@ public sealed class ProviderRequestCoordinator : IDisposable
             state.LastStatus = (int)status;
             if ((int)status is >= 200 and < 300)
             {
+                lease.HeaderSucceeded = true;
                 state.Successes++;
                 state.ConsecutiveFailures = 0;
                 return;
@@ -167,6 +170,21 @@ public sealed class ProviderRequestCoordinator : IDisposable
             }
 
             // A user's 401/403 never pauses another user's provider/app scope.
+        }
+    }
+
+    internal void ObserveReadFailure(Lease lease)
+    {
+        lock (_gate)
+        {
+            if (!lease.HeaderSucceeded)
+            {
+                return; // A non-success HTTP response already owns its original failure/cooldown.
+            }
+
+            lease.HeaderSucceeded = false;
+            lease.State.Successes--;
+            Observe(lease, HttpStatusCode.ServiceUnavailable, null);
         }
     }
 
@@ -286,6 +304,8 @@ public sealed class ProviderRequestCoordinator : IDisposable
         internal string Scope { get; }
 
         internal ScopeState State { get; }
+
+        internal bool HeaderSucceeded { get; set; }
 
         internal bool IsResponseOwned => Volatile.Read(ref _responseOwned) != 0;
 

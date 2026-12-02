@@ -1319,7 +1319,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return new(false, "Seerr configuration changed before request submission. Please retry.");
         }
 
-        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, requestParams.TmdbId, requestParams.MediaType, cancellationToken).ConfigureAwait(false);
+        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, requestParams.TmdbId, requestParams.MediaType, cancellationToken, cancellationToken).ConfigureAwait(false);
         if (!status.Verified)
         {
             return new SeerrRequestResult(false, status.ErrorMessage ?? "Seerr status check failed. Please try again later.");
@@ -1394,7 +1394,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.Accepted)
             {
                 response.Dispose(); // A small-RAM single response slot must be free before the independent GET.
-                var status = await FetchTitleStatusAsync(client, baseUri, apiKey, tmdbId, mediaType, cancellationToken).ConfigureAwait(false);
+                var status = await FetchTitleStatusAsync(client, baseUri, apiKey, tmdbId, mediaType, cancellationToken, cancellationToken).ConfigureAwait(false);
                 if (status.Verified && status.AlreadyRequested)
                 {
                     return SeerrRequestResult.ExistingRequest();
@@ -3035,7 +3035,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     try
                     {
                         ThrowIfStatusBudgetExpired(budget, deadline);
-                        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, item.TmdbId, item.MediaType, budget.Token).ConfigureAwait(false);
+                        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, item.TmdbId, item.MediaType, cancellationToken, budget.Token).ConfigureAwait(false);
                         return (Item: item, Status: status);
                     }
                     finally
@@ -3081,6 +3081,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         string apiKey,
         int tmdbId,
         string mediaType,
+        CancellationToken callerCancellation,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -3092,6 +3093,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             await _metadataSlots.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
             admitted = true;
             using var request = BuildRequest(HttpMethod.Get, baseUri, $"api/v1/{mediaType}/{tmdbId}", apiKey);
+            request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, callerCancellation);
             timeout.Token.ThrowIfCancellationRequested();
             using var response = await client.SendAsync(request, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -4651,6 +4653,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             await _metadataSlots.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
             admitted = true;
             using var request = BuildRequest(HttpMethod.Get, input.BaseUri, input.MediaPath, input.ApiKey);
+            request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, CancellationToken.None);
             using var response = await input.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             var detail = await HttpResponseReader.ReadJsonAsync<SeerrMediaDetailResponse>(response.Content, JsonOptions, timeout.Token).ConfigureAwait(false);

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
+using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
@@ -10,6 +11,355 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 public sealed class ProviderRequestCoordinatorTests
 {
     private static ResourceBudget Healthy() => new(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
+
+    [Fact]
+    public async Task TheAdmissionLeaseUsesTheSameCredentialFreeScopeAsItsPublishedDiagnostics()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var request = Request();
+        using var lease = await coordinator.EnterAsync(request, "arr", TestContext.Current.CancellationToken);
+        Assert.Equal(Assert.Single(coordinator.CaptureStatistics().Scopes).Scope, lease.Scope);
+        Assert.Equal(64, lease.Scope.Length);
+        Assert.DoesNotContain("private-app-key", lease.Scope, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AHeaderTransportFailureBacksOffTheProviderWithoutReplayingThePost()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
+        {
+            InnerHandler = new Handler((_, _) => { calls++; return Task.FromException<HttpResponseMessage>(new HttpRequestException("network unavailable")); })
+        });
+        using var request = Request();
+        request.Method = HttpMethod.Post;
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(1, state.Counters.Failures);
+        Assert.True(state.RetryAtUtc > DateTime.UtcNow);
+        using var next = Request();
+        await Assert.ThrowsAsync<ProviderDeferredException>(() => client.SendAsync(next, TestContext.Current.CancellationToken));
+        Assert.Equal(1, calls);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    [Fact]
+    public async Task AnAuthenticationCauseInALegacyTransportExceptionDoesNotPauseAnOtherwiseUsableProvider()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
+        {
+            InnerHandler = new Handler((_, _) => ++calls == 1
+                ? Task.FromException<HttpResponseMessage>(new HttpRequestException("TLS configuration", new IOException("handshake", new System.Security.Authentication.AuthenticationException("private CA"))))
+                : Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") }))
+        });
+        using (var request = Request()) await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+        using (var request = Request())
+        using (var response = await client.SendAsync(request, TestContext.Current.CancellationToken)) Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(2, calls);
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(0, state.Counters.Failures);
+        Assert.Equal(default, state.RetryAtUtc);
+    }
+
+    [Fact]
+    public async Task RepeatedReadsOfOneTruncatedBodyProduceOnlyOneFailureAndNoAdditionalHttpAttempt()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var content = new StreamContent(new TruncatedBodyStream());
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
+        {
+            InnerHandler = new Handler((_, _) => { calls++; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content }); })
+        });
+        using var request = Request();
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        using var body = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+        for (var read = 0; read < 2; read++)
+        {
+            await Assert.ThrowsAsync<HttpIOException>(() => body.ReadAsync(new byte[1].AsMemory(), TestContext.Current.CancellationToken).AsTask());
+        }
+
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(1, state.Counters.Failures);
+        Assert.Equal(0, state.Counters.Successes);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task AWaiterWithAGrantedPermitCannotPublishAnAdmissionAfterCoordinatorDisposal()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy(), () => DateTime.UtcNow, 1, 1, 2);
+        using var firstRequest = Request();
+        using var secondRequest = Request();
+        using var first = await coordinator.EnterAsync(firstRequest, "arr", TestContext.Current.CancellationToken);
+        var waiter = coordinator.EnterAsync(secondRequest, "arr", TestContext.Current.CancellationToken);
+        Assert.False(waiter.IsCompleted);
+        Assert.Equal(1, coordinator.CaptureStatistics().QueuedRequests);
+        var gate = Assert.IsType<Lock>(typeof(ProviderRequestCoordinator).GetField("_gate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(coordinator));
+        using (gate.EnterScope())
+        {
+            // Release grants the queued global permit, but the final admission lock
+            // remains held until disposal has definitely begun.
+            first.Dispose();
+            coordinator.Dispose();
+        }
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+        Assert.Equal(0, coordinator.CaptureStatistics().QueuedRequests);
+        using var later = Request();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => coordinator.EnterAsync(later, "arr", TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BufferedBodiesKeepTheirProviderDeadlineAndOriginalCallerCancellation(bool callerCancels)
+    {
+        var clock = new ControlledWaitTimeProvider();
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var content = new PendingCopyContent();
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr", () => TimeSpan.FromSeconds(30), clock)
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content }))
+        }) { Timeout = Timeout.InfiniteTimeSpan };
+        using var request = Request();
+        request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, caller.Token);
+        var pending = client.SendAsync(request, caller.Token);
+        await content.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        if (callerCancels) caller.Cancel();
+        else clock.ExpireDeadlines();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(callerCancels ? 0 : 1, state.Counters.Failures);
+        Assert.Equal(callerCancels ? 1 : 0, state.Counters.Successes);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+        Assert.True(content.WasDisposed);
+    }
+
+    [Fact]
+    public async Task BufferedBodyTransportFailureIsCountedEvenWhenHttpContentWrapsItsIOException()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new TruncatedCopyContent() }))
+        });
+        using var request = Request();
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(1, state.Counters.Failures);
+        Assert.Equal(0, state.Counters.Successes);
+        Assert.True(state.RetryAtUtc > DateTime.UtcNow);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    [Fact]
+    public async Task CancellingOnlyTheBodyConsumerDoesNotCountAsAProviderFailure()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var consumer = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var stream = new PendingBodyStream();
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }))
+        });
+        using var request = Request();
+        request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, TestContext.Current.CancellationToken);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        var body = HttpResponseReader.ReadLimitedAsync(response.Content, consumer.Token);
+        await stream.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        consumer.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => body.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(0, state.Counters.Failures);
+        Assert.Equal(1, state.Counters.Successes);
+        Assert.Equal(default, state.RetryAtUtc);
+    }
+
+    [Fact]
+    public async Task ATruncatedRateLimitErrorBodyDoesNotReplaceOrDoubleCountItsOriginalCooldown()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var stream = new TruncatedBodyStream();
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StreamContent(stream) }))
+        });
+        using var request = Request();
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        var before = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        await Assert.ThrowsAsync<HttpRequestException>(() => HttpResponseReader.ReadLimitedAsync(response.Content, TestContext.Current.CancellationToken));
+        Assert.Equal(before, Assert.Single(coordinator.CaptureStatistics().Scopes));
+        Assert.Equal(1, before.Counters.Failures);
+        Assert.Equal(1, before.Counters.RateLimited);
+        Assert.Equal(429, before.LastStatus);
+    }
+
+    private sealed class PendingCopyContent : HttpContent
+    {
+        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool WasDisposed { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class TruncatedCopyContent : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => Task.FromException(new HttpIOException(HttpRequestError.ResponseEnded, "The buffered provider body was truncated."));
+
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HeaderDeadlineRecordsProviderTimeoutButNeverCallerCancellationOrPostReplay(bool callerCancels)
+    {
+        var clock = new ControlledWaitTimeProvider();
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr", () => TimeSpan.FromSeconds(30), clock)
+        {
+            InnerHandler = new Handler(async (_, token) =>
+            {
+                calls++;
+                started.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            })
+        }) { Timeout = Timeout.InfiniteTimeSpan };
+        using var request = Request();
+        request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, caller.Token);
+        request.Method = HttpMethod.Post;
+        var pending = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, caller.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        if (callerCancels) caller.Cancel();
+        else clock.ExpireDeadlines();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(callerCancels ? 0 : 1, state.Counters.Failures);
+        Assert.Equal(callerCancels, state.RetryAtUtc == default);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheResponseBodyKeepsItsDeadlineAndSeparatesCallerCancellationFromProviderFailure(bool callerCancels)
+    {
+        var clock = new ControlledWaitTimeProvider();
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var stream = new PendingBodyStream();
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr", () => TimeSpan.FromSeconds(30), clock)
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }))
+        }) { Timeout = Timeout.InfiniteTimeSpan };
+        using var request = Request();
+        request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, caller.Token);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, caller.Token);
+        var body = HttpResponseReader.ReadLimitedAsync(response.Content, TestContext.Current.CancellationToken);
+        await stream.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        if (callerCancels) caller.Cancel();
+        else clock.ExpireDeadlines();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => body.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(callerCancels ? 0 : 1, state.Counters.Failures);
+        Assert.Equal(callerCancels ? 1 : 0, state.Counters.Successes);
+        response.Dispose();
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+        Assert.True(stream.WasDisposed);
+    }
+
+    [Fact]
+    public async Task APerRequestDeadlineCannotMasqueradeAsTheUncancelledOriginalCaller()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var transport = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
+        {
+            InnerHandler = new Handler(async (_, token) => { started.TrySetResult(); await Task.Delay(Timeout.InfiniteTimeSpan, token); return new HttpResponseMessage(); })
+        }) { Timeout = Timeout.InfiniteTimeSpan };
+        using var request = Request();
+        request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, TestContext.Current.CancellationToken);
+        var pending = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, transport.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        transport.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(1, Assert.Single(coordinator.CaptureStatistics().Scopes).Counters.Failures);
+        Assert.False(TestContext.Current.CancellationToken.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task ATruncatedSuccessfulBodyTransitionsToOneFailureAndReleasesItsResponseLease()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var stream = new TruncatedBodyStream();
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }))
+        });
+        using var request = Request();
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => HttpResponseReader.ReadLimitedAsync(response.Content, TestContext.Current.CancellationToken));
+        Assert.IsType<HttpIOException>(error.InnerException);
+        var state = Assert.Single(coordinator.CaptureStatistics().Scopes);
+        Assert.Equal(1, state.Counters.Failures);
+        Assert.Equal(0, state.Counters.Successes);
+        response.Dispose();
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    private sealed class PendingBodyStream : MemoryStream
+    {
+        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool WasDisposed { get; private set; }
+        public override bool CanSeek => false;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class TruncatedBodyStream : MemoryStream
+    {
+        public override bool CanSeek => false;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => ValueTask.FromException<int>(new HttpIOException(HttpRequestError.ResponseEnded, "truncated provider body"));
+    }
 
     [Fact]
     public void DeferredExceptionSupportsStandardConstructorsAndRetainsOriginalCause()
@@ -41,6 +391,52 @@ public sealed class ProviderRequestCoordinatorTests
         Assert.Equal(0, coordinator.CaptureStatistics().QueuedRequests);
     }
 
+    [Fact]
+    public async Task ThrowingInnerDisposalStillClosesTheBufferedHttpContentAndItsResponseBudget()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ThrowingDisposeContent() }))
+        });
+        using var request = Request();
+        var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal("[]", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+        Assert.Throws<IOException>(() => response.Dispose());
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    [Fact]
+    public async Task TheReturnedBodyStreamPreservesSeekAndSyncReadSemanticsWithoutAllowingWrites()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("known"u8.ToArray()) }))
+        });
+        using var request = Request();
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+        Assert.True(stream.CanRead);
+        Assert.True(stream.CanSeek);
+        Assert.False(stream.CanWrite);
+        Assert.Equal(5, stream.Length);
+        var bytes = new byte[5];
+        Assert.Equal(5, stream.Read(bytes, 0, bytes.Length));
+        Assert.Equal("known"u8.ToArray(), bytes);
+        Assert.Equal(5, stream.Position);
+        stream.Position = 0;
+        Assert.Equal(0, stream.Seek(0, SeekOrigin.Begin));
+        Assert.Equal(5, await stream.ReadAsync(bytes, 0, bytes.Length, TestContext.Current.CancellationToken));
+        stream.Flush();
+        Assert.Throws<NotSupportedException>(() => stream.SetLength(0));
+        Assert.Throws<NotSupportedException>(() => stream.Write(bytes, 0, bytes.Length));
+        Assert.Equal(0, Assert.Single(coordinator.CaptureStatistics().Scopes).Counters.Failures);
+    }
+
     private static HttpRequestMessage Request(string bearer = "first-user", string apiKey = "private-app-key", string host = "provider.example.test")
     {
         var request = new HttpRequestMessage(HttpMethod.Get, new Uri($"https://{host}/api/v1/movie/77"));
@@ -51,11 +447,11 @@ public sealed class ProviderRequestCoordinatorTests
 
     private sealed class ThrowingDisposeContent : HttpContent
     {
-        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) => Task.CompletedTask;
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) => stream.WriteAsync("[]"u8.ToArray()).AsTask();
 
         protected override bool TryComputeLength(out long length)
         {
-            length = 0;
+            length = 2;
             return true;
         }
 

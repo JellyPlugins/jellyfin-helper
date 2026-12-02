@@ -36,6 +36,37 @@ public sealed class TraktCacheServiceTests
 
     private static DiscoveryResult Result(Guid userId) => new() { UserId = userId };
 
+    [Fact]
+    public void AFullBackoffRegistryKeepsAdmittedUsersAndAllowsTheirOwnDeadlineToBeExtended()
+    {
+        var cache = new TraktCacheService(() => _now) { MaximumUserEntries = 1 };
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(30));
+        cache.MarkPersonalFailed(other, TimeSpan.FromSeconds(30));
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        Assert.False(cache.IsPersonalBackoffActive(other));
+        Assert.Equal(1, cache.CaptureStatistics().CapacityDeferrals);
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(90));
+        _now = _now.AddSeconds(31);
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        Assert.Null(cache.ReservePersonal(other));
+        Assert.Equal(1, cache.CaptureStatistics().BackoffEntries);
+    }
+
+    [Fact]
+    public void ABackoffBeyondTheRepresentableUtcRangeSaturatesInsteadOfOverflowingOrDiscardingTheOwner()
+    {
+        _now = DateTime.SpecifyKind(DateTime.MaxValue.AddSeconds(-10), DateTimeKind.Utc);
+        var cache = Create();
+        var owner = Guid.NewGuid();
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(90));
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        _now = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
+        Assert.False(cache.IsPersonalBackoffActive(owner));
+        Assert.Equal(0, cache.CaptureStatistics().BackoffEntries);
+    }
+
     private static IReadOnlyList<ExternalDiscoveryCandidate> Pool() =>
     [
         new ExternalDiscoveryCandidate { TmdbId = 11, MediaType = "movie", Title = "Alpha" },

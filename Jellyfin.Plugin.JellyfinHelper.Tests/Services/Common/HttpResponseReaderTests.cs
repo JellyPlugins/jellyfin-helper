@@ -17,6 +17,100 @@ public sealed class HttpResponseReaderTests
 {
     private const string TooLarge = "Response too large";
 
+    [Fact]
+    public async Task AHealthyCatalogAboveFiftyThousandRowsIsNotSilentlyRejectedOrTruncated()
+    {
+        const int rows = 50_001;
+        using var content = new StringContent("[" + string.Join(',', Enumerable.Repeat("{\"value\":\"known\"}", rows)) + "]");
+        var result = await HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => item["value"], TestContext.Current.CancellationToken);
+        Assert.Equal(rows, result.Count);
+        Assert.All(result, item => Assert.Equal("known", item));
+    }
+
+    [Fact]
+    public async Task AHealthyCatalogAboveSixteenMiBRetainsThePreviousHundredMiBAllowance()
+    {
+        const int characters = 17 * 1024 * 1024;
+        using var content = new StringContent("[{\"value\":\"" + new string('x', characters) + "\"}]");
+        var result = await HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, new JsonSerializerOptions(), item => item["value"].Length, TestContext.Current.CancellationToken);
+        Assert.Equal(characters, Assert.Single(result));
+    }
+
+    [Fact]
+    public async Task CatalogByteOverflowNamesTheActualLimitAndNeverReturnsAPartialCatalog()
+    {
+        using var content = new StringContent("[]");
+        content.Headers.ContentLength = HttpResponseReader.CatalogMaxBytes + 1L;
+        var error = await Assert.ThrowsAsync<ResponseTooLargeException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, new JsonSerializerOptions(), _ => 1, TestContext.Current.CancellationToken));
+        Assert.Contains("100 MiB", error.Message, StringComparison.Ordinal);
+        Assert.Contains(HttpResponseReader.CatalogMaxBytes.ToString(System.Globalization.CultureInfo.InvariantCulture), error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task MemoryPressureDuringStreamingDefersTheWholeCatalogInsteadOfPublishingItsPrefix()
+    {
+        using var content = new StringContent("[" + string.Join(',', Enumerable.Repeat("{\"value\":\"known\"}", 300)) + "]");
+        var samples = 0;
+        var projected = 0;
+        var resources = new ResourceBudget(() => new ResourceUsage(++samples == 1 ? 0 : 99, 100, 0, 1000, 4));
+        await Assert.ThrowsAsync<ProviderDeferredException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => { projected++; return item["value"]; }, resources, TestContext.Current.CancellationToken));
+        Assert.Equal(256, projected);
+        Assert.Equal(1, resources.Deferrals);
+    }
+
+    [Fact]
+    public async Task AJsonNullCatalogRowIsAProviderSchemaFailureRatherThanACompleteEmptyResult()
+    {
+        using var content = new StringContent("[{\"value\":\"known\"},null]");
+        await Assert.ThrowsAsync<JsonException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => item["value"], TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Utf8BomOverridesAConflictingDeclaredCharsetForStreamingJson()
+    {
+        var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes("{\"value\":\"Grüße 🎬\"}")).ToArray();
+        using var content = new UnknownLengthContent(bytes);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = "utf-16" };
+        var parsed = await HttpResponseReader.ReadJsonAsync<Dictionary<string, string>>(content, new JsonSerializerOptions(), TestContext.Current.CancellationToken, bytes.Length);
+        Assert.Equal("Grüße 🎬", parsed!["value"]);
+    }
+
+    [Theory]
+    [InlineData("text")]
+    [InlineData("object")]
+    [InlineData("array")]
+    public async Task TruncatedStreamIsARecoverableTransportFailureForEveryReaderShape(string shape)
+    {
+        var failure = new HttpIOException(HttpRequestError.ResponseEnded, "The upstream response ended before its declared body.");
+        using var stream = new FaultingReadStream(failure);
+        using var content = new StreamContent(stream);
+        Task operation = shape switch
+        {
+            "text" => HttpResponseReader.ReadLimitedAsync(content, TestContext.Current.CancellationToken),
+            "object" => HttpResponseReader.ReadJsonAsync<Dictionary<string, string>>(content, new JsonSerializerOptions(), TestContext.Current.CancellationToken),
+            _ => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => item["value"], TestContext.Current.CancellationToken)
+        };
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => operation);
+        Assert.Same(failure, error.InnerException);
+        Assert.True(stream.WasDisposed);
+    }
+
+    private sealed class FaultingReadStream(IOException failure) : MemoryStream
+    {
+        internal bool WasDisposed { get; private set; }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw failure;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => ValueTask.FromException<int>(failure);
+
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
     [Theory]
     [InlineData("utf-8", false)]
     [InlineData("utf-8", true)]
@@ -25,9 +119,10 @@ public sealed class HttpResponseReaderTests
     [InlineData("utf-16BE", false)]
     [InlineData("utf-16BE", true)]
     [InlineData("utf-32", true)]
+    [InlineData("utf-32BE", true)]
     public async Task StreamingJsonPreservesCharsetBomAndExactByteLimit(string charset, bool bom)
     {
-        var encoding = charset == "utf-16BE" ? Encoding.BigEndianUnicode : Encoding.GetEncoding(charset);
+        var encoding = charset switch { "utf-16BE" => Encoding.BigEndianUnicode, "utf-32BE" => new UTF32Encoding(bigEndian: true, byteOrderMark: true), _ => Encoding.GetEncoding(charset) };
         var bytes = (bom ? encoding.GetPreamble() : []).Concat(encoding.GetBytes("{\"value\":\"Grüße 🎬\"}")).ToArray();
         using var content = new UnknownLengthContent(bytes);
         if (!bom) content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = charset };

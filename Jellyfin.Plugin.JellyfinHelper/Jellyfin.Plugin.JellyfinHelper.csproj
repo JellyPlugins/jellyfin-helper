@@ -4,6 +4,8 @@
         <AssemblyName>Jellyfin.Plugin.JellyfinHelper</AssemblyName>
         <RootNamespace>Jellyfin.Plugin.JellyfinHelper</RootNamespace>
         <GenerateDocumentationFile>true</GenerateDocumentationFile>
+        <!-- Source-generated Windows memory-status interop requires unsafe marshalling. -->
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <AnalysisMode>AllEnabledByDefault</AnalysisMode>
         <CodeAnalysisRuleSet>../jellyfin.ruleset</CodeAnalysisRuleSet>
     </PropertyGroup>

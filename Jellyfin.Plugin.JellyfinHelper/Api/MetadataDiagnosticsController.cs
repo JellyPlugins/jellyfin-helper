@@ -105,7 +105,7 @@ public sealed class MetadataDiagnosticsController : ControllerBase
                 ["ProviderScopeCapacity"] = _requests.ScopeCapacity,
                 ["MetadataBodyBytes"] = HttpResponseReader.MetadataMaxBytes,
                 ["CatalogBodyBytes"] = HttpResponseReader.CatalogMaxBytes,
-                ["CatalogItems"] = HttpResponseReader.CatalogMaxItems,
+                ["CatalogItems"] = 0, // No arbitrary row cap; wire bytes and current memory pressure bound admission.
                 ["WarmupTitlesPerPass"] = SeerrDiscoveryService.TitleWarmupMaximum,
                 ["WarmupSeconds"] = SeerrDiscoveryService.TitleWarmupBudgetSeconds,
                 ["OptionalDetailsPerUser"] = SeerrDiscoveryService.CreditsEnrichmentBudget,

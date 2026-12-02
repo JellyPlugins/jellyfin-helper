@@ -106,6 +106,9 @@ public sealed record TitleMetadataSnapshot
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ImmutableArray<TitleMetadataSnapshot>? SourceObservations { get; init; }
 
+    /// <summary>Gets lean alias-source witnesses for numeric replay; derived cache state is converted to durable scoring evidence at capture.</summary>
+    internal ImmutableArray<TitleMetadataSnapshot>? NumericSourceObservations { get; init; }
+
     /// <summary>Projects individual original fields at a historical or current boundary without renewing their times.</summary>
     /// <param name="cutoff">The latest permitted acquisition time.</param>
     /// <param name="oldest">Optional expiry boundary; historical views do not impose today's expiry.</param>
@@ -150,6 +153,7 @@ public sealed record TitleMetadataSnapshot
 
         var projection = this with
         {
+            TmdbId = ProjectSuppliedTmdb(Field),
             TvdbId = Field(TvdbId > 0 ? (int?)TvdbId : null, nameof(TvdbId)) ?? 0,
             ImdbId = Field(ImdbId, nameof(ImdbId)),
             GenreIds = Field(GenreIds, nameof(GenreIds)),
@@ -181,6 +185,9 @@ public sealed record TitleMetadataSnapshot
             .ToImmutableDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
         return projection with { FetchedAtUtc = times.Values.Max(), FieldFetchedAtUtc = times.ToImmutable(), ConflictingValues = conflicts };
     }
+
+    private int ProjectSuppliedTmdb(Func<int?, string, int?> project)
+        => TmdbId > 0 && FieldFetchedAtUtc?.ContainsKey(nameof(TmdbId)) == true ? project(TmdbId, nameof(TmdbId)) ?? 0 : TmdbId;
 
     internal static TitleMetadataSnapshot FromDetail(SeerrMediaDetailResponse detail, string mediaType, DateTime fetchedAtUtc)
         => new()

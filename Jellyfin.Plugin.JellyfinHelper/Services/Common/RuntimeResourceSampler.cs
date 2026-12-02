@@ -1,0 +1,306 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
+
+/// <summary>Fresh OS/container pressure with a bounded GC fallback; never forces a collection.</summary>
+internal sealed partial class RuntimeResourceSampler
+{
+    internal static readonly TimeSpan GcObservationLifetime = TimeSpan.FromSeconds(30);
+    private readonly Func<ManagedSample> _managed;
+    private readonly Func<SystemSample?> _system;
+    private readonly Func<DateTime> _now;
+    private readonly Lock _gate = new();
+    private long _gcIndex = long.MinValue;
+    private DateTime _gcObservedAt;
+
+    internal RuntimeResourceSampler()
+        : this(CaptureManaged, CaptureSystem, () => DateTime.UtcNow)
+    {
+    }
+
+    internal RuntimeResourceSampler(Func<ManagedSample> managed, Func<SystemSample?> system, Func<DateTime> now)
+    {
+        ArgumentNullException.ThrowIfNull(managed);
+        ArgumentNullException.ThrowIfNull(system);
+        ArgumentNullException.ThrowIfNull(now);
+        _managed = managed;
+        _system = system;
+        _now = now;
+    }
+
+    internal ResourceUsage Capture()
+    {
+        var managed = _managed();
+        var now = _now();
+        TimeSpan gcAge;
+        lock (_gate)
+        {
+            if (_gcIndex != managed.GcIndex)
+            {
+                _gcIndex = managed.GcIndex;
+                _gcObservedAt = now;
+            }
+
+            gcAge = now - _gcObservedAt;
+        }
+
+        if (_system() is { TotalBytes: > 0, AvailableBytes: >= 0 } system)
+        {
+            var allowance = managed.AvailableBytes > 0 ? Math.Min(managed.AvailableBytes, system.AllowanceBytes) : system.AllowanceBytes;
+            return new(system.TotalBytes - Math.Min(system.AvailableBytes, system.TotalBytes), system.TotalBytes, managed.HeapBytes, allowance, managed.Processors)
+            {
+                MemoryEvidence = system.ContainerPressure ? "os-container-current" : "os-current", GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
+            };
+        }
+
+        var gcUsable = gcAge >= TimeSpan.Zero && gcAge <= GcObservationLifetime;
+        // A stale high system-load sample must not permanently block a low current
+        // heap when no fresh OS observation is available. Heap admission remains live.
+        return new(gcUsable ? managed.LoadBytes : 0, gcUsable ? managed.ThresholdBytes : 0, managed.HeapBytes, managed.AvailableBytes, managed.Processors)
+        {
+            MemoryEvidence = gcUsable ? "gc-bounded" : "heap-current", GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
+        };
+    }
+
+    private static ManagedSample CaptureManaged()
+    {
+        var memory = GC.GetGCMemoryInfo();
+        return new(memory.Index, memory.MemoryLoadBytes, memory.HighMemoryLoadThresholdBytes, GC.GetTotalMemory(forceFullCollection: false), memory.TotalAvailableMemoryBytes, Environment.ProcessorCount);
+    }
+
+    private static SystemSample? CaptureSystem()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+            return ReadMemoryStatus(ref status) && status.TotalPhysical <= long.MaxValue && status.AvailablePhysical <= long.MaxValue
+                ? new((long)status.TotalPhysical, (long)status.AvailablePhysical)
+                : null;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            return CaptureLinuxMemory(ReadOptional);
+        }
+
+        return null;
+    }
+
+    internal static SystemSample? CaptureLinuxMemory(Func<string, string?> read)
+    {
+        var host = ParseLinuxMemory(read("/proc/meminfo"), null, null);
+        if (host is null)
+        {
+            return null;
+        }
+
+        var current = host.Value;
+        var directories = CgroupDirectories(read("/proc/self/cgroup"), read("/proc/self/mountinfo"));
+        foreach (var directory in directories.Distinct())
+        {
+            var limit = read(directory.Path + (directory.Unified ? "/memory.max" : "/memory.limit_in_bytes"));
+            var usage = read(directory.Path + (directory.Unified ? "/memory.current" : "/memory.usage_in_bytes"));
+            current = ApplyContainerMemory(current, host.Value.TotalBytes, limit, usage);
+        }
+
+        return current;
+    }
+
+    private static IEnumerable<(string Path, bool Unified)> CgroupDirectories(string? memberships, string? mounts)
+    {
+        var found = false;
+        foreach (var group in (memberships ?? string.Empty).Split('\n').Select(MemoryMembership).OfType<CgroupMembership>())
+        {
+            foreach (var mount in (mounts ?? string.Empty).Split('\n'))
+            {
+                if (ResolveCgroupMount(group, mount) is not { } resolved)
+                {
+                    continue;
+                }
+
+                found = true;
+                var path = resolved.Leaf;
+                while (path.Length >= resolved.Root.Length)
+                {
+                    yield return (path, group.Unified);
+                    if (path == resolved.Root)
+                    {
+                        break;
+                    }
+
+                    path = path[..path.LastIndexOf('/')];
+                }
+            }
+        }
+
+        if (!found)
+        {
+            yield return ("/sys/fs/cgroup", true);
+            yield return ("/sys/fs/cgroup/memory", false);
+        }
+    }
+
+    private static CgroupMembership? MemoryMembership(string line)
+    {
+        var parts = line.Split(':', 3);
+        if (parts.Length != 3 || !parts[2].StartsWith('/') || parts[2].Split('/').Any(part => part is "." or ".."))
+        {
+            return null;
+        }
+
+        var unified = parts[0] == "0" && parts[1].Length == 0;
+        return unified || parts[1].Split(',').Contains("memory", StringComparer.Ordinal) ? new(parts[2].TrimEnd('/'), unified) : null;
+    }
+
+    private static (string Leaf, string Root)? ResolveCgroupMount(CgroupMembership group, string line)
+    {
+        var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var separator = Array.IndexOf(fields, "-");
+        if (separator < 6 || fields.Length <= separator + 3 || fields[separator + 1] != (group.Unified ? "cgroup2" : "cgroup")
+            || (!group.Unified && !fields[separator + 3].Split(',').Contains("memory", StringComparer.Ordinal)))
+        {
+            return null;
+        }
+
+        var mountRoot = MountPath(fields[3]);
+        var mountPoint = MountPath(fields[4]);
+        if (!mountPoint.StartsWith('/') || mountPoint.Split('/').Any(part => part is "." or ".."))
+        {
+            return null;
+        }
+
+        var relative = RelativeCgroupPath(group.Path, mountRoot);
+        if (relative is null)
+        {
+            return null;
+        }
+
+        var leaf = relative.Length == 0 ? mountPoint : mountPoint.TrimEnd('/') + "/" + relative.TrimStart('/');
+        return (leaf, mountPoint);
+    }
+
+    private static string? RelativeCgroupPath(string path, string root)
+    {
+        if (path.Length == 0 || path == root)
+        {
+            return string.Empty;
+        }
+
+        if (root == "/")
+        {
+            return path;
+        }
+
+        return path.StartsWith(root + "/", StringComparison.Ordinal) ? path[root.Length..] : null;
+    }
+
+    private static string MountPath(string path)
+    {
+        var normalized = path.Replace("\\040", " ", StringComparison.Ordinal).Replace("\\011", "\t", StringComparison.Ordinal)
+            .Replace("\\012", "\n", StringComparison.Ordinal).Replace("\\134", "\\", StringComparison.Ordinal).TrimEnd('/');
+        return normalized.Length == 0 ? "/" : normalized;
+    }
+
+    internal static SystemSample? ParseLinuxMemory(string? memory, string? limit, string? usage)
+    {
+        if (memory is null)
+        {
+            return null;
+        }
+
+        var total = ProcBytes(memory, "MemTotal:");
+        var available = ProcBytes(memory, "MemAvailable:");
+        if (total <= 0 || available < 0 || available > total)
+        {
+            return null;
+        }
+
+        return ApplyContainerMemory(new(total, available), total, limit, usage);
+    }
+
+    private static SystemSample ApplyContainerMemory(SystemSample current, long hostTotal, string? limit, string? usage)
+    {
+        if (!long.TryParse(limit?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var containerLimit) || containerLimit <= 0 || containerLimit > hostTotal)
+        {
+            return current;
+        }
+
+        var allowance = Math.Min(current.AllowanceBytes, containerLimit);
+        if (long.TryParse(usage?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var containerUsage) && containerUsage >= 0)
+        {
+            var free = Math.Max(0, containerLimit - containerUsage);
+            if ((double)free / containerLimit <= (double)current.AvailableBytes / current.TotalBytes)
+            {
+                return new(containerLimit, free) { AllowanceBytes = allowance, ContainerPressure = true };
+            }
+        }
+
+        return current with { AllowanceBytes = allowance };
+    }
+
+    private static long ProcBytes(string memory, string field)
+    {
+        foreach (var line in memory.Split('\n'))
+        {
+            if (!line.StartsWith(field, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var parts = line[field.Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            return parts.Length == 2 && parts[1] == "kB" && long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= long.MaxValue / 1024
+                ? value * 1024
+                : -1;
+        }
+
+        return -1;
+    }
+
+    internal static string? ReadOptional(string path)
+    {
+        try
+        {
+            return File.ReadAllText(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [LibraryImport("kernel32.dll", EntryPoint = "GlobalMemoryStatusEx")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ReadMemoryStatus(ref MemoryStatus status);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryStatus
+    {
+        internal uint Length;
+        internal uint Load;
+        internal ulong TotalPhysical;
+        internal ulong AvailablePhysical;
+        internal ulong TotalPageFile;
+        internal ulong AvailablePageFile;
+        internal ulong TotalVirtual;
+        internal ulong AvailableVirtual;
+        internal ulong AvailableExtendedVirtual;
+    }
+
+    internal readonly record struct ManagedSample(long GcIndex, long LoadBytes, long ThresholdBytes, long HeapBytes, long AvailableBytes, int Processors);
+
+    private readonly record struct CgroupMembership(string Path, bool Unified);
+
+    internal readonly record struct SystemSample(long TotalBytes, long AvailableBytes)
+    {
+        internal long AllowanceBytes { get; init; } = TotalBytes;
+
+        internal bool ContainerPressure { get; init; }
+    }
+}

@@ -93,9 +93,11 @@ internal static class TitleMetadataMerger
             times[nameof(TitleMetadataSnapshot.TvdbId)] = AcquiredAt(television, nameof(TitleMetadataSnapshot.TvdbId));
         }
 
+        var primary = ordered.FirstOrDefault(snapshot => snapshot.TmdbId > 0);
+        CopyPrimaryAcquisition(primary, times);
         var merged = new TitleMetadataSnapshot
         {
-            TmdbId = ordered.Select(snapshot => snapshot.TmdbId).FirstOrDefault(id => id > 0),
+            TmdbId = primary?.TmdbId ?? 0,
             TvdbId = television?.TvdbId ?? 0,
             ImdbId = Select(snapshot => snapshot.ImdbId, nameof(TitleMetadataSnapshot.ImdbId)),
             MediaType = ordered[0].MediaType,
@@ -119,9 +121,18 @@ internal static class TitleMetadataMerger
             PremiereDate = Scalar(ordered, snapshot => snapshot.PremiereDate, nameof(TitleMetadataSnapshot.PremiereDate), times),
             FetchedAtUtc = ordered.Max(snapshot => snapshot.FetchedAtUtc),
             Source = string.Join('+', ordered.Select(snapshot => snapshot.Source).Distinct(StringComparer.Ordinal)),
-            SourceObservations = ordered.Select(snapshot => snapshot with { SourceObservations = null }).ToImmutableArray()
+            SourceObservations = ordered.Select(snapshot => snapshot with { SourceObservations = null }).ToImmutableArray(),
+            NumericSourceObservations = ordered.SelectMany(TitleScoringMetadataSnapshot.NumericObservations).Select(TitleScoringMetadataSnapshot.NumericFields).ToImmutableArray()
         };
         return merged with { FieldFetchedAtUtc = times.ToImmutable(), ConflictingValues = NonEmptyConflicts(conflicts.ToImmutable()) };
+    }
+
+    private static void CopyPrimaryAcquisition(TitleMetadataSnapshot? primary, ImmutableDictionary<string, DateTime>.Builder times)
+    {
+        if (primary?.FieldFetchedAtUtc is { } supplied && supplied.TryGetValue(nameof(TitleMetadataSnapshot.TmdbId), out var linkedAt))
+        {
+            times[nameof(TitleMetadataSnapshot.TmdbId)] = linkedAt;
+        }
     }
 
     private static T? Scalar<T>(IReadOnlyList<TitleMetadataSnapshot> ordered, Func<TitleMetadataSnapshot, T?> selector, string name, ImmutableDictionary<string, DateTime>.Builder times)

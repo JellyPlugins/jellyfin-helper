@@ -839,10 +839,15 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     /// <param name="cancellationToken">Bounded uninstall owner-lifecycle wait.</param>
     /// <returns>Confirmed removed native playlists.</returns>
     internal async Task<int> RemoveVerifiedForUninstallAsync(CancellationToken cancellationToken)
+        => (await RemoveVerifiedForUninstallWithRetentionAsync(cancellationToken).ConfigureAwait(false)).Removed;
+
+    internal async Task<(int Removed, IReadOnlySet<Guid>? RetainedOwners)> RemoveVerifiedForUninstallWithRetentionAsync(CancellationToken cancellationToken)
     {
         var items = _libraryManager.GetItemList(new InternalItemsQuery { IncludeItemTypes = [BaseItemKind.Playlist], Recursive = true, GroupByPresentationUniqueKey = false })
             ?? throw new IOException("Native uninstall playlist inventory is unavailable.");
         var removed = 0;
+        var removedIds = new HashSet<Guid>();
+        var retainedOwners = new HashSet<Guid>();
         foreach (var owner in items.OfType<MediaBrowser.Controller.Playlists.Playlist>().GroupBy(playlist => playlist.OwnerUserId))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -852,23 +857,70 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             }
 
             using var lease = await _ownerOperations.EnterAsync(owner.Key, cancellationToken).ConfigureAwait(false);
-            foreach (var playlist in owner.DistinctBy(playlist => playlist.Id))
-            {
-                try
-                {
-                    if (TryRemoveVerifiedForUninstall(playlist, owner.Key, cancellationToken))
-                    {
-                        removed++;
-                    }
-                }
-                catch (Exception exception) when (!exception.IsFatal() && exception is not OperationCanceledException)
-                {
-                    _pluginLog.LogWarning(LogCategory, "Uninstall playlist provenance or path is unavailable; that playlist is retained.", exception, _logger);
-                }
-            }
+            removed += owner.DistinctBy(playlist => playlist.Id).Count(playlist => RemoveUninstallCandidate(playlist, owner.Key, removedIds, retainedOwners, cancellationToken));
         }
 
-        return removed;
+        return (removed, RetainedRecoveryOwnersForUninstall(items, removedIds, retainedOwners));
+    }
+
+    private bool RemoveUninstallCandidate(MediaBrowser.Controller.Playlists.Playlist playlist, Guid owner, HashSet<Guid> removed, HashSet<Guid> retained, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!TryRemoveVerifiedForUninstall(playlist, owner, cancellationToken))
+            {
+                if (HasManagedOwner(playlist, owner))
+                {
+                    retained.Add(owner);
+                }
+
+                return false;
+            }
+
+            removed.Add(playlist.Id);
+            if (File.Exists(playlist.Path) || Directory.Exists(playlist.Path))
+            {
+                retained.Add(owner);
+            }
+
+            return true;
+        }
+        catch (Exception exception) when (!exception.IsFatal() && exception is not OperationCanceledException)
+        {
+            retained.Add(owner);
+            _pluginLog.LogWarning(LogCategory, "Uninstall playlist provenance or path is unavailable; that playlist is retained.", exception, _logger);
+            return false;
+        }
+    }
+
+    private HashSet<Guid>? RetainedRecoveryOwnersForUninstall(IReadOnlyList<BaseItem> inventory, HashSet<Guid> removed, HashSet<Guid> retained)
+    {
+        try
+        {
+            var directory = RecoveryDirectory ?? (Plugin.Instance?.DataFolderPath is { } root ? Path.Join(root, "jellyfin-helper-playlist-recovery") : null);
+            if (directory is null)
+            {
+                return retained;
+            }
+
+            var pending = (_creationJournal ?? new PlaylistCreationJournal(directory)).Pending();
+            foreach (var attempt in pending)
+            {
+                var survivors = inventory.OfType<MediaBrowser.Controller.Playlists.Playlist>().Where(playlist => !removed.Contains(playlist.Id));
+                if (survivors.Any(playlist => playlist.Id == attempt.ReturnedId
+                    || (!attempt.ReturnedId.HasValue && playlist.OwnerUserId == attempt.Owner && !attempt.BeforeIds.Contains(playlist.Id))))
+                {
+                    retained.Add(attempt.Owner);
+                }
+            }
+
+            return retained;
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            _pluginLog.LogWarning(LogCategory, "Uninstall recovery inventory is unavailable; all original playlist evidence is retained.", exception, _logger);
+            return null;
+        }
     }
 
     private bool TryRemoveVerifiedForUninstall(MediaBrowser.Controller.Playlists.Playlist playlist, Guid owner, CancellationToken cancellationToken)
@@ -918,13 +970,8 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             return ContainsOnlyPlaylistArtifacts(path);
         }
 
-        if (!File.Exists(path))
-        {
-            return true;
-        }
-
         var parent = Path.GetDirectoryName(path)!;
-        return PluginDataManifest.IsUnder(parent, root) && ContainsOnlyPlaylistArtifacts(parent);
+        return PluginDataManifest.IsUnder(parent, root) && (!Directory.Exists(parent) || ContainsOnlyPlaylistArtifacts(parent));
     }
 
     private static bool ContainsOnlyPlaylistArtifacts(string directory)
@@ -1056,9 +1103,19 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         LibraryRootScope? scope,
         List<(Guid Resolved, Guid Original)>? originatingItems,
         CancellationToken cancellationToken)
+        => ResolvePlaylistItemIds(recommendations, maxItems, user, scope, originatingItems, null, cancellationToken);
+
+    private Guid[] ResolvePlaylistItemIds(
+        IEnumerable<RecommendedItem> recommendations,
+        int maxItems,
+        Jellyfin.Database.Implementations.Entities.User? user,
+        LibraryRootScope? scope,
+        List<(Guid Resolved, Guid Original)>? originatingItems,
+        HashSet<Guid>? alreadyResolved,
+        CancellationToken cancellationToken)
     {
         var resolvedIds = new List<Guid>();
-        var uniqueIds = new HashSet<Guid>();
+        var uniqueIds = alreadyResolved?.ToHashSet() ?? [];
         var uniqueOrigins = new HashSet<Guid>();
         var skippedCount = 0;
         var snapshot = recommendations.ToArray();
@@ -1083,7 +1140,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             }
 
             var resolved = ResolvePlaylistItem(rec, new DeliveryContext(user, scope, verifyLive, sequenceMovies), cancellationToken);
-            if (resolved.HasValue && originatingItems is not null && uniqueOrigins.Add(rec.ItemId))
+            if (resolved.HasValue && originatingItems is not null && alreadyResolved?.Contains(resolved.Value) != true && uniqueOrigins.Add(rec.ItemId))
             {
                 originatingItems.Add((resolved.Value, rec.ItemId));
             }
@@ -1220,7 +1277,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         var scope = excluded.Count > 0 ? LibraryPathResolver.GetLibraryRootScope(_libraryManager, excluded) : null;
         var additionalOrigins = new List<(Guid Resolved, Guid Original)>();
         var knownOrigins = origins.Select(origin => origin.Original).ToHashSet();
-        var backfill = ResolvePlaylistItemIds(DeliveryCandidates(publication).Where(candidate => !knownOrigins.Contains(candidate.ItemId)), maximum - verified.Length, owner, scope, additionalOrigins, cancellationToken);
+        var backfill = ResolvePlaylistItemIds(DeliveryCandidates(publication).Where(candidate => !knownOrigins.Contains(candidate.ItemId)), maximum - verified.Length, owner, scope, additionalOrigins, verified.ToHashSet(), cancellationToken);
         foreach (var origin in additionalOrigins.Where(origin => knownOrigins.Add(origin.Original)))
         {
             origins.Add(origin);

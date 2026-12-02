@@ -374,7 +374,10 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── LanguageIdentityTests.cs       # Canonical code resolution, display names, tag cleaning, flag words
 │   │   ├── HttpResponseReaderTests.cs     # Size-bounded read: under/at/over limit (EOF probe at exact limit), Content-Length fast-reject, null, cancellation
 │   │   ├── ProviderRequestCoordinatorTests.cs # Shared Retry-After, user isolation, bounded response ownership/queue/scopes and cancellation
+│   │   ├── PluginDataManifestTests.cs       # Exact artifact selectors and real ancestry/link boundaries; foreign exports/media/keys stay outside ownership
+│   │   ├── PluginDataCleanerTests.cs        # Uninstall retention by unresolved owner, independent inspection failures and real reparse races
 │   │   ├── ResourceBudgetTests.cs          # Non-destructive full-batch/model/Trakt capacity deferral and invalid-bound guards
+│   │   ├── RuntimeResourceSamplerTests.cs  # Fresh host/cgroup-ancestor pressure, independent heap allowance and bounded GC fallback without forced collection
 │   │   ├── LimitedStreamTests.cs          # Direct stream tests: capability flags, sync/async read paths, over-limit throw, NotSupported members
 │   │   ├── SsrfGuardTests.cs              # Cloud metadata hosts blocked (incl. IPv6/case-insensitive); LAN/loopback/public allowed
 │   │   └── ReparsePointGuardTests.cs      # Fail-closed guard: non-existent/real-dir throws, delete action never invoked, entry left unchanged
@@ -533,6 +536,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │       └── TrainingFeatureComputerTests.cs    # Train/serve parity and prediction-time cutoffs for target and historical-series metadata
 │       ├── Playlist/              # Playlist sync tests
 │       │   ├── PlaylistExposureHistoryTests.cs # Dated publication, 14-day repeat utility and conservative persistence
+│       │   ├── PlaylistPublicationProofTests.cs # Original/delivered membership, bounded proof bytes and fail-closed owner/attempt/UTC validation
 │       │   ├── RecommendationPlaylistServiceTests.cs
 │       │   ├── RecommendationPlaylistServiceDeletionFallbackTests.cs # Fallback delete path + OperationCanceled rethrow
 │       │   └── RecommendationPlaylistServiceSecurityTests.cs # SECURITY: path-escape guard on managed playlist folders
@@ -740,11 +744,12 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── LanguageIdentity.cs      # Shared language identity/aliases and strict language-only thematic exclusion
 │   │   ├── BatchFallbackHelper.cs   # try-batch/fall-back-per-item wrapper (Jellyfin 12+ batch APIs)
 │   │   ├── ExceptionExtensions.cs   # IsFatal() catch-filter: OOM + StackOverflow must never be swallowed
-│   │   ├── HttpResponseReader.cs    # Size-bounded HTTP body reader (LimitedStream) shared by Arr/Seerr; guards against OOM from unbounded responses
+│   │   ├── HttpResponseReader.cs    # Size-bounded provider bodies; ARR catalogs retain the 100-MiB compatibility allowance with streaming/full-population pressure admission
 │   │   ├── ResourceBudget.cs        # Runtime pressure admission without truncation, forced GC or historical-data deletion
 │   │   ├── ResourceUsage.cs         # Runtime/container memory and processor measurements
+│   │   ├── RuntimeResourceSampler.cs # Fresh host/current-cgroup/ancestor pressure with independent heap allowance; bounded GC fallback without forced collections
 │   │   ├── ProviderRequestCoordinator.cs # Bounded shared provider/app cooldown, queue and response-lifetime admission
-│   │   ├── ProviderResilienceHandler.cs # Named-client admission with explicit Retry-After; no unsafe mutation replay
+│   │   ├── ProviderResilienceHandler.cs # Named-client admission and full-response deadlines with caller/timeout separation; no unsafe mutation replay
 │   │   ├── ProviderDeferredException.cs # Typed capacity/cooldown deferral preserving retry deadlines
 │   │   ├── PluginDataLifecycle.cs   # Uninstall-only write close/drain; normal operation retains histories
 │   │   ├── PluginDataManifest.cs    # Exact owned legacy/current/fallback/configuration artifacts and link-safe boundaries
@@ -789,7 +794,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── ContentScoring.cs    # Recency, rating, engagement scoring
 │   │   │   ├── ContentFitProfile.cs # Title-balanced semantic keywords; weak audience hints, not rating bans
 │   │   │   ├── ContentDescriptor.cs # Evidence-based content families, independent of language and parental permission
-│   │   │   ├── TitleMetadataSnapshot.cs # Immutable metadata, hashed scopes, flattened source observations and acquisition times
+│   │   │   ├── TitleMetadataSnapshot.cs # Immutable metadata, dated native alias bridges and lean per-source numeric witnesses for historical replay
 │   │   │   ├── MetadataSourceScope.cs # Captured provider scope; credentials are hashed for cache persistence
 │   │   │   ├── SupplementaryTitleMetadataService.cs # Optional scheduled ARR catalog metadata acquisition
 │   │   │   ├── TitleMetadataMerger.cs # Scoped freshness/replacement, independent-source provenance and conflict-safe projections
@@ -1615,7 +1620,7 @@ imputation; undated opinions never gain freshness from publication. Current
 fitting uses permanent alias bindings and cannot warm-start across changed input
 contracts. Existing predictions and spent acceptance receipts remain unchanged.
 
-- `TitleScoringMetadataSnapshot.cs` - Actual acquisition of owning-title ratings, premiere and library-addition dates
+- `TitleScoringMetadataSnapshot.cs` - Actual owning-title acquisition plus identity-checked, originally dated per-source numeric evidence; recorded feature vectors stay unchanged
 - `TitleScoringMetadataSnapshotTests.cs` - Exact numeric capture, historical cutoffs and immutable recorded inputs
 
 Both learning strategies filter effective sample weights before minimum-data

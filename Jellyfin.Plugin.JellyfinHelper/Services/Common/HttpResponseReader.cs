@@ -23,36 +23,64 @@ internal static class HttpResponseReader
     internal const int MetadataMaxBytes = 2 * 1024 * 1024;
 
     /// <summary>Bulk catalogs are streamed within this body budget, without a full JSON string or DTO-list copy.</summary>
-    internal const int CatalogMaxBytes = 16 * 1024 * 1024;
-
-    /// <summary>Bounds mapped bulk objects as well as wire bytes; a larger catalog is an explicit incomplete fetch.</summary>
-    internal const int CatalogMaxItems = 50_000;
+    internal const int CatalogMaxBytes = DefaultMaxBytes;
 
     internal static Task<T?> ReadJsonAsync<T>(HttpContent content, JsonSerializerOptions options, CancellationToken cancellationToken, long maxBytes = MetadataMaxBytes)
         => ReadJsonCoreAsync(content, maxBytes, (stream, token) => JsonSerializer.DeserializeAsync<T>(stream, options, token).AsTask(), cancellationToken);
 
     internal static Task<List<TOut>> ReadJsonArrayAsync<TIn, TOut>(HttpContent content, JsonSerializerOptions options, Func<TIn, TOut> project, CancellationToken cancellationToken)
         where TIn : class
-        => ReadJsonCoreAsync(
-            content,
-            CatalogMaxBytes,
-            async (stream, token) =>
-            {
-                var items = new List<TOut>();
-                await foreach (var item in JsonSerializer.DeserializeAsyncEnumerable<TIn>(stream, options, token).ConfigureAwait(false))
+        => ReadJsonArrayAsync(content, options, project, null, cancellationToken);
+
+    internal static async Task<List<TOut>> ReadJsonArrayAsync<TIn, TOut>(HttpContent content, JsonSerializerOptions options, Func<TIn, TOut> project, ResourceBudget? resources, CancellationToken cancellationToken)
+        where TIn : class
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        try
+        {
+            return await ReadJsonCoreAsync(
+                content,
+                CatalogMaxBytes,
+                async (stream, token) =>
                 {
-                    token.ThrowIfCancellationRequested();
-                    if (item is null || items.Count >= CatalogMaxItems)
+                    var items = new List<TOut>();
+                    await foreach (var item in JsonSerializer.DeserializeAsyncEnumerable<TIn>(stream, options, token).ConfigureAwait(false))
                     {
-                        throw new JsonException("Bulk catalog is malformed or exceeds the bounded item budget; no partial catalog is returned.");
+                        token.ThrowIfCancellationRequested();
+                        if (item is null)
+                        {
+                            throw new JsonException("The provider catalog contains a null row; no partial catalog is returned.");
+                        }
+
+                        if ((items.Count & 255) == 0)
+                        {
+                            RequireCatalogCapacity(resources);
+                        }
+
+                        items.Add(project(item));
                     }
 
-                    items.Add(project(item));
-                }
+                    return items;
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (ResponseTooLargeException exception)
+        {
+            throw new ResponseTooLargeException($"The provider catalog exceeds the {CatalogMaxBytes / (1024 * 1024)} MiB ({CatalogMaxBytes} bytes) limit; no partial catalog is returned.", exception);
+        }
+    }
 
-                return items;
-            },
-            cancellationToken);
+    private static void RequireCatalogCapacity(ResourceBudget? resources)
+    {
+        try
+        {
+            resources?.RequireCapacity();
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), System.Net.HttpStatusCode.ServiceUnavailable, exception.Message);
+        }
+    }
 
     private static async Task<T> ReadJsonCoreAsync<T>(HttpContent content, long maxBytes, Func<Stream, CancellationToken, Task<T>> read, CancellationToken cancellationToken)
     {
@@ -63,18 +91,30 @@ internal static class HttpResponseReader
             throw new ResponseTooLargeException();
         }
 
-        using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var limited = new LimitedStream(source, maxBytes, leaveOpen: true);
-        var prefix = new byte[4];
-        var count = await limited.ReadAtLeastAsync(prefix, 4, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
-        using var replay = new PrefixStream(limited, prefix.AsMemory(0, count));
-        var encoding = BomEncoding(prefix.AsSpan(0, count)) ?? ResolveEncoding(content);
-        using var json = encoding.CodePage == Encoding.UTF8.CodePage ? (Stream)replay : Encoding.CreateTranscodingStream(replay, encoding, Encoding.UTF8, leaveOpen: true);
-        return await read(json, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            using var limited = new LimitedStream(source, maxBytes, leaveOpen: true);
+            var prefix = new byte[4];
+            var count = await limited.ReadAtLeastAsync(prefix, 4, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+            using var replay = new PrefixStream(limited, prefix.AsMemory(0, count));
+            var encoding = BomEncoding(prefix.AsSpan(0, count)) ?? ResolveEncoding(content);
+            using var json = encoding.CodePage == Encoding.UTF8.CodePage ? (Stream)replay : Encoding.CreateTranscodingStream(replay, encoding, Encoding.UTF8, leaveOpen: true);
+            return await read(json, cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException exception)
+        {
+            throw StreamTransportFailure(exception);
+        }
     }
 
     private static Encoding? BomEncoding(ReadOnlySpan<byte> prefix)
     {
+        if (prefix.StartsWith(new byte[] { 239, 187, 191 }))
+        {
+            return Encoding.UTF8;
+        }
+
         if (prefix.StartsWith(new byte[] { 255, 254, 0, 0 }))
         {
             return Encoding.UTF32;
@@ -119,17 +159,22 @@ internal static class HttpResponseReader
             throw new ResponseTooLargeException();
         }
 
-        using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-
-        // leaveOpen: true - the response stream is owned by the enclosing `using` above, so the
-        // wrapper must not dispose it a second time.
-        using var limited = new LimitedStream(stream, maxBytes, leaveOpen: true);
-
-        // Honor the charset declared by the upstream. A bare `new StreamReader(stream)` assumes UTF-8 when there is no BOM, so a non-BOM UTF-16 (or other-charset) response would decode to garbage and fail JSON parsing.
-        var encoding = ResolveEncoding(content);
-        using var reader = new StreamReader(limited, encoding, detectEncodingFromByteOrderMarks: true);
-        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            using var limited = new LimitedStream(stream, maxBytes, leaveOpen: true);
+            var encoding = ResolveEncoding(content);
+            using var reader = new StreamReader(limited, encoding, detectEncodingFromByteOrderMarks: true);
+            return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException exception)
+        {
+            throw StreamTransportFailure(exception);
+        }
     }
+
+    private static HttpRequestException StreamTransportFailure(IOException exception)
+        => new(HttpRequestError.ResponseEnded, "The provider response stream could not be read completely.", exception);
 
     /// <summary>
     ///     Resolves the response body encoding from the Content-Type charset, defaulting to UTF-8 when the charset is absent or not a recognized encoding name.

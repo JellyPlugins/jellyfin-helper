@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -56,7 +57,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // Trending is pool-backed on the fetch, but its per-user scoring is just as expensive and gets its own
     // single-flight.
     private readonly ConcurrentDictionary<Guid, PersonalFlight> _inflightPersonal = new();
-    private readonly ConcurrentDictionary<Guid, Task<DiscoveryResult?>> _inflightTrending = new();
+    private readonly ConcurrentDictionary<(Guid User, object Pool), Task<DiscoveryResult?>> _inflightTrending = new(new TrendingFlightComparer());
     private readonly Lock _personalFlightLock = new();
     private readonly Lock _trendingFlightLock = new();
 
@@ -422,6 +423,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 {
                     return null;
                 }
+
+                if (_cache.GetLastGoodTrending(userId, CacheTtl, pool) is { } recovered)
+                {
+                    return _discoveryService.FilterConsumedItems(userId, recovered);
+                }
             }
             else
             {
@@ -447,12 +453,12 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     private async Task<DiscoveryResult?> ScoreTrendingSingleFlightAsync(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool, CancellationToken cancellationToken)
     {
         Task<DiscoveryResult?> scoring;
+        var key = (User: userId, Pool: (object)pool);
         lock (_trendingFlightLock)
         {
-            if (!_inflightTrending.TryGetValue(userId, out var existing) || existing.IsCompleted)
+            if (!_inflightTrending.TryGetValue(key, out var existing) || existing.IsCompleted)
             {
                 scoring = StartTrendingScoring(userId, pool);
-                _inflightTrending[userId] = scoring;
             }
             else
             {
@@ -465,15 +471,17 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
     private Task<DiscoveryResult?> StartTrendingScoring(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool)
     {
+        var key = (User: userId, Pool: (object)pool);
         Task<DiscoveryResult?> scoring = ScoreAndCacheTrendingAsync(userId, pool);
+        _inflightTrending[key] = scoring; // Publish before a synchronous completion can release the pool reference.
         _ = scoring.ContinueWith(
             completed =>
             {
                 lock (_trendingFlightLock)
                 {
-                    if (_inflightTrending.TryGetValue(userId, out var current) && ReferenceEquals(current, completed))
+                    if (_inflightTrending.TryGetValue(key, out var current) && ReferenceEquals(current, completed))
                     {
-                        _inflightTrending.TryRemove(userId, out _);
+                        _inflightTrending.TryRemove(key, out _);
                     }
                 }
             },
@@ -733,6 +741,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(GetConfig()?.TraktTimeoutSeconds ?? 30));
+            request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, cancellationToken);
             using var response = await _httpClientFactory.CreateClient("Trakt")
                 .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -888,6 +897,17 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     }
 
     private static PluginConfiguration? GetConfig() => Plugin.Instance?.Configuration;
+
+    private sealed class TrendingFlightComparer : IEqualityComparer<(Guid User, object Pool)>
+    {
+        /// <inheritdoc />
+        public bool Equals((Guid User, object Pool) left, (Guid User, object Pool) right)
+            => left.User == right.User && ReferenceEquals(left.Pool, right.Pool);
+
+        /// <inheritdoc />
+        public int GetHashCode((Guid User, object Pool) key)
+            => HashCode.Combine(key.User, RuntimeHelpers.GetHashCode(key.Pool));
+    }
 
     private sealed record PersonalFetchResult(List<ExternalDiscoveryCandidate> Items, HttpStatusCode Status, TimeSpan? RetryAfter)
     {

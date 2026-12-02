@@ -223,6 +223,20 @@ public sealed class TraktCacheService
         return null;
     }
 
+    internal DiscoveryResult? GetLastGoodTrending(Guid userId, TimeSpan ttl, IReadOnlyList<ExternalDiscoveryCandidate> pool)
+    {
+        lock (_trendingGate)
+        {
+            if (ReferenceEquals(_trending?.Result, pool) && GetLastGoodTrendingPool(ttl) is not null
+                && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            {
+                return entry.Result;
+            }
+
+            return null;
+        }
+    }
+
     /// <summary>
     ///     Stores (or replaces) a user's trending result with the current timestamp.
     /// </summary>
