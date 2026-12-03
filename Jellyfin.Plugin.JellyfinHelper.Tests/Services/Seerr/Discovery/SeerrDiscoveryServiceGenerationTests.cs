@@ -1182,7 +1182,9 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     {
         internal int Days { get; set; }
 
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddDays(Days);
+        internal int Minutes { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddDays(Days).AddMinutes(Minutes);
     }
 
     [Theory]
@@ -1404,6 +1406,93 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _sut.WarmTitleMetadataAsync(cancellation.Token));
         Assert.Empty(_handler.Requests);
     }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    public async Task LocallyDeferredWarmupDoesNotSpendTheTitlesAttemptCooldown(int rejectedCapture)
+    {
+        var samples = 0;
+        var pressured = true;
+        var resources = new ResourceBudget(() => new ResourceUsage(pressured && Interlocked.Increment(ref samples) >= rejectedCapture ? 99 : 0, 100, 0, 2_147_483_648, 8));
+        using var coordinator = new ProviderRequestCoordinator(resources, () => _metadataClock.GetUtcNow().UtcDateTime, 1, 4, 4);
+        var handler = new ScriptedHttpHandler();
+        handler.RegisterResponse(HttpMethod.Get, "/api/v1/movie/77", HttpStatusCode.OK, "{\"id\":77,\"genres\":[{\"id\":28}],\"keywords\":[]}");
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = handler });
+        _httpFactory.Setup(factory => factory.CreateClient(It.IsAny<string>())).Returns(client);
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles());
+        _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([new Movie { Id = Guid.NewGuid(), Path = "/media/synthetic-77.mkv", ProviderIds = new() { ["Tmdb"] = "77" } }]);
+        var service = CreateWarmupService(resources);
+        await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        Assert.Empty(handler.Requests);
+        Assert.Equal(1, resources.Deferrals);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+        Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
+        pressured = false;
+        await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        Assert.Single(handler.Requests);
+        Assert.Equal(new[] { 28 }, Assert.IsType<TitleMetadataSnapshot>(_titleMetadata.Get(Plugin.Instance!.Configuration, 77, "movie")).GenreIds!.Value);
+    }
+
+    [Fact]
+    public async Task AStartedWarmupFailureKeepsItsAttemptCooldownAfterTheShortProviderCooldownExpires()
+    {
+        var resources = new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
+        using var coordinator = new ProviderRequestCoordinator(resources, () => _metadataClock.GetUtcNow().UtcDateTime, 1, 4, 4);
+        var handler = new ScriptedHttpHandler();
+        handler.RegisterResponse(HttpMethod.Get, "/api/v1/movie/77", HttpStatusCode.ServiceUnavailable, "{}");
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = handler });
+        _httpFactory.Setup(factory => factory.CreateClient(It.IsAny<string>())).Returns(client);
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles());
+        _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([new Movie { Id = Guid.NewGuid(), Path = "/media/synthetic-77.mkv", ProviderIds = new() { ["Tmdb"] = "77" } }]);
+        var service = CreateWarmupService(resources);
+        await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        Assert.Single(handler.Requests);
+        _metadataClock.Minutes = 1;
+        await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        Assert.Single(handler.Requests);
+        _metadataClock.Minutes = 16;
+        await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task MetadataArrivingAfterReservationPreventsTheUnneededWarmupSendWithoutRenewingItsAge()
+    {
+        var acquired = _metadataClock.GetUtcNow().UtcDateTime.AddDays(-1);
+        var captures = 0;
+        var resources = new ResourceBudget(() =>
+        {
+            if (Interlocked.Increment(ref captures) == 3)
+            {
+                _titleMetadata.Store(Plugin.Instance!.Configuration, new TitleMetadataSnapshot
+                {
+                    TmdbId = 77, GenreIds = [28], Keywords = [], ProductionCompanies = [], FetchedAtUtc = acquired,
+                    Credits = new()
+                    {
+                        TmdbId = 77, Cast = new() { Complete = true, People = [], AcquiredAtUtc = acquired },
+                        Crew = new() { Complete = true, People = [], AcquiredAtUtc = acquired }
+                    }
+                });
+            }
+
+            return new ResourceUsage(0, 100, 0, 2_147_483_648, 8);
+        });
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles());
+        _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([new Movie { Id = Guid.NewGuid(), Path = "/media/synthetic-77.mkv", ProviderIds = new() { ["Tmdb"] = "77" } }]);
+        var service = CreateWarmupService(resources);
+        await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        Assert.Empty(_handler.Requests);
+        Assert.Equal(acquired, Assert.IsType<TitleMetadataSnapshot>(_titleMetadata.Get(Plugin.Instance!.Configuration, 77, "movie")).FetchedAtUtc);
+        Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
+    }
+
+    private SeerrDiscoveryService CreateWarmupService(ResourceBudget resources)
+        => new(_httpFactory.Object, _history.Object, _arr.Object, _libraryManager.Object, _perUserRegistry, _cache,
+            _feedbackStore.Object, Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(),
+            Mock.Of<ILogger<SeerrDiscoveryService>>(), Mock.Of<ILocalizationManager>(), titleMetadataCache: _titleMetadata) { Resources = resources };
 
     [Fact]
     public async Task SharedMetadataWarmupBudgetDoesNotLetRepeatedEpisodesHideAnotherUsersTaste()

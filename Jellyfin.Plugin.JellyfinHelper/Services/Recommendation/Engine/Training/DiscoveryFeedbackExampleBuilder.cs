@@ -173,9 +173,19 @@ internal static class DiscoveryFeedbackExampleBuilder
         var credits = entry.ScoringFeatures?.Credits?.At(cutoff);
         if (credits is not null)
         {
+            var observedNames = features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
+            var nameSimilarity = features.PeopleSimilarity;
             var creditProfile = featureProfile ?? new UserWatchProfile { CreditMetadataCutoffUtc = cutoff };
             CreditPreferenceProfile.Create(creditProfile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits }, cutoff)
                 .Apply(features, credits);
+            if (observedNames && credits.Cast is null && features.HasPeopleMetadata == false)
+            {
+                // Missing historical cast cannot withdraw the original observed
+                // names. Available cast or a real typed director match still wins.
+                features.PeopleSimilarity = nameSimilarity;
+                features.HasPeopleMetadata = true;
+                features.MarkExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
+            }
         }
 
         // A legacy KnownPeople list already distinguishes observed empty from

@@ -204,6 +204,82 @@ public sealed class DiscoveryFeedbackFeatureCompatibilityTests
         Assert.Equal(original, JsonSerializer.Serialize(entry));
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    public void LegacyRebuildPreservesObservedNamesWhenTypedCastIsFutureOrUndated(int? acquiredDays, bool observedEmpty)
+    {
+        var entry = Entry(0, requested: true);
+        entry.KnownPeople = observedEmpty ? [] : ["Synthetic actor"];
+        var profile = PeopleProfile();
+        var credits = new CreditMetadataSnapshot
+        {
+            TmdbId = entry.TmdbId, MediaType = entry.MediaType,
+            Cast = new() { Complete = true, AcquiredAtUtc = acquiredDays.HasValue ? Prediction.AddDays(acquiredDays.Value) : null, People = [new() { Name = "Later actor", Kind = Jellyfin.Data.Enums.PersonKind.Actor, Identities = [new("tmdb", "99")] }] },
+            Crew = new() { Complete = true, AcquiredAtUtc = Prediction.AddDays(-1), People = [] }
+        };
+        Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).Credits = credits;
+        var originalEntry = JsonSerializer.Serialize(entry);
+        var originalProfile = JsonSerializer.Serialize(profile);
+        var means = Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray();
+        var example = Build(entry, profile, means);
+        var features = example.Features;
+        var projected = Assert.IsType<CreditMetadataSnapshot>(features.Credits);
+        var expected = observedEmpty ? 0 : 1;
+        Assert.Null(projected.Cast);
+        Assert.True(features.HasPeopleMetadata);
+        Assert.True(features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
+        Assert.Equal(expected, features.PeopleSimilarity);
+        Assert.Equal(expected, features.ToModelVector(means)[(int)FeatureIndex.PeopleSimilarity]);
+        Assert.Equal(features.GenreSimilarity * expected, features.ToModelVector(means)[(int)FeatureIndex.PeopleGenreInteraction]);
+        Assert.Equal(Prediction.AddDays(1), example.GeneratedAtUtc);
+        Assert.Equal(EngineConstants.DiscoveryRequestedLabel, example.Label);
+        Assert.Equal(originalEntry, JsonSerializer.Serialize(entry));
+        Assert.Equal(originalProfile, JsonSerializer.Serialize(profile));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void LegacyNamesCannotOverrideAvailableTypedCastOrAConfirmedDirectorMatch(bool castAvailable, bool matchingDirector)
+    {
+        var entry = Entry(0, requested: true);
+        entry.KnownPeople = matchingDirector ? [] : ["Synthetic actor"];
+        Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).Credits = new CreditMetadataSnapshot
+        {
+            TmdbId = entry.TmdbId, MediaType = entry.MediaType,
+            Cast = castAvailable ? new() { Complete = true, AcquiredAtUtc = Prediction.AddDays(-1), People = [new() { Name = "Synthetic actor", Kind = Jellyfin.Data.Enums.PersonKind.Actor, Identities = [new("tmdb", "99")] }] } : null,
+            Crew = new() { Complete = true, AcquiredAtUtc = Prediction.AddDays(-1), People = [new() { Name = "Synthetic actor", Kind = Jellyfin.Data.Enums.PersonKind.Director, Identities = [new("tmdb", matchingDirector ? "70" : "99")] }] }
+        };
+        var example = Build(entry, PeopleProfile());
+        var expected = castAvailable ? 0d : 1d;
+        if (matchingDirector) expected = .4;
+        Assert.Equal(expected, example.Features.PeopleSimilarity);
+        Assert.True(example.Features.HasPeopleMetadata);
+        Assert.True(example.Features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
+        Assert.Equal(0, Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).FeatureDerivationVersion);
+    }
+
+    private static UserWatchProfile PeopleProfile()
+    {
+        var profile = Profile();
+        profile.WatchedItems.Add(new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Genres = ["Action"], Played = true, LastPlayedDate = Prediction.AddDays(-2) });
+        foreach (var row in profile.WatchedItems)
+        {
+            row.Credits = new CreditMetadataSnapshot
+            {
+                SourceItemId = row.ItemId,
+                Cast = new() { Complete = true, AcquiredAtUtc = Prediction.AddDays(-3), People = [new() { Name = "Synthetic actor", Kind = Jellyfin.Data.Enums.PersonKind.Actor, Identities = [new("tmdb", "70")] }] },
+                Crew = new() { Complete = true, AcquiredAtUtc = Prediction.AddDays(-3), People = [] }
+            };
+        }
+
+        return profile;
+    }
+
     private static DiscoveryFeedbackEntry Entry(int version, bool requested) => new()
     {
         TmdbId = 700, MediaType = "movie", Title = "Synthetic discovery evidence", Year = 2015,

@@ -471,7 +471,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             await Parallel.ForEachAsync(pending, options, async (key, token) =>
             {
                 var candidate = new TmdbDiscoverItem { Id = key.TmdbId, MediaType = key.MediaType };
-                var request = new MetadataRequestContext(language, () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language));
+                var attemptedAt = default(DateTime);
+                var request = new MetadataRequestContext(
+                    language,
+                    () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language, out attemptedAt),
+                    () => _titleMetadataCache.ReleaseDeferredAttempt(config, key.TmdbId, key.MediaType, language, attemptedAt));
                 await EnrichMetadataRequestAsync(client, baseUri, apiKey, candidate, token, false, request).ConfigureAwait(false);
             }).ConfigureAwait(false);
         }
@@ -4567,12 +4571,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         try
         {
             cts.Token.ThrowIfCancellationRequested();
-            if (requestContext?.BeginRequest() == false)
-            {
-                return false;
-            }
-
-            var fetched = await GetMetadataDetailAsync(new(client, baseUri, apiKey, mediaPath, cacheKey, candidate.Id, forceRefresh), cts.Token).ConfigureAwait(false);
+            var fetched = await GetMetadataDetailAsync(new(client, baseUri, apiKey, mediaPath, cacheKey, candidate.Id, forceRefresh, requestContext), cts.Token).ConfigureAwait(false);
             if (fetched.Detail is null || !ApplyDetail(candidate, fetched.Detail, fetched.AcquiredAtUtc, scope))
             {
                 return false;
@@ -4671,6 +4670,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Queued metadata acquisition deferred under runtime memory pressure.");
             }
 
+            if (input.Context?.BeginRequest() == false)
+            {
+                return new(null, default);
+            }
+
             using var request = BuildRequest(HttpMethod.Get, input.BaseUri, input.MediaPath, input.ApiKey);
             request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, CancellationToken.None);
             using var response = await input.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
@@ -4696,6 +4700,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
         catch (ProviderDeferredException)
         {
+            // The shared HTTP coordinator rejects before its one transport send.
+            // Retire only this locally deferred attempt, never a started request.
+            input.Context?.ReleaseUndispatched();
             throw; // Local admission/cooldown is not a failed provider fetch.
         }
         catch (Exception exception) when (!exception.IsFatal())
@@ -5269,7 +5276,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc);
 
-    private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest);
+    private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest, Action ReleaseUndispatched);
 
     /// <summary>Separates verified detail keys from the completion of the required provider pass.</summary>
     /// <param name="EnrichedKeys">Successfully fetched provider identities.</param>
@@ -5339,7 +5346,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     internal sealed record MetadataCacheStatistics(int CachedDetails, long CachedBytes, int ActiveFlights, long FailedFetches, int CacheByteCapacity, int EntryByteCapacity);
 
-    private sealed record MetadataDetailRequest(HttpClient Client, Uri BaseUri, string ApiKey, string MediaPath, string CacheKey, int ExpectedId, bool ForceRefresh);
+    private sealed record MetadataDetailRequest(HttpClient Client, Uri BaseUri, string ApiKey, string MediaPath, string CacheKey, int ExpectedId, bool ForceRefresh, MetadataRequestContext? Context);
 
     private sealed record MetadataDetailResponse(SeerrMediaDetailResponse? Detail, DateTime AcquiredAtUtc);
 }

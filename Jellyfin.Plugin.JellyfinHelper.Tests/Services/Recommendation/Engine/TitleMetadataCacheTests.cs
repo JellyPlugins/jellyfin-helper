@@ -1153,6 +1153,39 @@ public sealed class TitleMetadataCacheTests
         Assert.False(cache.TryBeginRefresh(_config, 123, "movie"));
     }
 
+    [Theory]
+    [InlineData("matching", true)]
+    [InlineData("different-time", false)]
+    [InlineData("different-language", false)]
+    [InlineData("undispatched", false)]
+    public void LocalDeferralCanReleaseOnlyItsOwnCapturedRefreshAttempt(string boundary, bool released)
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        Assert.False(cache.DispatchRefresh(_config, 123, "movie", "en", out var undispatched));
+        Assert.Equal(default, undispatched);
+        Assert.Single(cache.ReserveRefreshes(_config, [(123, "movie")], 1, "en"));
+        Assert.True(cache.DispatchRefresh(_config, 123, "movie", "en", out var startedAt));
+        var at = boundary == "different-time" ? startedAt.AddSeconds(1) : startedAt;
+        if (boundary == "undispatched") at = default;
+        cache.ReleaseDeferredAttempt(_config, 123, "movie", boundary == "different-language" ? "sv" : "en", at);
+        Assert.Equal(released, cache.ReserveRefreshes(_config, [(123, "movie")], 1, "en").Length == 1);
+    }
+
+    [Fact]
+    public void LateLocalDeferralCannotEraseANewerRefreshAttemptsCooldown()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        Assert.Single(cache.ReserveRefreshes(_config, [(123, "movie")], 1, "en"));
+        Assert.True(cache.DispatchRefresh(_config, 123, "movie", "en", out var original));
+        _clock.Now = _clock.Now.AddMinutes(16);
+        Assert.Single(cache.ReserveRefreshes(_config, [(123, "movie")], 1, "en"));
+        Assert.True(cache.DispatchRefresh(_config, 123, "movie", "en", out var current));
+        cache.ReleaseDeferredAttempt(_config, 123, "movie", "en", original);
+        Assert.Empty(cache.ReserveRefreshes(_config, [(123, "movie")], 1, "en"));
+        cache.ReleaseDeferredAttempt(_config, 123, "movie", "en", current);
+        Assert.Single(cache.ReserveRefreshes(_config, [(123, "movie")], 1, "en"));
+    }
+
     [Fact]
     public void OlderPublicationReturnsOnlyTheFreshFieldsOfTheStoredWinningSnapshot()
     {
