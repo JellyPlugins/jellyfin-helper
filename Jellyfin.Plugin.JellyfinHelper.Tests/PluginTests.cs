@@ -534,11 +534,13 @@ public sealed class PluginTests : IDisposable
     {
         var path = Path.Join(_dataPath, "title-metadata-v1.json");
         File.WriteAllText(path, "owned metadata");
+        bool? inventorySawMetadata = null;
+        Exception? lateWriteError = null;
         var library = new Mock<ILibraryManager>();
         library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Callback(() =>
         {
-            Assert.True(File.Exists(path));
-            Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late metadata"));
+            inventorySawMetadata = File.Exists(path);
+            lateWriteError = Record.Exception(() => AtomicFile.WriteAllText(path, "late metadata"));
         }).Returns([]);
         var native = new RecommendationPlaylistService(Mock.Of<IPlaylistManager>(), Mock.Of<IUserManager>(), library.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationPlaylistService>>());
         var host = new Mock<IApplicationHost>();
@@ -551,6 +553,8 @@ public sealed class PluginTests : IDisposable
         using var provider = services.BuildServiceProvider();
         var plugin = ActivatorUtilities.CreateInstance<Plugin>(provider);
         plugin.OnUninstalling();
+        Assert.True(inventorySawMetadata);
+        Assert.IsType<IOException>(lateWriteError);
         host.Verify(value => value.Resolve<IRecommendationPlaylistService>(), Times.Once);
         library.Verify(value => value.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Once);
         Assert.False(File.Exists(path));

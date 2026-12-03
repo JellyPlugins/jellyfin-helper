@@ -104,6 +104,91 @@ public sealed class HttpResponseReaderTests
         Assert.Equal(1, converter.ReadCalls);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PressureOnTheReadAfterTheOpeningBracketStopsBeforeTheLargeFirstRowIsDecoded(bool pressureRises)
+    {
+        const int characters = 17 * 1024 * 1024;
+        var bytes = Encoding.UTF8.GetBytes("[   {\"value\":\"" + new string('x', characters) + "\"}]");
+        var pressured = false;
+        CountedCatalogStream? counted = null;
+        using var stream = counted = new CountedCatalogStream(bytes, () =>
+        {
+            if (counted!.ReadCalls >= 2 && pressureRises) pressured = true;
+        });
+        using var content = new StreamContent(stream);
+        var converter = new CountedCatalogConverter();
+        var options = new JsonSerializerOptions();
+        options.Converters.Add(converter);
+        var resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2147483648, 4));
+        var operation = HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, options, item => item["value"].Length, resources, TestContext.Current.CancellationToken);
+        if (pressureRises)
+        {
+            await Assert.ThrowsAsync<ProviderDeferredException>(() => operation);
+            Assert.Equal(0, converter.ReadCalls);
+            Assert.InRange(stream.BytesRead, 5, 64 * 1024);
+            Assert.Equal(1, resources.Deferrals);
+        }
+        else
+        {
+            Assert.Equal(characters, Assert.Single(await operation));
+            Assert.Equal(1, converter.ReadCalls);
+            Assert.Equal(bytes.Length, stream.BytesRead);
+            Assert.Equal(0, resources.Deferrals);
+        }
+    }
+
+    [Fact]
+    public async Task PressureWhileTheFirstRowReadIsAwaitedIsCheckedBeforeTheDecoderAcceptsTheBytes()
+    {
+        var bytes = Encoding.UTF8.GetBytes("[   {\"value\":\"" + new string('x', 17 * 1024 * 1024) + "\"}]");
+        using var stream = new PausedCatalogRowStream(bytes);
+        using var content = new StreamContent(stream);
+        var pressured = false;
+        var resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2147483648, 4));
+        var converter = new CountedCatalogConverter();
+        var options = new JsonSerializerOptions();
+        options.Converters.Add(converter);
+        var operation = HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, options, item => item["value"].Length, resources, TestContext.Current.CancellationToken);
+        try
+        {
+            await stream.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            pressured = true;
+            stream.Release.TrySetResult();
+            await Assert.ThrowsAsync<ProviderDeferredException>(() => operation.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.Equal(0, converter.ReadCalls);
+            Assert.InRange(stream.BytesRead, 5, 64 * 1024);
+            Assert.Equal(1, resources.Deferrals);
+        }
+        finally
+        {
+            stream.Release.TrySetResult();
+        }
+    }
+
+    private sealed class PausedCatalogRowStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        private int _reads;
+        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int BytesRead { get; private set; }
+        public override bool CanSeek => false;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (++_reads == 2)
+            {
+                Started.TrySetResult();
+                await Release.Task.WaitAsync(cancellationToken);
+            }
+
+            var count = await base.ReadAsync(buffer, cancellationToken);
+            BytesRead += count;
+            return count;
+        }
+    }
+
     private sealed class CountedCatalogConverter : System.Text.Json.Serialization.JsonConverter<Dictionary<string, string>>
     {
         internal int ReadCalls { get; private set; }
@@ -223,9 +308,8 @@ public sealed class HttpResponseReaderTests
     public async Task MemoryPressureDuringStreamingDefersTheWholeCatalogInsteadOfPublishingItsPrefix()
     {
         using var content = new StringContent("[" + string.Join(',', Enumerable.Repeat("{\"value\":\"known\"}", 300)) + "]");
-        var samples = 0;
         var projected = 0;
-        var resources = new ResourceBudget(() => new ResourceUsage(++samples <= 2 ? 0 : 99, 100, 0, 1000, 4));
+        var resources = new ResourceBudget(() => new ResourceUsage(projected < 256 ? 0 : 99, 100, 0, 1000, 4));
         await Assert.ThrowsAsync<ProviderDeferredException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => { projected++; return item["value"]; }, resources, TestContext.Current.CancellationToken));
         Assert.Equal(256, projected);
         Assert.Equal(1, resources.Deferrals);

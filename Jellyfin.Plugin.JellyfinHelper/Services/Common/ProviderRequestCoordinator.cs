@@ -116,6 +116,7 @@ public sealed class ProviderRequestCoordinator : IDisposable
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                linked.Token.ThrowIfCancellationRequested();
                 CheckCooldown(state); // A queued waiter must observe a preceding 429 before sending.
                 _active++;
                 state.Requests++;

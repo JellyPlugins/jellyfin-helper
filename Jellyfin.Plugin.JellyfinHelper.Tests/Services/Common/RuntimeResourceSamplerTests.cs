@@ -84,6 +84,39 @@ public sealed class RuntimeResourceSamplerTests
     }
 
     [Fact]
+    public void EqualGcIndicesKeepTheEarliestObservationWhenTheLaterOsProbePublishesFirst()
+    {
+        var clock = new SamplerClock();
+        var nested = false;
+        var index = 4L;
+        ResourceUsage? later = null;
+        RuntimeResourceSampler? sampler = null;
+        sampler = new RuntimeResourceSampler(() => new(index, 99, 100, 1, 1000, 4), () =>
+        {
+            if (!nested)
+            {
+                nested = true;
+                clock.Advance(TimeSpan.FromSeconds(25));
+                later = sampler!.Capture();
+                clock.Advance(TimeSpan.FromSeconds(15));
+            }
+
+            return null;
+        }, clock);
+        var first = sampler.Capture();
+        Assert.NotNull(later);
+        Assert.True(later.IsPressured);
+        Assert.Equal(0, later.GcObservationAgeSeconds);
+        Assert.False(first.IsPressured);
+        Assert.Equal("heap-current", first.MemoryEvidence);
+        Assert.Equal(40, first.GcObservationAgeSeconds);
+        Assert.False(sampler.Capture().IsPressured);
+        index++;
+        Assert.True(sampler.Capture().IsPressured);
+        Assert.Equal(0, sampler.Capture().GcObservationAgeSeconds);
+    }
+
+    [Fact]
     public void AWallClockCorrectionIntoAnOldGcWindowCannotReviveItsExpiredPressure()
     {
         var clock = new SamplerClock();

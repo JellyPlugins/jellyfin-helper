@@ -28,13 +28,15 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
             response = await base.SendAsync(request, deadline.Token).ConfigureAwait(false);
             coordinator.Observe(lease, response.StatusCode, coordinator.RetryAfter(response));
             response.Content = new ResponseLifetimeContent(response.Content, lease, deadline, coordinator);
-            lease.TransferToResponse(); // The response, not header arrival or this method's scope, owns disposal.
-            deadline.TransferToResponse();
-            if (request.Method == HttpMethod.Head || response.Content.Headers.ContentLength == 0)
+            if (request.Method == HttpMethod.Head || response.StatusCode == HttpStatusCode.NoContent || response.Content.Headers.ContentLength == 0)
             {
                 coordinator.ObserveBodyCompletion(lease);
             }
 
+            // ContentLength can execute provider stream code and throw. Until
+            // every header/bodyless check succeeds, finally still owns cleanup.
+            lease.TransferToResponse();
+            deadline.TransferToResponse();
             return response;
         }
         catch (HttpRequestException exception)
@@ -239,8 +241,14 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
         }
     }
 
+    // The response owner is borrowed; disposing a body stream must not release
+    // the response lease or its deadline before HttpResponseMessage.Dispose.
     private sealed class DeadlineReadStream(Stream inner, ResponseLifetimeContent owner) : Stream
     {
+        private readonly long? _initialPosition = inner.CanSeek ? inner.Position : null;
+        private long? _expectedPosition;
+        private bool _contiguous = true;
+
         public override bool CanRead => inner.CanRead;
 
         public override bool CanSeek => inner.CanSeek;
@@ -249,7 +257,19 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
 
         public override long Length => inner.Length;
 
-        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override long Position
+        {
+            get
+            {
+                return inner.Position;
+            }
+
+            set
+            {
+                inner.Position = value;
+                ObservePosition(inner.Position);
+            }
+        }
 
         public override int Read(byte[] buffer, int offset, int count)
             => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
@@ -259,8 +279,18 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            if (_initialPosition.HasValue)
+            {
+                ObservePosition(inner.Position);
+            }
+
             var count = await owner.ReadAsync(token => inner.ReadAsync(buffer, token), cancellationToken).ConfigureAwait(false);
-            if (count == 0 && buffer.Length > 0)
+            if (_expectedPosition.HasValue)
+            {
+                _expectedPosition += count;
+            }
+
+            if (count == 0 && buffer.Length > 0 && _contiguous)
             {
                 owner.ObserveCompletion();
             }
@@ -268,13 +298,34 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
             return count;
         }
 
-        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            var position = inner.Seek(offset, origin);
+            ObservePosition(position);
+            return position;
+        }
 
         public override void Flush() => inner.Flush();
 
         public override void SetLength(long value) => throw new NotSupportedException();
 
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private void ObservePosition(long position)
+        {
+            if (position == _initialPosition)
+            {
+                // A genuine restart may consume the whole body again. Merely
+                // jumping to EOF (or skipping its middle) cannot declare success.
+                _contiguous = true;
+                _expectedPosition = position;
+            }
+            else if (position != _expectedPosition)
+            {
+                _contiguous = false;
+                _expectedPosition = position;
+            }
+        }
 
         protected override void Dispose(bool disposing)
         {

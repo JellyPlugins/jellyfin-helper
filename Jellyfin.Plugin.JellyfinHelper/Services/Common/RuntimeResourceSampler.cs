@@ -48,6 +48,12 @@ internal sealed partial class RuntimeResourceSampler
                 _gcIndex = managed.GcIndex;
                 _gcObservedAt = observedAt;
             }
+            else if (managed.GcIndex == _gcIndex && observedAt < _gcObservedAt)
+            {
+                // Equal-index probes can finish out of order; a later arrival
+                // must not renew the window that began at the earliest observation.
+                _gcObservedAt = observedAt;
+            }
 
             currentGc = managed.GcIndex == _gcIndex;
             gcAge = _clock.GetElapsedTime(_gcObservedAt);

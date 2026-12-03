@@ -77,7 +77,8 @@ internal static class HttpResponseReader
 
                     return items;
                 },
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                resources).ConfigureAwait(false);
         }
         catch (ResponseTooLargeException exception)
         {
@@ -163,7 +164,7 @@ internal static class HttpResponseReader
         }
     }
 
-    private static async Task<T> ReadJsonCoreAsync<T>(HttpContent content, long maxBytes, Func<Stream, CancellationToken, Task<T>> read, CancellationToken cancellationToken)
+    private static async Task<T> ReadJsonCoreAsync<T>(HttpContent content, long maxBytes, Func<Stream, CancellationToken, Task<T>> read, CancellationToken cancellationToken, ResourceBudget? resources = null)
     {
         ArgumentNullException.ThrowIfNull(content);
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
@@ -176,9 +177,10 @@ internal static class HttpResponseReader
         {
             using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var limited = new LimitedStream(source, maxBytes, leaveOpen: true);
+            using var capacity = resources is null ? (Stream)limited : new CatalogCapacityStream(limited, resources, cancellationToken);
             var prefix = new byte[4];
-            var count = await limited.ReadAtLeastAsync(prefix, 4, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
-            using var replay = new PrefixStream(limited, prefix.AsMemory(0, count));
+            var count = await capacity.ReadAtLeastAsync(prefix, 4, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+            using var replay = new PrefixStream(capacity, prefix.AsMemory(0, count));
             var encoding = BomEncoding(prefix.AsSpan(0, count)) ?? ResolveEncoding(content);
             using var json = encoding.CodePage == Encoding.UTF8.CodePage ? (Stream)replay : Encoding.CreateTranscodingStream(replay, encoding, Encoding.UTF8, leaveOpen: true);
             return await read(json, cancellationToken).ConfigureAwait(false);
@@ -288,6 +290,48 @@ internal static class HttpResponseReader
         {
             return Encoding.UTF8;
         }
+    }
+
+    private sealed class CatalogCapacityStream(Stream inner, ResourceBudget resources, CancellationToken caller) : Stream
+    {
+        public override bool CanRead => inner.CanRead;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            RequireCatalogCapacity(resources, caller);
+            var read = inner.Read(buffer, offset, count);
+            RequireCatalogCapacity(resources, caller);
+            return read;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            RequireCatalogCapacity(resources, cancellationToken);
+            var read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            // A pending network read can finish after pressure rises. Inspect
+            // the fresh sample before the charset or JSON decoder accepts bytes.
+            RequireCatalogCapacity(resources, cancellationToken);
+            return read;
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class PrefixStream(Stream inner, ReadOnlyMemory<byte> prefix) : Stream

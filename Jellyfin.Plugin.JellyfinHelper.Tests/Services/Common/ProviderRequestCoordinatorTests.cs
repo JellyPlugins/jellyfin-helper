@@ -46,6 +46,83 @@ public sealed class ProviderRequestCoordinatorTests
     }
 
     [Fact]
+    public async Task ADeadlineExpiringInsideTheFinalHealthyCapacityProbeCannotPublishAnAdmission()
+    {
+        var clock = new ControlledWaitTimeProvider();
+        var samples = 0;
+        var resources = new ResourceBudget(() =>
+        {
+            if (Interlocked.Increment(ref samples) == 4) clock.ExpireDeadlines();
+            return new ResourceUsage(0, 100, 0, 2147483648, 4);
+        });
+        using var coordinator = new ProviderRequestCoordinator(resources, () => DateTime.UtcNow, 1, 1, 1);
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr", () => TimeSpan.FromSeconds(30), clock)
+        {
+            InnerHandler = new Handler((_, _) => { calls++; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") }); })
+        }) { Timeout = Timeout.InfiniteTimeSpan };
+        using var firstRequest = Request();
+        using var first = await client.SendAsync(firstRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        using var queuedRequest = Request();
+        var queued = client.SendAsync(queuedRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        Assert.Equal(1, coordinator.CaptureStatistics().QueuedRequests);
+        first.Dispose();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            var state = coordinator.CaptureStatistics();
+            Assert.Equal(0, state.ActiveRequests);
+            Assert.Equal(0, state.QueuedRequests);
+            Assert.Equal(1, Assert.Single(state.Scopes).Counters.Requests);
+            Assert.Equal(0, Assert.Single(state.Scopes).Counters.Failures);
+            Assert.Equal(1, calls);
+        }
+        finally
+        {
+            if (queued.IsCompletedSuccessfully) (await queued).Dispose();
+        }
+
+        using var retryRequest = Request();
+        using var retry = await client.SendAsync(retryRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task AThrowingContentLengthProbeDisposesTheUnreturnedResponseAndReleasesAdmission()
+    {
+        using var broken = new ThrowingLengthStream();
+        using var coordinator = new ProviderRequestCoordinator(Healthy(), () => DateTime.UtcNow, 1, 1, 1);
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = ++calls == 1 ? new StreamContent(broken) : new StringContent("[]")
+            }))
+        });
+        using var request = Request();
+        await Assert.ThrowsAsync<IOException>(() => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken));
+        Assert.True(broken.WasDisposed);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+        Assert.Equal(0, coordinator.CaptureStatistics().QueuedRequests);
+        using var retryRequest = Request();
+        using var retry = await client.SendAsync(retryRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(2, calls);
+    }
+
+    private sealed class ThrowingLengthStream : MemoryStream
+    {
+        internal bool WasDisposed { get; private set; }
+        public override long Length => throw new IOException("The seekable provider stream could not report its length.");
+
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    [Fact]
     public async Task ShutdownDrainsABlockedGlobalWaiterBeforeDisposingItsSemaphoreWithoutReleasingTheHeldResponse()
     {
         using var coordinator = new ProviderRequestCoordinator(Healthy(), () => DateTime.UtcNow, 1, 1, 2);
@@ -262,6 +339,7 @@ public sealed class ProviderRequestCoordinatorTests
     [InlineData("known-empty")]
     [InlineData("unknown-empty")]
     [InlineData("head")]
+    [InlineData("no-content")]
     public async Task ACompletedBodyResetsBackoffIncludingBufferedUnknownEmptyAndHeadResponses(string completion)
     {
         var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -269,7 +347,7 @@ public sealed class ProviderRequestCoordinatorTests
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(calls == 1 && completion == "no-content" ? HttpStatusCode.NoContent : HttpStatusCode.OK)
             {
                 Content = ++calls == 2 ? CompletionBody(completion) : new StreamContent(new TruncatedBodyStream())
             }))
@@ -304,7 +382,7 @@ public sealed class ProviderRequestCoordinatorTests
 
     private static HttpContent CompletionBody(string completion)
     {
-        if (completion is "unknown-empty" or "head")
+        if (completion is "unknown-empty" or "head" or "no-content")
         {
             var content = new StreamContent(new NonSeekableBodyStream([]));
             if (completion == "head") content.Headers.ContentLength = 99;
@@ -317,6 +395,88 @@ public sealed class ProviderRequestCoordinatorTests
     private sealed class NonSeekableBodyStream(byte[] bytes) : MemoryStream(bytes)
     {
         public override bool CanSeek => false;
+    }
+
+    [Theory]
+    [InlineData("seek-end", false)]
+    [InlineData("position-end", false)]
+    [InlineData("skip-rest", false)]
+    [InlineData("sequential", true)]
+    [InlineData("restart", true)]
+    [InlineData("no-op", true)]
+    [InlineData("nonzero-initial", true)]
+    public async Task OnlyContiguousBodyConsumptionCanResetBackoffAfterSeekOrPositionChanges(string movement, bool complete)
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        using var coordinator = new ProviderRequestCoordinator(Healthy(), () => now, 1, 1, 1);
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
+        {
+            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = ++calls == 2 ? SeekProbeContent(movement) : new StreamContent(new TruncatedBodyStream())
+            }))
+        });
+        using (var request = Request())
+        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
+        {
+            await Assert.ThrowsAsync<HttpRequestException>(() => HttpResponseReader.ReadLimitedAsync(response.Content, TestContext.Current.CancellationToken));
+        }
+
+        now = now.AddSeconds(31);
+        using (var request = Request())
+        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
+        {
+            using var body = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+            var consumed = await ConsumeSeekProbeAsync(body, movement);
+            if (complete) Assert.Equal("known", System.Text.Encoding.UTF8.GetString(consumed));
+            else Assert.InRange(consumed.Length, 0, 1);
+        }
+
+        using var nextRequest = Request();
+        using var next = await client.SendAsync(nextRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        await Assert.ThrowsAsync<HttpRequestException>(() => HttpResponseReader.ReadLimitedAsync(next.Content, TestContext.Current.CancellationToken));
+        Assert.Equal(now.AddSeconds(complete ? 30 : 60), Assert.Single(coordinator.CaptureStatistics().Scopes).RetryAtUtc);
+        Assert.Equal(3, calls);
+    }
+
+    private static StreamContent SeekProbeContent(string movement)
+    {
+        var stream = new MemoryStream(movement == "nonzero-initial" ? "xxknown"u8.ToArray() : "known"u8.ToArray());
+        if (movement == "nonzero-initial") stream.Position = 2;
+        return new StreamContent(stream);
+    }
+
+    private static async Task<byte[]> ConsumeSeekProbeAsync(Stream body, string movement)
+    {
+        var initial = body.Position;
+        var result = new List<byte>();
+        var buffer = new byte[1];
+        switch (movement)
+        {
+            case "seek-end":
+                body.Seek(0, SeekOrigin.End);
+                break;
+            case "position-end":
+                body.Position = body.Length;
+                break;
+            case "skip-rest":
+                Assert.Equal(1, await body.ReadAsync(buffer.AsMemory(), TestContext.Current.CancellationToken));
+                result.Add(buffer[0]);
+                body.Seek(0, SeekOrigin.End);
+                break;
+            case "restart":
+                body.Seek(0, SeekOrigin.End);
+                body.Position = initial;
+                break;
+            case "no-op":
+                body.Seek(0, SeekOrigin.Current);
+                body.Position = initial;
+                break;
+        }
+
+        while (await body.ReadAsync(buffer.AsMemory(), TestContext.Current.CancellationToken) > 0) result.Add(buffer[0]);
+        return result.ToArray();
     }
 
     [Fact]
