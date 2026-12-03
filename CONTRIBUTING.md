@@ -539,6 +539,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │       └── TrainingFeatureComputerTests.cs    # Train/serve parity and prediction-time cutoffs for target and historical-series metadata
 │       ├── Playlist/              # Playlist sync tests
 │       │   ├── PlaylistExposureHistoryTests.cs # Dated publication, 14-day repeat utility and conservative persistence
+│       │   ├── PlaylistPublicationChecksumTests.cs # Cross-process portable checksums, exact admitted bytes and unchanged legacy/pending evidence
 │       │   ├── PlaylistPredictionCodecTests.cs # Lossless bounded prediction storage, legacy readback and corrupt-payload rejection
 │       │   ├── PlaylistPublicationProofTests.cs # Original/delivered membership, bounded proof bytes and fail-closed owner/attempt/UTC validation
 │       │   ├── RecommendationPlaylistServiceTests.cs
@@ -869,6 +870,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── PlaylistCreationJournal.cs # Durable pre-create ownership inventory and marking state
 │   │   │   ├── PlaylistExposureHistory.cs # Publication-only repeat utility, bounded history and durable recovery
 │   │   │   ├── PlaylistPredictionCodec.cs # Storage-only compaction of dated prediction evidence within unchanged publication budgets
+│   │   │   ├── PlaylistPublicationChecksum.cs # Process/host-independent receipt digests and exact legacy prediction witnesses
 │   │   │   ├── PlaylistPublicationProof.cs # Original owner/attempt/publication membership, never current manual additions
 │   │   │   └── PlaylistSyncResult.cs
 │   │   ├── IRecommendationEngine.cs
@@ -1215,6 +1217,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Playlist/`
 
 - `PlaylistExposureHistoryTests.cs`
+- `PlaylistPublicationChecksumTests.cs`
 - `PlaylistPredictionCodecTests.cs`
 - `RecommendationPlaylistServiceTests.cs`
 
@@ -1596,6 +1599,7 @@ while the editor closes, including after Escape.
 - `PlaylistCreationJournal.cs`
 - `PlaylistExposureHistory.cs`
 - `PlaylistPredictionCodec.cs`
+- `PlaylistPublicationChecksum.cs`
 
 `Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Scoring/`
 

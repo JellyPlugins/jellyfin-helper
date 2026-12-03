@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Jellyfin.Data;
 using Jellyfin.Data.Enums;
@@ -1434,6 +1435,75 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
         Assert.Single(handler.Requests);
         Assert.Equal(new[] { 28 }, Assert.IsType<TitleMetadataSnapshot>(_titleMetadata.Get(Plugin.Instance!.Configuration, 77, "movie")).GenreIds!.Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellingWarmupCannotWithdrawAQueuedFlightThatAnotherScoringCallerStillAwaits(bool deferAfterSlot)
+    {
+        var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var captures = 0;
+        var pressured = false;
+        var resources = new ResourceBudget(() =>
+        {
+            if (Interlocked.Increment(ref captures) == 2) queued.TrySetResult();
+            return new ResourceUsage(pressured ? 99 : 0, 100, 0, 2_147_483_648, 8);
+        });
+        var service = CreateWarmupService(resources);
+        var slots = (Channel<byte>)typeof(SeerrDiscoveryService).GetField("_metadataSlots", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(service)!;
+        var held = new List<byte>();
+        while (slots.Reader.TryRead(out var slot)) held.Add(slot);
+        Assert.Equal(3, held.Count);
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles());
+        _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([new Movie { Id = Guid.NewGuid(), Path = "/media/queued-77.mkv", ProviderIds = new() { ["Tmdb"] = "77" } }]);
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/movie/77", HttpStatusCode.OK, "{\"id\":77,\"genres\":[{\"id\":28}],\"keywords\":[{\"id\":42,\"name\":\"shared evidence\"}]}");
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var client = new HttpClient(_handler, disposeHandler: false);
+        var warming = service.WarmTitleMetadataAsync(cancellation.Token);
+        Task<bool>? scoring = null;
+        var candidate = new TmdbDiscoverItem { Id = 77 };
+        try
+        {
+            await queued.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken).ConfigureAwait(true);
+            Assert.Equal(1, service.CaptureMetadataStatistics().ActiveFlights);
+            var enrich = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            scoring = (Task<bool>)enrich.Invoke(service, [client, new Uri("https://seerr.example.com/"), "test-api-key", candidate, TestContext.Current.CancellationToken, false])!;
+            Assert.False(scoring.IsCompleted);
+            await cancellation.CancelAsync().ConfigureAwait(true);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => warming).ConfigureAwait(true);
+            Assert.Equal(1, service.CaptureMetadataStatistics().ActiveFlights);
+            Assert.Empty(_handler.Requests);
+            pressured = deferAfterSlot;
+            Assert.True(slots.Writer.TryWrite(held[0]));
+            held.RemoveAt(0);
+            Assert.Equal(!deferAfterSlot, await scoring.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken).ConfigureAwait(true));
+            if (deferAfterSlot)
+            {
+                Assert.Empty(_handler.Requests);
+                Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
+                pressured = false;
+                await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+            }
+            else
+            {
+                Assert.Equal("shared evidence", Assert.Single(candidate.TitleMetadata!.Keywords!.Value));
+                Assert.False(_titleMetadata.TryBeginRefresh(Plugin.Instance!.Configuration, 77, "movie"));
+            }
+
+            Assert.Single(_handler.Requests, request => request.Path == "/api/v1/movie/77");
+        }
+        finally
+        {
+            await cancellation.CancelAsync().ConfigureAwait(true);
+            foreach (var slot in held) slots.Writer.TryWrite(slot);
+            if (!warming.IsCompleted)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => warming.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).ConfigureAwait(true);
+            }
+
+            if (scoring is { IsCompleted: false }) await scoring.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken).ConfigureAwait(true);
+        }
     }
 
     [Fact]

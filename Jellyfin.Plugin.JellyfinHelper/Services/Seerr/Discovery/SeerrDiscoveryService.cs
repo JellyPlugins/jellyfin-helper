@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -462,6 +463,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 && (scope is null || LibraryPathResolver.IsAllowed(item.Path, scope))).ToArray();
         var library = TitleProviderIdentity.ResolveTmdbKeys(libraryItems, _titleMetadataCache, config, cancellationToken);
         var pending = _titleMetadataCache.ReserveRefreshes(config, history.Concat(library), TitleWarmupMaximum, language);
+        var unclaimed = new ConcurrentDictionary<(int TmdbId, string MediaType), byte>(pending.Select(key => new KeyValuePair<(int, string), byte>(key, 0)));
         var options = new ParallelOptions
         {
             MaxDegreeOfParallelism = MetadataEnrichmentParallelism, CancellationToken = cancellationToken
@@ -475,13 +477,17 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 var request = new MetadataRequestContext(
                     language,
                     () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language, out attemptedAt),
-                    () => _titleMetadataCache.ReleaseDeferredAttempt(config, key.TmdbId, key.MediaType, language, attemptedAt));
+                    () => _titleMetadataCache.ReleaseDeferredAttempt(config, key.TmdbId, key.MediaType, language, attemptedAt),
+                    () => unclaimed.TryRemove(key, out _),
+                    () => _titleMetadataCache.ReleaseRefreshes(config, [key], language));
                 await EnrichMetadataRequestAsync(client, baseUri, apiKey, candidate, token, false, request).ConfigureAwait(false);
             }).ConfigureAwait(false);
         }
         finally
         {
-            _titleMetadataCache.ReleaseRefreshes(config, pending, language);
+            // Once an owner flight claims a reservation, caller cancellation may
+            // release only its wait. A joined scoring caller still needs dispatch.
+            _titleMetadataCache.ReleaseRefreshes(config, unclaimed.Keys, language);
         }
     }
 
@@ -4623,6 +4629,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "New optional metadata acquisition deferred under runtime memory pressure.");
                 }
 
+                request.Context?.ClaimReservation();
                 fetch = FetchMetadataDetailAsync(request);
                 _detailFlights[flightKey] = fetch;
                 _ = fetch.ContinueWith(
@@ -4661,6 +4668,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
         var admitted = false;
+        var dispatchChecked = false;
         try
         {
             await _metadataSlots.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
@@ -4670,6 +4678,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Queued metadata acquisition deferred under runtime memory pressure.");
             }
 
+            dispatchChecked = true;
             if (input.Context?.BeginRequest() == false)
             {
                 return new(null, default);
@@ -4712,6 +4721,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
         finally
         {
+            // Before dispatch, only this flight owns the original reservation.
+            // After the dispatch check it has already been consumed; releasing by
+            // title then could erase a later reservation after local deferral.
+            if (!dispatchChecked)
+            {
+                input.Context?.ReleaseReservation();
+            }
+
             if (admitted)
             {
                 _metadataSlots.Writer.TryWrite(0);
@@ -5276,7 +5293,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc);
 
-    private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest, Action ReleaseUndispatched);
+    private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest, Action ReleaseUndispatched, Action ClaimReservation, Action ReleaseReservation);
 
     /// <summary>Separates verified detail keys from the completion of the required provider pass.</summary>
     /// <param name="EnrichedKeys">Successfully fetched provider identities.</param>

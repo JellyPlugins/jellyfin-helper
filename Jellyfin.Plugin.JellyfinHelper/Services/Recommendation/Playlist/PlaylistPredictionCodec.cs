@@ -64,42 +64,48 @@ internal static class PlaylistPredictionCodec
         return options;
     }
 
+    /// <summary>Returns checksum-verified original JSON without reordering immutable metadata dictionaries during DTO reconstruction.</summary>
+    /// <param name="root">The stored plain or packed prediction.</param>
+    /// <returns>Detached original evidence; the same strict codec limits and complete-stream checks apply.</returns>
+    internal static JsonElement OriginalJson(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonException("Playlist prediction evidence must be an object.");
+        }
+
+        if (!root.TryGetProperty("format", out _))
+        {
+            return root.Clone();
+        }
+
+        var packed = root.Deserialize<PackedPrediction>(RawOptions);
+        if (packed is null || packed.Format != FormatName || packed.Version != 1
+            || packed.DecodedBytes is <= 0 or > MaximumDecodedBytes
+            || packed.Payload is not { Length: > 0 and <= MaximumPackedBytes })
+        {
+            throw new JsonException("Packed playlist prediction evidence has an invalid format or size.");
+        }
+
+        var decoded = new byte[packed.DecodedBytes];
+        using BrotliDecoder decoder = default;
+        var status = decoder.Decompress(packed.Payload, decoded, out var consumed, out var written);
+        if (status != OperationStatus.Done || consumed != packed.Payload.Length || written != decoded.Length
+            || packed.Checksum != Convert.ToHexString(SHA256.HashData(decoded)))
+        {
+            throw new JsonException("Packed playlist prediction evidence is incomplete or corrupt.");
+        }
+
+        using var document = JsonDocument.Parse(decoded);
+        return document.RootElement.Clone();
+    }
+
     private sealed class PredictionConverter : JsonConverter<RecommendationResult>
     {
         public override RecommendationResult Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
             using var document = JsonDocument.ParseValue(ref reader);
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                throw new JsonException("Playlist prediction evidence must be an object.");
-            }
-
-            if (!root.TryGetProperty("format", out _))
-            {
-                // The non-null object root is already validated; the plain options
-                // use this DTO's parameterless constructor, not a nullable converter.
-                return root.Deserialize<RecommendationResult>(RawOptions)!;
-            }
-
-            var packed = root.Deserialize<PackedPrediction>(RawOptions);
-            if (packed is null || packed.Format != FormatName || packed.Version != 1
-                || packed.DecodedBytes is <= 0 or > MaximumDecodedBytes
-                || packed.Payload is not { Length: > 0 and <= MaximumPackedBytes })
-            {
-                throw new JsonException("Packed playlist prediction evidence has an invalid format or size.");
-            }
-
-            var decoded = new byte[packed.DecodedBytes];
-            using BrotliDecoder decoder = default;
-            var status = decoder.Decompress(packed.Payload, decoded, out var consumed, out var written);
-            if (status != OperationStatus.Done || consumed != packed.Payload.Length || written != decoded.Length
-                || packed.Checksum != Convert.ToHexString(SHA256.HashData(decoded)))
-            {
-                throw new JsonException("Packed playlist prediction evidence is incomplete or corrupt.");
-            }
-
-            return JsonSerializer.Deserialize<RecommendationResult>(decoded, RawOptions) ?? throw new JsonException("Packed playlist prediction evidence is unavailable.");
+            return OriginalJson(document.RootElement).Deserialize<RecommendationResult>(RawOptions) ?? throw new JsonException("Packed playlist prediction evidence is unavailable.");
         }
 
         public override void Write(Utf8JsonWriter writer, RecommendationResult value, JsonSerializerOptions options)
