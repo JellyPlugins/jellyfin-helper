@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
@@ -27,8 +29,15 @@ public sealed class TraktCacheService
     // backs off (so a rate-limited or down Trakt is not hammered every tab load); a legitimately empty result
     // backs off only briefly (just to absorb duplicate loads) so a genuine first result appears fast.
     private readonly ConcurrentDictionary<Guid, DateTime> _personalBackoffUntil = new();
+    private readonly Dictionary<Guid, Guid> _personalReservations = new();
+    private readonly Lock _resultGate = new();
 
     private readonly Func<DateTime> _utcNow;
+    private readonly Lock _trendingGate = new();
+    private bool _trendingRefreshRequired;
+    private DateTime _trendingBackoffUntil;
+    private long _capacityDeferrals;
+    private long _trendingRevision;
 
     // volatile so a set/invalidate on one thread is observed by a concurrent reader without a lock. The
     // reference assignment is already atomic; volatile only forbids a stale cached read, which is all this
@@ -43,6 +52,16 @@ public sealed class TraktCacheService
     {
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
     }
+
+    internal int MaximumUserEntries
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
+            field = value;
+        }
+    } = 512;
 
     /// <summary>
     ///     Returns a user's cached personal result when present and not past <paramref name="ttl"/>, else null.
@@ -68,7 +87,7 @@ public sealed class TraktCacheService
     public void SetPersonal(Guid userId, DiscoveryResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
-        _personal[userId] = new CacheEntry<DiscoveryResult>(result, _utcNow());
+        StoreResult(_personal, userId, result);
 
         // A fresh positive result clears any backoff so the user is served immediately rather than waiting it out.
         _personalBackoffUntil.TryRemove(userId, out _);
@@ -83,7 +102,7 @@ public sealed class TraktCacheService
     public void MarkPersonalFailed(Guid userId, TimeSpan? retryAfter)
     {
         var delay = retryAfter is { } wait && wait > TimeSpan.Zero ? wait : DefaultFailureBackoff;
-        _personalBackoffUntil[userId] = _utcNow() + delay;
+        StoreBackoff(userId, delay);
     }
 
     /// <summary>
@@ -91,7 +110,7 @@ public sealed class TraktCacheService
     ///     loads but short enough that a genuine first result is not hidden for long.
     /// </summary>
     /// <param name="userId">The Jellyfin user id.</param>
-    public void MarkPersonalEmpty(Guid userId) => _personalBackoffUntil[userId] = _utcNow() + EmptyBackoff;
+    public void MarkPersonalEmpty(Guid userId) => StoreBackoff(userId, EmptyBackoff);
 
     /// <summary>
     ///     Returns whether a personal fetch for this user is currently suppressed by an active backoff.
@@ -122,8 +141,49 @@ public sealed class TraktCacheService
     /// <returns>The cached candidate pool, or null on miss or stale.</returns>
     public IReadOnlyList<ExternalDiscoveryCandidate>? GetTrendingPool(TimeSpan ttl)
     {
+        lock (_trendingGate)
+        {
+            return !_trendingRefreshRequired ? GetLastGoodTrendingPool(ttl) : null;
+        }
+    }
+
+    internal IReadOnlyList<ExternalDiscoveryCandidate>? GetLastGoodTrendingPool(TimeSpan ttl)
+    {
         var entry = _trending;
         return entry is not null && !IsStale(entry, ttl) ? entry.Result : null;
+    }
+
+    internal bool IsTrendingBackoffActive()
+    {
+        lock (_trendingGate)
+        {
+            return _utcNow() < _trendingBackoffUntil;
+        }
+    }
+
+    internal void MarkTrendingFailed(TimeSpan? retryAfter)
+    {
+        lock (_trendingGate)
+        {
+            _trendingBackoffUntil = _utcNow() + (retryAfter is { } wait && wait > TimeSpan.Zero ? wait : DefaultFailureBackoff);
+        }
+    }
+
+    internal void MarkTrendingEmpty()
+    {
+        lock (_trendingGate)
+        {
+            _trendingBackoffUntil = _utcNow() + EmptyBackoff;
+        }
+    }
+
+    internal void RequestTrendingRefresh()
+    {
+        lock (_trendingGate)
+        {
+            _trendingRefreshRequired = true;
+            _trendingRevision++;
+        }
     }
 
     /// <summary>
@@ -133,7 +193,14 @@ public sealed class TraktCacheService
     public void SetTrendingPool(IReadOnlyList<ExternalDiscoveryCandidate> pool)
     {
         ArgumentNullException.ThrowIfNull(pool);
-        _trending = new CacheEntry<IReadOnlyList<ExternalDiscoveryCandidate>>(pool, _utcNow());
+        lock (_trendingGate)
+        {
+            _trending = new CacheEntry<IReadOnlyList<ExternalDiscoveryCandidate>>(pool, _utcNow());
+            _trendingRevision++;
+            _trendingRefreshRequired = false;
+            _trendingBackoffUntil = default;
+            _trendingScored.Clear();
+        }
     }
 
     /// <summary>
@@ -145,12 +212,29 @@ public sealed class TraktCacheService
     /// <returns>The cached result, or null on miss or stale.</returns>
     public DiscoveryResult? GetTrending(Guid userId, TimeSpan ttl)
     {
-        if (_trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+        lock (_trendingGate)
         {
-            return entry.Result;
+            if (!_trendingRefreshRequired && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            {
+                return entry.Result;
+            }
         }
 
         return null;
+    }
+
+    internal DiscoveryResult? GetLastGoodTrending(Guid userId, TimeSpan ttl, IReadOnlyList<ExternalDiscoveryCandidate> pool)
+    {
+        lock (_trendingGate)
+        {
+            if (ReferenceEquals(_trending?.Result, pool) && GetLastGoodTrendingPool(ttl) is not null
+                && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            {
+                return entry.Result;
+            }
+
+            return null;
+        }
     }
 
     /// <summary>
@@ -161,7 +245,43 @@ public sealed class TraktCacheService
     public void SetTrending(Guid userId, DiscoveryResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
-        _trendingScored[userId] = new CacheEntry<DiscoveryResult>(result, _utcNow());
+        StoreResult(_trendingScored, userId, result);
+    }
+
+    internal bool TrySetTrending(Guid userId, DiscoveryResult result, IReadOnlyList<ExternalDiscoveryCandidate> pool)
+    {
+        lock (_trendingGate)
+        {
+            if (!ReferenceEquals(_trending?.Result, pool))
+            {
+                return false;
+            }
+
+            SetTrending(userId, result);
+            return true;
+        }
+    }
+
+    internal long CaptureTrendingRevision()
+    {
+        lock (_trendingGate)
+        {
+            return _trendingRevision;
+        }
+    }
+
+    internal bool TrySetTrendingPool(IReadOnlyList<ExternalDiscoveryCandidate> pool, long revision)
+    {
+        lock (_trendingGate)
+        {
+            if (_trendingRevision != revision)
+            {
+                return false;
+            }
+
+            SetTrendingPool(pool);
+            return true;
+        }
     }
 
     /// <summary>
@@ -184,11 +304,84 @@ public sealed class TraktCacheService
     /// </summary>
     public void InvalidateTrendingPool()
     {
-        _trending = null;
-        _trendingScored.Clear();
+        lock (_trendingGate)
+        {
+            _trending = null;
+            _trendingRevision++;
+            _trendingScored.Clear();
+            _trendingRefreshRequired = false;
+            _trendingBackoffUntil = default;
+        }
+    }
+
+    internal Guid? ReservePersonal(Guid userId)
+    {
+        lock (_resultGate)
+        {
+            foreach (var expired in _personalBackoffUntil.Where(pair => pair.Value <= _utcNow()).ToArray())
+            {
+                ((ICollection<KeyValuePair<Guid, DateTime>>)_personalBackoffUntil).Remove(expired);
+            }
+
+            if (_personalReservations.Count + _personalBackoffUntil.Count >= MaximumUserEntries)
+            {
+                _capacityDeferrals++;
+                return null;
+            }
+
+            var reservation = Guid.NewGuid();
+            _personalReservations.Add(reservation, userId);
+            return reservation;
+        }
+    }
+
+    internal void ReleasePersonal(Guid reservation)
+    {
+        lock (_resultGate)
+        {
+            _personalReservations.Remove(reservation);
+        }
+    }
+
+    internal CacheStatistics CaptureStatistics()
+    {
+        lock (_resultGate)
+        {
+            return new(_personal.Count, _trendingScored.Count, _personalBackoffUntil.Count, _personalReservations.Count, MaximumUserEntries, _capacityDeferrals);
+        }
+    }
+
+    private void StoreResult(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, DiscoveryResult result)
+    {
+        lock (_resultGate)
+        {
+            while (!cache.ContainsKey(userId) && cache.Count >= MaximumUserEntries)
+            {
+                cache.TryRemove(cache.MinBy(pair => pair.Value.StoredAtUtc).Key, out _);
+            }
+
+            cache[userId] = new CacheEntry<DiscoveryResult>(result, _utcNow());
+        }
+    }
+
+    private void StoreBackoff(Guid userId, TimeSpan delay)
+    {
+        lock (_resultGate)
+        {
+            if (!_personalBackoffUntil.ContainsKey(userId) && _personalBackoffUntil.Count >= MaximumUserEntries)
+            {
+                _capacityDeferrals++;
+                return; // Keep admitted users' cooldowns; new fetches will defer at ReservePersonal.
+            }
+
+            var now = _utcNow();
+            _personalBackoffUntil[userId] = delay >= DateTime.MaxValue - now ? DateTime.MaxValue : now + delay;
+        }
     }
 
     private bool IsStale<T>(CacheEntry<T> entry, TimeSpan ttl) => _utcNow() - entry.StoredAtUtc > ttl;
+
+    internal sealed record CacheStatistics(int PersonalEntries, int TrendingEntries, int BackoffEntries, int ActivePersonalReservations, int UserEntryCapacity, long CapacityDeferrals);
 
     private sealed record CacheEntry<T>(T Result, DateTime StoredAtUtc);
 }

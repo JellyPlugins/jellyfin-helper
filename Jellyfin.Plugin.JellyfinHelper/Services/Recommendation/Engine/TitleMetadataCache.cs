@@ -20,12 +20,20 @@ public sealed class TitleMetadataCache
 {
     private const int MaximumEntries = 4096;
     private const int MaximumFileBytes = 16 * 1024 * 1024;
+    private const int MaximumEntryBytes = 256 * 1024;
+    private const int MaximumSupplementalEntries = 1024;
+    internal const int MetadataFreshDays = 7;
+    internal const int MetadataFallbackDays = 30;
     private const string MovieMediaType = "movie";
     private const string TraktSource = "trakt";
+    private const string SeerrSource = "seerr";
+    private static readonly JsonSerializerOptions PersistenceOptions = new(JsonDefaults.Options) { WriteIndented = false };
     private readonly Lock _gate = new();
     private readonly Lock _persistenceGate = new();
     private readonly Lock _writerGate = new();
     private readonly Dictionary<string, TitleMetadataSnapshot> _entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _entryBytes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTime> _lastUsed = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> _attempts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservations = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> _aliases = new(StringComparer.Ordinal);
@@ -34,6 +42,13 @@ public sealed class TitleMetadataCache
     private readonly IFileSystem? _fileSystem;
     private readonly string? _cachePath;
     private readonly TimeProvider _clock;
+    private long _serializedBytes = 2;
+    private int _supplementalCount;
+    private long _capacityRejections;
+    private long _evictions;
+    private long _hits;
+    private long _misses;
+    private bool? _lastPersistenceSucceeded;
     private Task<bool>? _pendingSave;
     private long _generation;
     private long _savedGeneration;
@@ -105,7 +120,7 @@ public sealed class TitleMetadataCache
 
     private static DateTime NextValidityBoundary(DateTime fetched, DateTime now, DateTime current)
     {
-        var expiry = fetched > DateTime.MaxValue.AddDays(-30) ? DateTime.MaxValue : fetched.AddDays(30);
+        var expiry = fetched > DateTime.MaxValue.AddDays(-MetadataFallbackDays) ? DateTime.MaxValue : fetched.AddDays(MetadataFallbackDays);
         var boundary = fetched > now ? fetched : expiry;
         return boundary > now && boundary < current ? boundary : current;
     }
@@ -137,6 +152,7 @@ public sealed class TitleMetadataCache
             var identity = new TitleMetadataSnapshot { TmdbId = tmdbId, TvdbId = tvdbId, ImdbId = imdbId, MediaType = mediaType };
             if (tmdbId <= 0 && keys.Any(key => AliasIsAmbiguous(key, identity, now)))
             {
+                _misses++;
                 return null;
             }
 
@@ -155,14 +171,25 @@ public sealed class TitleMetadataCache
                     return null;
                 }
 
-                return ReconcileSourceObservations(observations.Select(snapshot => LinkSuppliedIdentity(snapshot, identity)).ToArray(), now);
+                return ReconcileSourceObservations(observations.Select(snapshot => LinkSuppliedIdentity(snapshot, identity, now)).ToArray(), now);
             }).OfType<TitleMetadataSnapshot>().ToArray();
             if (tmdbId <= 0 && ConflictingIdentities(snapshots))
             {
+                _misses++;
                 return null;
             }
 
-            return TitleMetadataMerger.Combine(snapshots);
+            var combined = TitleMetadataMerger.Combine(snapshots);
+            if (combined is null)
+            {
+                _misses++;
+            }
+            else
+            {
+                _hits++;
+            }
+
+            return combined;
         }
     }
 
@@ -177,7 +204,7 @@ public sealed class TitleMetadataCache
         return keys;
     }
 
-    private static TitleMetadataSnapshot LinkSuppliedIdentity(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot identity)
+    private static TitleMetadataSnapshot LinkSuppliedIdentity(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot identity, DateTime linkedAtUtc)
     {
         if ((snapshot.TmdbId <= 0 && identity.TmdbId > 0) || (snapshot.TvdbId <= 0 && identity.TvdbId > 0)
             || (snapshot.ImdbId is null && identity.ImdbId is not null))
@@ -186,17 +213,40 @@ public sealed class TitleMetadataCache
             {
                 TmdbId = snapshot.TmdbId > 0 ? snapshot.TmdbId : identity.TmdbId,
                 TvdbId = snapshot.TvdbId > 0 ? snapshot.TvdbId : identity.TvdbId,
-                ImdbId = snapshot.ImdbId ?? identity.ImdbId
+                ImdbId = snapshot.ImdbId ?? identity.ImdbId,
+                FieldFetchedAtUtc = SuppliedIdentityTimes(snapshot, identity, linkedAtUtc)
             };
         }
 
         return snapshot;
     }
 
+    private static ImmutableDictionary<string, DateTime> SuppliedIdentityTimes(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot identity, DateTime linkedAtUtc)
+    {
+        var times = snapshot.FieldFetchedAtUtc ?? ImmutableDictionary<string, DateTime>.Empty;
+        if (snapshot.TmdbId <= 0 && identity.TmdbId > 0)
+        {
+            times = times.SetItem(nameof(TitleMetadataSnapshot.TmdbId), linkedAtUtc);
+        }
+
+        if (snapshot.TvdbId <= 0 && identity.TvdbId > 0)
+        {
+            times = times.SetItem(nameof(TitleMetadataSnapshot.TvdbId), linkedAtUtc);
+        }
+
+        if (snapshot.ImdbId is null && identity.ImdbId is not null)
+        {
+            times = times.SetItem(nameof(TitleMetadataSnapshot.ImdbId), linkedAtUtc);
+        }
+
+        return times;
+    }
+
     private TitleMetadataSnapshot? ReadEntry(string key, DateTime now, TitleMetadataSnapshot identity)
     {
         if (ReadUsableEntry(key, now) is { } exact && key.Split(':').Length == 3)
         {
+            _lastUsed[key] = now;
             return exact;
         }
 
@@ -211,6 +261,11 @@ public sealed class TitleMetadataCache
             .Where(snapshot => TitleProviderIdentity.Compatible(identity, snapshot)
                 && IdentityKeys(key.Split(':')[0], snapshot.MediaType, snapshot.TmdbId, snapshot.TvdbId, snapshot.ImdbId).Contains(key, StringComparer.Ordinal))
             .ToArray();
+        foreach (var primary in matches.Where(primary => _entries.ContainsKey(primary)))
+        {
+            _lastUsed[primary] = now;
+        }
+
         if (CompetingClaims(current.Where(snapshot => snapshot.TmdbId > 0).Select(snapshot => snapshot.TmdbId))
             || CompetingClaims(current.Where(snapshot => snapshot.TvdbId > 0).Select(snapshot => snapshot.TvdbId))
             || CompetingClaims(current.Select(snapshot => TitleProviderIdentity.NormalizeImdb(snapshot.ImdbId)).OfType<string>()))
@@ -255,7 +310,7 @@ public sealed class TitleMetadataCache
             // copying them into the incoming observation would falsely renew them.
             var anchored = current.TmdbId > 0 || combined is null || !TitleProviderIdentity.Compatible(current, combined)
                 ? current
-                : current with { TmdbId = combined.TmdbId };
+                : InheritTmdbIdentity(current, combined);
             if (combined is not null && !TitleProviderIdentity.Compatible(anchored, combined))
             {
                 combined = null;
@@ -264,7 +319,25 @@ public sealed class TitleMetadataCache
             combined = MergeFields(anchored, combined, now, preferNewerFields: true);
         }
 
-        return combined is null ? null : combined with { SourceObservations = null, ObservationScope = snapshots[0].ObservationScope };
+        if (combined is null)
+        {
+            return null;
+        }
+
+        var numeric = snapshots.Where(snapshot => TitleProviderIdentity.Compatible(combined, snapshot) && TitleProviderIdentity.SharesIdentity(combined, snapshot))
+            .SelectMany(TitleScoringMetadataSnapshot.NumericObservations).Select(TitleScoringMetadataSnapshot.NumericFields).ToImmutableArray();
+        return combined with { SourceObservations = null, ObservationScope = snapshots[0].ObservationScope, NumericSourceObservations = numeric };
+    }
+
+    private static TitleMetadataSnapshot InheritTmdbIdentity(TitleMetadataSnapshot current, TitleMetadataSnapshot previous)
+    {
+        var times = current.FieldFetchedAtUtc;
+        if (previous.FieldFetchedAtUtc is { } inherited && inherited.TryGetValue(nameof(TitleMetadataSnapshot.TmdbId), out var acquired))
+        {
+            times = (times ?? ImmutableDictionary<string, DateTime>.Empty).SetItem(nameof(TitleMetadataSnapshot.TmdbId), acquired);
+        }
+
+        return current with { TmdbId = previous.TmdbId, FieldFetchedAtUtc = times };
     }
 
     private TitleMetadataSnapshot? ReadUsableEntry(string key, DateTime now)
@@ -281,7 +354,7 @@ public sealed class TitleMetadataCache
     }
 
     internal static TitleMetadataSnapshot? FreshProjection(TitleMetadataSnapshot snapshot, DateTime now)
-        => snapshot.At(now, now.AddDays(-30));
+        => snapshot.At(now, now.AddDays(-MetadataFallbackDays));
 
     /// <summary>Validates raw incoming aliases through the same active source/language and field-age boundary as cached metadata.</summary>
     /// <param name="config">The current configured provider population.</param>
@@ -296,7 +369,7 @@ public sealed class TitleMetadataCache
         }
 
         var scopes = ActiveSupplementalSources(config).Select(source => (source.Source, Scope: SourceDigest(source, source.Source == TraktSource ? null : language)))
-            .Append((Source: "seerr", Scope: SeerrScope(config, language))).ToHashSet();
+            .Append((Source: SeerrSource, Scope: SeerrScope(config, language))).ToHashSet();
         var observations = TitleMetadataMerger.Observations(snapshot)
             .Where(source => source.ObservationScope is not null && scopes.Contains((source.Source, source.ObservationScope)))
             .ToArray();
@@ -402,27 +475,112 @@ public sealed class TitleMetadataCache
                 return ReadUsableEntry(key, Now);
             }
 
-            if (previous is not null && !TitleProviderIdentity.Compatible(previous, snapshot))
+            var correctedIdentity = previous is not null && !TitleProviderIdentity.Compatible(previous, snapshot);
+            if (correctedIdentity)
             {
                 // Corrected provider links invalidate old fields as well as their aliases.
                 previous = null;
             }
 
-            if (_entries.Count >= MaximumEntries && !_entries.ContainsKey(key))
+            var merged = MergeFields(snapshot, previous, Now, preferNewerFields: true);
+            merged = FreshProjection(merged, Now) ?? merged;
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, TitleMetadataSnapshot> { [key] = merged }, PersistenceOptions).Length - 1;
+            if (!TryAdmitEntry(key, merged, bytes))
             {
-                RemoveEntry(_entries.MinBy(pair => pair.Value.FetchedAtUtc).Key);
+                _capacityRejections++;
+                if (correctedIdentity)
+                {
+                    RemoveEntry(key);
+                    _generation++;
+                    return null;
+                }
+
+                return ReadUsableEntry(key, Now);
             }
 
-            _entries[key] = previous is null && snapshot.FieldFetchedAtUtc is null ? snapshot : MergeFields(snapshot, previous, Now, preferNewerFields: true);
-            _generation++;
-            RegisterAliases(key, _entries[key]);
             return ReadUsableEntry(key, Now);
         }
     }
 
+    private bool TryAdmitEntry(string key, TitleMetadataSnapshot merged, int bytes)
+    {
+        if (bytes > MaximumEntryBytes)
+        {
+            return false;
+        }
+
+        var primarySource = merged.Source == SeerrSource;
+        var count = _entries.Count - (_entries.ContainsKey(key) ? 1 : 0);
+        var existingSupplement = _entries.TryGetValue(key, out var replaced) && replaced.Source != SeerrSource;
+        var supplementCount = _supplementalCount - (existingSupplement ? 1 : 0);
+        var remainingBytes = _serializedBytes - _entryBytes.GetValueOrDefault(key);
+        var candidates = NeedsAdmissionRoom(count, remainingBytes + bytes, supplementCount, primarySource)
+            ? EvictionCandidates(key, primarySource, Now)
+            : [];
+        var victims = new List<string>();
+        var index = 0;
+        while (NeedsAdmissionRoom(count, remainingBytes + bytes, supplementCount, primarySource))
+        {
+            if (index >= candidates.Length)
+            {
+                return false;
+            }
+
+            var victim = candidates[index++];
+            victims.Add(victim.Key);
+            remainingBytes -= _entryBytes[victim.Key];
+            count--;
+            if (victim.Value.Source != SeerrSource)
+            {
+                supplementCount--;
+            }
+        }
+
+        foreach (var victim in victims)
+        {
+            RemoveEntry(victim);
+            _evictions++;
+        }
+
+        _entries[key] = merged;
+        _supplementalCount = supplementCount + (primarySource ? 0 : 1);
+        _serializedBytes = remainingBytes + bytes;
+        _entryBytes[key] = bytes;
+        _generation++;
+        RegisterAliases(key, merged);
+        return true;
+    }
+
+    private static bool NeedsAdmissionRoom(int count, long bytes, int supplements, bool primary)
+        => count >= MaximumEntries || bytes > MaximumFileBytes || (!primary && supplements >= MaximumSupplementalEntries);
+
+    private KeyValuePair<string, TitleMetadataSnapshot>[] EvictionCandidates(string key, bool primarySource, DateTime now)
+        // Narrow catalogs never pay for admission by discarding usable Seerr observations.
+        => _entries.Where(pair => pair.Key != key && (primarySource || pair.Value.Source != SeerrSource || !IsUsable(pair.Value.FetchedAtUtc, now)))
+            .OrderBy(pair => EvictionPriority(pair.Value, now))
+            .ThenBy(pair => _lastUsed.GetValueOrDefault(pair.Key, pair.Value.FetchedAtUtc))
+            .ThenBy(pair => pair.Key, StringComparer.Ordinal).ToArray();
+
+    private static int EvictionPriority(TitleMetadataSnapshot snapshot, DateTime now)
+    {
+        if (!IsUsable(snapshot.FetchedAtUtc, now))
+        {
+            return 0;
+        }
+
+        return snapshot.Source == SeerrSource ? 2 : 1;
+    }
+
     private void RemoveEntry(string key)
     {
-        _entries.Remove(key);
+        if (_entries.Remove(key, out var removed) && removed.Source != SeerrSource)
+        {
+            _supplementalCount--;
+        }
+
+        _serializedBytes -= _entryBytes.GetValueOrDefault(key);
+        _entryBytes.Remove(key);
+        _lastUsed.Remove(key);
         RemoveAliases(key);
     }
 
@@ -572,11 +730,11 @@ public sealed class TitleMetadataCache
     }
 
     private static bool IsUsable(DateTime acquiredAt, DateTime now)
-        => acquiredAt <= now && acquiredAt > now.AddDays(-30);
+        => acquiredAt <= now && acquiredAt > now.AddDays(-MetadataFallbackDays);
 
     private static bool HasRecentScoringFields(TitleMetadataSnapshot snapshot, DateTime now)
     {
-        bool Recent(DateTime time) => time <= now && time > now.AddDays(-7);
+        bool Recent(DateTime time) => time <= now && time > now.AddDays(-MetadataFreshDays);
         bool Field(string name) => Recent(snapshot.FieldFetchedAtUtc?.GetValueOrDefault(name, snapshot.FetchedAtUtc) ?? snapshot.FetchedAtUtc);
         return snapshot.GenreIds.HasValue && Field(nameof(TitleMetadataSnapshot.GenreIds))
             && snapshot.Keywords.HasValue && Field(nameof(TitleMetadataSnapshot.Keywords))
@@ -589,6 +747,7 @@ public sealed class TitleMetadataCache
     private static TitleMetadataSnapshot MergeFields(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot? previous, DateTime now, bool preferNewerFields = false)
     {
         var times = ImmutableDictionary.CreateBuilder<string, DateTime>(StringComparer.Ordinal);
+        CopyTmdbAcquisition(snapshot, times);
         T Field<T>(T incoming, T retained, string name)
         {
             var keepRetained = preferNewerFields && incoming is not null && retained is not null && previous is not null
@@ -629,9 +788,20 @@ public sealed class TitleMetadataCache
             ProductionCompanies = Field(snapshot.ProductionCompanies, previous?.ProductionCompanies, nameof(TitleMetadataSnapshot.ProductionCompanies)),
             Networks = Field(snapshot.Networks, previous?.Networks, nameof(TitleMetadataSnapshot.Networks)),
             Credits = snapshot.Credits?.WithFallback(previous?.Credits) ?? previous?.Credits,
-            Overview = Field(snapshot.Overview, previous?.Overview, nameof(TitleMetadataSnapshot.Overview))
+            Overview = Field(snapshot.Overview, previous?.Overview, nameof(TitleMetadataSnapshot.Overview)),
+            Year = Field(snapshot.Year, previous?.Year, nameof(TitleMetadataSnapshot.Year)),
+            CommunityRating = Field(snapshot.CommunityRating, previous?.CommunityRating, nameof(TitleMetadataSnapshot.CommunityRating)),
+            PremiereDate = Field(snapshot.PremiereDate, previous?.PremiereDate, nameof(TitleMetadataSnapshot.PremiereDate))
         };
         return merged with { FieldFetchedAtUtc = times.ToImmutable() };
+    }
+
+    private static void CopyTmdbAcquisition(TitleMetadataSnapshot snapshot, ImmutableDictionary<string, DateTime>.Builder times)
+    {
+        if (snapshot.FieldFetchedAtUtc is { } supplied && supplied.TryGetValue(nameof(TitleMetadataSnapshot.TmdbId), out var linkedAt))
+        {
+            times[nameof(TitleMetadataSnapshot.TmdbId)] = linkedAt;
+        }
     }
 
     /// <summary>Saves only metadata during an active scheduled pass, using atomic replacement.</summary>
@@ -647,6 +817,7 @@ public sealed class TitleMetadataCache
         {
             try
             {
+                using var mutation = Plugin.Instance?.EnterDataMutation(_cachePath);
                 Dictionary<string, TitleMetadataSnapshot> snapshot;
                 long generation;
                 lock (_gate)
@@ -657,11 +828,16 @@ public sealed class TitleMetadataCache
                     generation = _generation;
                 }
 
-                var json = JsonSerializer.Serialize(snapshot, JsonDefaults.Options);
+                var json = JsonSerializer.Serialize(snapshot, PersistenceOptions);
                 if (Encoding.UTF8.GetByteCount(json) > MaximumFileBytes)
                 {
                     // Keep the previous readable file instead of replacing it with a
                     // successful-looking save that startup will discard in its entirety.
+                    lock (_gate)
+                    {
+                        _lastPersistenceSucceeded = false;
+                    }
+
                     return false;
                 }
 
@@ -671,12 +847,18 @@ public sealed class TitleMetadataCache
                 lock (_gate)
                 {
                     _savedGeneration = generation;
+                    _lastPersistenceSucceeded = true;
                 }
 
                 return true;
             }
             catch (Exception ex) when (!ex.IsFatal())
             {
+                lock (_gate)
+                {
+                    _lastPersistenceSucceeded = false;
+                }
+
                 return false;
             }
         }
@@ -752,8 +934,7 @@ public sealed class TitleMetadataCache
             var saved = JsonSerializer.Deserialize<Dictionary<string, TitleMetadataSnapshot>>(_fileSystem.File.ReadAllText(_cachePath), JsonDefaults.Options);
             foreach (var pair in (saved ?? []).Where(pair => ValidSavedEntry(pair)).OrderByDescending(pair => pair.Value.FetchedAtUtc).Take(MaximumEntries))
             {
-                _entries[pair.Key] = pair.Value with { ObservationScope = pair.Key.Split(':')[0], SourceObservations = null };
-                RegisterAliases(pair.Key, _entries[pair.Key]);
+                StoreEntry(pair.Key, pair.Value with { ObservationScope = pair.Key.Split(':')[0], SourceObservations = null });
             }
         }
         catch (Exception ex) when (!ex.IsFatal())
@@ -767,4 +948,69 @@ public sealed class TitleMetadataCache
             && pair.Value.MediaType is MovieMediaType or "tv"
             && IdentityKeys(pair.Key[..64], pair.Value.MediaType, pair.Value.TmdbId, pair.Value.TvdbId, pair.Value.ImdbId).Contains(pair.Key, StringComparer.Ordinal)
             && IsUsable(pair.Value.FetchedAtUtc, Now);
+
+    internal CacheStatistics CaptureStatistics()
+    {
+        lock (_gate)
+        {
+            return new(_entries.Count, _supplementalCount, _serializedBytes, _capacityRejections, _evictions, new(_hits, _misses, _lastPersistenceSucceeded), new(MaximumEntries, MaximumSupplementalEntries, MaximumFileBytes, MaximumEntryBytes));
+        }
+    }
+
+    internal ObservationCoverage CaptureObservationCoverage(PluginConfiguration configuration)
+    {
+        lock (_gate)
+        {
+            var scopes = ActiveSupplementalSources(configuration).Select(source => (source.Source, Scope: SourceDigest(source, source.Source == TraktSource ? null : MetadataLanguage))).ToHashSet();
+            if (!string.IsNullOrWhiteSpace(configuration.SeerrUrl) && !string.IsNullOrWhiteSpace(configuration.SeerrApiKey))
+            {
+                scopes.Add((SeerrSource, SeerrScope(configuration, MetadataLanguage)));
+            }
+
+            var observed = _entries.Values.Where(snapshot => snapshot.ObservationScope is { } scope && scopes.Contains((snapshot.Source, scope))).ToArray();
+            var now = Now;
+            var projected = observed.Select(snapshot => FreshProjection(snapshot, now)).ToArray();
+            (string Name, Func<TitleMetadataSnapshot, bool> Known)[] fields =
+            [
+                (nameof(TitleMetadataSnapshot.GenreIds), snapshot => snapshot.GenreIds.HasValue || snapshot.SourceGenres.HasValue),
+                (nameof(TitleMetadataSnapshot.Keywords), snapshot => snapshot.Keywords.HasValue),
+                (nameof(TitleMetadataSnapshot.ProductionCompanies), snapshot => snapshot.ProductionCompanies.HasValue),
+                (nameof(TitleMetadataSnapshot.OriginalLanguage), snapshot => !string.IsNullOrWhiteSpace(snapshot.OriginalLanguage)),
+                (nameof(TitleMetadataSnapshot.ProductionCountries), snapshot => snapshot.ProductionCountries.HasValue),
+                (nameof(TitleMetadataSnapshot.SeriesLifecycle), snapshot => ContentAffinityResolver.NormalizeSeriesLifecycle(snapshot.SeriesLifecycle) is not null),
+                (nameof(TitleMetadataSnapshot.Year), snapshot => snapshot.Year is >= 1 and <= 9999),
+                (nameof(TitleMetadataSnapshot.CommunityRating), snapshot => snapshot.CommunityRating is { } value && float.IsFinite(value) && value >= 0),
+                (nameof(TitleMetadataSnapshot.PremiereDate), snapshot => TitleScoringMetadataSnapshot.ValidDate(snapshot.PremiereDate).HasValue),
+                ("Cast", snapshot => snapshot.Credits?.Cast?.Complete == true),
+                ("Crew", snapshot => snapshot.Credits?.Crew?.Complete == true)
+            ];
+            var coverage = fields.Select(field =>
+            {
+                var known = projected.Count(snapshot => snapshot is not null && field.Known(snapshot));
+                var expired = observed.Select((snapshot, index) => field.Known(snapshot) && (projected[index] is null || !field.Known(projected[index]!))).Count(value => value);
+                var stale = projected.Count(snapshot => snapshot is not null && field.Known(snapshot) && FieldTime(snapshot, field.Name) <= now.AddDays(-MetadataFreshDays));
+                return new ObservationFieldCoverage(field.Name, known, stale, expired);
+            }).ToArray();
+            return new(observed.Length, coverage);
+        }
+    }
+
+    private static DateTime FieldTime(TitleMetadataSnapshot snapshot, string field)
+        => field switch
+        {
+            "Cast" => snapshot.Credits?.Cast?.AcquiredAtUtc ?? default,
+            "Crew" => snapshot.Credits?.Crew?.AcquiredAtUtc ?? default,
+            nameof(TitleMetadataSnapshot.GenreIds) when !snapshot.GenreIds.HasValue => snapshot.FieldFetchedAtUtc?.GetValueOrDefault(nameof(TitleMetadataSnapshot.SourceGenres), snapshot.FetchedAtUtc) ?? snapshot.FetchedAtUtc,
+            _ => snapshot.FieldFetchedAtUtc?.GetValueOrDefault(field, snapshot.FetchedAtUtc) ?? snapshot.FetchedAtUtc
+        };
+
+    internal sealed record CacheStatistics(int Entries, int SupplementalEntries, long SerializedBytes, long CapacityRejections, long Evictions, CacheActivity Activity, CacheLimits Limits);
+
+    internal sealed record CacheActivity(long Hits, long Misses, bool? LastPersistenceSucceeded);
+
+    internal sealed record CacheLimits(int EntryCapacity, int SupplementalCapacity, int FileByteCapacity, int EntryByteCapacity);
+
+    internal sealed record ObservationCoverage(int ActiveObservations, IReadOnlyList<ObservationFieldCoverage> Fields);
+
+    internal sealed record ObservationFieldCoverage(string Field, int KnownOrExplicitlyEmpty, int StaleWithinFallback, int Expired);
 }

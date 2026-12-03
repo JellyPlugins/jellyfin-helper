@@ -358,6 +358,7 @@ internal sealed class RecommendationChoiceHistory
         {
             try
             {
+                using var mutation = Plugin.Instance?.EnterDataMutation(_path);
                 TrainingExample[] rows;
                 long generation;
                 lock (_gate)

@@ -63,6 +63,47 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     private readonly OffsetClock _metadataClock = new();
 
     [Theory]
+    [InlineData(200, false)]
+    [InlineData(404, false)]
+    [InlineData(429, false)]
+    [InlineData(503, false)]
+    [InlineData(200, true)]
+    [InlineData(404, true)]
+    [InlineData(429, true)]
+    [InlineData(503, true)]
+    public async Task FailedGenreRetrievalRetainsTheOriginalPoolWhileConfirmedEmptyRetrievalClearsIt(int status, bool child)
+    {
+        var profile = NewProfile();
+        profile.MaxParentalRating = child ? 6 : null;
+        profile.WatchedItems.Add(new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = child ? ["Animation", "Kids"] : ["Action"], LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles(profile));
+        _history.Setup(history => history.GetAllUserIds()).Returns([profile.UserId]);
+        _history.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        _history.Setup(history => history.GetUserParentalPolicy(profile.UserId)).Returns((true, profile.MaxParentalRating));
+        var generated = DateTime.UtcNow.AddDays(-2);
+        var country = string.IsNullOrWhiteSpace(_serverConfiguration.MetadataCountryCode) ? "*" : _serverConfiguration.MetadataCountryCode.Trim().ToUpperInvariant();
+        Assert.True(await _cache.SaveAsync([new DiscoveryResult { UserId = profile.UserId, GeneratedAt = generated, Recommendations = [new() { TmdbId = 777, MediaType = "movie", Title = "old verified pool", CertificationScore = 0, CertificationPolicyCountry = country }] }], TestContext.Current.CancellationToken));
+        _handler.ResponseOverride = (request, _) => Task.FromResult(_handler.CreateResponse(
+            request.RequestUri!.AbsolutePath.Contains("/discover/", StringComparison.Ordinal) ? (HttpStatusCode)status : HttpStatusCode.OK,
+            request.RequestUri.AbsolutePath.Contains("/discover/", StringComparison.Ordinal) ? "{\"results\":[]}" : "{\"results\":[],\"pageInfo\":{\"results\":0}}"));
+        await _sut.GenerateDiscoveryRecommendationsAsync(TestContext.Current.CancellationToken);
+        Assert.Contains(_handler.Requests, request => request.Path.Contains("/discover/", StringComparison.Ordinal));
+        var after = await _cache.LoadAsync(TestContext.Current.CancellationToken);
+        if (status == 200)
+        {
+            Assert.Empty(after);
+        }
+        else
+        {
+            var retained = Assert.Single(after);
+            Assert.Equal(generated, retained.GeneratedAt);
+            Assert.Equal(777, Assert.Single(retained.Recommendations).TmdbId);
+        }
+
+        _feedbackStore.Verify(store => store.RecordGeneratedAsync(profile.UserId, It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task EveryProfileUsesTheSameConnectionEvenWhenTheLiveSourceChangesAndReturnsBeforeCommit(bool certificates)
@@ -584,7 +625,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         Plugin.Instance!.Configuration.SeerrApiKey = "test-api-key";
         Plugin.Instance!.Configuration.RecommendationsTaskMode = TaskMode.Activate;
 
-        _handler = new ScriptedHttpHandler();
+        _handler = new ScriptedHttpHandler { EmptyStandardDiscoveryRoutes = true };
         foreach (var path in new[] { "/api/v1/discover/movies?page=1", "/api/v1/discover/tv?page=1", "/api/v1/discover/trending?mediaType=all&timeWindow=week&page=1" })
         {
             _handler.RegisterResponse(HttpMethod.Get, path, HttpStatusCode.OK, """{"results":[]}""");
@@ -1947,13 +1988,13 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         Assert.Equal(20, pool.Recommendations.Count);
         Assert.All(pool.Recommendations, recommendation => Assert.False(recommendation.ScoringFeatures!.IsExternalFeatureKnown(FeatureIndex.FranchiseAffinity)));
         Assert.False(TestContext.Current.CancellationToken.IsCancellationRequested);
-        Assert.True(timer.Elapsed >= TimeSpan.FromSeconds(14), "The optional per-user pass must have its new fifteen-second budget, not the old eight-second limit.");
-        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(26), "One fifteen-second optional pass plus the separate eight-second status deadline must remain bounded, not renew per batch.");
+        Assert.True(timer.Elapsed >= TimeSpan.FromMilliseconds(SeerrDiscoveryService.OptionalMetadataBudgetMs - 1000), "The optional pass must use its complete shared budget, not a single-request limit.");
+        Assert.True(timer.Elapsed < TimeSpan.FromMilliseconds(SeerrDiscoveryService.OptionalMetadataBudgetMs + SeerrDiscoveryService.RequiredMetadataBudgetMs + 3000), "Optional and status deadlines remain bounded, not renewed per batch.");
         Assert.InRange(_handler.MaxConcurrentDelayedDetails, 1, 3);
-        // Keep the original total-call/time gates. Per-request and shared deadline callbacks may
-        // race by a scheduling tick, so a freed slot can start another call before cancellation.
+        // Optional details and final status checks each visit a title at most once.
+        // The two passes share the same service-wide three-request admission.
         var details = _handler.Requests.Where(request => request.Path.StartsWith("/api/v1/movie/", StringComparison.Ordinal)).ToList();
-        Assert.InRange(details.Count, 1, 20);
+        Assert.InRange(details.Count, 1, SeerrDiscoveryService.CreditsEnrichmentBudget + pool.Recommendations.Count);
         Assert.All(details.GroupBy(request => request.Path), group => Assert.InRange(group.Count(), 1, 2));
     }
 
@@ -2183,13 +2224,17 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     }
 
     [Fact]
-    public async Task GenerateDiscoveryRecommendationsAsync_DiscoverQueryReturnsHttpError_SkipsThoseCandidates()
+    public async Task FailedPrimaryGenreQueryDefersReplacementInsteadOfPublishingAPartialPool()
     {
         // Two top genres: the first (Action -> 28) errors, the second (Comedy -> 35) succeeds.
-        // The non-success branch must return empty instead of aborting the whole run.
+        // A failed primary route cannot establish a complete replacement pool.
         var profile = NewProfile();
         profile.GenreDistribution = new Dictionary<string, int> { ["Action"] = 10, ["Comedy"] = 8 };
         _history.Setup(h => h.GetAllUserWatchProfiles()).Returns(Profiles(profile));
+        _history.Setup(h => h.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        _history.Setup(h => h.GetUserParentalPolicy(profile.UserId)).Returns((true, (int?)null));
+        var original = new DiscoveryResult { UserId = profile.UserId, GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [new() { TmdbId = 999, MediaType = "movie", AvailabilityVerified = true }] };
+        Assert.True(await _cache.SaveAsync([original], TestContext.Current.CancellationToken));
 
         // First genre (Action -> 28) fails with 500; its body would parse to candidate 1000 if the
         // non-success branch wrongly fell through. Second genre (Comedy -> 35) succeeds.
@@ -2205,9 +2250,10 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
 
         await _sut.GenerateDiscoveryRecommendationsAsync(CancellationToken.None);
 
-        Assert.NotNull(recorded);
-        Assert.Contains(recorded!, r => r.TmdbId == 1001);
-        Assert.DoesNotContain(recorded!, r => r.TmdbId == 1000);
+        Assert.Null(recorded);
+        var retained = Assert.Single(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(original.GeneratedAt, retained.GeneratedAt);
+        Assert.Equal(999, Assert.Single(retained.Recommendations).TmdbId);
     }
 
     // Arr library exclusion set
@@ -2383,13 +2429,17 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     }
 
     [Fact]
-    public async Task GenerateDiscovery_DiscoverQueryReturnsMalformedJson_SkipsThoseCandidates()
+    public async Task MalformedPrimaryGenreQueryDefersReplacementInsteadOfPublishingAPartialPool()
     {
         // The first genre route returns HTTP 200 with invalid JSON (JsonException on Deserialize);
-        // the second returns a valid candidate. Only the valid-route candidate is persisted.
+        // the second has valid candidates. Neither route can manufacture a complete replacement.
         var profile = NewProfile();
         profile.GenreDistribution = new Dictionary<string, int> { ["Action"] = 10, ["Comedy"] = 8 };
         _history.Setup(h => h.GetAllUserWatchProfiles()).Returns(Profiles(profile));
+        _history.Setup(h => h.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        _history.Setup(h => h.GetUserParentalPolicy(profile.UserId)).Returns((true, (int?)null));
+        var original = new DiscoveryResult { UserId = profile.UserId, GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [new() { TmdbId = 999, MediaType = "movie", AvailabilityVerified = true }] };
+        Assert.True(await _cache.SaveAsync([original], TestContext.Current.CancellationToken));
 
         _handler.RegisterResponse(HttpMethod.Get, "/genre/28?page=1", HttpStatusCode.OK, "{ not valid json ]");
         RegisterGenreMovieResults(35, [Candidate(1801, 8.0)]);
@@ -2401,8 +2451,10 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
 
         await _sut.GenerateDiscoveryRecommendationsAsync(CancellationToken.None);
 
-        Assert.NotNull(recorded);
-        Assert.Contains(recorded!, r => r.TmdbId == 1801);
+        Assert.Null(recorded);
+        var retained = Assert.Single(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(original.GeneratedAt, retained.GeneratedAt);
+        Assert.Equal(999, Assert.Single(retained.Recommendations).TmdbId);
     }
 
     [Fact]
@@ -2599,14 +2651,15 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     }
 
     [Fact]
-    public void DetailDeadlines_AreSeparateAndTheOptionalIncreaseDoesNotChangeOtherLimits()
+    public void DetailAndPassBudgetsAllowSlowerApisWithoutIncreasingConcurrencyOrDetailCount()
     {
         static int Constant(string name) => (int)typeof(SeerrDiscoveryService)
             .GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetRawConstantValue()!;
-        Assert.Equal(15_000, Constant("OptionalMetadataBudgetMs"));
-        Assert.Equal(8_000, Constant("MetadataEnrichmentTimeoutMs"));
-        Assert.Equal(8_000, Constant("CreditsEnrichmentTimeoutMs"));
-        Assert.Equal(30_000, Constant("RequiredMetadataBudgetMs"));
+        Assert.Equal(25_000, Constant("OptionalMetadataBudgetMs"));
+        Assert.Equal(12_000, Constant("MetadataEnrichmentTimeoutMs"));
+        Assert.Equal(12_000, Constant("CreditsEnrichmentTimeoutMs"));
+        Assert.Equal(40_000, Constant("RequiredMetadataBudgetMs"));
+        Assert.Equal(60, Constant("TitleWarmupBudgetSeconds"));
         Assert.Equal(20, Constant("CreditsEnrichmentBudget"));
         Assert.Equal(3, Constant("MetadataEnrichmentParallelism"));
     }

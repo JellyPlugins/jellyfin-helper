@@ -99,6 +99,48 @@ public sealed class WatchHistoryServiceTests
         Assert.Equal(0, favorite.PlayCount);
     }
 
+    [Fact]
+    public void AnUnplayedSeriesFavoriteCapturesDatedNumericMetadataWithoutInventingAnOutcomeTime()
+    {
+        var user = CreateTestUser("favorite numeric");
+        var series = new Series
+        {
+            Id = Guid.NewGuid(), Path = "/media/favorite", Genres = ["Drama"], CommunityRating = 8,
+            CriticRating = 20, ProductionYear = 2020, PremiereDate = DateTime.UtcNow.AddYears(-6), DateCreated = DateTime.UtcNow.AddDays(-4)
+        };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, series)).Returns(new UserItemData { Key = "favorite", IsFavorite = true });
+        var before = DateTime.UtcNow;
+        var profile = _service.BuildProfile(user, [], [series], collectionIds: []);
+        var after = DateTime.UtcNow;
+        var favorite = Assert.Single(profile.WatchedItems);
+        var captured = Assert.IsType<TitleScoringMetadataSnapshot>(favorite.ScoringMetadata);
+        Assert.InRange(captured.AcquiredAtUtc, before, after);
+        Assert.Equal(series.Id, captured.SourceItemId);
+        Assert.True(captured.IsSeries);
+        Assert.Equal(8, captured.CommunityRating);
+        Assert.Equal(20, captured.CriticRating);
+        Assert.Equal(2020, captured.Year);
+        Assert.Equal(series.PremiereDate, captured.PremiereDate);
+        Assert.Null(favorite.LastPlayedDate);
+        Assert.False(favorite.HasPlaybackActivity());
+        var original = Assert.Single(TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples);
+        Assert.Equal(DateTime.UnixEpoch, original.GeneratedAtUtc);
+        Assert.Equal(captured.AcquiredAtUtc, original.FeatureEvidenceAtUtc);
+        Assert.True(original.Features.HasRatingMetadata);
+        Assert.True(original.Features.HasYearMetadata);
+        Assert.True(original.Features.HasRecencyMetadata);
+        Assert.Equal(.53, original.Features.CombinedCriticScore, 12);
+        Assert.Equal(captured.AcquiredAtUtc, original.Copy().FeatureEvidenceAtUtc);
+        var features = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures { FeatureDerivationVersion = 3 };
+        TrainingFeatureComputer.ApplyNumericMetadata(features, captured, after, 2020);
+        Assert.True(features.HasRatingMetadata);
+        Assert.True(features.HasYearMetadata);
+        Assert.True(features.HasRecencyMetadata);
+        Assert.Equal(.53, features.CombinedCriticScore, 12);
+        Assert.Equal(1, features.YearProximityScore);
+        Assert.Null(favorite.AtMetadataCutoff(before.AddTicks(-1)).ScoringMetadata);
+    }
+
     [Theory]
     [InlineData(2, false)]
     [InlineData(9, false)]
@@ -137,7 +179,11 @@ public sealed class WatchHistoryServiceTests
         var snapshot = new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", Keywords = ["anime"], FetchedAtUtc = DateTime.UtcNow };
         cache.Store(config, snapshot);
         var published = cache.Get(config, 123, "tv")!;
-        Assert.Equal(snapshot with { ObservationScope = published.ObservationScope }, published);
+        Assert.Equal(snapshot.TmdbId, published.TmdbId);
+        Assert.Equal(snapshot.Keywords, published.Keywords);
+        Assert.Equal(snapshot.FetchedAtUtc, published.FetchedAtUtc);
+        Assert.Equal(snapshot.FetchedAtUtc, published.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Keywords)]);
+        Assert.Null(snapshot.FieldFetchedAtUtc);
         Assert.NotNull(published.ObservationScope);
         Assert.Null(snapshot.ObservationScope);
         var user = CreateTestUser("cached metadata");
@@ -761,7 +807,11 @@ public sealed class WatchHistoryServiceTests
         Assert.Equal(endDate, watched.EndDate);
         Assert.Equal("FSK-16", watched.OfficialRating);
         var examples = TrainingDataBuilder.BuildExamples([], new Collection<UserWatchProfile> { profile }, TestContext.Current.CancellationToken).Examples;
-        Assert.Equal(1, Assert.Single(examples).Features.SeriesCompletability);
+        Assert.Equal(.5, Assert.Single(examples).Features.SeriesCompletability);
+        Assert.True(watched.ScoringMetadata!.AcquiredAtUtc > watched.LastPlayedDate);
+        Assert.Null(watched.AtMetadataCutoff(watched.LastPlayedDate!.Value).SeriesStatus);
+        watched.LastPlayedDate = watched.ScoringMetadata.AcquiredAtUtc.AddTicks(1);
+        Assert.Equal(1, Assert.Single(TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples).Features.SeriesCompletability);
     }
 
     [Fact]

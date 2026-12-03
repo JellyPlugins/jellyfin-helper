@@ -35,6 +35,8 @@ internal static class AtomicFile
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(contents);
 
+        using var mutation = Plugin.Instance?.EnterDataMutation(path);
+
         maxAttempts = PrepareWrite(path, maxAttempts);
 
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
@@ -82,6 +84,8 @@ internal static class AtomicFile
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(contents);
+
+        using var mutation = Plugin.Instance?.EnterDataMutation(path);
 
         maxAttempts = PrepareWrite(path, maxAttempts);
 

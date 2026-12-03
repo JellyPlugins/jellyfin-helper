@@ -39,7 +39,7 @@ public sealed class SeerrDiscoveryGenerationTests : IDisposable
         ControllerTestFactory.InitializePluginInstance();
         ControllerTestFactory.ResetPluginConfiguration();
 
-        _handler = new ScriptedHttpHandler();
+        _handler = new ScriptedHttpHandler { EmptyStandardDiscoveryRoutes = true };
         var httpFactory = new Mock<IHttpClientFactory>();
         httpFactory.Setup(f => f.CreateClient(It.IsAny<string>()))
             .Returns(() => new HttpClient(_handler, disposeHandler: false));

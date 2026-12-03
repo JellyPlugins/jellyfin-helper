@@ -12,12 +12,60 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt;
 /// </summary>
 public sealed class TraktCacheServiceTests
 {
+    [Fact]
+    public void InvalidatedTrendingRevisionCannotBeRepublishedByAnOlderFetch()
+    {
+        var cache = new TraktCacheService();
+        var revision = cache.CaptureTrendingRevision();
+        var old = new[] { new Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.ExternalDiscoveryCandidate { TmdbId = 77 } };
+        cache.InvalidateTrendingPool();
+        Assert.False(cache.TrySetTrendingPool(old, revision));
+        Assert.Null(cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        var current = cache.CaptureTrendingRevision();
+        Assert.True(cache.TrySetTrendingPool(old, current));
+        Assert.Same(old, cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        cache.RequestTrendingRefresh();
+        Assert.False(cache.TrySetTrendingPool(old, current));
+        Assert.Same(old, cache.GetLastGoodTrendingPool(TimeSpan.FromHours(12)));
+    }
+
     private readonly TimeSpan _ttl = TimeSpan.FromHours(1);
     private DateTime _now = new(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     private TraktCacheService Create() => new(() => _now);
 
     private static DiscoveryResult Result(Guid userId) => new() { UserId = userId };
+
+    [Fact]
+    public void AFullBackoffRegistryKeepsAdmittedUsersAndAllowsTheirOwnDeadlineToBeExtended()
+    {
+        var cache = new TraktCacheService(() => _now) { MaximumUserEntries = 1 };
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(30));
+        cache.MarkPersonalFailed(other, TimeSpan.FromSeconds(30));
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        Assert.False(cache.IsPersonalBackoffActive(other));
+        Assert.Equal(1, cache.CaptureStatistics().CapacityDeferrals);
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(90));
+        _now = _now.AddSeconds(31);
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        Assert.Null(cache.ReservePersonal(other));
+        Assert.Equal(1, cache.CaptureStatistics().BackoffEntries);
+    }
+
+    [Fact]
+    public void ABackoffBeyondTheRepresentableUtcRangeSaturatesInsteadOfOverflowingOrDiscardingTheOwner()
+    {
+        _now = DateTime.SpecifyKind(DateTime.MaxValue.AddSeconds(-10), DateTimeKind.Utc);
+        var cache = Create();
+        var owner = Guid.NewGuid();
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(90));
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        _now = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
+        Assert.False(cache.IsPersonalBackoffActive(owner));
+        Assert.Equal(0, cache.CaptureStatistics().BackoffEntries);
+    }
 
     private static IReadOnlyList<ExternalDiscoveryCandidate> Pool() =>
     [

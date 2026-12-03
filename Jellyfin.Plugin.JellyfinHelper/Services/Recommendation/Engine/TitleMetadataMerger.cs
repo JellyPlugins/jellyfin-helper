@@ -93,9 +93,11 @@ internal static class TitleMetadataMerger
             times[nameof(TitleMetadataSnapshot.TvdbId)] = AcquiredAt(television, nameof(TitleMetadataSnapshot.TvdbId));
         }
 
+        var primary = ordered.FirstOrDefault(snapshot => snapshot.TmdbId > 0);
+        CopyPrimaryAcquisition(primary, times);
         var merged = new TitleMetadataSnapshot
         {
-            TmdbId = ordered.Select(snapshot => snapshot.TmdbId).FirstOrDefault(id => id > 0),
+            TmdbId = primary?.TmdbId ?? 0,
             TvdbId = television?.TvdbId ?? 0,
             ImdbId = Select(snapshot => snapshot.ImdbId, nameof(TitleMetadataSnapshot.ImdbId)),
             MediaType = ordered[0].MediaType,
@@ -114,11 +116,36 @@ internal static class TitleMetadataMerger
             Networks = Union(snapshot => snapshot.Networks, nameof(TitleMetadataSnapshot.Networks)),
             Credits = Select(snapshot => snapshot.Credits, nameof(TitleMetadataSnapshot.Credits)),
             Overview = Select(snapshot => snapshot.Overview, nameof(TitleMetadataSnapshot.Overview)),
+            Year = Scalar(ordered, snapshot => snapshot.Year, nameof(TitleMetadataSnapshot.Year), times),
+            CommunityRating = Scalar(ordered, snapshot => snapshot.CommunityRating, nameof(TitleMetadataSnapshot.CommunityRating), times),
+            PremiereDate = Scalar(ordered, snapshot => snapshot.PremiereDate, nameof(TitleMetadataSnapshot.PremiereDate), times),
             FetchedAtUtc = ordered.Max(snapshot => snapshot.FetchedAtUtc),
             Source = string.Join('+', ordered.Select(snapshot => snapshot.Source).Distinct(StringComparer.Ordinal)),
-            SourceObservations = ordered.Select(snapshot => snapshot with { SourceObservations = null }).ToImmutableArray()
+            SourceObservations = ordered.Select(snapshot => snapshot with { SourceObservations = null }).ToImmutableArray(),
+            NumericSourceObservations = ordered.SelectMany(TitleScoringMetadataSnapshot.NumericObservations).Select(TitleScoringMetadataSnapshot.NumericFields).ToImmutableArray()
         };
         return merged with { FieldFetchedAtUtc = times.ToImmutable(), ConflictingValues = NonEmptyConflicts(conflicts.ToImmutable()) };
+    }
+
+    private static void CopyPrimaryAcquisition(TitleMetadataSnapshot? primary, ImmutableDictionary<string, DateTime>.Builder times)
+    {
+        if (primary?.FieldFetchedAtUtc is { } supplied && supplied.TryGetValue(nameof(TitleMetadataSnapshot.TmdbId), out var linkedAt))
+        {
+            times[nameof(TitleMetadataSnapshot.TmdbId)] = linkedAt;
+        }
+    }
+
+    private static T? Scalar<T>(IReadOnlyList<TitleMetadataSnapshot> ordered, Func<TitleMetadataSnapshot, T?> selector, string name, ImmutableDictionary<string, DateTime>.Builder times)
+        where T : struct
+    {
+        var source = ordered.FirstOrDefault(snapshot => selector(snapshot).HasValue);
+        if (source is null)
+        {
+            return null;
+        }
+
+        times[name] = AcquiredAt(source, name);
+        return selector(source);
     }
 
     internal static IEnumerable<TitleMetadataSnapshot> Observations(TitleMetadataSnapshot snapshot)

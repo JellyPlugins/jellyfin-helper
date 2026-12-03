@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
@@ -463,6 +464,17 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         Assert.DoesNotContain(_handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
+    [Fact]
+    public async Task OversizedStatusBodyCannotAuthorizeARequestAndDoesNotEscapeAsAnUnhandledFailure()
+    {
+        var bytes = Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes;
+        var body = "{\"id\":1234,\"mediaInfo\":null,\"overview\":\"" + new string('x', bytes) + "\"}";
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/movie/1234", HttpStatusCode.OK, body);
+        var result = await _sut.SubmitRequestAsync(1234, "movie", 42, null, null, null, TestContext.Current.CancellationToken);
+        Assert.False(result.Success);
+        Assert.DoesNotContain(_handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
     [Theory]
     [InlineData(4)]
     [InlineData(5)]
@@ -506,6 +518,44 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         Assert.True(result.AlreadyRequested);
         Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
         Assert.Equal(2, _handler.Requests.Count(request => request.Method == HttpMethod.Get));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Accepted)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task SingleResponseBudgetDoesNotBlockTheIndependentDuplicateRequestConfirmation(HttpStatusCode responseCode)
+    {
+        using var coordinator = new ProviderRequestCoordinator(new ResourceBudget(() => new ResourceUsage(0, 100, 0, 512 * 1024 * 1024, 4)));
+        Assert.Equal(1, coordinator.ConcurrentResponseLimit);
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = _handler });
+        _httpFactoryMock.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(client);
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/tv/999", HttpStatusCode.OK, """{"id":999,"mediaInfo":{"status":2}}""");
+        _handler.RegisterResponse(HttpMethod.Post, "/api/v1/request", responseCode, "No seasons available to request");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var result = await _sut.SubmitRequestAsync(999, "tv", 42, null, null, null, deadline.Token);
+        Assert.True(result.Success);
+        Assert.True(result.AlreadyRequested);
+        Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
+        Assert.Equal(2, _handler.Requests.Count(request => request.Method == HttpMethod.Get));
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    [Fact]
+    public async Task SingleResponseBudgetAllowsServiceDetailsAfterTheListBodyHasBeenConsumed()
+    {
+        using var coordinator = new ProviderRequestCoordinator(new ResourceBudget(() => new ResourceUsage(0, 100, 0, 512 * 1024 * 1024, 4)));
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = _handler });
+        _httpFactoryMock.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(client);
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/service/radarr", HttpStatusCode.OK, """[{"id":5,"name":"Radarr"}]""");
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/service/radarr/5", HttpStatusCode.OK, """{"id":5,"profiles":[{"id":100,"name":"1080p"}],"rootFolders":[{"path":"/movies"}]}""");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var server = Assert.Single(await _sut.GetServiceInfoAsync("radarr", deadline.Token));
+        Assert.Single(server.Profiles);
+        Assert.Single(server.RootFolders);
+        Assert.Equal(2, _handler.Requests.Count);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
     }
 
     [Fact]
@@ -1573,6 +1623,9 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
 
     public Exception? ThrowNext { get; set; }
 
+    /// <summary>Gets or sets explicit successful-empty defaults for supported genre/language fixtures; overrides and unknown routes remain authoritative.</summary>
+    internal bool EmptyStandardDiscoveryRoutes { get; set; }
+
     /// <summary>Gets or sets an asynchronous response script for deterministic races and changing status.</summary>
     public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? ResponseOverride { get; set; }
 
@@ -1724,6 +1777,13 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
             {
                 return CreateResponse(kvp.Value.Status, kvp.Value.Body);
             }
+        }
+
+        if (EmptyStandardDiscoveryRoutes && request.Method == HttpMethod.Get
+            && (url.StartsWith("/api/v1/discover/movies/", StringComparison.Ordinal) || url.StartsWith("/api/v1/discover/tv/", StringComparison.Ordinal))
+            && (url.Contains("/genre/", StringComparison.Ordinal) || url.Contains("/language/", StringComparison.Ordinal)))
+        {
+            return CreateResponse(HttpStatusCode.OK, "{\"results\":[]}");
         }
 
         // No registered route -> 404 so unregistered calls surface as failed assertions.

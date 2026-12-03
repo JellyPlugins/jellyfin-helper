@@ -119,6 +119,8 @@ internal static class TraktMapper
             ProductionCountries = item.Country is null ? null : [item.Country],
             Overview = item.Overview,
             Source = "trakt",
+            Year = SanitizeYear(item.Year),
+            CommunityRating = TitleMetadataSnapshot.ProviderRating(item.Rating),
             ObservationScope = ObservationScope,
             FetchedAtUtc = acquiredAtUtc
         };

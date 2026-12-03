@@ -497,6 +497,7 @@ internal sealed class TrainingObservationIdentityStore
 
     private void Publish(string path, string envelope)
     {
+        using var mutation = Plugin.Instance?.EnterDataMutation(path);
         _files.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         if (!_files.File.Exists(path + ".required"))
         {

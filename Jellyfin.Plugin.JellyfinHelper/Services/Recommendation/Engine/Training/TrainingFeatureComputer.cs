@@ -246,7 +246,7 @@ internal static class TrainingFeatureComputer
             FranchiseAffinity = SimilarityComputer.ComputeFranchiseAffinity(episodes.Select(episode => episode.TmdbCollectionId).FirstOrDefault(id => id > 0), seriesFranchise, preferredFranchises),
             ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity([.. seriesCountries], preferredCountries),
             InheritedTagSimilarity = SimilarityComputer.ComputeInheritedTagSimilarity([.. seriesInheritedTags], preferredInheritedTags),
-            SeriesCompletability = EngineConstants.ComputeSeriesCompletability(true, mostRecent?.SeriesStatus, mostRecent?.EndDate.HasValue ?? false),
+            SeriesCompletability = ComputeSeriesCompletability(mostRecent, predictionTime),
             WriterAffinity = SimilarityComputer.ComputeWriterAffinity([.. seriesWriters], preferredWriterWeights),
             // Use the representative episode's billed cast for the series, mirroring how the other training
             // paths and inference derive BillingWeightedPeople from the candidate's own billing. Leaving it
@@ -522,19 +522,49 @@ internal static class TrainingFeatureComputer
     internal static void ApplyNumericMetadata(CandidateFeatures features, TitleScoringMetadataSnapshot? metadata, DateTime predictionTime, double averageYear, DateTime? knownAddedAt = null)
     {
         var available = metadata?.At(predictionTime);
-        var hasRating = available?.CommunityRating is { } community && float.IsFinite(community) && community >= 0;
+        var rating = available?.ObservedCommunityRating(predictionTime);
+        var year = available?.ObservedYear(predictionTime);
+        var hasRating = rating is { } community && float.IsFinite(community) && community >= 0;
         hasRating |= available?.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
         features.HasRatingMetadata = hasRating;
-        features.CombinedCriticScore = hasRating ? ContentScoring.ComputeCombinedCriticScore(available?.CommunityRating, available?.CriticRating) : .5;
-        var release = TitleScoringMetadataSnapshot.ValidDate(available?.PremiereDate) ?? TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated);
+        features.CombinedCriticScore = hasRating ? ContentScoring.ComputeCombinedCriticScore(rating, available?.CriticRating) : .5;
+        var release = TitleScoringMetadataSnapshot.ValidDate(available?.ObservedPremiere(predictionTime)) ?? TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated);
         features.HasRecencyMetadata = release.HasValue;
         features.RecencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, predictionTime) : .5;
         var added = TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated) ?? (knownAddedAt is { } date && date > DateTime.UnixEpoch && date <= predictionTime ? date : null);
         features.HasLibraryAddedMetadata = added.HasValue;
         features.LibraryAddedRecency = added.HasValue ? ContentScoring.ComputeRecencyScore(added.Value, predictionTime) : .5;
-        features.HasYearMetadata = available?.Year is >= 1 and <= 9999;
-        features.YearProximityScore = features.HasYearMetadata == true ? ContentScoring.ComputeYearProximity(available!.Year, averageYear) : .5;
+        features.HasYearMetadata = year is >= 1 and <= 9999;
+        features.YearProximityScore = features.HasYearMetadata == true ? ContentScoring.ComputeYearProximity(year, averageYear) : .5;
         features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
+    }
+
+    internal static double ComputeSeriesCompletability(WatchedItemInfo? row, DateTime cutoff)
+    {
+        if (row is null)
+        {
+            return EngineConstants.SeriesCompletabilityNeutral;
+        }
+
+        var series = row.SeriesId.GetValueOrDefault() != Guid.Empty || string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase);
+        var available = row.ScoringMetadata?.At(cutoff);
+        var identity = available?.TitleIdentity() ?? new TitleMetadataSnapshot
+        {
+            TmdbId = row.SeriesId.GetValueOrDefault() != Guid.Empty ? row.SeriesTmdbId : row.TmdbId, MediaType = series ? "tv" : "movie"
+        };
+        var native = row.ScoringMetadata is null ? row.SeriesStatus : available?.SeriesStatus;
+        var end = row.ScoringMetadata is null ? row.EndDate : available?.EndDate;
+        return EngineConstants.ComputeSeriesCompletability(series, ContentAffinityResolver.ResolveSeriesStatus(native, row.TitleMetadata, identity, cutoff), end.HasValue);
+    }
+
+    internal static double ComputeSeriesCompletability(RecommendedItem row, DateTime cutoff)
+    {
+        var series = string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase);
+        var available = row.ScoringMetadata?.SourceItemId == row.ItemId && row.ScoringMetadata.IsSeries == series ? row.ScoringMetadata.At(cutoff) : null;
+        var identity = available?.TitleIdentity() ?? new TitleMetadataSnapshot { TmdbId = row.TmdbId, MediaType = series ? "tv" : "movie" };
+        var native = row.ScoringMetadata is null ? row.SeriesStatus : available?.SeriesStatus;
+        var end = row.ScoringMetadata is null ? row.EndDate : available?.EndDate;
+        return EngineConstants.ComputeSeriesCompletability(series, ContentAffinityResolver.ResolveSeriesStatus(native, row.TitleMetadata, identity, cutoff), end.HasValue);
     }
 
     /// <summary>

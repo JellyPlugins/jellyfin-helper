@@ -2,6 +2,7 @@
 using System.Security.Authentication;
 using System.Text;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using Microsoft.Extensions.Logging;
@@ -32,7 +33,7 @@ public class ArrIntegrationServiceTests : IDisposable
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient(clientName)).Returns(httpClient);
         var logger = TestMockFactory.CreateLogger<ArrIntegrationService>();
-        return new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object);
+        return new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object, new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)));
     }
 
     // Variant that exposes the pluginLog mock so tests can verify log calls.
@@ -46,7 +47,7 @@ public class ArrIntegrationServiceTests : IDisposable
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient("ArrIntegration")).Returns(httpClient);
         var logger = TestMockFactory.CreateLogger<ArrIntegrationService>();
-        return new ArrIntegrationService(factoryMock.Object, pluginLogMock.Object, logger.Object);
+        return new ArrIntegrationService(factoryMock.Object, pluginLogMock.Object, logger.Object, new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)));
     }
 
     private static Mock<HttpMessageHandler> CreateMockHandler(HttpStatusCode statusCode, string content)
@@ -87,7 +88,7 @@ public class ArrIntegrationServiceTests : IDisposable
     [InlineData(false)]
     public async Task BulkCatalogMapsOptionalMetadataWithoutLosingExistingIdentityAndAvailability(bool movie)
     {
-        const string json = """[{"title":"Title","tmdbId":123,"tvdbId":456,"imdbId":"tt123456","hasFile":true,"genres":["Animation","Children"],"seriesType":"anime","overview":"provider synopsis","statistics":{"episodeFileCount":7}}]""";
+        const string json = """[{"title":"Title","year":2020,"tmdbId":123,"tvdbId":456,"imdbId":"tt123456","hasFile":true,"genres":["Animation","Children"],"seriesType":"anime","status":"ended","overview":"provider synopsis","ratings":{"tmdb":{"value":8},"value":7},"inCinemas":"2020-06-01T00:00:00Z","firstAired":"2020-06-01T00:00:00Z","statistics":{"episodeFileCount":7}}]""";
         var handler = CreateMockHandler(HttpStatusCode.OK, json);
         var service = CreateService(handler.Object);
         if (movie)
@@ -98,6 +99,9 @@ public class ArrIntegrationServiceTests : IDisposable
             Assert.True(item.HasFile);
             Assert.Equal(["Animation", "Children"], item.Genres);
             Assert.Equal("provider synopsis", item.Overview);
+            Assert.Equal(2020, item.Year);
+            Assert.Equal(8, item.CommunityRating);
+            Assert.Equal(new DateTime(2020, 6, 1, 0, 0, 0, DateTimeKind.Utc), item.PremiereDate);
         }
         else
         {
@@ -109,6 +113,10 @@ public class ArrIntegrationServiceTests : IDisposable
             Assert.Equal("anime", item.SeriesType);
             Assert.Equal(["Animation", "Children"], item.Genres);
             Assert.Equal("provider synopsis", item.Overview);
+            Assert.Equal(2020, item.Year);
+            Assert.Equal(7, item.CommunityRating);
+            Assert.Equal("ended", item.Status);
+            Assert.Equal(new DateTime(2020, 6, 1, 0, 0, 0, DateTimeKind.Utc), item.PremiereDate);
         }
     }
 

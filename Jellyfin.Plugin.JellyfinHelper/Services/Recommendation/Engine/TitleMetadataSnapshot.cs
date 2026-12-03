@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json.Serialization;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
@@ -71,6 +72,18 @@ public sealed record TitleMetadataSnapshot
     /// <summary>Gets the localized synopsis. It is metadata, never executable classification instructions.</summary>
     public string? Overview { get; init; }
 
+    /// <summary>Gets an observed provider year, never a fabricated premiere date.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Year { get; init; }
+
+    /// <summary>Gets an observed provider community rating in the shared zero-to-ten units.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public float? CommunityRating { get; init; }
+
+    /// <summary>Gets an explicitly supplied release/first-air date, independent of local library addition.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? PremiereDate { get; init; }
+
     /// <summary>Gets the time this metadata was obtained, in UTC.</summary>
     public DateTime FetchedAtUtc { get; init; }
 
@@ -92,6 +105,9 @@ public sealed record TitleMetadataSnapshot
     /// <summary>Gets flattened independent observations retained by a combined projection, without recursive projections.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ImmutableArray<TitleMetadataSnapshot>? SourceObservations { get; init; }
+
+    /// <summary>Gets lean alias-source witnesses for numeric replay; derived cache state is converted to durable scoring evidence at capture.</summary>
+    internal ImmutableArray<TitleMetadataSnapshot>? NumericSourceObservations { get; init; }
 
     /// <summary>Projects individual original fields at a historical or current boundary without renewing their times.</summary>
     /// <param name="cutoff">The latest permitted acquisition time.</param>
@@ -137,6 +153,7 @@ public sealed record TitleMetadataSnapshot
 
         var projection = this with
         {
+            TmdbId = ProjectSuppliedTmdb(Field),
             TvdbId = Field(TvdbId > 0 ? (int?)TvdbId : null, nameof(TvdbId)) ?? 0,
             ImdbId = Field(ImdbId, nameof(ImdbId)),
             GenreIds = Field(GenreIds, nameof(GenreIds)),
@@ -153,6 +170,9 @@ public sealed record TitleMetadataSnapshot
             ProductionCompanies = Field(ProductionCompanies, nameof(ProductionCompanies)),
             Networks = Field(Networks, nameof(Networks)),
             Overview = Field(Overview, nameof(Overview)),
+            Year = Field(Year, nameof(Year)),
+            CommunityRating = Field(CommunityRating, nameof(CommunityRating)),
+            PremiereDate = Field(PremiereDate, nameof(PremiereDate)),
             Credits = credits,
             SourceObservations = null
         };
@@ -165,6 +185,9 @@ public sealed record TitleMetadataSnapshot
             .ToImmutableDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
         return projection with { FetchedAtUtc = times.Values.Max(), FieldFetchedAtUtc = times.ToImmutable(), ConflictingValues = conflicts };
     }
+
+    private int ProjectSuppliedTmdb(Func<int?, string, int?> project)
+        => TmdbId > 0 && FieldFetchedAtUtc?.ContainsKey(nameof(TmdbId)) == true ? project(TmdbId, nameof(TmdbId)) ?? 0 : TmdbId;
 
     internal static TitleMetadataSnapshot FromDetail(SeerrMediaDetailResponse detail, string mediaType, DateTime fetchedAtUtc)
         => new()
@@ -186,8 +209,20 @@ public sealed record TitleMetadataSnapshot
             Networks = ProducerEvidence.Capture(detail.Networks, ProducerEvidence.NetworkKind),
             Credits = detail.Credits is null ? null : CreditMetadataCapture.External(detail.Credits, fetchedAtUtc, detail.Id, mediaType),
             Overview = detail.Overview,
+            Year = ProviderPremiere(detail, mediaType)?.Year,
+            CommunityRating = ProviderRating(detail.VoteAverageValue),
+            PremiereDate = ProviderPremiere(detail, mediaType),
             FetchedAtUtc = fetchedAtUtc
         };
+
+    internal static float? ProviderRating(double? value)
+        => value is { } rating && double.IsFinite(rating) && rating >= 0 ? (float)Math.Clamp(rating, 0, 10) : null;
+
+    private static DateTime? ProviderPremiere(SeerrMediaDetailResponse detail, string mediaType)
+    {
+        var value = mediaType == "tv" ? detail.FirstAirDate : detail.ReleaseDate;
+        return DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var date) ? date : null;
+    }
 
     /// <summary>Distinguishes a validated explicit list from an omitted or malformed provider field.</summary>
     /// <param name="genres">The actual detail field, not a filtered projection.</param>

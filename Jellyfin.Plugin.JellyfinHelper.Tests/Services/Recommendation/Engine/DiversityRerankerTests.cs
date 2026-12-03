@@ -11,6 +11,26 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public class DiversityRerankerTests
 {
+    [Theory]
+    [InlineData(null)]
+    [InlineData(42)]
+    public void ReservedExplorationPrefersAnUnexposedTitleWithoutChangingItsPrediction(int? seed)
+    {
+        var winner = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var repeated = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var fresh = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (winner, .99, "winner", "genre", null), (repeated, .85, "repeat", "genre", null), (fresh, .80, "fresh", "genre", null)
+        };
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(candidates, 2, new DiversityReranker.SelectionMetadata(
+            Seed: seed, ExposurePenalties: new Dictionary<Guid, double> { [repeated.Id] = .30 }));
+        Assert.Equal(new[] { winner.Id, fresh.Id }, selected.Select(entry => entry.Item.Id));
+        Assert.Equal(.99, selected[0].Score);
+        Assert.Equal(.80, selected[1].Score);
+        Assert.Equal(new[] { .99, .85, .80 }, candidates.Select(entry => entry.Score));
+    }
+
     [Fact]
     public void PublicationPenaltyRotatesComparableMatchesAndAllowsAMildReturnWithoutChangingModelScores()
     {

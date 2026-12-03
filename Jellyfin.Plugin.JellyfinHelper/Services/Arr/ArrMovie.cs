@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Arr;
@@ -30,4 +31,10 @@ public class ArrMovie
 
     /// <summary>Gets or sets the provider overview.</summary>
     public string? Overview { get; set; }
+
+    /// <summary>Gets or sets the explicitly supplied TMDb community rating, not an IMDb or critic-rating guess.</summary>
+    public float? CommunityRating { get; set; }
+
+    /// <summary>Gets or sets the explicitly supplied cinema premiere date.</summary>
+    public DateTime? PremiereDate { get; set; }
 }

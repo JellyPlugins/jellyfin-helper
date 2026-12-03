@@ -18,6 +18,343 @@ public sealed class TitleMetadataCacheTests
     private readonly Clock _clock = new();
     private readonly PluginConfiguration _config = new() { SeerrUrl = "https://seerr.example.test", SeerrApiKey = "encrypted-test-key" };
 
+    [Fact]
+    public void InheritingAnAliasOnlyPrimaryKeepsTheActualNativeLinkTimeInsteadOfRenewingOrDroppingItsWitness()
+    {
+        _config.SonarrInstances = [new() { Url = "https://sonarr.example.test", ApiKey = "sonarr-key" }];
+        var source = new MetadataSourceScope("sonarr", _config.SonarrInstances[0].Url, _config.SonarrInstances[0].ApiKey);
+        var cache = new TitleMetadataCache(clock: _clock);
+        var linked = _clock.Now;
+        cache.StoreSupplemental(_config, new TitleMetadataSnapshot { TvdbId = 123, MediaType = "tv", Year = 2010, FetchedAtUtc = linked }, source, null);
+        var mapped = cache.Get(_config, 77, "tv", 123)!;
+        _clock.Now = linked.AddDays(1);
+        var later = new TitleMetadataSnapshot { TvdbId = 123, MediaType = "tv", Overview = "later partial response", Source = mapped.Source, ObservationScope = mapped.ObservationScope, FetchedAtUtc = _clock.Now };
+        var reconciled = TitleMetadataCache.ReconcileSourceObservations([mapped, later], _clock.Now)!;
+        Assert.Equal(77, reconciled.TmdbId);
+        Assert.Equal(linked, reconciled.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.TmdbId)]);
+        Assert.Equal("later partial response", reconciled.Overview);
+        Assert.Equal(linked, mapped.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.TmdbId)]);
+    }
+
+    [Fact]
+    public void AFullPrimaryCacheRejectsSupplementsWithoutEvictionUntilAnExpiredCacheEntryCanReleaseCapacity()
+    {
+        _config.SonarrInstances = [new() { Url = "https://sonarr.example.test", ApiKey = "sonarr-key" }];
+        var source = new MetadataSourceScope("sonarr", _config.SonarrInstances[0].Url, _config.SonarrInstances[0].ApiKey);
+        var cache = new TitleMetadataCache(clock: _clock);
+        for (var id = 1; id <= 4096; id++) cache.Store(_config, DiagnosticObservation(id, _clock.Now));
+        var before = cache.CaptureStatistics();
+        Assert.Equal(4096, before.Entries);
+        var incoming = new TitleMetadataSnapshot { TmdbId = 10_000, MediaType = "tv", SourceGenres = ["Drama"], FetchedAtUtc = _clock.Now };
+        Assert.Null(cache.StoreSupplemental(_config, incoming, source, null));
+        Assert.Equal(before.Entries, cache.CaptureStatistics().Entries);
+        Assert.Equal(before.Evictions, cache.CaptureStatistics().Evictions);
+        Assert.Equal(before.CapacityRejections + 1, cache.CaptureStatistics().CapacityRejections);
+        Assert.NotNull(cache.Get(_config, 1, "tv"));
+
+        _clock.Now = _clock.Now.AddDays(31);
+        Assert.NotNull(cache.StoreSupplemental(_config, incoming with { FetchedAtUtc = _clock.Now }, source, null));
+        Assert.Equal(4096, cache.CaptureStatistics().Entries);
+        Assert.Equal(1, cache.CaptureStatistics().SupplementalEntries);
+        Assert.Equal(before.Evictions + 1, cache.CaptureStatistics().Evictions);
+        Assert.Equal("Drama", Assert.Single(cache.Get(_config, incoming.TmdbId, "tv")!.SourceGenres!.Value));
+    }
+
+    [Fact]
+    public void UpdatingAnExistingObservationUnderTheByteBudgetCannotEvictItsOwnKeyOrCorruptCacheAccounting()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        var overview = new string('x', 64 * 1024);
+        for (var id = 1; id <= 300; id++) cache.Store(_config, Snapshot() with { TmdbId = id, Overview = overview });
+        var before = cache.CaptureStatistics();
+        Assert.True(before.Evictions > 0);
+        Assert.NotNull(cache.Get(_config, 300, "movie"));
+        _clock.Now = _clock.Now.AddMinutes(1);
+        var updatedOverview = new string('x', 240 * 1024);
+
+        cache.Store(_config, Snapshot() with { TmdbId = 300, Overview = updatedOverview });
+
+        var after = cache.CaptureStatistics();
+        Assert.Equal(updatedOverview, cache.Get(_config, 300, "movie")!.Overview);
+        Assert.True(after.Evictions > before.Evictions);
+        Assert.Equal(before.Entries - (after.Evictions - before.Evictions), after.Entries);
+        Assert.Equal(before.CapacityRejections, after.CapacityRejections);
+        Assert.InRange(after.SerializedBytes, 1, 16 * 1024 * 1024);
+        Assert.Equal(0, after.SupplementalEntries);
+    }
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("cast")]
+    [InlineData("crew")]
+    public void LegacyObservationDiagnosticsKeepMissingAndIncompleteCreditsUnknownAndUseTheOriginalFallbackTimes(string credits)
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("legacy-diagnostic-fields.json");
+        var acquired = _clock.Now.AddDays(-8);
+        CreditMetadataSnapshot? captured = null;
+        if (credits != "none")
+        {
+            captured = new CreditMetadataSnapshot
+            {
+                TmdbId = 77,
+                Cast = credits == "cast" ? new CreditField { People = [], Complete = false, AcquiredAtUtc = acquired } : null,
+                Crew = credits == "crew" ? new CreditField { People = [], Complete = false, AcquiredAtUtc = acquired } : null
+            };
+        }
+
+        var raw = new TitleMetadataSnapshot
+        {
+            TmdbId = 77, SourceGenres = [], Year = 2010, CommunityRating = 0, FetchedAtUtc = acquired,
+            Credits = captured
+        };
+        var key = TitleMetadataCache.SeerrScope(_config, null) + ":movie:77";
+        files.AddFile(path, JsonSerializer.Serialize(new Dictionary<string, TitleMetadataSnapshot> { [key] = raw }, JsonDefaults.Options));
+        var cache = new TitleMetadataCache(fileSystem: files, cachePath: path, clock: _clock);
+        var coverage = cache.CaptureObservationCoverage(_config);
+        Assert.Equal(1, coverage.ActiveObservations);
+        var genre = Assert.Single(coverage.Fields, field => field.Field == nameof(TitleMetadataSnapshot.GenreIds));
+        Assert.Equal(1, genre.KnownOrExplicitlyEmpty);
+        Assert.Equal(1, genre.StaleWithinFallback);
+        Assert.All(coverage.Fields.Where(field => field.Field is "Cast" or "Crew"), field => Assert.Equal(0, field.KnownOrExplicitlyEmpty + field.Expired));
+        Assert.Equal(acquired, raw.FetchedAtUtc);
+        Assert.Null(raw.FieldFetchedAtUtc);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACurrentNativeAliasBridgeCannotBackdateTheProviderIdentityUsedForHistoricalNumerics(bool originalLinkAvailable)
+    {
+        _config.SonarrInstances = [new() { Url = "https://sonarr.example.test", ApiKey = "sonarr-key" }];
+        var source = new MetadataSourceScope("sonarr", _config.SonarrInstances[0].Url, _config.SonarrInstances[0].ApiKey);
+        var cache = new TitleMetadataCache(clock: _clock);
+        var cutoff = _clock.Now.AddDays(-1);
+        cache.StoreSupplemental(_config, new TitleMetadataSnapshot
+        {
+            TvdbId = 123, MediaType = "tv", Year = 2010, CommunityRating = 8, FetchedAtUtc = _clock.Now,
+            FieldFetchedAtUtc = ImmutableDictionary<string, DateTime>.Empty
+                .Add(nameof(TitleMetadataSnapshot.TvdbId), originalLinkAvailable ? cutoff.AddDays(-1) : _clock.Now)
+                .Add(nameof(TitleMetadataSnapshot.Year), cutoff.AddDays(-1))
+                .Add(nameof(TitleMetadataSnapshot.CommunityRating), cutoff.AddDays(-1))
+        }, source, null);
+        var mapped = Assert.IsType<TitleMetadataSnapshot>(cache.Get(_config, 77, "tv", 123));
+        var captured = new TitleScoringMetadataSnapshot { SourceItemId = Guid.NewGuid(), IsSeries = true, TmdbId = 77, TvdbId = 123, AcquiredAtUtc = _clock.Now }.WithSupplement(mapped);
+        Assert.Equal(2010, captured.ObservedYear(_clock.Now));
+        Assert.Equal(8f, captured.ObservedCommunityRating(_clock.Now));
+        Assert.Equal(originalLinkAvailable ? 2010 : null, captured.ObservedYear(cutoff));
+        Assert.Equal(originalLinkAvailable ? 8f : null, captured.ObservedCommunityRating(cutoff));
+        Assert.Equal(_clock.Now, captured.AcquiredAtUtc);
+    }
+
+    [Fact]
+    public void ANewAliasCannotEraseOlderVerifiedNumericsOrLendItsUnverifiedHistoricalRatingToThem()
+    {
+        _config.SonarrInstances = [new() { Url = "https://sonarr.example.test", ApiKey = "sonarr-key" }];
+        var source = new MetadataSourceScope("sonarr", _config.SonarrInstances[0].Url, _config.SonarrInstances[0].ApiKey);
+        var cache = new TitleMetadataCache(clock: _clock);
+        var cutoff = _clock.Now.AddDays(-1);
+        cache.StoreSupplemental(_config, new TitleMetadataSnapshot { TmdbId = 77, TvdbId = 123, MediaType = "tv", Year = 2010, FetchedAtUtc = cutoff.AddDays(-1) }, source, null);
+        cache.StoreSupplemental(_config, new TitleMetadataSnapshot
+        {
+            ImdbId = "tt1234567", MediaType = "tv", CommunityRating = 8, FetchedAtUtc = _clock.Now,
+            FieldFetchedAtUtc = ImmutableDictionary<string, DateTime>.Empty.Add(nameof(TitleMetadataSnapshot.CommunityRating), cutoff.AddDays(-1))
+        }, source, null);
+        var mapped = cache.Get(_config, 77, "tv", 123, "tt1234567");
+        var native = new TitleScoringMetadataSnapshot
+        {
+            SourceItemId = Guid.NewGuid(), IsSeries = true, TmdbId = 77, TvdbId = 123, ImdbId = "tt1234567", AcquiredAtUtc = _clock.Now
+        }.WithSupplement(mapped);
+        Assert.Equal(8f, native.ObservedCommunityRating(_clock.Now));
+        Assert.Equal(2010, native.ObservedYear(cutoff));
+        Assert.Null(native.ObservedCommunityRating(cutoff));
+        Assert.Equal(cutoff.AddDays(-1), native.SupplementalYearAtUtc);
+    }
+
+    [Fact]
+    public void ObservationDiagnosticsDistinguishFreshStaleExpiredAndExplicitlyEmptyEvidenceWithoutChangingTheCache()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        cache.Store(_config, DiagnosticObservation(1, _clock.Now));
+        cache.Store(_config, DiagnosticObservation(2, _clock.Now.AddDays(-8)));
+        cache.Store(_config, DiagnosticObservation(3, _clock.Now.AddDays(-29)));
+        _clock.Now = _clock.Now.AddDays(2);
+        var before = cache.CaptureStatistics();
+        var stamp = cache.CaptureExclusionStamp();
+
+        var coverage = cache.CaptureObservationCoverage(_config);
+
+        Assert.Equal(3, coverage.ActiveObservations);
+        Assert.Equal(11, coverage.Fields.Count);
+        Assert.All(coverage.Fields, field =>
+        {
+            Assert.Equal(2, field.KnownOrExplicitlyEmpty);
+            Assert.Equal(1, field.StaleWithinFallback);
+            Assert.Equal(1, field.Expired);
+        });
+        Assert.Equal(before, cache.CaptureStatistics());
+        Assert.Equal(stamp, cache.CaptureExclusionStamp());
+        Assert.Equal(0, Assert.IsType<TitleMetadataSnapshot>(cache.Get(_config, 1, "tv")).CommunityRating);
+    }
+
+    [Fact]
+    public void ObservationDiagnosticsUseEachFieldsOriginalTimeAndNeverCountInvalidValuesAsKnown()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        var metadata = DiagnosticObservation(1, _clock.Now) with
+        {
+            GenreIds = null, SourceGenres = [], Year = 0, PremiereDate = DateTime.MinValue,
+            SeriesLifecycle = "unrecognized", OriginalLanguage = "en",
+            FieldFetchedAtUtc = ImmutableDictionary<string, DateTime>.Empty
+                .Add(nameof(TitleMetadataSnapshot.SourceGenres), _clock.Now.AddDays(-8))
+                .Add(nameof(TitleMetadataSnapshot.Keywords), _clock.Now.AddDays(-8))
+                .Add(nameof(TitleMetadataSnapshot.OriginalLanguage), _clock.Now.AddDays(-29)),
+            Credits = new CreditMetadataSnapshot
+            {
+                TmdbId = 1, MediaType = "tv",
+                Cast = new CreditField { People = [], Complete = true, AcquiredAtUtc = _clock.Now.AddDays(-8) },
+                Crew = new CreditField { People = [], Complete = true, AcquiredAtUtc = _clock.Now.AddDays(-29) }
+            }
+        };
+        cache.Store(_config, metadata);
+        _clock.Now = _clock.Now.AddDays(2);
+
+        var fields = cache.CaptureObservationCoverage(_config).Fields.ToDictionary(field => field.Field);
+
+        foreach (var field in new[] { nameof(TitleMetadataSnapshot.GenreIds), nameof(TitleMetadataSnapshot.Keywords), "Cast" })
+        {
+            Assert.Equal(1, fields[field].KnownOrExplicitlyEmpty);
+            Assert.Equal(1, fields[field].StaleWithinFallback);
+            Assert.Equal(0, fields[field].Expired);
+        }
+
+        foreach (var field in new[] { nameof(TitleMetadataSnapshot.OriginalLanguage), "Crew" })
+        {
+            Assert.Equal(0, fields[field].KnownOrExplicitlyEmpty);
+            Assert.Equal(1, fields[field].Expired);
+        }
+
+        foreach (var field in new[] { nameof(TitleMetadataSnapshot.Year), nameof(TitleMetadataSnapshot.PremiereDate), nameof(TitleMetadataSnapshot.SeriesLifecycle) })
+        {
+            Assert.Equal(0, fields[field].KnownOrExplicitlyEmpty);
+            Assert.Equal(0, fields[field].Expired);
+        }
+
+        Assert.Equal(1, fields[nameof(TitleMetadataSnapshot.CommunityRating)].KnownOrExplicitlyEmpty);
+        Assert.Equal(0, fields[nameof(TitleMetadataSnapshot.CommunityRating)].StaleWithinFallback);
+        Assert.Equal(metadata.Credits.Crew!.AcquiredAtUtc, _clock.Now.AddDays(-31));
+    }
+
+    [Fact]
+    public void ObservationDiagnosticsRespectCurrentCredentialsLanguageAndWithdrawnSources()
+    {
+        var serverConfig = new ServerConfiguration { PreferredMetadataLanguage = "en" };
+        var server = new Mock<IServerConfigurationManager>();
+        server.SetupGet(value => value.Configuration).Returns(serverConfig);
+        _config.RadarrInstances = [new() { Url = "https://radarr.example.test", ApiKey = "arr-key" }];
+        _config.TraktSourcingEnabled = true;
+        var cache = new TitleMetadataCache(server.Object, clock: _clock) { TraktMetadataAvailable = _ => true };
+        cache.Store(_config, DiagnosticObservation(1, _clock.Now));
+        cache.StoreSupplemental(_config, DiagnosticObservation(2, _clock.Now), new("radarr", _config.RadarrInstances[0].Url, _config.RadarrInstances[0].ApiKey), "en");
+        cache.StoreSupplemental(_config, DiagnosticObservation(3, _clock.Now), new("trakt", "https://api.trakt.tv", "public-metadata"), null);
+        Assert.Equal(3, cache.CaptureObservationCoverage(_config).ActiveObservations);
+
+        serverConfig.PreferredMetadataLanguage = "de";
+        Assert.Equal(1, cache.CaptureObservationCoverage(_config).ActiveObservations);
+        serverConfig.PreferredMetadataLanguage = "en";
+        _config.SeerrApiKey = "replacement-key";
+        _config.RadarrInstances = [];
+        Assert.Equal(1, cache.CaptureObservationCoverage(_config).ActiveObservations);
+        _config.TraktSourcingEnabled = false;
+        var withdrawn = cache.CaptureObservationCoverage(_config);
+        Assert.Equal(0, withdrawn.ActiveObservations);
+        Assert.All(withdrawn.Fields, field => Assert.Equal(0, field.KnownOrExplicitlyEmpty + field.StaleWithinFallback + field.Expired));
+        Assert.Equal(3, cache.CaptureStatistics().Entries);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IdentityRejectedLookupsCountExactlyOneMissWhetherTheConflictIsWithinOrAcrossProviders(bool differentProviders)
+    {
+        _config.SonarrInstances = [new() { Url = "https://sonarr.example.test", ApiKey = "sonarr-key" }];
+        _config.TraktSourcingEnabled = true;
+        var cache = new TitleMetadataCache(clock: _clock) { TraktMetadataAvailable = _ => true };
+        var sonarr = new MetadataSourceScope("sonarr", _config.SonarrInstances[0].Url, _config.SonarrInstances[0].ApiKey);
+        cache.StoreSupplemental(_config, DiagnosticObservation(123, _clock.Now) with { TvdbId = 456 }, sonarr, null);
+        cache.StoreSupplemental(_config, DiagnosticObservation(999, _clock.Now) with { TvdbId = 456 }, differentProviders ? new("trakt", "https://api.trakt.tv", "public-metadata") : sonarr, null);
+        var before = cache.CaptureStatistics().Activity;
+
+        Assert.Null(cache.Get(_config, 0, "tv", 456));
+
+        var rejected = cache.CaptureStatistics().Activity;
+        Assert.Equal(before.Misses + 1, rejected.Misses);
+        Assert.Equal(before.Hits, rejected.Hits);
+        Assert.Equal(123, cache.Get(_config, 123, "tv", 456)!.TmdbId);
+        Assert.Equal(rejected.Hits + 1, cache.CaptureStatistics().Activity.Hits);
+        Assert.Equal(rejected.Misses, cache.CaptureStatistics().Activity.Misses);
+    }
+
+    private static TitleMetadataSnapshot DiagnosticObservation(int id, DateTime acquiredAtUtc) => new()
+    {
+        TmdbId = id, MediaType = "tv", GenreIds = [], Keywords = [], ProductionCompanies = [],
+        OriginalLanguage = "en", ProductionCountries = [], SeriesLifecycle = "Ended", Year = 2001,
+        CommunityRating = 0, PremiereDate = new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc), FetchedAtUtc = acquiredAtUtc,
+        Credits = new CreditMetadataSnapshot
+        {
+            TmdbId = id, MediaType = "tv",
+            Cast = new CreditField { People = [], Complete = true, AcquiredAtUtc = acquiredAtUtc },
+            Crew = new CreditField { People = [], Complete = true, AcquiredAtUtc = acquiredAtUtc }
+        }
+    };
+
+    [Fact]
+    public void LargeSupplementalCatalogCannotEvictRichPrimaryMetadata()
+    {
+        _config.RadarrInstances = [new ArrInstanceConfig { Url = "https://radarr.example.test", ApiKey = "arr-key" }];
+        var source = new MetadataSourceScope("radarr", _config.RadarrInstances[0].Url, _config.RadarrInstances[0].ApiKey);
+        var cache = new TitleMetadataCache(clock: _clock);
+        cache.Store(_config, Snapshot() with { Keywords = ["irreplaceable original keyword"], FetchedAtUtc = _clock.Now.AddDays(-1) });
+        for (var id = 1; id <= 5000; id++)
+        {
+            cache.StoreSupplemental(_config, new TitleMetadataSnapshot { TmdbId = id, MediaType = "movie", SourceGenres = ["Drama"], Overview = "narrow ARR observation", FetchedAtUtc = _clock.Now }, source, null);
+        }
+
+        var retained = Assert.IsType<TitleMetadataSnapshot>(cache.Get(_config, 123, "movie"));
+        Assert.Equal("irreplaceable original keyword", Assert.Single(retained.Keywords!.Value));
+        Assert.Equal(_clock.Now.AddDays(-1), retained.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Keywords)]);
+    }
+
+    [Fact]
+    public void OversizedIndividualObservationCannotReplacePreviouslyPersistedGoodMetadata()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("bounded-title-admission.json");
+        var cache = new TitleMetadataCache(fileSystem: files, cachePath: path, clock: _clock);
+        cache.Store(_config, Snapshot() with { Overview = "original complete metadata" });
+        Assert.True(cache.Save());
+        var acquired = _clock.Now;
+        _clock.Now = _clock.Now.AddMinutes(1);
+        cache.Store(_config, Snapshot() with { Overview = new string('x', 300 * 1024) });
+        Assert.Equal("original complete metadata", cache.Get(_config, 123, "movie")!.Overview);
+        Assert.Equal(acquired, cache.Get(_config, 123, "movie")!.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Overview)]);
+        Assert.True(cache.Save());
+        Assert.Equal("original complete metadata", new TitleMetadataCache(fileSystem: files, cachePath: path, clock: _clock).Get(_config, 123, "movie")!.Overview);
+    }
+
+    [Fact]
+    public void RejectedCorrectedIdentityCannotKeepServingTheOldIncompatibleAliases()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        cache.Store(_config, new TitleMetadataSnapshot { TmdbId = 123, TvdbId = 456, MediaType = "tv", Keywords = ["old title"], FetchedAtUtc = _clock.Now });
+        _clock.Now = _clock.Now.AddMinutes(1);
+        cache.Store(_config, new TitleMetadataSnapshot { TmdbId = 123, TvdbId = 789, MediaType = "tv", Overview = new string('x', 300 * 1024), FetchedAtUtc = _clock.Now });
+        Assert.Null(cache.Get(_config, 0, "tv", 456));
+        Assert.Null(cache.Get(_config, 123, "tv"));
+        Assert.InRange(cache.CaptureStatistics().SerializedBytes, 0, 16 * 1024 * 1024);
+        Assert.Equal(1, cache.CaptureStatistics().CapacityRejections);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -695,21 +1032,20 @@ public sealed class TitleMetadataCacheTests
     }
 
     [Fact]
-    public void OversizedSaveRetainsThePreviousRestartReadableFileAndTheInMemoryCache()
+    public void ByteBoundedAdmissionPersistsTheLatestAcceptedMetadataWithoutDroppingTheWholeSave()
     {
         var fs = new MockFileSystem();
         var path = Path.GetFullPath("oversized-titles.json");
         var cache = new TitleMetadataCache(fileSystem: fs, cachePath: path, clock: _clock);
         cache.Store(_config, Snapshot());
         Assert.True(cache.Save());
-        var previous = fs.File.ReadAllText(path);
         var overview = new string('x', 4096);
         for (var id = 1; id <= 4096; id++) cache.Store(_config, Snapshot() with { TmdbId = id, Overview = overview });
-        Assert.False(cache.Save());
-        Assert.Equal(previous, fs.File.ReadAllText(path));
+        Assert.True(cache.Save());
+        Assert.InRange(fs.FileInfo.New(path).Length, 1, 16 * 1024 * 1024);
         Assert.False(fs.File.Exists(path + ".tmp"));
         Assert.Equal(overview, cache.Get(_config, 4096, "movie")!.Overview);
-        Assert.NotNull(new TitleMetadataCache(fileSystem: fs, cachePath: path, clock: _clock).Get(_config, 123, "movie"));
+        Assert.Equal(overview, new TitleMetadataCache(fileSystem: fs, cachePath: path, clock: _clock).Get(_config, 4096, "movie")!.Overview);
     }
 
     [Fact]
@@ -1014,7 +1350,7 @@ public sealed class TitleMetadataCacheTests
         var acquired = _clock.Now;
         var overview = new string('x', 4096);
         for (var id = 1; id <= 4096; id++) cache.Store(_config, Snapshot() with { TmdbId = id, Overview = overview });
-        Assert.False(cache.Save());
+        Assert.True(cache.Save());
         _clock.Now = acquired.AddDays(31);
         cache.Store(_config, Snapshot() with { TmdbId = 4096, Overview = "fresh" });
         Assert.True(cache.Save());

@@ -34,6 +34,65 @@ public sealed class EngineLibraryMetadataTests : IDisposable
     private readonly string _tempDir;
 
     [Theory]
+    [InlineData(false, false, 0, true)]
+    [InlineData(true, false, 0, true)]
+    [InlineData(false, true, 0, true)]
+    [InlineData(true, true, 0, true)]
+    [InlineData(false, false, 31, true)]
+    [InlineData(true, false, 31, true)]
+    [InlineData(false, false, 0, false)]
+    [InlineData(true, false, 0, false)]
+    public void CurrentLibraryNumericGapsUseOnlyFreshSameTitleProviderEvidenceWithoutOverwritingNativeSnapshots(bool series, bool nativeKnown, int ageDays, bool identityMatches)
+    {
+        var now = DateTime.UtcNow;
+        var metadata = new TitleMetadataCache();
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("capture");
+        strategy.SetupGet(value => value.NameKey).Returns("capture");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns(.9);
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(new ScoreExplanation { FinalScore = .9, StrategyName = "capture" });
+        var harness = EngineTestFactory.Create(strategy.Object, titleMetadataCache: metadata);
+        using var engine = harness.Engine;
+        BaseItem candidate = series ? new Series() : new Movie();
+        candidate.Id = Guid.NewGuid();
+        candidate.Path = "/media/candidate";
+        candidate.Genres = ["Drama"];
+        candidate.ProviderIds["Tmdb"] = "123";
+        candidate.DateCreated = default;
+        if (nativeKnown)
+        {
+            candidate.CommunityRating = 0;
+            candidate.ProductionYear = 2015;
+            candidate.PremiereDate = new DateTime(2015, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+        }
+
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"], Year = 2020, LastPlayedDate = now.AddDays(-1) }] };
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        var episode = new Episode { Id = Guid.NewGuid(), SeriesId = candidate.Id, Path = "/media/candidate/1.mkv", ParentIndexNumber = 1, IndexNumber = 1 };
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (series && query.IncludeItemTypes.Contains(BaseItemKind.Episode)) return [episode];
+            return query.IncludeItemTypes.Contains(series ? BaseItemKind.Series : BaseItemKind.Movie) ? [candidate] : [];
+        });
+        var acquired = ageDays == 0 ? now.AddMinutes(-1) : now.AddDays(-ageDays);
+        metadata.Store(harness.ConfigService.Object.GetConfiguration(), TitleMetadataSnapshot.FromDetail(new SeerrMediaDetailResponse
+        {
+            Id = identityMatches ? 123 : 999, VoteAverage = 8, ReleaseDate = "2020-06-01", FirstAirDate = "2020-06-01"
+        }, series ? "tv" : "movie", acquired));
+        var actual = Assert.Single(Assert.Single(engine.GetAllRecommendations(1, TestContext.Current.CancellationToken)).Recommendations);
+        var available = nativeKnown || (identityMatches && ageDays < 30);
+        Assert.Equal(available, actual.ScoringFeatures!.HasRatingMetadata);
+        Assert.Equal(available, actual.ScoringFeatures.HasYearMetadata);
+        Assert.Equal(available, actual.ScoringFeatures.HasRecencyMetadata);
+        Assert.Equal(nativeKnown ? 0 : available ? .8 : .5, actual.ScoringFeatures.CombinedCriticScore, 12);
+        Assert.Equal(nativeKnown ? 2015 : null, actual.ScoringMetadata!.Year);
+        Assert.Equal(nativeKnown ? 0 : null, actual.ScoringMetadata.CommunityRating);
+        Assert.Equal(nativeKnown ? 2015 : null, candidate.ProductionYear);
+        Assert.Equal(nativeKnown ? 0 : null, candidate.CommunityRating);
+        Assert.False(actual.ScoringFeatures.HasLibraryAddedMetadata);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void CapturedLibraryCreditsKeepUnavailableReadsUnknownAndPropagateCancellation(bool cancelled)

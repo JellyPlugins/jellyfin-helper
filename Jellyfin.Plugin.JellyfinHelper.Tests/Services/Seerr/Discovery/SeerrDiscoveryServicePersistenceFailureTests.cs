@@ -45,7 +45,7 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
         Plugin.Instance!.Configuration.SeerrApiKey = "test-api-key";
         Plugin.Instance!.Configuration.RecommendationsTaskMode = TaskMode.Activate;
 
-        _handler = new ScriptedHttpHandler();
+        _handler = new ScriptedHttpHandler { EmptyStandardDiscoveryRoutes = true };
 
         _httpFactory = new Mock<IHttpClientFactory>();
         _httpFactory

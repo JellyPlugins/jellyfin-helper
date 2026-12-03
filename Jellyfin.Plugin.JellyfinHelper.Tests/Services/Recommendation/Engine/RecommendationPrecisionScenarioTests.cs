@@ -17,7 +17,8 @@ public sealed class RecommendationPrecisionScenarioTests
     {
         var measured = RecommendationPrecisionScenarios.Run(scenario, batch, reverse, DateTime.UtcNow, TestContext.Current.CancellationToken);
         Assert.Equal(12, measured.Selected);
-        Assert.InRange(measured.InterestMatches, 11, 12);
+        if (scenario == "children") Assert.Equal(measured.Selected, measured.InterestMatches);
+        else Assert.InRange(measured.InterestMatches, 11, 12);
         Assert.Equal(measured.Scores.OrderByDescending(score => score), measured.Scores);
         if (scenario == "mixed")
         {

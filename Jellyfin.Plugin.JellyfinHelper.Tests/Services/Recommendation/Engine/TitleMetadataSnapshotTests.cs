@@ -141,4 +141,32 @@ public sealed class TitleMetadataSnapshotTests
         Assert.Null(ContentAffinityResolver.ResolveSeriesStatus(new MediaBrowser.Controller.Entities.Movies.Movie(), metadata));
         Assert.Null(series.EndDate);
     }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 31)]
+    [InlineData(false, -1)]
+    public void SeriesLifecycleTrainingAndServingUseTheSameDatedSameTitleEvidence(bool nativeKnown, int ageDays)
+    {
+        var now = DateTime.UtcNow;
+        var series = new Series { Id = Guid.NewGuid(), ProviderIds = new() { ["Tmdb"] = "123", ["Tvdb"] = "456" } };
+        if (nativeKnown) series.Status = MediaBrowser.Model.Entities.SeriesStatus.Continuing;
+        var acquired = ageDays == 0 ? now.AddMinutes(-1) : now.AddDays(-ageDays);
+        var metadata = new TitleMetadataSnapshot { TmdbId = 123, TvdbId = 456, MediaType = "tv", SeriesLifecycle = "Ended", FetchedAtUtc = acquired };
+        var row = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory.WatchedItemInfo
+        {
+            ItemId = series.Id, ItemType = "Series", TmdbId = 123, SeriesTmdbId = 123,
+            Played = true, LastPlayedDate = now, Genres = ["Drama"],
+            SeriesStatus = ContentAffinityResolver.ResolveSeriesStatus(series), TitleMetadata = metadata,
+            ScoringMetadata = TitleScoringMetadataSnapshot.Capture(series, now.AddTicks(-1))
+        };
+        var profile = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory.UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [row] };
+        var expected = EngineConstants.ComputeSeriesCompletability(true, ContentAffinityResolver.ResolveSeriesStatus(series, metadata), false);
+        var trained = Assert.Single(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training.TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples);
+        Assert.Equal(expected, trained.Features.SeriesCompletability);
+        Assert.Equal("Ended", metadata.SeriesLifecycle);
+        Assert.Null(series.EndDate);
+        Assert.Equal(nativeKnown ? "Continuing" : null, row.SeriesStatus);
+    }
 }

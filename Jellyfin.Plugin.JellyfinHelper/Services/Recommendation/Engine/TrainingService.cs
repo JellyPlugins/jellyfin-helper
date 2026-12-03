@@ -191,7 +191,7 @@ internal sealed class TrainingService : IDisposable
             }
 
             var priorAcceptanceIds = priorAcceptance.ToHashSet();
-            var preparedModels = new Dictionary<Guid, EnsembleScoringStrategy>();
+            var preparedModels = new Dictionary<Guid, EnsembleScoringStrategy?>();
             foreach (var group in pooled.GroupBy(example => example.UserId).Where(group => group.Key != Guid.Empty))
             {
                 SplitHeldOut(group.ToList(), out var personalFit, out var personalHoldout);
@@ -200,12 +200,17 @@ internal sealed class TrainingService : IDisposable
                     continue;
                 }
 
-                var personal = registry.GetOrCreateTrainableEnsembleForUser(group.Key);
+                var personal = GetPersonalTrainingModel(registry, group.Key);
+                preparedModels[group.Key] = personal;
+                if (personal is null)
+                {
+                    continue;
+                }
+
                 personal.InitializeTrainingPrior(learnedPrior, globalEnsemble.GetDiagnosticsSnapshot().ModelFeatureDerivationVersion);
                 personal.SetPinnedNeuralTrainingPrior(neuralPrior);
                 personal.SetSeedAcceptanceObservations(personalHoldout.Where(row => priorAcceptanceIds.Contains(row.ObservationId)
                     || (row.ObservationAliases?.Any(priorAcceptanceIds.Contains) ?? false)).Select(row => row.ObservationId).Distinct().ToArray());
-                preparedModels[group.Key] = personal;
             }
 
             if (incremental && globalExamples.Count >= EngineConstants.IncrementalMinExamplesThreshold)
@@ -286,10 +291,11 @@ internal sealed class TrainingService : IDisposable
         IPerUserEnsembleRegistry registry,
         List<TrainingExample> pooled,
         CancellationToken cancellationToken,
-        Dictionary<Guid, EnsembleScoringStrategy>? preparedModels = null)
+        Dictionary<Guid, EnsembleScoringStrategy?>? preparedModels = null)
     {
         var trainedUsers = 0;
         var skippedUsers = 0;
+        var deferredUsers = 0;
 
         foreach (var group in pooled.GroupBy(e => e.UserId))
         {
@@ -314,7 +320,13 @@ internal sealed class TrainingService : IDisposable
 
             var ensemble = preparedModels is not null && preparedModels.TryGetValue(group.Key, out var prepared)
                 ? prepared
-                : registry.GetOrCreateTrainableEnsembleForUser(group.Key);
+                : GetPersonalTrainingModel(registry, group.Key);
+            if (ensemble is null)
+            {
+                deferredUsers++;
+                continue;
+            }
+
             if (TrainStrategyOnExamples(ensemble, userFit, trainNeural: false, cancellationToken, userHoldout))
             {
                 trainedUsers++;
@@ -324,8 +336,21 @@ internal sealed class TrainingService : IDisposable
         _pluginLog.LogInfo(
             LogSource,
             $"Per-user training: {trainedUsers} users trained, {skippedUsers} below the " +
-            $"{PerUserEnsembleRegistry.PerUserModelThreshold}-example fitting threshold; existing incumbents retained on sparse input.",
+            $"{PerUserEnsembleRegistry.PerUserModelThreshold}-example fitting threshold, {deferredUsers} capacity-deferred; existing incumbents retained on sparse input.",
             _logger);
+    }
+
+    private EnsembleScoringStrategy? GetPersonalTrainingModel(IPerUserEnsembleRegistry registry, Guid userId)
+    {
+        try
+        {
+            return registry.GetOrCreateTrainableEnsembleForUser(userId);
+        }
+        catch (ResidentModelCapacityException)
+        {
+            _pluginLog.LogInfo(LogSource, $"Personal training deferred for user {userId:N}: resident model capacity is full; global training and other users remain eligible.", _logger);
+            return null;
+        }
     }
 
     /// <summary>

@@ -291,6 +291,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   ├── RecommendationControllerTests.cs
 │   ├── RecommendationControllerDiagnosticsTests.cs      # GET /Recommendations/Diagnostics/Ensemble: 200 populated DTO, Available=false on null, 503 when deactivated
 │   ├── RecommendationRankingDiagnosticsTests.cs         # Cache-only ranking diagnostics; never generate on a miss
+│   ├── MetadataDiagnosticsControllerTests.cs           # Read-only bounded source/cache health and 41-coordinate imputation, without fitting or history writes
 │   ├── TrashControllerTests.cs
 │   ├── TraktOfficialPluginControllerTests.cs           # OfficialPluginStatus mirrors the reader's presence probe (true/false)
 │   ├── UserActivityControllerTests.cs
@@ -372,6 +373,11 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── ExceptionExtensionsTests.cs    # IsFatal: OOM + StackOverflow → true; all other exception types → false
 │   │   ├── LanguageIdentityTests.cs       # Canonical code resolution, display names, tag cleaning, flag words
 │   │   ├── HttpResponseReaderTests.cs     # Size-bounded read: under/at/over limit (EOF probe at exact limit), Content-Length fast-reject, null, cancellation
+│   │   ├── ProviderRequestCoordinatorTests.cs # Shared Retry-After, user isolation, bounded response ownership/queue/scopes and cancellation
+│   │   ├── PluginDataManifestTests.cs       # Exact artifact selectors and real ancestry/link boundaries; foreign exports/media/keys stay outside ownership
+│   │   ├── PluginDataCleanerTests.cs        # Uninstall retention by unresolved owner, independent inspection failures and real reparse races
+│   │   ├── ResourceBudgetTests.cs          # Non-destructive full-batch/model/Trakt capacity deferral and invalid-bound guards
+│   │   ├── RuntimeResourceSamplerTests.cs  # Fresh host/cgroup-ancestor pressure, independent heap allowance and bounded GC fallback without forced collection
 │   │   ├── LimitedStreamTests.cs          # Direct stream tests: capability flags, sync/async read paths, over-limit throw, NotSupported members
 │   │   ├── SsrfGuardTests.cs              # Cloud metadata hosts blocked (incl. IPv6/case-insensitive); LAN/loopback/public allowed
 │   │   └── ReparsePointGuardTests.cs      # Fail-closed guard: non-existent/real-dir throws, delete action never invoked, entry left unchanged
@@ -530,6 +536,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │       └── TrainingFeatureComputerTests.cs    # Train/serve parity and prediction-time cutoffs for target and historical-series metadata
 │       ├── Playlist/              # Playlist sync tests
 │       │   ├── PlaylistExposureHistoryTests.cs # Dated publication, 14-day repeat utility and conservative persistence
+│       │   ├── PlaylistPublicationProofTests.cs # Original/delivered membership, bounded proof bytes and fail-closed owner/attempt/UTC validation
 │       │   ├── RecommendationPlaylistServiceTests.cs
 │       │   ├── RecommendationPlaylistServiceDeletionFallbackTests.cs # Fallback delete path + OperationCanceled rethrow
 │       │   └── RecommendationPlaylistServiceSecurityTests.cs # SECURITY: path-escape guard on managed playlist folders
@@ -676,6 +683,20 @@ Jellyfin.Plugin.JellyfinHelper/
 │   ├── ConfigurationSaveResponse.cs     # PUT /Configuration response: message + warnings list
 │   ├── ConnectionTestResponse.cs        # Arr/Seerr connection-test response: success flag + message
 │   ├── EnsembleDiagnosticsResponse.cs   # Read-only stored/effective user mix, coefficients, quality/maturity, and personal/global scope
+│   ├── MetadataDiagnosticsController.cs # Admin-only read of bounded source/cache/runtime health; no fetch, fit, history write or cleanup
+│   ├── MetadataDiagnosticsResponse.cs  # Versioned health, scoped-observation coverage and 41-coordinate imputation response
+│   ├── MetadataRuntimeState.cs         # Runtime pressure, resident models and bounded workers
+│   ├── MetadataProviderState.cs        # Shared HTTP response ownership, queue and deferrals
+│   ├── MetadataProviderScope.cs        # Credential-free hashed provider/app cooldown scope
+│   ├── MetadataProviderCounters.cs     # HTTP outcomes, explicitly separate from metadata completeness
+│   ├── MetadataTitleCacheState.cs      # Provider/config/language entry and byte admission state
+│   ├── MetadataCacheActivity.cs        # Projected lookup hits/misses and last persistence result
+│   ├── MetadataTitleCacheLimits.cs     # Declared title observation count and byte budgets
+│   ├── MetadataTraktCacheState.cs      # Bounded process-local personal/trending/backoff/fetch state
+│   ├── MetadataDetailCacheState.cs     # Byte-bounded raw details and shared acquisitions
+│   ├── MetadataObservationField.cs     # Known/empty, stale-fallback and expired fields per scoped observation
+│   ├── MetadataFeatureFrame.cs         # Last successful selection inputs, not historical precision or catalog completeness
+│   ├── MetadataFeatureCount.cs         # Raw versus model-imputed coordinate counts, including dependent interactions
 │   ├── FolderBrowserResponse.cs         # GET /Configuration/LibraryPaths response: list of LibraryPathEntry
 │   ├── LibraryEntry.cs                  # Library name + collectionType entry (used in LibraryListResponse)
 │   ├── LibraryListResponse.cs           # GET /Configuration/Libraries response: list of LibraryEntry
@@ -723,7 +744,16 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── LanguageIdentity.cs      # Shared language identity/aliases and strict language-only thematic exclusion
 │   │   ├── BatchFallbackHelper.cs   # try-batch/fall-back-per-item wrapper (Jellyfin 12+ batch APIs)
 │   │   ├── ExceptionExtensions.cs   # IsFatal() catch-filter: OOM + StackOverflow must never be swallowed
-│   │   ├── HttpResponseReader.cs    # Size-bounded HTTP body reader (LimitedStream) shared by Arr/Seerr; guards against OOM from unbounded responses
+│   │   ├── HttpResponseReader.cs    # Size-bounded provider bodies; ARR catalogs retain the 100-MiB compatibility allowance with streaming/full-population pressure admission
+│   │   ├── ResourceBudget.cs        # Runtime pressure admission without truncation, forced GC or historical-data deletion
+│   │   ├── ResourceUsage.cs         # Runtime/container memory and processor measurements
+│   │   ├── RuntimeResourceSampler.cs # Fresh host/current-cgroup/ancestor pressure with independent heap allowance; bounded GC fallback without forced collections
+│   │   ├── ProviderRequestCoordinator.cs # Bounded shared provider/app cooldown, queue and response-lifetime admission
+│   │   ├── ProviderResilienceHandler.cs # Full-response deadlines, body-completion backoff streaks and caller/timeout separation; no unsafe mutation replay
+│   │   ├── ProviderDeferredException.cs # Typed capacity/cooldown deferral preserving retry deadlines
+│   │   ├── PluginDataLifecycle.cs   # Uninstall-only write close/drain; normal operation retains histories
+│   │   ├── PluginDataManifest.cs    # Exact owned legacy/current/fallback/configuration artifacts and link-safe boundaries
+│   │   ├── PluginDataCleaner.cs     # Uninstall-only exact-file and empty-directory cleanup; no broad recursive deletes
 │   │   ├── LimitedStream.cs         # Read-only Stream wrapper that throws ResponseTooLargeException past a byte cap (EOF probe at exact limit)
 │   │   ├── ResponseTooLargeException.cs # Typed exception thrown by HttpResponseReader when a body exceeds the size limit
 │   │   ├── SsrfGuard.cs             # Shared SSRF guard: blocks cloud metadata hosts on every Arr/Seerr outbound path (controller + config-save)
@@ -764,7 +794,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── ContentScoring.cs    # Recency, rating, engagement scoring
 │   │   │   ├── ContentFitProfile.cs # Title-balanced semantic keywords; weak audience hints, not rating bans
 │   │   │   ├── ContentDescriptor.cs # Evidence-based content families, independent of language and parental permission
-│   │   │   ├── TitleMetadataSnapshot.cs # Immutable metadata, hashed scopes, flattened source observations and acquisition times
+│   │   │   ├── TitleMetadataSnapshot.cs # Immutable metadata, dated native alias bridges and lean per-source numeric witnesses for historical replay
 │   │   │   ├── MetadataSourceScope.cs # Captured provider scope; credentials are hashed for cache persistence
 │   │   │   ├── SupplementaryTitleMetadataService.cs # Optional scheduled ARR catalog metadata acquisition
 │   │   │   ├── TitleMetadataMerger.cs # Scoped freshness/replacement, independent-source provenance and conflict-safe projections
@@ -773,12 +803,14 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── ProviderStudioReference.cs # Provider/kind/ID entities; producer identity is independent of broadcaster names
 │   │   │   ├── ProducerEvidence.cs # Shared current/historical producer keys, unknown/empty semantics and legacy isolation
 │   │   │   ├── TitleMetadataCache.cs # Shared bounded provider-scoped metadata; scheduled refresh and persistence only
+│   │   │   ├── MetadataCoverage.cs # Two process-local selection frames; raw/model-imputed coordinates and explicit legacy classification
 │   │   │   └── EngineConstants.cs   # Shared constants (thresholds, windows)
 │   │   ├── Scoring/                 # Pluggable scoring strategies
 │   │   │   ├── IScoringStrategy.cs   # Also declares ITrainableStrategy (no separate file)
 │   │   │   ├── IStrategySelector.cs
 │   │   │   ├── IPerUserEnsembleRegistry.cs   # Per-user ensemble registry contract (per-user models + global fallback)
 │   │   │   ├── PerUserEnsembleRegistry.cs    # One mixture per user; immutable global Cold Start priors and personal Warm Start fitting
+│   │   │   ├── ResidentModelCapacityException.cs # Isolated personal-model admission deferral; read-side shared scoring keeps complete user batches available
 │   │   │   ├── EnsembleBlendBounds.cs        # Groups the per-user blend bounds (alpha min/max, genre-penalty floor) into one config-resolved value
 │   │   │   ├── HeuristicScoringStrategy.cs  # Fixed weights (rule-based)
 │   │   │   ├── LearnedScoringStrategy.cs    # Adaptive ML (SGD linear)
@@ -832,6 +864,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── PlaylistOwnerOperations.cs # Bounded per-owner creation, recovery and cleanup leases
 │   │   │   ├── PlaylistCreationJournal.cs # Durable pre-create ownership inventory and marking state
 │   │   │   ├── PlaylistExposureHistory.cs # Publication-only repeat utility, bounded history and durable recovery
+│   │   │   ├── PlaylistPublicationProof.cs # Original owner/attempt/publication membership, never current manual additions
 │   │   │   └── PlaylistSyncResult.cs
 │   │   ├── IRecommendationEngine.cs
 │   │   ├── IRecommendationCacheService.cs
@@ -1588,7 +1621,7 @@ imputation; undated opinions never gain freshness from publication. Current
 fitting uses permanent alias bindings and cannot warm-start across changed input
 contracts. Existing predictions and spent acceptance receipts remain unchanged.
 
-- `TitleScoringMetadataSnapshot.cs` - Actual acquisition of owning-title ratings, premiere and library-addition dates
+- `TitleScoringMetadataSnapshot.cs` - Actual owning-title acquisition plus identity-checked, originally dated per-source numeric evidence; recorded feature vectors stay unchanged
 - `TitleScoringMetadataSnapshotTests.cs` - Exact numeric capture, historical cutoffs and immutable recorded inputs
 
 Both learning strategies filter effective sample weights before minimum-data

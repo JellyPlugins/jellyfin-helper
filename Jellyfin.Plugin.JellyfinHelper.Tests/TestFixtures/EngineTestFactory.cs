@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
@@ -59,8 +60,9 @@ internal static class EngineTestFactory
     /// <param name="virtualItems">Optional production virtual-library detector.</param>
     /// <param name="choiceHistory">Optional observed-choice replay store.</param>
     /// <param name="publicationHistory">Optional publication inputs used only by scheduled fitting.</param>
+    /// <param name="resources">Optional deterministic runtime pressure admission.</param>
     /// <returns>A new <see cref="EngineHarness"/> containing the constructed engine instance and all its associated mock references.</returns>
-    internal static EngineHarness Create(IScoringStrategy? strategyOverride = null, ILinkedChildrenService? linkedChildren = null, TitleMetadataCache? titleMetadataCache = null, VirtualItemDetector? virtualItems = null, RecommendationChoiceHistory? choiceHistory = null, PlaylistExposureHistory? publicationHistory = null)
+    internal static EngineHarness Create(IScoringStrategy? strategyOverride = null, ILinkedChildrenService? linkedChildren = null, TitleMetadataCache? titleMetadataCache = null, VirtualItemDetector? virtualItems = null, RecommendationChoiceHistory? choiceHistory = null, PlaylistExposureHistory? publicationHistory = null, ResourceBudget? resources = null)
     {
         var watchHistory = new Mock<IWatchHistoryService>();
         watchHistory.Setup(w => w.GetAllUserWatchProfiles())
@@ -126,7 +128,8 @@ internal static class EngineTestFactory
         {
             VirtualItems = virtualItems,
             ChoiceHistory = choiceHistory,
-            PublicationHistory = publicationHistory
+            PublicationHistory = publicationHistory,
+            Resources = resources ?? new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8))
         };
 
         return new EngineHarness(

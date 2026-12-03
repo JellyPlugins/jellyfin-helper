@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.IO.Abstractions.TestingHelpers;
 using System.Reflection;
+using System.Text.Json;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
@@ -30,6 +32,116 @@ public class TrainingServiceTests
         _feedbackStoreMock.Setup(store => store.LoadAll()).Returns([]);
         _watchHistoryMock.Setup(history => history.GetAllUserIds()).Returns(() => _watchHistoryMock.Object.GetAllUserWatchProfiles().Select(profile => profile.UserId).ToArray());
     }
+
+    [Fact]
+    public void ResidentQuotaDuringPreparationDoesNotStopGlobalTrainingOrAnExistingUsersPersonalPass()
+    {
+        var rejected = new Guid(701, 0, 0, new byte[8]);
+        var existing = new Guid(702, 0, 0, new byte[8]);
+        var rejectedProfile = QuotaProfile(rejected);
+        var existingProfile = QuotaProfile(existing);
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([rejectedProfile, existingProfile]);
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "training-quota-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        using var global = new EnsembleScoringStrategy();
+        using var registry = new PerUserEnsembleRegistry(global, null, directory, new(.15, .65, .1), _pluginLogMock.Object)
+        {
+            MaximumResidentModels = 1, Resources = new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2147483648, 4))
+        };
+        var personal = registry.GetOrCreateTrainableEnsembleForUser(existing);
+        var rejectedPath = Path.Join(directory, $"ml_weights_{rejected:N}.json");
+        var original = JsonSerializer.Serialize(global.LearnedStrategy.CapturePredictionSnapshot().ExportParameters());
+        File.WriteAllText(rejectedPath, original);
+        using var service = CreateSut();
+        try
+        {
+            Assert.True(service.TrainPerUser(registry, [new RecommendationResult { UserId = rejected }, new RecommendationResult { UserId = existing }], cancellationToken: TestContext.Current.CancellationToken));
+            Assert.True(global.GetDiagnosticsSnapshot().TrainingExampleCount > 0);
+            Assert.True(personal.GetDiagnosticsSnapshot().TrainingExampleCount > 0);
+            Assert.Same(personal, registry.GetOrCreateTrainableEnsembleForUser(existing));
+            Assert.Equal(1, registry.ResidentModelCount);
+            Assert.Equal(original, File.ReadAllText(rejectedPath));
+            _pluginLogMock.Verify(log => log.LogInfo(It.IsAny<string>(), It.Is<string>(message => message.Contains(rejected.ToString("N"), StringComparison.Ordinal)
+                && message.Contains("capacity", StringComparison.OrdinalIgnoreCase)), _loggerMock.Object), Times.Once);
+        }
+        finally
+        {
+            registry.Dispose();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ResidentQuotaDuringPersonalFittingSkipsOnlyTheRejectedUserAndRetainsUnrelatedModels()
+    {
+        var rejected = new Guid(703, 0, 0, new byte[8]);
+        var existing = new Guid(704, 0, 0, new byte[8]);
+        using var global = new EnsembleScoringStrategy();
+        using var registry = new PerUserEnsembleRegistry(global, null, null, new(.15, .65, .1), _pluginLogMock.Object)
+        {
+            MaximumResidentModels = 2, Resources = new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2147483648, 4))
+        };
+        var personal = registry.GetOrCreateTrainableEnsembleForUser(existing);
+        var untouched = registry.GetOrCreateTrainableEnsembleForUser(new Guid(705, 0, 0, new byte[8]));
+        var original = JsonSerializer.Serialize(untouched.LearnedStrategy.CapturePredictionSnapshot().ExportParameters());
+        var rows = QuotaRows(rejected).Concat(QuotaRows(existing)).ToList();
+        using var service = CreateSut();
+        var phase = typeof(TrainingService).GetMethod("TrainPerUserModels", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Action<IPerUserEnsembleRegistry, List<TrainingExample>, CancellationToken, Dictionary<Guid, EnsembleScoringStrategy>?>>(service);
+        phase(registry, rows, TestContext.Current.CancellationToken, null);
+        Assert.True(personal.GetDiagnosticsSnapshot().TrainingExampleCount > 0);
+        Assert.Equal(original, JsonSerializer.Serialize(untouched.LearnedStrategy.CapturePredictionSnapshot().ExportParameters()));
+        Assert.Equal(2, registry.ResidentModelCount);
+        Assert.Same(personal, registry.GetOrCreateTrainableEnsembleForUser(existing));
+        _pluginLogMock.Verify(log => log.LogInfo(It.IsAny<string>(), It.Is<string>(message => message.Contains(rejected.ToString("N"), StringComparison.Ordinal)
+            && message.Contains("capacity", StringComparison.OrdinalIgnoreCase)), _loggerMock.Object), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PersonalTrainingDoesNotMisclassifyGlobalPressureOrUnexpectedFailuresAsResidentQuota(bool fittingPhase)
+    {
+        var user = new Guid(706, 0, 0, new byte[8]);
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([QuotaProfile(user)]);
+        using var global = new EnsembleScoringStrategy();
+        var registry = new Mock<IPerUserEnsembleRegistry>();
+        registry.Setup(value => value.GlobalEnsemble).Returns(global);
+        var cause = new InvalidOperationException("Global runtime pressure is not a resident-model quota rejection.");
+        registry.Setup(value => value.GetOrCreateTrainableEnsembleForUser(user)).Throws(cause);
+        using var service = CreateSut();
+        Action operation = () => service.TrainPerUser(registry.Object, [new RecommendationResult { UserId = user }], cancellationToken: TestContext.Current.CancellationToken);
+        if (fittingPhase)
+        {
+            var phase = typeof(TrainingService).GetMethod("TrainPerUserModels", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .CreateDelegate<Action<IPerUserEnsembleRegistry, List<TrainingExample>, CancellationToken, Dictionary<Guid, EnsembleScoringStrategy>?>>(service);
+            operation = () => phase(registry.Object, QuotaRows(user), TestContext.Current.CancellationToken, null);
+        }
+
+        Assert.Same(cause, Assert.Throws<InvalidOperationException>(operation));
+        Assert.Equal(0, global.GetDiagnosticsSnapshot().TrainingExampleCount);
+    }
+
+    private static UserWatchProfile QuotaProfile(Guid user)
+    {
+        var profile = CreateLargeProfile(user, 120);
+        for (var index = 0; index < profile.WatchedItems.Count; index++)
+        {
+            profile.WatchedItems[index].ItemId = new Guid(index + 1, 77, 0, new byte[8]);
+            profile.WatchedItems[index].ItemType = "Movie";
+            profile.WatchedItems[index].UserRating = index % 2 == 0 ? 9 : 2;
+        }
+
+        return profile;
+    }
+
+    private static List<TrainingExample> QuotaRows(Guid user)
+        => Enumerable.Range(1, 120).Select(index => new TrainingExample
+        {
+            UserId = user, HasStableObservationId = true, ObservationId = TrainingExample.CreateLibraryObservationId(user, new Guid(index, 77, 0, new byte[8])),
+            IsObserved = true, Label = index % 2 == 0 ? .9 : .2, GeneratedAtUtc = DateTime.UtcNow.AddDays(-1),
+            Features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = index % 2 == 0 ? .9 : .2 }
+        }).ToList();
 
     [Fact]
     public void UnseenPlaylistCandidatesCannotBecomeFittingNegativesWithoutAChronologicalObservedChoice()

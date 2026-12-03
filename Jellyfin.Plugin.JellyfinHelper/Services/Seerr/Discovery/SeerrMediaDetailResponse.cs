@@ -127,10 +127,12 @@ internal sealed class SeerrMediaDetailResponse
 
     /// <summary>Gets or sets movie release certifications using the provider's documented country/release structure.</summary>
     [JsonPropertyName("releases")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement Releases { get; set; }
 
     /// <summary>Gets or sets TV content certifications using the provider's documented country/rating structure.</summary>
     [JsonPropertyName("contentRatings")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement ContentRatings { get; set; }
 
     /// <summary>Gets or sets provider keywords, preserving their IDs and names as separate metadata.</summary>

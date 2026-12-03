@@ -187,14 +187,40 @@ internal static class ContentAffinityResolver
                 TmdbId = int.TryParse(item.ProviderIds.GetValueOrDefault("Tmdb"), out var id) ? id : 0,
                 TvdbId = TitleProviderIdentity.Tvdb(item), ImdbId = TitleProviderIdentity.Imdb(item), MediaType = "tv"
             };
-            return TitleProviderIdentity.Compatible(identity, metadata) && TitleProviderIdentity.SharesIdentity(identity, metadata)
-                ? NormalizeSeriesLifecycle(TitleMetadataCache.FreshProjection(metadata, DateTime.UtcNow)?.SeriesLifecycle)
-                : null;
+            return ResolveSeriesStatus(null, metadata, identity, DateTime.UtcNow);
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
             return null;
         }
+    }
+
+    /// <summary>Uses the same lifecycle evidence in live and historical scoring, with a bounded field-age window.</summary>
+    /// <param name="nativeStatus">Already captured native lifecycle, authoritative when known.</param>
+    /// <param name="metadata">The scoped provider observation, retaining its original field times.</param>
+    /// <param name="identity">Independently observed title identity, not the provider's own claimed link.</param>
+    /// <param name="cutoff">Actual scoring boundary, never today's clock for an earlier prediction.</param>
+    /// <returns>Confirmed native or same-title lifecycle, otherwise unknown.</returns>
+    internal static string? ResolveSeriesStatus(string? nativeStatus, TitleMetadataSnapshot? metadata, TitleMetadataSnapshot identity, DateTime cutoff)
+    {
+        if (identity.MediaType != "tv")
+        {
+            return null;
+        }
+
+        if (NormalizeSeriesLifecycle(nativeStatus) is { } native)
+        {
+            return native;
+        }
+
+        if (!string.IsNullOrWhiteSpace(nativeStatus))
+        {
+            return nativeStatus; // An explicit unsupported native state is not an absent state.
+        }
+
+        return metadata?.MediaType == "tv" && TitleProviderIdentity.Compatible(identity, metadata) && TitleProviderIdentity.SharesIdentity(identity, metadata)
+            ? NormalizeSeriesLifecycle(metadata.At(cutoff, cutoff.AddDays(-30))?.SeriesLifecycle)
+            : null;
     }
 
     /// <summary>

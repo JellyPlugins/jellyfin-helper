@@ -53,7 +53,7 @@ public sealed class PlaylistExposureHistoryTests
     public void CurrentProviderCorrectionsAndCopiesShareExposureButMovieTvAndUsersNeverDo()
     {
         var history = new PlaylistExposureHistory { Clock = new Clock(Start) };
-        history.RecordPublished(Owner, Guid.NewGuid(), [First with { TmdbId = 0 }]);
+        history.RecordPublished(Owner, Guid.NewGuid(), [First]);
         var corrected = First with { TmdbId = 12 };
         var duplicate = new PlaylistExposureHistory.Title(Guid.NewGuid(), 12, false);
         var staleProvider = new PlaylistExposureHistory.Title(Guid.NewGuid(), 11, false);
