@@ -116,6 +116,19 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     /// <inheritdoc />
     public EnsembleScoringStrategy GetEnsembleForUser(Guid userId)
     {
+        try
+        {
+            return GetEnsembleForUserCore(userId);
+        }
+        catch (ResidentModelCapacityException)
+        {
+            _pluginLog.LogDebug(LogSource, "Personal model capacity is full; shared scoring remains available and existing models/evidence are retained.", _logger);
+            return _globalEnsemble;
+        }
+    }
+
+    private EnsembleScoringStrategy GetEnsembleForUserCore(Guid userId)
+    {
         if (userId == Guid.Empty)
         {
             return _globalEnsemble;
@@ -202,7 +215,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
                 Resources.RequireCapacity();
                 if (_perUser.Count >= MaximumResidentModels)
                 {
-                    throw new InvalidOperationException("Resident personal-model capacity is full; new work deferred without removing models or history.");
+                    throw new ResidentModelCapacityException();
                 }
 
                 cached = new Lazy<EnsembleScoringStrategy>(() =>

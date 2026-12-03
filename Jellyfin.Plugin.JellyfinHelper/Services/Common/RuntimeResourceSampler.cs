@@ -14,52 +14,57 @@ internal sealed partial class RuntimeResourceSampler
     internal static readonly TimeSpan GcObservationLifetime = TimeSpan.FromSeconds(30);
     private readonly Func<ManagedSample> _managed;
     private readonly Func<SystemSample?> _system;
-    private readonly Func<DateTime> _now;
+    private readonly TimeProvider _clock;
     private readonly Lock _gate = new();
     private long _gcIndex = long.MinValue;
-    private DateTime _gcObservedAt;
+    private long _gcObservedAt;
 
     internal RuntimeResourceSampler()
-        : this(CaptureManaged, CaptureSystem, () => DateTime.UtcNow)
+        : this(CaptureManaged, CaptureSystem, TimeProvider.System)
     {
     }
 
-    internal RuntimeResourceSampler(Func<ManagedSample> managed, Func<SystemSample?> system, Func<DateTime> now)
+    internal RuntimeResourceSampler(Func<ManagedSample> managed, Func<SystemSample?> system, TimeProvider clock)
     {
         ArgumentNullException.ThrowIfNull(managed);
         ArgumentNullException.ThrowIfNull(system);
-        ArgumentNullException.ThrowIfNull(now);
+        ArgumentNullException.ThrowIfNull(clock);
         _managed = managed;
         _system = system;
-        _now = now;
+        _clock = clock;
     }
 
     internal ResourceUsage Capture()
     {
         var managed = _managed();
-        var now = _now();
+        var observedAt = _clock.GetTimestamp();
+        var system = _system();
         TimeSpan gcAge;
+        bool currentGc;
         lock (_gate)
         {
-            if (_gcIndex != managed.GcIndex)
+            if (managed.GcIndex > _gcIndex)
             {
                 _gcIndex = managed.GcIndex;
-                _gcObservedAt = now;
+                _gcObservedAt = observedAt;
             }
 
-            gcAge = now - _gcObservedAt;
+            currentGc = managed.GcIndex == _gcIndex;
+            gcAge = _clock.GetElapsedTime(_gcObservedAt);
         }
 
-        if (_system() is { TotalBytes: > 0, AvailableBytes: >= 0 } system)
+        // An OS probe can wait while another capture sees a newer collection.
+        // Admit GC indices and calculate age only after every external probe returns.
+        if (system is { TotalBytes: > 0, AvailableBytes: >= 0 } currentSystem)
         {
-            var allowance = managed.AvailableBytes > 0 ? Math.Min(managed.AvailableBytes, system.AllowanceBytes) : system.AllowanceBytes;
-            return new(system.TotalBytes - Math.Min(system.AvailableBytes, system.TotalBytes), system.TotalBytes, managed.HeapBytes, allowance, managed.Processors)
+            var allowance = managed.AvailableBytes > 0 ? Math.Min(managed.AvailableBytes, currentSystem.AllowanceBytes) : currentSystem.AllowanceBytes;
+            return new(currentSystem.TotalBytes - Math.Min(currentSystem.AvailableBytes, currentSystem.TotalBytes), currentSystem.TotalBytes, managed.HeapBytes, allowance, managed.Processors)
             {
-                MemoryEvidence = system.ContainerPressure ? "os-container-current" : "os-current", GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
+                MemoryEvidence = currentSystem.ContainerPressure ? "os-container-current" : "os-current", GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
             };
         }
 
-        var gcUsable = gcAge >= TimeSpan.Zero && gcAge <= GcObservationLifetime;
+        var gcUsable = currentGc && gcAge >= TimeSpan.Zero && gcAge <= GcObservationLifetime;
         // A stale high system-load sample must not permanently block a low current
         // heap when no fresh OS observation is available. Heap admission remains live.
         return new(gcUsable ? managed.LoadBytes : 0, gcUsable ? managed.ThresholdBytes : 0, managed.HeapBytes, managed.AvailableBytes, managed.Processors)
@@ -106,7 +111,7 @@ internal sealed partial class RuntimeResourceSampler
         {
             var limit = read(directory.Path + (directory.Unified ? "/memory.max" : "/memory.limit_in_bytes"));
             var usage = read(directory.Path + (directory.Unified ? "/memory.current" : "/memory.usage_in_bytes"));
-            current = ApplyContainerMemory(current, host.Value.TotalBytes, limit, usage);
+            current = ApplyContainerMemory(current, host.Value.TotalBytes, limit, usage, read(directory.Path + "/memory.stat"), directory.Unified);
         }
 
         return current;
@@ -207,7 +212,7 @@ internal sealed partial class RuntimeResourceSampler
         return normalized.Length == 0 ? "/" : normalized;
     }
 
-    internal static SystemSample? ParseLinuxMemory(string? memory, string? limit, string? usage)
+    internal static SystemSample? ParseLinuxMemory(string? memory, string? limit, string? usage, string? statistics = null, bool unified = true)
     {
         if (memory is null)
         {
@@ -221,10 +226,10 @@ internal sealed partial class RuntimeResourceSampler
             return null;
         }
 
-        return ApplyContainerMemory(new(total, available), total, limit, usage);
+        return ApplyContainerMemory(new(total, available), total, limit, usage, statistics, unified);
     }
 
-    private static SystemSample ApplyContainerMemory(SystemSample current, long hostTotal, string? limit, string? usage)
+    private static SystemSample ApplyContainerMemory(SystemSample current, long hostTotal, string? limit, string? usage, string? statistics, bool unified)
     {
         if (!long.TryParse(limit?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var containerLimit) || containerLimit <= 0 || containerLimit > hostTotal)
         {
@@ -234,7 +239,8 @@ internal sealed partial class RuntimeResourceSampler
         var allowance = Math.Min(current.AllowanceBytes, containerLimit);
         if (long.TryParse(usage?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var containerUsage) && containerUsage >= 0)
         {
-            var free = Math.Max(0, containerLimit - containerUsage);
+            var workingSet = containerUsage - ReclaimableFileCache(statistics, unified, containerUsage);
+            var free = Math.Max(0, containerLimit - workingSet);
             if ((double)free / containerLimit <= (double)current.AvailableBytes / current.TotalBytes)
             {
                 return new(containerLimit, free) { AllowanceBytes = allowance, ContainerPressure = true };
@@ -242,6 +248,68 @@ internal sealed partial class RuntimeResourceSampler
         }
 
         return current with { AllowanceBytes = allowance };
+    }
+
+    private static long ReclaimableFileCache(string? statistics, bool unified, long charge)
+    {
+        var hierarchicalInactive = unified ? null : StatBytes(statistics, "total_inactive_file");
+        var hierarchical = hierarchicalInactive.HasValue;
+        var inactive = hierarchicalInactive ?? StatBytes(statistics, "inactive_file");
+        if (inactive is not >= 0 || inactive > charge)
+        {
+            return 0; // Missing/inconsistent evidence cannot manufacture free memory.
+        }
+
+        var dirty = DirtyFileCache(statistics, unified, hierarchical);
+        var writeback = WritebackFileCache(statistics, unified, hierarchical);
+        if (dirty < 0 || writeback < 0)
+        {
+            return 0;
+        }
+
+        // Inactive filesystem cache is reclaimable, but dirty/writeback charges
+        // remain pressure. The hard cgroup limit independently bounds heap admission.
+        var clean = inactive.Value - Math.Min(inactive.Value, dirty);
+        return clean - Math.Min(clean, writeback);
+    }
+
+    private static long DirtyFileCache(string? statistics, bool unified, bool hierarchical)
+    {
+        var field = unified ? "file_dirty" : "dirty";
+        return StatBytes(statistics, hierarchical ? "total_dirty" : field) ?? -1;
+    }
+
+    private static long WritebackFileCache(string? statistics, bool unified, bool hierarchical)
+    {
+        var field = unified ? "file_writeback" : "writeback";
+        return StatBytes(statistics, hierarchical ? "total_writeback" : field) ?? -1;
+    }
+
+    private static long? StatBytes(string? statistics, string field)
+    {
+        long? found = null;
+        foreach (var line in (statistics ?? string.Empty).Split('\n'))
+        {
+            var separator = line.IndexOfAny([' ', '\t']);
+            if (line == field)
+            {
+                return -1; // A named counter with no value is malformed, even beside a valid duplicate.
+            }
+
+            if (separator <= 0 || line[..separator] != field)
+            {
+                continue;
+            }
+
+            if (found.HasValue)
+            {
+                return -1; // Duplicate kernel counters are not reliable reclamation evidence.
+            }
+
+            found = long.TryParse(line[(separator + 1)..].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) ? value : -1;
+        }
+
+        return found;
     }
 
     private static long ProcBytes(string memory, string field)

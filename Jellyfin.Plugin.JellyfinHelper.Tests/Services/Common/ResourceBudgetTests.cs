@@ -32,8 +32,8 @@ public sealed class ResourceBudgetTests
         EnsembleScoringStrategy? second = null;
         Exception? firstError = null;
         Exception? secondError = null;
-        var initial = new Thread(() => { try { first = registry.GetOrCreateTrainableEnsembleForUser(owner); } catch (Exception exception) { firstError = exception; } }) { IsBackground = true };
-        var joining = new Thread(() => { try { second = registry.GetOrCreateTrainableEnsembleForUser(owner); } catch (Exception exception) { secondError = exception; } }) { IsBackground = true };
+        var initial = new Thread(() => firstError = Record.Exception(() => first = registry.GetOrCreateTrainableEnsembleForUser(owner))) { IsBackground = true };
+        var joining = new Thread(() => secondError = Record.Exception(() => second = registry.GetOrCreateTrainableEnsembleForUser(owner))) { IsBackground = true };
         var bounds = Assert.IsType<Lock>(typeof(PerUserEnsembleRegistry).GetField("_blendBoundsLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
         try
         {
@@ -122,10 +122,46 @@ public sealed class ResourceBudgetTests
         var second = Guid.NewGuid();
         var one = registry.GetOrCreateTrainableEnsembleForUser(first);
         var two = registry.GetOrCreateTrainableEnsembleForUser(second);
-        Assert.Throws<InvalidOperationException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
+        Assert.Throws<ResidentModelCapacityException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
         Assert.Same(one, registry.GetOrCreateTrainableEnsembleForUser(first));
         Assert.Same(two, registry.GetOrCreateTrainableEnsembleForUser(second));
         Assert.Equal(2, registry.ResidentModelCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFullResidentQuotaDoesNotTurnGlobalPressureOrUnexpectedAdmissionErrorsIntoSharedScoring(bool unexpectedFailure)
+    {
+        var pressured = false;
+        var cause = new InvalidOperationException("Unexpected admission failure.");
+        var resources = new ResourceBudget(() =>
+        {
+            if (pressured && unexpectedFailure) throw cause;
+            return new ResourceUsage(pressured ? 99 : 0, 100, 0, 2147483648, 4);
+        });
+        using var global = new EnsembleScoringStrategy();
+        var fileSystem = new System.IO.Abstractions.TestingHelpers.MockFileSystem();
+        var root = Path.Join(Path.GetTempPath(), "opencode", "virtual-model-pressure-" + Guid.NewGuid().ToString("N"));
+        fileSystem.Directory.CreateDirectory(root);
+        using var registry = new PerUserEnsembleRegistry(global, null, root, new(.15, .65, .1), Mock.Of<IPluginLogService>(), fileSystem: fileSystem)
+        {
+            MaximumResidentModels = 1, Resources = resources
+        };
+        var existing = Guid.NewGuid();
+        var rejected = Guid.NewGuid();
+        var retained = registry.GetOrCreateTrainableEnsembleForUser(existing);
+        var model = Path.Join(root, $"ml_weights_{rejected:N}.json");
+        var original = System.Text.Json.JsonSerializer.Serialize(global.LearnedStrategy.CapturePredictionSnapshot().ExportParameters());
+        fileSystem.File.WriteAllText(model, original);
+        pressured = true;
+        var error = Assert.Throws<InvalidOperationException>(() => registry.GetScoringStrategyForUser(rejected));
+        if (unexpectedFailure) Assert.Same(cause, error);
+        else Assert.Contains("runtime memory pressure", error.Message, StringComparison.Ordinal);
+        Assert.Equal(1, registry.ResidentModelCount);
+        Assert.Same(retained, registry.GetOrCreateTrainableEnsembleForUser(existing));
+        Assert.Equal(original, fileSystem.File.ReadAllText(model));
+        Assert.Equal(unexpectedFailure ? 0 : 1, resources.Deferrals);
     }
 
     [Fact]

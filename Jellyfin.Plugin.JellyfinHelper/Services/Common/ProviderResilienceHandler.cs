@@ -30,6 +30,11 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
             response.Content = new ResponseLifetimeContent(response.Content, lease, deadline, coordinator);
             lease.TransferToResponse(); // The response, not header arrival or this method's scope, owns disposal.
             deadline.TransferToResponse();
+            if (request.Method == HttpMethod.Head || response.Content.Headers.ContentLength == 0)
+            {
+                coordinator.ObserveBodyCompletion(lease);
+            }
+
             return response;
         }
         catch (HttpRequestException exception)
@@ -79,7 +84,7 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
         private readonly RequestDeadline _deadline;
         private readonly ProviderRequestCoordinator _coordinator;
         private ProviderRequestCoordinator.Lease? _lease;
-        private int _readFailure;
+        private int _readOutcome;
 
         internal ResponseLifetimeContent(HttpContent inner, ProviderRequestCoordinator.Lease lease, RequestDeadline deadline, ProviderRequestCoordinator owner)
         {
@@ -110,6 +115,7 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
                     return true;
                 },
                 cancellationToken).ConfigureAwait(false);
+            ObserveCompletion();
         }
 
         private async Task<Stream> OpenBodyAsync(CancellationToken cancellationToken)
@@ -139,9 +145,17 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
 
         private void ObserveFailure()
         {
-            if (Interlocked.Exchange(ref _readFailure, 1) == 0 && _lease is { } lease)
+            if (Interlocked.CompareExchange(ref _readOutcome, 1, 0) == 0 && _lease is { } lease)
             {
                 _coordinator.ObserveReadFailure(lease);
+            }
+        }
+
+        internal void ObserveCompletion()
+        {
+            if (Interlocked.CompareExchange(ref _readOutcome, 2, 0) == 0 && _lease is { } lease)
+            {
+                _coordinator.ObserveBodyCompletion(lease);
             }
         }
 
@@ -243,8 +257,16 @@ internal sealed class ProviderResilienceHandler(ProviderRequestCoordinator coord
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-            => owner.ReadAsync(token => inner.ReadAsync(buffer, token), cancellationToken);
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var count = await owner.ReadAsync(token => inner.ReadAsync(buffer, token), cancellationToken).ConfigureAwait(false);
+            if (count == 0 && buffer.Length > 0)
+            {
+                owner.ObserveCompletion();
+            }
+
+            return count;
+        }
 
         public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
 

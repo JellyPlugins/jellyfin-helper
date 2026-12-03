@@ -60,6 +60,29 @@ public sealed class TitleMetadataCacheTests
         Assert.Equal("Drama", Assert.Single(cache.Get(_config, incoming.TmdbId, "tv")!.SourceGenres!.Value));
     }
 
+    [Fact]
+    public void UpdatingAnExistingObservationUnderTheByteBudgetCannotEvictItsOwnKeyOrCorruptCacheAccounting()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        var overview = new string('x', 64 * 1024);
+        for (var id = 1; id <= 300; id++) cache.Store(_config, Snapshot() with { TmdbId = id, Overview = overview });
+        var before = cache.CaptureStatistics();
+        Assert.True(before.Evictions > 0);
+        Assert.NotNull(cache.Get(_config, 300, "movie"));
+        _clock.Now = _clock.Now.AddMinutes(1);
+        var updatedOverview = new string('x', 240 * 1024);
+
+        cache.Store(_config, Snapshot() with { TmdbId = 300, Overview = updatedOverview });
+
+        var after = cache.CaptureStatistics();
+        Assert.Equal(updatedOverview, cache.Get(_config, 300, "movie")!.Overview);
+        Assert.True(after.Evictions > before.Evictions);
+        Assert.Equal(before.Entries - (after.Evictions - before.Evictions), after.Entries);
+        Assert.Equal(before.CapacityRejections, after.CapacityRejections);
+        Assert.InRange(after.SerializedBytes, 1, 16 * 1024 * 1024);
+        Assert.Equal(0, after.SupplementalEntries);
+    }
+
     [Theory]
     [InlineData("none")]
     [InlineData("cast")]

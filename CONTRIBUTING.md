@@ -749,7 +749,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── ResourceUsage.cs         # Runtime/container memory and processor measurements
 │   │   ├── RuntimeResourceSampler.cs # Fresh host/current-cgroup/ancestor pressure with independent heap allowance; bounded GC fallback without forced collections
 │   │   ├── ProviderRequestCoordinator.cs # Bounded shared provider/app cooldown, queue and response-lifetime admission
-│   │   ├── ProviderResilienceHandler.cs # Named-client admission and full-response deadlines with caller/timeout separation; no unsafe mutation replay
+│   │   ├── ProviderResilienceHandler.cs # Full-response deadlines, body-completion backoff streaks and caller/timeout separation; no unsafe mutation replay
 │   │   ├── ProviderDeferredException.cs # Typed capacity/cooldown deferral preserving retry deadlines
 │   │   ├── PluginDataLifecycle.cs   # Uninstall-only write close/drain; normal operation retains histories
 │   │   ├── PluginDataManifest.cs    # Exact owned legacy/current/fallback/configuration artifacts and link-safe boundaries
@@ -810,6 +810,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── IStrategySelector.cs
 │   │   │   ├── IPerUserEnsembleRegistry.cs   # Per-user ensemble registry contract (per-user models + global fallback)
 │   │   │   ├── PerUserEnsembleRegistry.cs    # One mixture per user; immutable global Cold Start priors and personal Warm Start fitting
+│   │   │   ├── ResidentModelCapacityException.cs # Isolated personal-model admission deferral; read-side shared scoring keeps complete user batches available
 │   │   │   ├── EnsembleBlendBounds.cs        # Groups the per-user blend bounds (alpha min/max, genre-penalty floor) into one config-resolved value
 │   │   │   ├── HeuristicScoringStrategy.cs  # Fixed weights (rule-based)
 │   │   │   ├── LearnedScoringStrategy.cs    # Adaptive ML (SGD linear)

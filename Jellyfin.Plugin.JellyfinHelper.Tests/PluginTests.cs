@@ -127,7 +127,7 @@ public sealed class PluginTests : IDisposable
         Directory.CreateDirectory(plugin.DataFolderPath);
         File.WriteAllText(cache, "original data still owned by a writer");
         File.WriteAllText(plugin.ConfigurationFilePath, "original configuration");
-        using var writer = Assert.IsAssignableFrom<IDisposable>(plugin.EnterDataMutation(cache));
+        using var writer = Assert.IsType<IDisposable>(plugin.EnterDataMutation(cache), exactMatch: false);
 
         plugin.OnUninstalling();
 
@@ -468,7 +468,7 @@ public sealed class PluginTests : IDisposable
     {
         var plugin = CreatePlugin();
         var path = Path.Join(_dataPath, relativePath);
-        using (var mutation = Assert.IsAssignableFrom<IDisposable>(plugin.EnterDataMutation(path)))
+        using (var mutation = Assert.IsType<IDisposable>(plugin.EnterDataMutation(path), exactMatch: false))
         {
             Assert.False(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
         }
@@ -711,7 +711,7 @@ public sealed class PluginTests : IDisposable
         var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
         Directory.CreateDirectory(plugin.DataFolderPath);
         File.WriteAllText(path, "original");
-        var lease = Assert.IsAssignableFrom<IDisposable>(plugin.EnterDataMutation(path));
+        var lease = Assert.IsType<IDisposable>(plugin.EnterDataMutation(path), exactMatch: false);
         var drain = plugin.DataLifecycle.CloseAndDrainAsync();
         Assert.False(drain.IsCompleted);
         Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late writer"));

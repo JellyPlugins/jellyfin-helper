@@ -2,11 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using Moq;
 using Xunit;
 
@@ -17,6 +22,66 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public sealed class EngineInstanceTests
 {
+    [Fact]
+    public void AResidentModelCapacityRejectionUsesSharedScoringWithoutDroppingAnyCompleteUsersBatchResult()
+    {
+        var root = Path.Join(Path.GetTempPath(), "opencode", "resident-capacity-batch-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var global = new EnsembleScoringStrategy();
+        var harness = EngineTestFactory.Create(global);
+        using var engine = harness.Engine;
+        using var registry = new PerUserEnsembleRegistry(global, null, root, new(.15, .65, .1), harness.PluginLog.Object)
+        {
+            MaximumResidentModels = 1, Resources = new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2147483648, 4))
+        };
+        var existing = Guid.NewGuid();
+        var rejected = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var parameters = global.LearnedStrategy.CapturePredictionSnapshot().ExportParameters();
+        Assert.True(LearnedScoringStrategy.IsValidParameters(parameters));
+        var model = Path.Join(root, $"ml_weights_{rejected:N}.json");
+        var original = JsonSerializer.Serialize(parameters);
+        var existingModel = Path.Join(root, $"ml_weights_{existing:N}.json");
+        File.WriteAllText(existingModel, original);
+        var retained = registry.GetOrCreateTrainableEnsembleForUser(existing);
+        File.WriteAllText(model, original);
+        var profiles = new Collection<UserWatchProfile>(new[] { existing, rejected, other }.Select(id => new UserWatchProfile
+        {
+            UserId = id, UserName = id.ToString("N"),
+            WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, PlayCount = 1, Genres = ["Drama"], LastPlayedDate = DateTime.UtcNow.AddDays(-1) }]
+        }).ToList());
+        BaseItem[] candidates =
+        [
+            new Movie { Id = Guid.NewGuid(), Name = "First drama", Path = "/media/first-drama.mkv", Genres = ["Drama"], ProductionYear = 2020, CommunityRating = 8 },
+            new Movie { Id = Guid.NewGuid(), Name = "Second drama", Path = "/media/second-drama.mkv", Genres = ["Drama"], ProductionYear = 2021, CommunityRating = 7 }
+        ];
+        harness.WatchHistory.Setup(value => value.GetAllUserWatchProfiles()).Returns(profiles);
+        harness.LibraryManager.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? candidates : []);
+        harness.PerUserRegistry.Setup(value => value.GetScoringStrategyForUser(It.IsAny<Guid>())).Returns((Guid id) => registry.GetScoringStrategyForUser(id));
+        try
+        {
+            var results = engine.GetAllRecommendations(2, TestContext.Current.CancellationToken);
+            Assert.Equal(3, results.Count);
+            Assert.Equal(profiles.Select(profile => profile.UserId).Order(), results.Select(result => result.UserId).Order());
+            Assert.All(results, result =>
+            {
+                Assert.Equal(2, result.Recommendations.Count);
+                Assert.Equal(candidates.Select(candidate => candidate.Id).Order(), result.Recommendations.Select(candidate => candidate.ItemId).Order());
+            });
+            Assert.Same(global, registry.GetScoringStrategyForUser(rejected));
+            Assert.Throws<ResidentModelCapacityException>(() => registry.GetOrCreateTrainableEnsembleForUser(rejected));
+            Assert.Same(retained, registry.GetOrCreateTrainableEnsembleForUser(existing));
+            Assert.Equal(1, registry.ResidentModelCount);
+            Assert.Equal(original, File.ReadAllText(model));
+            Assert.Equal(original, File.ReadAllText(existingModel));
+            Assert.Equal(0, registry.Resources.Deferrals);
+        }
+        finally
+        {
+            registry.Dispose();
+            Directory.Delete(root, recursive: true);
+        }
+    }
     [Fact]
     public async Task IncompleteProfilesCannotOverwriteTheScheduledRecommendationCacheOrPlaylists()
     {

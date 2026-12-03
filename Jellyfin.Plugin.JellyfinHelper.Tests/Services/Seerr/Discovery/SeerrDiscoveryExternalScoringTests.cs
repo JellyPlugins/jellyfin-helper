@@ -100,7 +100,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             }
         }));
         var method = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Task<bool> Enrich(int id) => Assert.IsAssignableFrom<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", new TmdbDiscoverItem { Id = id, MediaType = "movie" }, TestContext.Current.CancellationToken, false]));
+        Task<bool> Enrich(int id) => Assert.IsType<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", new TmdbDiscoverItem { Id = id, MediaType = "movie" }, TestContext.Current.CancellationToken, false]), exactMatch: false);
         var admitted = Enumerable.Range(1, 64).Select(Enrich).ToArray();
         try
         {
@@ -2424,7 +2424,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":77,\"genres\":[{\"id\":28,\"name\":\"Action\"}],\"keywords\":[]}") };
         }));
         var method = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Task<bool> Enrich(TmdbDiscoverItem candidate, CancellationToken token) => Assert.IsAssignableFrom<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", candidate, token, false]));
+        Task<bool> Enrich(TmdbDiscoverItem candidate, CancellationToken token) => Assert.IsType<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", candidate, token, false]), exactMatch: false);
         var first = new TmdbDiscoverItem { Id = 77, MediaType = "movie" };
         var initial = Enrich(first, TestContext.Current.CancellationToken);
         await entered.Task.WaitAsync(TestContext.Current.CancellationToken);

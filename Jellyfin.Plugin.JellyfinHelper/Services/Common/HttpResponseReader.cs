@@ -24,6 +24,18 @@ internal static class HttpResponseReader
 
     /// <summary>Bulk catalogs are streamed within this body budget, without a full JSON string or DTO-list copy.</summary>
     internal const int CatalogMaxBytes = DefaultMaxBytes;
+    private const string InvalidCatalog = "The provider catalog must be a JSON array without null rows; no partial catalog is returned.";
+
+    private enum CatalogRootState
+    {
+        BeforeRoot,
+        Slash,
+        LineComment,
+        LineCommentSeparatorLead,
+        LineCommentSeparatorContinuation,
+        BlockComment,
+        BlockStar
+    }
 
     internal static Task<T?> ReadJsonAsync<T>(HttpContent content, JsonSerializerOptions options, CancellationToken cancellationToken, long maxBytes = MetadataMaxBytes)
         => ReadJsonCoreAsync(content, maxBytes, (stream, token) => JsonSerializer.DeserializeAsync<T>(stream, options, token).AsTask(), cancellationToken);
@@ -35,7 +47,9 @@ internal static class HttpResponseReader
     internal static async Task<List<TOut>> ReadJsonArrayAsync<TIn, TOut>(HttpContent content, JsonSerializerOptions options, Func<TIn, TOut> project, ResourceBudget? resources, CancellationToken cancellationToken)
         where TIn : class
     {
+        ArgumentNullException.ThrowIfNull(content);
         ArgumentNullException.ThrowIfNull(project);
+        RequireCatalogCapacity(resources, cancellationToken); // Before opening/transcoding a potentially large first row.
         try
         {
             return await ReadJsonCoreAsync(
@@ -43,21 +57,22 @@ internal static class HttpResponseReader
                 CatalogMaxBytes,
                 async (stream, token) =>
                 {
+                    using var catalog = await OpenCatalogRootAsync(stream, options.ReadCommentHandling == JsonCommentHandling.Skip, token).ConfigureAwait(false);
+                    RequireCatalogCapacity(resources, token); // Root inspection may itself have waited for provider bytes.
                     var items = new List<TOut>();
-                    await foreach (var item in JsonSerializer.DeserializeAsyncEnumerable<TIn>(stream, options, token).ConfigureAwait(false))
+                    await foreach (var item in JsonSerializer.DeserializeAsyncEnumerable<TIn>(catalog, options, token).ConfigureAwait(false))
                     {
                         token.ThrowIfCancellationRequested();
                         if (item is null)
                         {
-                            throw new JsonException("The provider catalog contains a null row; no partial catalog is returned.");
-                        }
-
-                        if ((items.Count & 255) == 0)
-                        {
-                            RequireCatalogCapacity(resources);
+                            throw new JsonException(InvalidCatalog);
                         }
 
                         items.Add(project(item));
+                        if ((items.Count & 255) == 0)
+                        {
+                            RequireCatalogCapacity(resources, token);
+                        }
                     }
 
                     return items;
@@ -70,8 +85,74 @@ internal static class HttpResponseReader
         }
     }
 
-    private static void RequireCatalogCapacity(ResourceBudget? resources)
+    private static async Task<Stream> OpenCatalogRootAsync(Stream stream, bool skipComments, CancellationToken cancellationToken)
     {
+        var prefix = new byte[4096];
+        var count = await stream.ReadAtLeastAsync(prefix, 4, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+        var offset = prefix.AsSpan(0, count).StartsWith(new byte[] { 239, 187, 191 }) ? 3 : 0;
+        var state = CatalogRootState.BeforeRoot;
+        while (count > 0)
+        {
+            var index = CatalogRootOffset(prefix.AsSpan(offset, count - offset), skipComments, ref state);
+            if (index >= 0)
+            {
+                var start = offset + index;
+                return new PrefixStream(stream, prefix.AsMemory(start, count - start));
+            }
+
+            count = await stream.ReadAsync(prefix.AsMemory(), cancellationToken).ConfigureAwait(false);
+            offset = 0;
+        }
+
+        throw new JsonException(InvalidCatalog);
+    }
+
+    private static int CatalogRootOffset(ReadOnlySpan<byte> bytes, bool skipComments, ref CatalogRootState state)
+    {
+        for (var index = 0; index < bytes.Length; index++)
+        {
+            var value = bytes[index];
+            if (state == CatalogRootState.BeforeRoot && value == '[')
+            {
+                return index;
+            }
+
+            state = AdvanceCatalogRoot(state, value, skipComments);
+        }
+
+        return -1;
+    }
+
+    private static CatalogRootState AdvanceCatalogRoot(CatalogRootState state, byte value, bool skipComments)
+        => state switch
+        {
+            CatalogRootState.BeforeRoot => BeforeCatalogRoot(value, skipComments),
+            CatalogRootState.Slash => value switch { (byte)'/' => CatalogRootState.LineComment, (byte)'*' => CatalogRootState.BlockComment, _ => throw new JsonException(InvalidCatalog) },
+            CatalogRootState.LineCommentSeparatorLead when value == 0x80 => CatalogRootState.LineCommentSeparatorContinuation,
+            CatalogRootState.LineCommentSeparatorContinuation when value is 0xA8 or 0xA9 => throw new JsonException(InvalidCatalog),
+            CatalogRootState.LineComment or CatalogRootState.LineCommentSeparatorLead or CatalogRootState.LineCommentSeparatorContinuation => InCatalogLineComment(value),
+            CatalogRootState.BlockComment when value == '*' => CatalogRootState.BlockStar,
+            CatalogRootState.BlockStar when value == '/' => CatalogRootState.BeforeRoot,
+            CatalogRootState.BlockStar when value != '*' => CatalogRootState.BlockComment,
+            _ => state
+        };
+
+    private static CatalogRootState BeforeCatalogRoot(byte value, bool skipComments)
+        => value switch
+        {
+            9 or 10 or 13 or 32 => CatalogRootState.BeforeRoot,
+            (byte)'/' when skipComments => CatalogRootState.Slash,
+            _ => throw new JsonException(InvalidCatalog)
+        };
+
+    // Match Utf8JsonReader's rejection of U+2028/U+2029 in line comments,
+    // including separators split across chunks, without retaining a growing prefix.
+    private static CatalogRootState InCatalogLineComment(byte value)
+        => value switch { 10 or 13 => CatalogRootState.BeforeRoot, 0xE2 => CatalogRootState.LineCommentSeparatorLead, _ => CatalogRootState.LineComment };
+
+    private static void RequireCatalogCapacity(ResourceBudget? resources, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             resources?.RequireCapacity();

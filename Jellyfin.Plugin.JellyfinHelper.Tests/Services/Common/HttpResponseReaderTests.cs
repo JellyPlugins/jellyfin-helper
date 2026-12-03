@@ -17,6 +17,179 @@ public sealed class HttpResponseReaderTests
 {
     private const string TooLarge = "Response too large";
 
+    [Theory]
+    [InlineData("/* provider catalog */ []", true, true)]
+    [InlineData("// provider catalog\r\n []", true, true)]
+    [InlineData("/* provider catalog */ null", true, false)]
+    [InlineData("/* provider catalog */ []", false, false)]
+    [InlineData("/* unterminated", true, false)]
+    public async Task CatalogRootValidationPreservesConfiguredCommentHandlingWithoutAcceptingNull(string json, bool skipComments, bool valid)
+    {
+        using var content = new StringContent(json);
+        var options = new JsonSerializerOptions { ReadCommentHandling = skipComments ? JsonCommentHandling.Skip : JsonCommentHandling.Disallow };
+        var pending = HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, options, item => item["value"], TestContext.Current.CancellationToken);
+        if (valid) Assert.Empty(await pending);
+        else await Assert.ThrowsAsync<JsonException>(() => pending);
+    }
+
+    [Theory]
+    [InlineData("null", "utf-8", false, false)]
+    [InlineData("  \r\nnull", "utf-8", true, false)]
+    [InlineData("null", "utf-16", true, false)]
+    [InlineData("null", "utf-32BE", true, false)]
+    [InlineData("[]", "utf-8", false, true)]
+    [InlineData("[]", "utf-8", true, true)]
+    [InlineData("  []", "utf-16", false, true)]
+    [InlineData("[]", "utf-16", true, true)]
+    [InlineData("[]", "utf-16BE", false, true)]
+    [InlineData("[]", "utf-16BE", true, true)]
+    [InlineData("[]", "utf-32", false, true)]
+    [InlineData("[]", "utf-32", true, true)]
+    [InlineData("[]", "utf-32BE", true, true)]
+    public async Task CatalogRootMustBeAnArrayAfterCharsetAndBomDecoding(string body, string charset, bool bom, bool valid)
+    {
+        var encoding = charset == "utf-32BE" ? new UTF32Encoding(bigEndian: true, byteOrderMark: true) : Encoding.GetEncoding(charset);
+        var bytes = (bom ? encoding.GetPreamble() : []).Concat(encoding.GetBytes(body)).ToArray();
+        using var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = charset };
+        var operation = HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => item["value"], TestContext.Current.CancellationToken);
+        if (valid) Assert.Empty(await operation);
+        else await Assert.ThrowsAsync<JsonException>(() => operation);
+    }
+
+    [Fact]
+    public async Task CatalogPressureAdmissionRunsBeforeReadingOrDecodingTheFirstRow()
+    {
+        using var stream = new CountedCatalogStream("[{\"value\":\"known\"}]"u8.ToArray());
+        using var content = new StreamContent(stream);
+        var resources = new ResourceBudget(() => new ResourceUsage(99, 100, 0, 1000, 4));
+        var projected = 0;
+        await Assert.ThrowsAsync<ProviderDeferredException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => { projected++; return item["value"]; }, resources, TestContext.Current.CancellationToken));
+        Assert.Equal(0, stream.ReadCalls);
+        Assert.Equal(0, projected);
+        Assert.Equal(1, resources.Deferrals);
+    }
+
+    [Fact]
+    public async Task AnAlreadyCanceledCatalogReadMustNotOpenTheBodyOrCountAMemoryPressureDeferral()
+    {
+        using var stream = new CountedCatalogStream("[]"u8.ToArray());
+        using var content = new StreamContent(stream);
+        using var caller = new CancellationTokenSource();
+        await caller.CancelAsync();
+        var resources = new ResourceBudget(() => new ResourceUsage(99, 100, 0, 1000, 4));
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => item["value"], resources, caller.Token));
+        Assert.Equal(caller.Token, error.CancellationToken);
+        Assert.Equal(0, stream.ReadCalls);
+        Assert.Equal(0, resources.Deferrals);
+    }
+
+    [Fact]
+    public async Task PressureThatRisesWhileTheRootArrivesStopsBeforeTheSerializerOrFirstRowConverterStarts()
+    {
+        var pressured = false;
+        var converter = new CountedCatalogConverter();
+        var options = new JsonSerializerOptions();
+        options.Converters.Add(converter);
+        using var stream = new CountedCatalogStream("[{\"value\":\"known\"}]"u8.ToArray(), () => pressured = true);
+        using var content = new StreamContent(stream);
+        var resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 1000, 4));
+        await Assert.ThrowsAsync<ProviderDeferredException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, options, item => item["value"], resources, TestContext.Current.CancellationToken));
+        Assert.Equal(4, stream.BytesRead);
+        Assert.Equal(0, converter.ReadCalls);
+        Assert.Equal(1, resources.Deferrals);
+        pressured = false;
+        using var healthy = new StringContent("[{\"value\":\"known\"}]");
+        Assert.Equal("known", Assert.Single(await HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(healthy, options, item => item["value"], resources, TestContext.Current.CancellationToken)));
+        Assert.Equal(1, converter.ReadCalls);
+    }
+
+    private sealed class CountedCatalogConverter : System.Text.Json.Serialization.JsonConverter<Dictionary<string, string>>
+    {
+        internal int ReadCalls { get; private set; }
+
+        public override Dictionary<string, string>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            ReadCalls++;
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(ref reader);
+        }
+
+        public override void Write(Utf8JsonWriter writer, Dictionary<string, string> value, JsonSerializerOptions options)
+            => throw new NotSupportedException();
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4096)]
+    public async Task BomAndLongCommentsAcrossStreamChunksStillDeliverEveryArrayRow(int chunkSize)
+    {
+        var json = "\ufeff\r\n/*" + new string('x', 8192) + "*** not a terminator / continued */ // Grüße 🎬 – €\r\n\t [/* row */{\"value\":\"known\"}, {\"value\":\"second\"}] // end";
+        using var stream = new CountedCatalogStream(Encoding.UTF8.GetBytes(json), maximumChunk: chunkSize);
+        using var content = new StreamContent(stream);
+        var options = new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip };
+        var result = await HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, options, item => item["value"], TestContext.Current.CancellationToken);
+        Assert.Equal(new[] { "known", "second" }, result);
+        Assert.Equal(Encoding.UTF8.GetByteCount(json), stream.BytesRead);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("0")]
+    [InlineData("true")]
+    [InlineData("\"text\"")]
+    [InlineData("")]
+    [InlineData(" \r\n\t")]
+    [InlineData("/* closed */")]
+    [InlineData("/x []")]
+    [InlineData("/**/ null")]
+    public async Task EveryNonArrayOrMissingRootIsTheSameSchemaFailureAsANullRow(string json)
+    {
+        using var content = new StringContent(json);
+        using var nullRow = new StringContent("[null]");
+        var options = new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip };
+        var rootError = await Assert.ThrowsAsync<JsonException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, options, item => item["value"], TestContext.Current.CancellationToken));
+        var rowError = await Assert.ThrowsAsync<JsonException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(nullRow, options, item => item["value"], TestContext.Current.CancellationToken));
+        Assert.Equal(rowError.Message, rootError.Message);
+    }
+
+    [Theory]
+    [InlineData("\u2028", 1)]
+    [InlineData("\u2029", 2)]
+    [InlineData("\u2028", 4096)]
+    [InlineData("\u2029", 4096)]
+    [Trait("Category", "Security")]
+    public async Task SkippingLeadingCommentsMustStillRejectTheJsonReadersDangerousUnicodeLineSeparators(string separator, int chunkSize)
+    {
+        var bytes = Encoding.UTF8.GetBytes("// prefix" + separator + "\n[]");
+        var options = new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip };
+        using var reference = new MemoryStream(bytes);
+        await Assert.ThrowsAsync<JsonException>(async () =>
+        {
+            await foreach (var item in JsonSerializer.DeserializeAsyncEnumerable<Dictionary<string, string>>(reference, options, TestContext.Current.CancellationToken)) Assert.NotNull(item);
+        });
+        using var stream = new CountedCatalogStream(bytes, maximumChunk: chunkSize);
+        using var content = new StreamContent(stream);
+        await Assert.ThrowsAsync<JsonException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, options, item => item["value"], TestContext.Current.CancellationToken));
+    }
+
+    private sealed class CountedCatalogStream(byte[] bytes, Action? onRead = null, int maximumChunk = int.MaxValue) : MemoryStream(bytes)
+    {
+        internal int ReadCalls { get; private set; }
+        internal int BytesRead { get; private set; }
+        public override bool CanSeek => false;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var count = await base.ReadAsync(buffer[..Math.Min(buffer.Length, maximumChunk)], cancellationToken);
+            ReadCalls++;
+            BytesRead += count;
+            onRead?.Invoke();
+            return count;
+        }
+    }
+
     [Fact]
     public async Task AHealthyCatalogAboveFiftyThousandRowsIsNotSilentlyRejectedOrTruncated()
     {
@@ -52,7 +225,7 @@ public sealed class HttpResponseReaderTests
         using var content = new StringContent("[" + string.Join(',', Enumerable.Repeat("{\"value\":\"known\"}", 300)) + "]");
         var samples = 0;
         var projected = 0;
-        var resources = new ResourceBudget(() => new ResourceUsage(++samples == 1 ? 0 : 99, 100, 0, 1000, 4));
+        var resources = new ResourceBudget(() => new ResourceUsage(++samples <= 2 ? 0 : 99, 100, 0, 1000, 4));
         await Assert.ThrowsAsync<ProviderDeferredException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => { projected++; return item["value"]; }, resources, TestContext.Current.CancellationToken));
         Assert.Equal(256, projected);
         Assert.Equal(1, resources.Deferrals);

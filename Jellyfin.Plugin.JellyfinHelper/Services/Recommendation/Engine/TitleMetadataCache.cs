@@ -26,6 +26,7 @@ public sealed class TitleMetadataCache
     internal const int MetadataFallbackDays = 30;
     private const string MovieMediaType = "movie";
     private const string TraktSource = "trakt";
+    private const string SeerrSource = "seerr";
     private static readonly JsonSerializerOptions PersistenceOptions = new(JsonDefaults.Options) { WriteIndented = false };
     private readonly Lock _gate = new();
     private readonly Lock _persistenceGate = new();
@@ -368,7 +369,7 @@ public sealed class TitleMetadataCache
         }
 
         var scopes = ActiveSupplementalSources(config).Select(source => (source.Source, Scope: SourceDigest(source, source.Source == TraktSource ? null : language)))
-            .Append((Source: "seerr", Scope: SeerrScope(config, language))).ToHashSet();
+            .Append((Source: SeerrSource, Scope: SeerrScope(config, language))).ToHashSet();
         var observations = TitleMetadataMerger.Observations(snapshot)
             .Where(source => source.ObservationScope is not null && scopes.Contains((source.Source, source.ObservationScope)))
             .ToArray();
@@ -508,9 +509,9 @@ public sealed class TitleMetadataCache
             return false;
         }
 
-        var primarySource = merged.Source == "seerr";
+        var primarySource = merged.Source == SeerrSource;
         var count = _entries.Count - (_entries.ContainsKey(key) ? 1 : 0);
-        var existingSupplement = _entries.TryGetValue(key, out var replaced) && replaced.Source != "seerr";
+        var existingSupplement = _entries.TryGetValue(key, out var replaced) && replaced.Source != SeerrSource;
         var supplementCount = _supplementalCount - (existingSupplement ? 1 : 0);
         var remainingBytes = _serializedBytes - _entryBytes.GetValueOrDefault(key);
         var candidates = NeedsAdmissionRoom(count, remainingBytes + bytes, supplementCount, primarySource)
@@ -529,7 +530,7 @@ public sealed class TitleMetadataCache
             victims.Add(victim.Key);
             remainingBytes -= _entryBytes[victim.Key];
             count--;
-            if (victim.Value.Source != "seerr")
+            if (victim.Value.Source != SeerrSource)
             {
                 supplementCount--;
             }
@@ -555,7 +556,7 @@ public sealed class TitleMetadataCache
 
     private KeyValuePair<string, TitleMetadataSnapshot>[] EvictionCandidates(string key, bool primarySource, DateTime now)
         // Narrow catalogs never pay for admission by discarding usable Seerr observations.
-        => _entries.Where(pair => pair.Key != key && (primarySource || pair.Value.Source != "seerr" || !IsUsable(pair.Value.FetchedAtUtc, now)))
+        => _entries.Where(pair => pair.Key != key && (primarySource || pair.Value.Source != SeerrSource || !IsUsable(pair.Value.FetchedAtUtc, now)))
             .OrderBy(pair => EvictionPriority(pair.Value, now))
             .ThenBy(pair => _lastUsed.GetValueOrDefault(pair.Key, pair.Value.FetchedAtUtc))
             .ThenBy(pair => pair.Key, StringComparer.Ordinal).ToArray();
@@ -567,12 +568,12 @@ public sealed class TitleMetadataCache
             return 0;
         }
 
-        return snapshot.Source == "seerr" ? 2 : 1;
+        return snapshot.Source == SeerrSource ? 2 : 1;
     }
 
     private void RemoveEntry(string key)
     {
-        if (_entries.Remove(key, out var removed) && removed.Source != "seerr")
+        if (_entries.Remove(key, out var removed) && removed.Source != SeerrSource)
         {
             _supplementalCount--;
         }
@@ -963,7 +964,7 @@ public sealed class TitleMetadataCache
             var scopes = ActiveSupplementalSources(configuration).Select(source => (source.Source, Scope: SourceDigest(source, source.Source == TraktSource ? null : MetadataLanguage))).ToHashSet();
             if (!string.IsNullOrWhiteSpace(configuration.SeerrUrl) && !string.IsNullOrWhiteSpace(configuration.SeerrApiKey))
             {
-                scopes.Add(("seerr", SeerrScope(configuration, MetadataLanguage)));
+                scopes.Add((SeerrSource, SeerrScope(configuration, MetadataLanguage)));
             }
 
             var observed = _entries.Values.Where(snapshot => snapshot.ObservationScope is { } scope && scopes.Contains((snapshot.Source, scope))).ToArray();

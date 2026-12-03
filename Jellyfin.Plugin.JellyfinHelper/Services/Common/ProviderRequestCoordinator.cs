@@ -27,6 +27,8 @@ public sealed class ProviderRequestCoordinator : IDisposable
     private int _active;
     private long _deferred;
     private bool _disposed;
+    private bool _shutdownSignaled;
+    private bool _resourcesDisposed;
 
     /// <summary>Initializes a new instance of the <see cref="ProviderRequestCoordinator"/> class with bounded response lifetimes and queued requests.</summary>
     /// <param name="resources">The runtime pressure admission policy.</param>
@@ -59,15 +61,7 @@ public sealed class ProviderRequestCoordinator : IDisposable
     internal async Task<Lease> EnterAsync(HttpRequestMessage request, string provider, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            _resources.RequireCapacity();
-        }
-        catch (InvalidOperationException exception)
-        {
-            Interlocked.Increment(ref _deferred);
-            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, exception.Message);
-        }
+        RequireProviderCapacity();
 
         var key = ScopeKey(request, provider);
         ScopeState state;
@@ -118,6 +112,7 @@ public sealed class ProviderRequestCoordinator : IDisposable
 
             await _global.WaitAsync(linked.Token).ConfigureAwait(false);
             globalAcquired = true;
+            RequireProviderCapacity(); // Queued admission cannot rely on the pre-wait pressure sample.
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
@@ -145,7 +140,6 @@ public sealed class ProviderRequestCoordinator : IDisposable
             {
                 lease.HeaderSucceeded = true;
                 state.Successes++;
-                state.ConsecutiveFailures = 0;
                 return;
             }
 
@@ -177,14 +171,27 @@ public sealed class ProviderRequestCoordinator : IDisposable
     {
         lock (_gate)
         {
-            if (!lease.HeaderSucceeded)
+            if (!lease.HeaderSucceeded || lease.BodyFinalized)
             {
                 return; // A non-success HTTP response already owns its original failure/cooldown.
             }
 
             lease.HeaderSucceeded = false;
+            lease.BodyFinalized = true;
             lease.State.Successes--;
             Observe(lease, HttpStatusCode.ServiceUnavailable, null);
+        }
+    }
+
+    internal void ObserveBodyCompletion(Lease lease)
+    {
+        lock (_gate)
+        {
+            if (lease.HeaderSucceeded && !lease.BodyFinalized)
+            {
+                lease.BodyFinalized = true;
+                lease.State.ConsecutiveFailures = 0;
+            }
         }
     }
 
@@ -207,7 +214,6 @@ public sealed class ProviderRequestCoordinator : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        ScopeState[] states;
         lock (_gate)
         {
             if (_disposed)
@@ -216,10 +222,39 @@ public sealed class ProviderRequestCoordinator : IDisposable
             }
 
             _disposed = true;
+        }
+
+        try
+        {
+            _shutdown.Cancel();
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _shutdownSignaled = true;
+            }
+
+            DisposeResourcesIfDrained();
+        }
+    }
+
+    private void DisposeResourcesIfDrained()
+    {
+        ScopeState[] states;
+        lock (_gate)
+        {
+            if (!_disposed || !_shutdownSignaled || _admitted != _active || _resourcesDisposed)
+            {
+                return;
+            }
+
+            // No pending WaitAsync remains. Active response leases may still be
+            // released later, but Release never touches disposed permits after shutdown.
+            _resourcesDisposed = true;
             states = _scopes.Values.ToArray();
         }
 
-        _shutdown.Cancel();
         foreach (var state in states)
         {
             state.Dispose();
@@ -227,6 +262,18 @@ public sealed class ProviderRequestCoordinator : IDisposable
 
         _global.Dispose();
         _shutdown.Dispose();
+    }
+
+    private void RequireProviderCapacity()
+    {
+        try
+        {
+            _resources.RequireCapacity();
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw Defer(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, exception.Message);
+        }
     }
 
     private static string ScopeKey(HttpRequestMessage request, string provider)
@@ -287,6 +334,8 @@ public sealed class ProviderRequestCoordinator : IDisposable
                 _active--;
             }
         }
+
+        DisposeResourcesIfDrained();
     }
 
     internal sealed class Lease : IDisposable
@@ -306,6 +355,8 @@ public sealed class ProviderRequestCoordinator : IDisposable
         internal ScopeState State { get; }
 
         internal bool HeaderSucceeded { get; set; }
+
+        internal bool BodyFinalized { get; set; }
 
         internal bool IsResponseOwned => Volatile.Read(ref _responseOwned) != 0;
 

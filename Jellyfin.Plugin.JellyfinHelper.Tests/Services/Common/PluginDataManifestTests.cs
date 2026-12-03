@@ -34,7 +34,10 @@ public sealed class PluginDataManifestTests : IDisposable
     [InlineData("Trakt.xml", false)]
     [InlineData("movie.mkv", false)]
     public void ExactOwnedNamesDoNotTurnSharedPrefixesOrUnrecognizedArchivesIntoDeletionPermission(string template, bool expected)
-        => Assert.Equal(expected, PluginDataManifest.IsOwnedFile(Name(template)));
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        Assert.Equal(expected, PluginDataManifest.IsOwnedFile(Name(template)));
+    }
 
     [Theory]
     [InlineData("keys", "key-{D}.xml", true)]
@@ -56,7 +59,10 @@ public sealed class PluginDataManifestTests : IDisposable
     [InlineData("jellyfin-helper-feedback-recovery", ".admission-lock", true)]
     [InlineData("jellyfin-helper-request-intents", ".admission-lock", false)]
     public void OwnedDirectorySelectorsRequireTheCorrectGuidAndJournalSuffix(string directory, string template, bool expected)
-        => Assert.Equal(expected, PluginDataManifest.IsOwnedDirectoryFile(directory, Name(template)));
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        Assert.Equal(expected, PluginDataManifest.IsOwnedDirectoryFile(directory, Name(template)));
+    }
 
     [Fact]
     public void SharedDataOwnershipRejectsForeignKeysMediaAndRelativeOrSiblingPaths()

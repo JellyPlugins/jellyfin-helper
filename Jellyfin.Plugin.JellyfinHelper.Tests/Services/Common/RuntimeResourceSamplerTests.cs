@@ -6,6 +6,201 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 /// <summary>Current pressure, GC-sample expiry and container limits without manipulating real host load or forcing GC.</summary>
 public sealed class RuntimeResourceSamplerTests
 {
+    [Fact]
+    public async Task AnOlderConcurrentGcSampleCannotReplaceANewerHealthyObservationOrUseItsSupersededLoad()
+    {
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var calls = 0;
+        var sampler = new RuntimeResourceSampler(() =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                started.Set();
+                release.Wait(TestContext.Current.CancellationToken);
+                return new(4, 99, 100, 1, 1000, 4);
+            }
+
+            return new(5, 1, 100, 1, 1000, 4);
+        }, () => null, TimeProvider.System);
+        var older = Task.Factory.StartNew(sampler.Capture, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.False(sampler.Capture().IsPressured);
+            release.Set();
+            Assert.False((await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)).IsPressured);
+        }
+        finally
+        {
+            release.Set();
+            await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task ANewerCollectionObservedDuringAnotherCapturesOsProbeSupersedesItsOlderGcFallback()
+    {
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var managedCalls = 0;
+        var systemCalls = 0;
+        var sampler = new RuntimeResourceSampler(
+            () => Interlocked.Increment(ref managedCalls) == 1 ? new(4, 99, 100, 1, 1000, 4) : new(5, 1, 100, 1, 1000, 4),
+            () =>
+            {
+                if (Interlocked.Increment(ref systemCalls) == 1)
+                {
+                    started.Set();
+                    release.Wait(TestContext.Current.CancellationToken);
+                }
+
+                return null;
+            }, TimeProvider.System);
+        var older = Task.Factory.StartNew(sampler.Capture, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.False(sampler.Capture().IsPressured);
+            release.Set();
+            Assert.False((await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)).IsPressured);
+        }
+        finally
+        {
+            release.Set();
+            await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public void ASlowUnavailableOsProbeCannotExtendTheGcFallbackPastItsOriginalObservationWindow()
+    {
+        var clock = new SamplerClock();
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 4), () => { clock.Advance(TimeSpan.FromSeconds(40)); return null; }, clock);
+        var sample = sampler.Capture();
+        Assert.False(sample.IsPressured);
+        Assert.Equal("heap-current", sample.MemoryEvidence);
+        Assert.Equal(40, sample.GcObservationAgeSeconds);
+    }
+
+    [Fact]
+    public void AWallClockCorrectionIntoAnOldGcWindowCannotReviveItsExpiredPressure()
+    {
+        var clock = new SamplerClock();
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 4), () => null, clock);
+        Assert.True(sampler.Capture().IsPressured);
+        clock.Advance(TimeSpan.FromSeconds(40));
+        Assert.False(sampler.Capture().IsPressured);
+        clock.CorrectUtc(TimeSpan.FromSeconds(-30));
+        Assert.False(sampler.Capture().IsPressured);
+        Assert.True(sampler.Capture().GcObservationAgeSeconds > 30);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CleanInactiveFileCacheIsReclaimableButTheHardCgroupAllowanceAndNonReclaimablePressureRemain(bool unified)
+    {
+        var root = unified ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+        var files = new Dictionary<string, string>
+        {
+            ["/proc/meminfo"] = "MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\n",
+            [root + (unified ? "/memory.max" : "/memory.limit_in_bytes")] = "2147483648",
+            [root + (unified ? "/memory.current" : "/memory.usage_in_bytes")] = "2040109465",
+            [root + "/memory.stat"] = unified ? "inactive_file 1288490188\nfile_dirty 0\nfile_writeback 0\n" : "total_inactive_file 1288490188\ntotal_dirty 0\ntotal_writeback 0\n"
+        };
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1024, 8589934592, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), TimeProvider.System);
+        Assert.False(sampler.Capture().IsPressured);
+        Assert.Equal(2147483648, sampler.Capture().AvailableMemoryBytes);
+        files[root + "/memory.stat"] = unified ? "inactive_file 1288490188\nfile_dirty 1288490188\nfile_writeback 0\n" : "total_inactive_file 1288490188\ntotal_dirty 1288490188\ntotal_writeback 0\n";
+        Assert.True(sampler.Capture().IsPressured);
+        files[root + "/memory.stat"] = unified ? "inactive_file 0\n" : "total_inactive_file 0\n";
+        Assert.True(sampler.Capture().IsPressured);
+    }
+
+    [Theory]
+    [InlineData("inactive_file 1200\nfile_dirty 0\nfile_writeback 0\n", 1300)]
+    [InlineData("inactive_file 1200\nfile_dirty 100\nfile_writeback 200\n", 1000)]
+    [InlineData("inactive_file 1200\nfile_dirty 1200\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty 0\nfile_writeback 1200\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty 9223372036854775807\nfile_writeback 9223372036854775807\n", 100)]
+    [InlineData(null, 100)]
+    [InlineData("file_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty 0\n", 100)]
+    [InlineData("inactive_file -1\nfile_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1901\nfile_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 9223372036854775808\nfile_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\ninactive_file 1200\nfile_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\ninactive_file\nfile_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty -1\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty bad\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty 0\nfile_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty 0\nfile_writeback -1\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty 0\nfile_writeback bad\n", 100)]
+    [InlineData("inactive_file 1200\nfile_dirty 0\nfile_writeback 0\nfile_writeback 0\n", 100)]
+    [InlineData("unrelated 123\ninactive_file\ninactive_file_extra 1200\nfile_dirty 0\nfile_writeback 0\n", 100)]
+    [InlineData("inactive_file\t1200\nfile_dirty\t0\nfile_writeback\t0\n", 1300)]
+    public void CgroupCacheReclamationRequiresCompleteValidCountersAndNeverSubtractsDirtyOrWritebackCharges(string? statistics, long expectedFree)
+    {
+        var sample = RuntimeResourceSampler.ParseLinuxMemory("MemTotal: 8000 kB\nMemAvailable: 7200 kB\n", "2000", "1900", statistics);
+        Assert.NotNull(sample);
+        Assert.Equal(2000, sample.Value.TotalBytes);
+        Assert.Equal(expectedFree, sample.Value.AvailableBytes);
+        Assert.Equal(2000, sample.Value.AllowanceBytes);
+    }
+
+    [Theory]
+    [InlineData("total_inactive_file 1200\ntotal_dirty 100\ntotal_writeback 200\ninactive_file 1800\ndirty 0\nwriteback 0\n", 1000)]
+    [InlineData("inactive_file 1200\ndirty 100\nwriteback 200\n", 1000)]
+    [InlineData("total_inactive_file 1800\ntotal_writeback 0\ndirty 0\nwriteback 0\n", 100)]
+    [InlineData("total_inactive_file 1800\ntotal_dirty 0\ndirty 0\nwriteback 0\n", 100)]
+    [InlineData("total_inactive_file -1\ninactive_file 1800\ntotal_dirty 0\ntotal_writeback 0\n", 100)]
+    [InlineData("total_inactive_file 1800\ntotal_dirty bad\ndirty 0\ntotal_writeback 0\n", 100)]
+    [InlineData("total_inactive_file 1800\ntotal_dirty 0\ntotal_dirty 0\ndirty 0\ntotal_writeback 0\n", 100)]
+    public void CgroupV1HierarchicalCacheCountersCannotBeCombinedWithOnlyLocalDirtyEvidence(string statistics, long expectedFree)
+    {
+        var sample = RuntimeResourceSampler.ParseLinuxMemory("MemTotal: 8000 kB\nMemAvailable: 7200 kB\n", "2000", "1900", statistics, unified: false);
+        Assert.NotNull(sample);
+        Assert.Equal(expectedFree, sample.Value.AvailableBytes);
+        Assert.Equal(2000, sample.Value.AllowanceBytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SupersededGcLoadDoesNotHideTheSameCapturesLiveHeapOrOsPressure(bool osPressure)
+    {
+        var clock = new SamplerClock();
+        var sample = new RuntimeResourceSampler.ManagedSample(5, 1, 100, 1, 1000, 4);
+        RuntimeResourceSampler.SystemSample? system = null;
+        var sampler = new RuntimeResourceSampler(() => sample, () => system, clock);
+        Assert.False(sampler.Capture().IsPressured);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        sample = new(4, 99, 100, osPressure ? 1 : 800, 1000, 4);
+        if (osPressure) system = new(1000, 10);
+        var capture = sampler.Capture();
+        Assert.True(capture.IsPressured);
+        Assert.Equal(osPressure ? "os-current" : "heap-current", capture.MemoryEvidence);
+        Assert.Equal(osPressure ? 990 : 0, capture.MemoryLoadBytes);
+        Assert.Equal(10, capture.GcObservationAgeSeconds);
+        sample = new(5, 1, 100, 1, 1000, 4);
+        system = null;
+        Assert.False(sampler.Capture().IsPressured);
+        Assert.Equal(10, sampler.Capture().GcObservationAgeSeconds);
+    }
+
+    private sealed class SamplerClock : TimeProvider
+    {
+        private DateTimeOffset _utc = new(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _timestamp;
+        public override DateTimeOffset GetUtcNow() => _utc;
+
+        internal void Advance(TimeSpan elapsed) { _timestamp += elapsed.Ticks; _utc += elapsed; }
+        internal void CorrectUtc(TimeSpan correction) => _utc += correction;
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -33,7 +228,7 @@ public sealed class RuntimeResourceSamplerTests
         }
 
         var system = RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path));
-        var sampler = new RuntimeResourceSampler(() => new(4, 0, 1024000, 1, 1024000, 8), () => system, () => DateTime.UtcNow);
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 1024000, 1, 1024000, 8), () => system, TimeProvider.System);
         Assert.True(sampler.Capture().IsPressured);
         Assert.Equal(100000, sampler.Capture().AvailableMemoryBytes);
         Assert.Equal("os-container-current", sampler.Capture().MemoryEvidence);
@@ -138,7 +333,7 @@ public sealed class RuntimeResourceSamplerTests
     public void CurrentHostPressureCannotBeHiddenByLowUsageInsideASmallerContainer()
     {
         var system = RuntimeResourceSampler.ParseLinuxMemory("MemTotal: 1000 kB\nMemAvailable: 10 kB\n", "100000", "1000");
-        var sampler = new RuntimeResourceSampler(() => new(4, 0, 1024000, 1, 1024000, 8), () => system, () => DateTime.UtcNow);
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 1024000, 1, 1024000, 8), () => system, TimeProvider.System);
         var usage = sampler.Capture();
         Assert.True(usage.IsPressured);
         Assert.Equal(100000, usage.AvailableMemoryBytes);
@@ -148,7 +343,7 @@ public sealed class RuntimeResourceSamplerTests
     public void MissingContainerUsageDoesNotRemoveItsKnownHeapAllowance()
     {
         var system = RuntimeResourceSampler.ParseLinuxMemory("MemTotal: 1000 kB\nMemAvailable: 900 kB\n", "100000", null);
-        var sampler = new RuntimeResourceSampler(() => new(4, 0, 1024000, 80000, 1024000, 8), () => system, () => DateTime.UtcNow);
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 1024000, 80000, 1024000, 8), () => system, TimeProvider.System);
         Assert.Equal(100000, sampler.Capture().AvailableMemoryBytes);
         Assert.True(sampler.Capture().IsPressured);
     }
@@ -156,7 +351,7 @@ public sealed class RuntimeResourceSamplerTests
     [Fact]
     public void CurrentOsPressureUsesItsOwnDomainInsteadOfAnUnrelatedGcThreshold()
     {
-        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 8), () => new(1000, 900), () => DateTime.UtcNow);
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 8), () => new(1000, 900), TimeProvider.System);
         Assert.False(sampler.Capture().IsPressured);
         Assert.Equal(1000, sampler.Capture().MemoryThresholdBytes);
     }
@@ -164,10 +359,10 @@ public sealed class RuntimeResourceSamplerTests
     [Fact]
     public void AnUnchangedOldGcObservationCannotRejectARecoveredCurrentHeapForever()
     {
-        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 8), () => null, () => now);
+        var clock = new SamplerClock();
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 8), () => null, clock);
         Assert.True(sampler.Capture().IsPressured);
-        now += RuntimeResourceSampler.GcObservationLifetime + TimeSpan.FromSeconds(1);
+        clock.Advance(RuntimeResourceSampler.GcObservationLifetime + TimeSpan.FromSeconds(1));
         var recovered = sampler.Capture();
         Assert.False(recovered.IsPressured);
         Assert.Equal("heap-current", recovered.MemoryEvidence);
@@ -177,10 +372,10 @@ public sealed class RuntimeResourceSamplerTests
     [Fact]
     public void CurrentOsPressureStillRejectsWorkAndRecoveryIsVisibleWithoutAnotherCollection()
     {
-        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var clock = new SamplerClock();
         var free = 1L;
-        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 100, 8), () => new(100, free), () => now);
-        now += TimeSpan.FromMinutes(10);
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 100, 8), () => new(100, free), clock);
+        clock.Advance(TimeSpan.FromMinutes(10));
         var resources = new ResourceBudget(sampler.Capture);
         Assert.Throws<InvalidOperationException>(() => resources.RequireCapacity());
         free = 99;
@@ -192,10 +387,10 @@ public sealed class RuntimeResourceSamplerTests
     [Fact]
     public void CurrentHeapPressureRemainsActiveAfterTheGcSystemSampleExpires()
     {
-        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 800, 1000, 1), () => null, () => now);
+        var clock = new SamplerClock();
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 800, 1000, 1), () => null, clock);
         sampler.Capture();
-        now += TimeSpan.FromMinutes(1);
+        clock.Advance(TimeSpan.FromMinutes(1));
         Assert.True(sampler.Capture().IsPressured);
         Assert.Equal("heap-current", sampler.Capture().MemoryEvidence);
     }
@@ -230,7 +425,7 @@ public sealed class RuntimeResourceSamplerTests
     [Fact]
     public void ACurrentOsAllowanceDoesNotDependOnAnAvailableGcMemorySample()
     {
-        var sampler = new RuntimeResourceSampler(() => new(0, 0, 0, 1, 0, 4), () => new(1000, 900), () => DateTime.UtcNow);
+        var sampler = new RuntimeResourceSampler(() => new(0, 0, 0, 1, 0, 4), () => new(1000, 900), TimeProvider.System);
         var usage = sampler.Capture();
         Assert.Equal(1000, usage.AvailableMemoryBytes);
         Assert.Equal(100, usage.MemoryLoadBytes);
@@ -257,17 +452,19 @@ public sealed class RuntimeResourceSamplerTests
     }
 
     [Fact]
-    public void ANewCollectionRenewsOnlyTheGcFallbackAndClockRollbackDoesNotPinOldPressure()
+    public void ANewCollectionRenewsGcFallbackWhileUtcCorrectionCannotChangeItsElapsedAge()
     {
-        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var clock = new SamplerClock();
         var index = 4L;
-        var sampler = new RuntimeResourceSampler(() => new(index, 99, 100, 1, 1000, 8), () => null, () => now);
+        var sampler = new RuntimeResourceSampler(() => new(index, 99, 100, 1, 1000, 8), () => null, clock);
         Assert.True(sampler.Capture().IsPressured);
-        now += TimeSpan.FromMinutes(1);
+        clock.Advance(TimeSpan.FromMinutes(1));
         Assert.False(sampler.Capture().IsPressured);
         index++;
         Assert.True(sampler.Capture().IsPressured);
-        now -= TimeSpan.FromMinutes(1);
+        clock.CorrectUtc(TimeSpan.FromMinutes(-1));
+        Assert.True(sampler.Capture().IsPressured);
+        clock.Advance(TimeSpan.FromSeconds(31));
         Assert.False(sampler.Capture().IsPressured);
     }
 
