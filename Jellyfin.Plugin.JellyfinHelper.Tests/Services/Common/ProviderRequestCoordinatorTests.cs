@@ -12,6 +12,76 @@ public sealed class ProviderRequestCoordinatorTests
 {
     private static ResourceBudget Healthy() => new(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
 
+    [Theory]
+    [InlineData(429, false)]
+    [InlineData(429, true)]
+    [InlineData(503, false)]
+    [InlineData(503, true)]
+    public async Task ExcessiveProviderRetryAfterCannotBlockTheScopeBeyondTheMaximumCooldown(int status, bool httpDate)
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        using var coordinator = new ProviderRequestCoordinator(Healthy(), () => now, 1, 1, 1);
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
+        {
+            InnerHandler = new Handler((_, _) =>
+            {
+                var response = new HttpResponseMessage(++calls == 1 ? (HttpStatusCode)status : HttpStatusCode.OK) { Content = new StringContent("[]") };
+                if (calls == 1)
+                {
+                    if (httpDate) response.Headers.RetryAfter = new RetryConditionHeaderValue(new DateTimeOffset(now.AddYears(50)));
+                    else response.Headers.TryAddWithoutValidation("Retry-After", "2147483647");
+                }
+
+                return Task.FromResult(response);
+            })
+        });
+        using (var request = Request())
+        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
+        {
+            Assert.Equal((HttpStatusCode)status, response.StatusCode);
+        }
+
+        Assert.Equal(now.AddHours(1), Assert.Single(coordinator.CaptureStatistics().Scopes).RetryAtUtc);
+        now = now.AddHours(1).AddSeconds(-1);
+        using (var request = Request())
+        {
+            var deferred = await Assert.ThrowsAsync<ProviderDeferredException>(() => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken));
+            Assert.Equal(TimeSpan.FromSeconds(1), deferred.RetryAfter);
+        }
+
+        Assert.Equal(1, calls);
+        now = now.AddSeconds(2);
+        using var retryRequest = Request();
+        using var retry = await client.SendAsync(retryRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData("4000000000")]
+    [InlineData("-1")]
+    [InlineData("not-a-delay")]
+    [InlineData("0")]
+    public async Task UnparseableOrNonPositiveRetryAfterUsesTheBoundedFallback(string supplied)
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        using var coordinator = new ProviderRequestCoordinator(Healthy(), () => now, 1, 1, 1);
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
+        {
+            InnerHandler = new Handler((_, _) =>
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("[]") };
+                response.Headers.TryAddWithoutValidation("Retry-After", supplied);
+                return Task.FromResult(response);
+            })
+        });
+        using var request = Request();
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(now.AddSeconds(30), Assert.Single(coordinator.CaptureStatistics().Scopes).RetryAtUtc);
+    }
+
     [Fact]
     public async Task AQueuedRequestRechecksPressureAfterItsGlobalPermitAndReleasesTheRejectedReservation()
     {
@@ -987,9 +1057,11 @@ public sealed class ProviderRequestCoordinatorTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RetryAfterAppliesAcrossUsersSharingTheSameProviderAppAndExpiresAtTheRequestedDeadline(bool httpDate)
+    [InlineData(429, false)]
+    [InlineData(429, true)]
+    [InlineData(503, false)]
+    [InlineData(503, true)]
+    public async Task RetryAfterAppliesAcrossUsersSharingTheSameProviderAppAndExpiresAtTheRequestedDeadline(int status, bool httpDate)
     {
         var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         using var coordinator = new ProviderRequestCoordinator(Healthy(), () => now, 4, 8, 4);
@@ -999,13 +1071,13 @@ public sealed class ProviderRequestCoordinatorTests
             InnerHandler = new Handler((_, _) =>
             {
                 calls++;
-                var response = new HttpResponseMessage(calls == 1 ? HttpStatusCode.TooManyRequests : HttpStatusCode.OK) { Content = new StringContent("[]") };
+                var response = new HttpResponseMessage(calls == 1 ? (HttpStatusCode)status : HttpStatusCode.OK) { Content = new StringContent("[]") };
                 if (calls == 1) response.Headers.RetryAfter = httpDate ? new RetryConditionHeaderValue(new DateTimeOffset(now.AddSeconds(90))) : new RetryConditionHeaderValue(TimeSpan.FromSeconds(90));
                 return Task.FromResult(response);
             })
         });
         using (var request = Request())
-        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken)) Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken)) Assert.Equal((HttpStatusCode)status, response.StatusCode);
         now = now.AddSeconds(30);
         using (var request = Request("second-user"))
         {

@@ -18,6 +18,159 @@ public sealed class HttpResponseReaderTests
     private const string TooLarge = "Response too large";
 
     [Theory]
+    [InlineData("utf-8")]
+    [InlineData("utf-16")]
+    public async Task CatalogReadsProbeLinuxFilesOnlyOncePerReadWhileBothPressureChecksStillCaptureLiveManagedMemory(string charset)
+    {
+        var files = new Dictionary<string, string>
+        {
+            ["/proc/meminfo"] = "MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\n",
+            ["/proc/self/cgroup"] = "0::/\n",
+            ["/proc/self/mountinfo"] = "24 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
+            ["/sys/fs/cgroup/memory.max"] = "2147483648",
+            ["/sys/fs/cgroup/memory.current"] = "1024",
+            ["/sys/fs/cgroup/memory.stat"] = "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n"
+        };
+        var managedProbes = 0;
+        var systemProbes = 0;
+        var fileReads = 0;
+        var sampler = new RuntimeResourceSampler(
+            () => { managedProbes++; return new(4, 0, 0, 1024, 8589934592, 4); },
+            () =>
+            {
+                systemProbes++;
+                return RuntimeResourceSampler.CaptureLinuxMemory(path => { fileReads++; return files.GetValueOrDefault(path); });
+            }, new FixedCatalogClock());
+        var bytes = Encoding.GetEncoding(charset).GetBytes("[   {\"value\":\"" + new string('x', 32 * 1024) + "\"}]");
+        using var stream = new CountedCatalogStream(bytes, maximumChunk: 1024);
+        using var content = new StreamContent(stream);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = charset };
+        var resources = new ResourceBudget(sampler);
+        var result = await HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, new JsonSerializerOptions(), item => item["value"].Length, resources, TestContext.Current.CancellationToken);
+        Assert.Equal(32 * 1024, Assert.Single(result));
+        Assert.Equal(bytes.Length, stream.BytesRead);
+        Assert.True(stream.ReadCalls > 20);
+        Assert.Equal(stream.ReadCalls + 2, systemProbes); // Admission/root plus every post-read, including EOF.
+        Assert.Equal((2 * stream.ReadCalls) + 2, managedProbes);
+        Assert.Equal(6 * systemProbes, fileReads);
+        Assert.Equal(0, resources.Deferrals);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(6)]
+    [InlineData(17)]
+    public async Task EveryPendingCatalogReadUsesFreshOsPressureEvenInsideThePreReadReuseWindow(int pauseAtRead)
+    {
+        var free = 900L;
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1000, 4), () =>
+        {
+            Interlocked.Increment(ref systemProbes);
+            return new(1000, Volatile.Read(ref free));
+        }, new FixedCatalogClock());
+        using var stream = new PausedCatalogRowStream(Encoding.UTF8.GetBytes("[   {\"value\":\"" + new string('x', 64 * 1024) + "\"}]"), pauseAtRead, 1024);
+        using var content = new StreamContent(stream);
+        var resources = new ResourceBudget(sampler);
+        var converter = new CountedCatalogConverter();
+        var options = new JsonSerializerOptions();
+        options.Converters.Add(converter);
+        var pending = HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, options, item => item["value"].Length, resources, TestContext.Current.CancellationToken);
+        try
+        {
+            await stream.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            var probesAtWait = Volatile.Read(ref systemProbes);
+            Assert.Equal(pauseAtRead + 1, probesAtWait);
+            Volatile.Write(ref free, 10);
+            stream.Release.TrySetResult();
+            await Assert.ThrowsAsync<ProviderDeferredException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.Equal(probesAtWait + 1, Volatile.Read(ref systemProbes));
+            Assert.Equal(0, converter.ReadCalls);
+            Assert.Equal(1, resources.Deferrals);
+        }
+        finally
+        {
+            stream.Release.TrySetResult();
+            var completionError = await Record.ExceptionAsync(() => pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            if (completionError is not null) Assert.IsType<ProviderDeferredException>(completionError);
+        }
+    }
+
+    private sealed class FixedCatalogClock : TimeProvider
+    {
+        public override long GetTimestamp() => 0;
+    }
+
+    [Fact]
+    public async Task APreReadOsCacheHitStillRejectsLiveHeapPressureBeforeStartingTheNextBodyRead()
+    {
+        var managedProbes = 0;
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, ++managedProbes >= 5 ? 800 : 1, 1000, 4), () =>
+        {
+            systemProbes++;
+            return new(1000, 900);
+        }, new FixedCatalogClock());
+        using var stream = new CountedCatalogStream("[   {\"value\":\"known\"}]"u8.ToArray());
+        using var content = new StreamContent(stream);
+        var resources = new ResourceBudget(sampler);
+        var converter = new CountedCatalogConverter();
+        var options = new JsonSerializerOptions();
+        options.Converters.Add(converter);
+        await Assert.ThrowsAsync<ProviderDeferredException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, options, item => item["value"].Length, resources, TestContext.Current.CancellationToken));
+        Assert.Equal(1, stream.ReadCalls);
+        Assert.Equal(0, converter.ReadCalls);
+        Assert.Equal(5, managedProbes);
+        Assert.Equal(3, systemProbes);
+        Assert.Equal(1, resources.Deferrals);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SynchronousCatalogReadsAlsoCheckFreshPressureBeforeReturningBytes(bool pressureRises)
+    {
+        var free = 900L;
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1000, 4), () => { systemProbes++; return new(1000, free); }, new FixedCatalogClock());
+        var resources = new ResourceBudget(sampler);
+        resources.RequireCapacity();
+        using var source = new SynchronousPressureStream(() => { if (pressureRises) free = 10; });
+        var capacityType = typeof(HttpResponseReader).GetNestedType("CatalogCapacityStream", System.Reflection.BindingFlags.NonPublic)!;
+        using var capacity = Assert.IsType<Stream>(Activator.CreateInstance(capacityType,
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+            binder: null, args: [source, resources, TestContext.Current.CancellationToken], culture: null), exactMatch: false);
+        var bytes = new byte[2];
+        if (pressureRises)
+        {
+            Assert.Throws<ProviderDeferredException>(() => capacity.Read(bytes, 0, bytes.Length));
+        }
+        else
+        {
+            Assert.Equal(2, capacity.Read(bytes, 0, bytes.Length));
+            Assert.Equal("[]"u8.ToArray(), bytes);
+        }
+
+        Assert.Equal(1, source.ReadCalls);
+        Assert.Equal(2, systemProbes);
+        Assert.Equal(pressureRises ? 1 : 0, resources.Deferrals);
+    }
+
+    private sealed class SynchronousPressureStream(Action onRead) : MemoryStream("[]"u8.ToArray())
+    {
+        internal int ReadCalls { get; private set; }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = base.Read(buffer, offset, count);
+            ReadCalls++;
+            onRead();
+            return read;
+        }
+    }
+
+    [Theory]
     [InlineData("/* provider catalog */ []", true, true)]
     [InlineData("// provider catalog\r\n []", true, true)]
     [InlineData("/* provider catalog */ null", true, false)]
@@ -167,7 +320,7 @@ public sealed class HttpResponseReaderTests
         }
     }
 
-    private sealed class PausedCatalogRowStream(byte[] bytes) : MemoryStream(bytes)
+    private sealed class PausedCatalogRowStream(byte[] bytes, int pauseAtRead = 2, int maximumChunk = int.MaxValue) : MemoryStream(bytes)
     {
         private int _reads;
         internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -177,13 +330,13 @@ public sealed class HttpResponseReaderTests
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            if (++_reads == 2)
+            if (++_reads == pauseAtRead)
             {
                 Started.TrySetResult();
                 await Release.Task.WaitAsync(cancellationToken);
             }
 
-            var count = await base.ReadAsync(buffer, cancellationToken);
+            var count = await base.ReadAsync(buffer[..Math.Min(buffer.Length, maximumChunk)], cancellationToken);
             BytesRead += count;
             return count;
         }

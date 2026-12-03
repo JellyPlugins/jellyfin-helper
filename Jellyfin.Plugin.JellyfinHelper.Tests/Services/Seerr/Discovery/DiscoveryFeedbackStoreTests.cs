@@ -1599,14 +1599,18 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ANewSynchronousFeedbackActionCannotBorrowAnAlreadyReservedExecutionSlot(bool dismissal)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ANewSynchronousFeedbackActionCannotBorrowAnAlreadyReservedExecutionSlot(bool dismissal, bool callerWaitExpires)
     {
+        var waitClock = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
         {
+            WaitTimeProvider = waitClock,
             WriteFeedback = (path, contents) =>
             {
                 started.TrySetResult();
@@ -1624,10 +1628,21 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             if (dismissal) Assert.Throws<IOException>(() => store.RecordDismissed(user, 9000, "movie"));
             else Assert.Throws<IOException>(() => store.RecordRequested(user, 9000, "movie"));
             Assert.Equal(65, (int)typeof(DiscoveryFeedbackStore).GetField("_reservedWrites", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(store)!);
+            if (callerWaitExpires)
+            {
+                // A bounded caller wait is not the execution reservation. Expire
+                // the waits while I/O is still blocked and prove all slots remain held.
+                waitClock.ExpireDeadlines();
+                Assert.False(await first.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                Assert.All(await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.False(saved));
+                Assert.Equal(65, (int)typeof(DiscoveryFeedbackStore).GetField("_reservedWrites", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(store)!);
+            }
+
             release.Set();
-            Assert.True(await first);
-            Assert.All(await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.True(saved));
+            Assert.Equal(!callerWaitExpires, await first.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.All(await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.Equal(!callerWaitExpires, saved));
             await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.Equal(Enumerable.Range(1000, 65).Select(id => (id, "movie")).Order(), store.GetRequestedItems(user).Order());
             Assert.DoesNotContain((9000, "movie"), store.GetRequestedItems(user));
             Assert.Throws<IOException>(() => store.LoadAll());
             // Only the never-admitted action needs a retry; the original 65
@@ -1636,6 +1651,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             else store.RecordRequested(user, 9000, "movie");
             var saved = Assert.Single(store.LoadAll());
             Assert.Equal(66, saved.Entries.Count);
+            Assert.Equal(Enumerable.Range(1000, 65).Append(9000).Order(), saved.Entries.Select(entry => entry.TmdbId).Order());
             var replay = Assert.Single(saved.Entries, entry => entry.TmdbId == 9000);
             Assert.Equal(dismissal, replay.DismissedAtUtc.HasValue);
             Assert.Equal(!dismissal, replay.RequestedAtUtc.HasValue);

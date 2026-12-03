@@ -14,6 +14,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
 public sealed class ProviderRequestCoordinator : IDisposable
 {
     internal static readonly HttpRequestOptionsKey<CancellationToken> CallerCancellationKey = new("JellyfinHelper.ProviderCallerCancellation");
+    private static readonly TimeSpan MaximumCooldown = TimeSpan.FromHours(1);
     private readonly Lock _gate = new();
     private readonly Dictionary<string, ScopeState> _scopes = new(StringComparer.Ordinal);
     private readonly ResourceBudget _resources;
@@ -150,6 +151,7 @@ public sealed class ProviderRequestCoordinator : IDisposable
                 state.ConsecutiveFailures = Math.Min(6, state.ConsecutiveFailures + 1);
                 var fallback = TimeSpan.FromSeconds(30 * (1 << (state.ConsecutiveFailures - 1)));
                 var delay = retryAfter is { } supplied && supplied > TimeSpan.Zero ? supplied : fallback;
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks, MaximumCooldown.Ticks));
                 var now = _now();
                 var until = delay >= DateTime.MaxValue - now ? DateTime.MaxValue : now + delay;
                 if (until > state.RetryAtUtc)

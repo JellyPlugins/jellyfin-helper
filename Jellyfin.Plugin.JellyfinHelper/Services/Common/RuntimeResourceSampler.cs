@@ -8,16 +8,19 @@ using System.Threading;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
 
-/// <summary>Fresh OS/container pressure with a bounded GC fallback; never forces a collection.</summary>
+/// <summary>Fresh admission/post-read OS pressure, short pre-read OS reuse and a bounded GC fallback; never forces a collection.</summary>
 internal sealed partial class RuntimeResourceSampler
 {
     internal static readonly TimeSpan GcObservationLifetime = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan PreReadObservationLifetime = TimeSpan.FromMilliseconds(250);
     private readonly Func<ManagedSample> _managed;
     private readonly Func<SystemSample?> _system;
     private readonly TimeProvider _clock;
     private readonly Lock _gate = new();
     private long _gcIndex = long.MinValue;
     private long _gcObservedAt;
+    private long _systemProbeOrder;
+    private SystemObservation? _recentSystem;
 
     internal RuntimeResourceSampler()
         : this(CaptureManaged, CaptureSystem, TimeProvider.System)
@@ -34,11 +37,17 @@ internal sealed partial class RuntimeResourceSampler
         _clock = clock;
     }
 
-    internal ResourceUsage Capture()
+    internal ResourceUsage Capture() => Capture(reuseRecentSystem: false);
+
+    // Only OS evidence may be reused here. Admission and every completed read
+    // use Capture(), while managed heap and GC evidence are sampled on both paths.
+    internal ResourceUsage CaptureBeforeCatalogRead() => Capture(reuseRecentSystem: true);
+
+    private ResourceUsage Capture(bool reuseRecentSystem)
     {
         var managed = _managed();
         var observedAt = _clock.GetTimestamp();
-        var system = _system();
+        var (system, reusedSystem) = ObserveSystem(observedAt, reuseRecentSystem);
         TimeSpan gcAge;
         bool currentGc;
         lock (_gate)
@@ -64,9 +73,17 @@ internal sealed partial class RuntimeResourceSampler
         if (system is { TotalBytes: > 0, AvailableBytes: >= 0 } currentSystem)
         {
             var allowance = managed.AvailableBytes > 0 ? Math.Min(managed.AvailableBytes, currentSystem.AllowanceBytes) : currentSystem.AllowanceBytes;
+            var evidence = (currentSystem.ContainerPressure, reusedSystem) switch
+            {
+                (true, true) => "os-container-recent",
+                (true, false) => "os-container-current",
+                (false, true) => "os-recent",
+                _ => "os-current"
+            };
+
             return new(currentSystem.TotalBytes - Math.Min(currentSystem.AvailableBytes, currentSystem.TotalBytes), currentSystem.TotalBytes, managed.HeapBytes, allowance, managed.Processors)
             {
-                MemoryEvidence = currentSystem.ContainerPressure ? "os-container-current" : "os-current", GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
+                MemoryEvidence = evidence, GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
             };
         }
 
@@ -77,6 +94,45 @@ internal sealed partial class RuntimeResourceSampler
         {
             MemoryEvidence = gcUsable ? "gc-bounded" : "heap-current", GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
         };
+    }
+
+    private (SystemSample? Sample, bool Reused) ObserveSystem(long observedAt, bool reuseRecentSystem)
+    {
+        if (reuseRecentSystem)
+        {
+            lock (_gate)
+            {
+                if (_recentSystem is { } observation && observation.Sample is { TotalBytes: > 0, AvailableBytes: >= 0 } recent)
+                {
+                    var age = _clock.GetElapsedTime(observation.ObservedAt);
+                    if (age >= TimeSpan.Zero && age <= PreReadObservationLifetime)
+                    {
+                        return (recent, true);
+                    }
+                }
+            }
+        }
+
+        var order = Interlocked.Increment(ref _systemProbeOrder);
+        SystemSample? sample = null;
+        try
+        {
+            sample = _system();
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                // The probe's start bounds its age, including slow file I/O.
+                // An older completion cannot replace newer or failed evidence.
+                if (_recentSystem is null || order > _recentSystem.Value.ProbeOrder)
+                {
+                    _recentSystem = new(sample, observedAt, order);
+                }
+            }
+        }
+
+        return (sample, false);
     }
 
     private static ManagedSample CaptureManaged()
@@ -370,6 +426,8 @@ internal sealed partial class RuntimeResourceSampler
     internal readonly record struct ManagedSample(long GcIndex, long LoadBytes, long ThresholdBytes, long HeapBytes, long AvailableBytes, int Processors);
 
     private readonly record struct CgroupMembership(string Path, bool Unified);
+
+    private readonly record struct SystemObservation(SystemSample? Sample, long ObservedAt, long ProbeOrder);
 
     internal readonly record struct SystemSample(long TotalBytes, long AvailableBytes)
     {

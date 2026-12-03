@@ -14,6 +14,71 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 public sealed class ResourceBudgetTests
 {
     [Fact]
+    public void FreshCapacityAdmissionCannotReuseTheHealthyPreReadOsSample()
+    {
+        var free = 900L;
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1000, 4), () => { systemProbes++; return new(1000, free); }, new FixedBudgetClock());
+        var resources = new ResourceBudget(sampler);
+        resources.RequireCapacity();
+        free = 10;
+        resources.RequireCapacityBeforeCatalogRead();
+        Assert.Equal(1, systemProbes);
+        Assert.Equal(0, resources.Deferrals);
+        Assert.Throws<InvalidOperationException>(() => resources.RequireCapacity());
+        Assert.Equal(2, systemProbes);
+        Assert.Equal(1, resources.Deferrals);
+        Assert.Throws<InvalidOperationException>(() => resources.RequireCapacityBeforeCatalogRead());
+        Assert.Equal(2, systemProbes);
+        Assert.Equal(2, resources.Deferrals);
+        free = 900;
+        resources.RequireCapacity();
+        Assert.Equal(3, systemProbes);
+        Assert.Equal(2, resources.Deferrals);
+    }
+
+    [Fact]
+    public void DiagnosticsAndResponseAndWorkerLimitsNeverUseThePreReadOsCache()
+    {
+        var allowance = 2147483648L;
+        var processors = 8;
+        var free = 900L;
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 8589934592, processors), () =>
+        {
+            systemProbes++;
+            return new(1000, free) { AllowanceBytes = allowance };
+        }, new FixedBudgetClock());
+        var resources = new ResourceBudget(sampler);
+        Assert.False(resources.Capture().IsPressured);
+        allowance = 268435456;
+        Assert.Equal(1, resources.ResponseLimit);
+        allowance = 2147483648;
+        processors = 2;
+        Assert.Equal(1, resources.WorkerLimit);
+        allowance = 268435456;
+        processors = 8;
+        Assert.Equal(1, resources.WorkerLimit);
+        free = 10;
+        var diagnostic = resources.Capture();
+        Assert.True(diagnostic.IsPressured);
+        Assert.Equal("os-current", diagnostic.MemoryEvidence);
+        Assert.Equal(5, systemProbes);
+    }
+
+    [Fact]
+    public void ANullInjectedSourceCannotSilentlyFallBackToUnrelatedHostMeasurements()
+    {
+        Assert.Throws<ArgumentNullException>(() => new ResourceBudget((RuntimeResourceSampler)null!));
+        Assert.Throws<ArgumentNullException>(() => new ResourceBudget((Func<ResourceUsage>)null!));
+    }
+
+    private sealed class FixedBudgetClock : TimeProvider
+    {
+        public override long GetTimestamp() => 0;
+    }
+
+    [Fact]
     public void APressuredConcurrentWaiterCannotRemoveAModelAlreadyBeingBuilt()
     {
         using var entered = new ManualResetEventSlim();

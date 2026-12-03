@@ -7,11 +7,12 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
 public sealed class ResourceBudget
 {
     private readonly Func<ResourceUsage> _capture;
+    private readonly Func<ResourceUsage> _captureBeforeCatalogRead;
     private long _deferrals;
 
     /// <summary>Initializes a new instance of the <see cref="ResourceBudget"/> class without forcing garbage collection.</summary>
     public ResourceBudget()
-        : this(new RuntimeResourceSampler().Capture)
+        : this(new RuntimeResourceSampler())
     {
     }
 
@@ -19,6 +20,14 @@ public sealed class ResourceBudget
     {
         ArgumentNullException.ThrowIfNull(capture);
         _capture = capture;
+        _captureBeforeCatalogRead = capture;
+    }
+
+    internal ResourceBudget(RuntimeResourceSampler sampler)
+    {
+        ArgumentNullException.ThrowIfNull(sampler);
+        _capture = sampler.Capture;
+        _captureBeforeCatalogRead = sampler.CaptureBeforeCatalogRead;
     }
 
     internal long Deferrals => Interlocked.Read(ref _deferrals);
@@ -36,9 +45,12 @@ public sealed class ResourceBudget
 
     internal ResourceUsage Capture() => _capture();
 
-    internal void RequireCapacity()
+    internal void RequireCapacity() => RequireCapacity(Capture());
+
+    internal void RequireCapacityBeforeCatalogRead() => RequireCapacity(_captureBeforeCatalogRead());
+
+    private void RequireCapacity(ResourceUsage usage)
     {
-        var usage = Capture();
         if (usage.IsPressured)
         {
             Interlocked.Increment(ref _deferrals);

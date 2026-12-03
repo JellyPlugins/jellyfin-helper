@@ -6,6 +6,169 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 /// <summary>Current pressure, GC-sample expiry and container limits without manipulating real host load or forcing GC.</summary>
 public sealed class RuntimeResourceSamplerTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PreReadReuseKeepsHeapAllowanceProcessorsAndGcObservationsLive(bool container)
+    {
+        var clock = new SamplerClock();
+        var managed = new RuntimeResourceSampler.ManagedSample(4, 0, 100, 1, 1000, 8);
+        var free = 900L;
+        var managedProbes = 0;
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(
+            () => { managedProbes++; return managed; },
+            () => { systemProbes++; return new(1000, free) { ContainerPressure = container, AllowanceBytes = container ? 500 : 1000 }; }, clock);
+        Assert.False(sampler.Capture().IsPressured);
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        managed = new(5, 99, 100, 800, 1000, 2);
+        var heapPressure = sampler.CaptureBeforeCatalogRead();
+        Assert.True(heapPressure.IsPressured);
+        Assert.Equal(800, heapPressure.HeapBytes);
+        Assert.Equal(container ? 500 : 1000, heapPressure.AvailableMemoryBytes);
+        Assert.Equal(2, heapPressure.ProcessorCount);
+        Assert.Equal(container ? "os-container-recent" : "os-recent", heapPressure.MemoryEvidence);
+        Assert.Equal(0, heapPressure.GcObservationAgeSeconds);
+        clock.Advance(TimeSpan.FromMilliseconds(50));
+        managed = managed with { HeapBytes = 1, AvailableBytes = 200 };
+        var smallerAllowance = sampler.CaptureBeforeCatalogRead();
+        Assert.False(smallerAllowance.IsPressured);
+        Assert.Equal(200, smallerAllowance.AvailableMemoryBytes);
+        Assert.Equal(.05, smallerAllowance.GcObservationAgeSeconds);
+        Assert.Equal(1, systemProbes);
+        Assert.Equal(3, managedProbes);
+        free = 10;
+        var fresh = sampler.Capture();
+        Assert.True(fresh.IsPressured);
+        Assert.Equal(container ? "os-container-current" : "os-current", fresh.MemoryEvidence);
+        Assert.Equal(2, systemProbes);
+        Assert.Equal(4, managedProbes);
+    }
+
+    [Fact]
+    public void PreReadReuseHasAMonotonicAgeThatRepeatedReadsAndUtcCorrectionsCannotRenew()
+    {
+        var clock = new SamplerClock();
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1000, 4), () => { systemProbes++; return new(1000, 900); }, clock);
+        Assert.Equal("os-current", sampler.CaptureBeforeCatalogRead().MemoryEvidence);
+        for (var read = 0; read < 100; read++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            Assert.Equal("os-recent", sampler.CaptureBeforeCatalogRead().MemoryEvidence);
+        }
+
+        clock.Advance(RuntimeResourceSampler.PreReadObservationLifetime - TimeSpan.FromMilliseconds(100));
+        clock.CorrectUtc(TimeSpan.FromDays(-1));
+        Assert.Equal("os-recent", sampler.CaptureBeforeCatalogRead().MemoryEvidence);
+        Assert.Equal(1, systemProbes);
+        clock.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal("os-current", sampler.CaptureBeforeCatalogRead().MemoryEvidence);
+        Assert.Equal(2, systemProbes);
+    }
+
+    [Fact]
+    public void ASlowOsProbeCannotStartAFreshPreReadReuseWindowWhenItReturns()
+    {
+        var clock = new SamplerClock();
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1000, 4), () =>
+        {
+            if (++systemProbes == 1) clock.Advance(RuntimeResourceSampler.PreReadObservationLifetime + TimeSpan.FromTicks(1));
+            return new(1000, 900);
+        }, clock);
+        Assert.False(sampler.Capture().IsPressured);
+        Assert.Equal("os-current", sampler.CaptureBeforeCatalogRead().MemoryEvidence);
+        Assert.Equal(2, systemProbes);
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0L, 0L)]
+    [InlineData(1000L, -1L)]
+    public void UnavailableOrMalformedOsEvidenceCannotReuseAnOlderHealthyPreReadSample(long? total, long? free)
+    {
+        RuntimeResourceSampler.SystemSample? system = new(1000, 900);
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 4), () => { systemProbes++; return system; }, new SamplerClock());
+        Assert.False(sampler.Capture().IsPressured);
+        system = total.HasValue ? new(total.Value, free!.Value) : null;
+        Assert.True(sampler.Capture().IsPressured);
+        var preRead = sampler.CaptureBeforeCatalogRead();
+        Assert.True(preRead.IsPressured);
+        Assert.Equal("gc-bounded", preRead.MemoryEvidence);
+        Assert.Equal(3, systemProbes);
+    }
+
+    [Fact]
+    public void AThrowingFreshOsProbeInvalidatesOlderPreReadEvidenceWithoutSuppressingTheFailure()
+    {
+        var systemProbes = 0;
+        var cause = new IOException("OS probe unavailable.");
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1000, 4), () =>
+        {
+            var probe = ++systemProbes;
+            if (probe == 2) throw cause;
+            return new(1000, probe == 1 ? 900 : 10);
+        }, new SamplerClock());
+        Assert.False(sampler.Capture().IsPressured);
+        Assert.Same(cause, Assert.Throws<IOException>(() => sampler.Capture()));
+        var preRead = sampler.CaptureBeforeCatalogRead();
+        Assert.True(preRead.IsPressured);
+        Assert.Equal("os-current", preRead.MemoryEvidence);
+        Assert.Equal(3, systemProbes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnOlderConcurrentOsCompletionCannotReplaceNewerPreReadEvidenceEvenAtTheSameTimestamp(bool newerAvailable)
+    {
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 1000, 4), () =>
+        {
+            if (Interlocked.Increment(ref systemProbes) == 1)
+            {
+                started.Set();
+                release.Wait(TestContext.Current.CancellationToken);
+                return new(1000, 900);
+            }
+
+            return newerAvailable ? new(1000, 10) : null;
+        }, new SamplerClock());
+        var older = Task.Factory.StartNew(sampler.Capture, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.True(sampler.Capture().IsPressured);
+            release.Set();
+            Assert.False((await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)).IsPressured);
+            var preRead = sampler.CaptureBeforeCatalogRead();
+            Assert.True(preRead.IsPressured);
+            Assert.Equal(newerAvailable ? "os-recent" : "gc-bounded", preRead.MemoryEvidence);
+            Assert.Equal(newerAvailable ? 2 : 3, Volatile.Read(ref systemProbes));
+        }
+        finally
+        {
+            release.Set();
+            await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public void APreReadProbeCannotReuseAnOsObservationFromAFutureMonotonicTimestamp()
+    {
+        var clock = new SamplerClock();
+        var systemProbes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1000, 4), () => { systemProbes++; return new(1000, 900); }, clock);
+        Assert.False(sampler.Capture().IsPressured);
+        clock.Advance(TimeSpan.FromTicks(-1));
+        Assert.Equal("os-current", sampler.CaptureBeforeCatalogRead().MemoryEvidence);
+        Assert.Equal(2, systemProbes);
+    }
+
     [Fact]
     public async Task AnOlderConcurrentGcSampleCannotReplaceANewerHealthyObservationOrUseItsSupersededLoad()
     {

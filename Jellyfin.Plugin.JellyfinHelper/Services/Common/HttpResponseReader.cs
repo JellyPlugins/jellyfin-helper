@@ -151,12 +151,24 @@ internal static class HttpResponseReader
     private static CatalogRootState InCatalogLineComment(byte value)
         => value switch { 10 or 13 => CatalogRootState.BeforeRoot, 0xE2 => CatalogRootState.LineCommentSeparatorLead, _ => CatalogRootState.LineComment };
 
-    private static void RequireCatalogCapacity(ResourceBudget? resources, CancellationToken cancellationToken)
+    private static void RequireCatalogCapacity(ResourceBudget? resources, CancellationToken cancellationToken, bool beforeRead = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (resources is null)
+        {
+            return;
+        }
+
         try
         {
-            resources?.RequireCapacity();
+            if (beforeRead)
+            {
+                resources.RequireCapacityBeforeCatalogRead();
+            }
+            else
+            {
+                resources.RequireCapacity();
+            }
         }
         catch (InvalidOperationException exception)
         {
@@ -306,7 +318,7 @@ internal static class HttpResponseReader
 
         public override int Read(byte[] buffer, int offset, int count)
         {
-            RequireCatalogCapacity(resources, caller);
+            RequireCatalogCapacity(resources, caller, beforeRead: true);
             var read = inner.Read(buffer, offset, count);
             RequireCatalogCapacity(resources, caller);
             return read;
@@ -317,7 +329,7 @@ internal static class HttpResponseReader
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            RequireCatalogCapacity(resources, cancellationToken);
+            RequireCatalogCapacity(resources, cancellationToken, beforeRead: true);
             var read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             // A pending network read can finish after pressure rises. Inspect
             // the fresh sample before the charset or JSON decoder accepts bytes.
