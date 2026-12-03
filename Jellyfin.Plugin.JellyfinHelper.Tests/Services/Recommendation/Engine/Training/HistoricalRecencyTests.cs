@@ -281,11 +281,11 @@ public sealed class HistoricalRecencyTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void DiscoveryFeedback_UsesShownTimeUnlessConfirmedPredictionInputsAlreadyExist(bool recorded)
+    public void DiscoveryFeedback_UsesShownTimeUnlessConfirmedCurrentPredictionInputsAlreadyExist(bool recorded)
     {
         var user = Guid.NewGuid();
         var interaction = Prediction.AddDays(30);
-        var stored = new CandidateFeatures { IsExternalCandidate = true, RecencyScore = 0.123, LibraryAddedRecency = 0.456 };
+        var stored = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, RecencyScore = 0.123, LibraryAddedRecency = 0.456 };
         var entry = new DiscoveryFeedbackEntry { TmdbId = 123, MediaType = "movie", Year = 2026, Popularity = 50, ShownAtUtc = Prediction, RequestedAtUtc = interaction, PredictionEvidenceAtUtc = recorded ? Prediction : null, ScoringFeatures = recorded ? stored : null };
 
         var built = DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([new DiscoveryFeedbackResult { UserId = user, Entries = [entry] }], new Dictionary<Guid, UserWatchProfile>(), null, null, TestContext.Current.CancellationToken);

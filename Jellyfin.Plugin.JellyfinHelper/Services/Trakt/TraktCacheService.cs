@@ -199,7 +199,10 @@ public sealed class TraktCacheService
             _trendingRevision++;
             _trendingRefreshRequired = false;
             _trendingBackoffUntil = default;
-            _trendingScored.Clear();
+            lock (_resultGate)
+            {
+                _trendingScored.Clear();
+            }
         }
     }
 
@@ -214,7 +217,8 @@ public sealed class TraktCacheService
     {
         lock (_trendingGate)
         {
-            if (!_trendingRefreshRequired && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            if (!_trendingRefreshRequired && (_trending is null || !IsStale(_trending, ttl))
+                && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
             {
                 return entry.Result;
             }
@@ -248,11 +252,11 @@ public sealed class TraktCacheService
         StoreResult(_trendingScored, userId, result);
     }
 
-    internal bool TrySetTrending(Guid userId, DiscoveryResult result, IReadOnlyList<ExternalDiscoveryCandidate> pool)
+    internal bool TrySetTrending(Guid userId, DiscoveryResult result, IReadOnlyList<ExternalDiscoveryCandidate> pool, TimeSpan ttl)
     {
         lock (_trendingGate)
         {
-            if (!ReferenceEquals(_trending?.Result, pool))
+            if (!ReferenceEquals(_trending?.Result, pool) || GetLastGoodTrendingPool(ttl) is null)
             {
                 return false;
             }
@@ -292,11 +296,13 @@ public sealed class TraktCacheService
     /// <param name="userId">The Jellyfin user id.</param>
     public void InvalidatePersonal(Guid userId)
     {
-        _personal.TryRemove(userId, out _);
+        lock (_resultGate)
+        {
+            _personal.TryRemove(userId, out _);
 
-        // Clear the backoff too so a later re-enable or re-link serves immediately rather than waiting out a
-        // failure window carried over from before.
-        _personalBackoffUntil.TryRemove(userId, out _);
+            // Invalidation participates in the same capacity/eviction transaction.
+            _personalBackoffUntil.TryRemove(userId, out _);
+        }
     }
 
     /// <summary>
@@ -308,7 +314,11 @@ public sealed class TraktCacheService
         {
             _trending = null;
             _trendingRevision++;
-            _trendingScored.Clear();
+            lock (_resultGate)
+            {
+                _trendingScored.Clear();
+            }
+
             _trendingRefreshRequired = false;
             _trendingBackoffUntil = default;
         }

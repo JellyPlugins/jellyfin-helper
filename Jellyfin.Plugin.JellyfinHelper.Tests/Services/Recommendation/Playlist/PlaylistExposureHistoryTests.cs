@@ -217,6 +217,32 @@ public sealed class PlaylistExposureHistoryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void PredictionCompactionCannotBypassEitherInputOrPhysicalHistoryBudgets(bool oversizedInputs)
+    {
+        const int budget = 80 * 1024;
+        var files = new MockFileSystem();
+        var history = new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText, maximumBytes: budget) { Clock = new Clock(Start) };
+        history.RecordPublished(Owner, Guid.NewGuid(), [First]);
+        var original = files.File.ReadAllText(OwnerPath);
+        var item = new RecommendedItem
+        {
+            ItemId = First.LibraryId, Name = oversizedInputs ? new string('x', 100 * 1024) : "bounded name",
+            TitleMetadata = new() { TmdbId = First.TmdbId, FetchedAtUtc = Start.AddDays(-1), Overview = oversizedInputs ? "small metadata" : Convert.ToBase64String(RandomNumberGenerator.GetBytes(200 * 1024)) }
+        };
+        var selection = new RecommendationResult { UserId = Owner, GeneratedAt = Start, Recommendations = [item] };
+        var principal = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(selection, PlaylistPredictionCodec.HistorySizingOptions));
+        var physical = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(selection, PlaylistPredictionCodec.HistoryOptions));
+        Assert.Equal(oversizedInputs, principal > budget);
+        Assert.Equal(!oversizedInputs, physical > budget);
+        Assert.Throws<IOException>(() => history.ReplayPublished(Owner, new PlaylistExposureHistory.Publication(Guid.NewGuid(), Start, [First], [First.LibraryId], selection)));
+        Assert.Equal(original, files.File.ReadAllText(OwnerPath));
+        Assert.False(files.File.Exists(OwnerPath + ".pending"));
+        Assert.Null(history.LastPublishedSelection(Owner));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void UnreadablePredictionSnapshotsAreRejectedWithoutChangingCommittedHistory(bool defaultDate)
     {
         var files = new MockFileSystem();

@@ -16,11 +16,14 @@ public sealed class TrainingPipelineIntegrityTests
 {
     private static readonly DateTime Prediction = new(2026, 11, 10, 12, 0, 0, DateTimeKind.Utc);
 
-    [Fact]
-    public void DiscoveryPhaseCountsDoNotRewriteOrDependOnALegacySavedExternalFeatureFlag()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DiscoveryPhaseCountsDoNotDependOnALegacySavedExternalFeatureFlagOrRewriteIt(bool legacyExternal)
     {
         var user = Guid.NewGuid();
-        var saved = new CandidateFeatures { GenreSimilarity = .7, IsExternalCandidate = false };
+        var saved = new CandidateFeatures { GenreSimilarity = .7, IsExternalCandidate = legacyExternal };
+        var original = saved.ToVector();
         var feedback = new DiscoveryFeedbackResult { UserId = user, Entries = [new DiscoveryFeedbackEntry
         {
             TmdbId = 700, MediaType = "tv", ShownAtUtc = DateTime.UtcNow.AddDays(-9), ImpressionAtUtc = DateTime.UtcNow.AddDays(-8), ScoringFeatures = saved
@@ -30,9 +33,11 @@ public sealed class TrainingPipelineIntegrityTests
         Assert.Equal(1, built.DiscoveryCount);
         Assert.True(passive.IsPassiveSample);
         Assert.False(passive.IsObserved);
-        Assert.False(passive.Features.IsExternalCandidate);
-        Assert.Equal(saved.ToVector(), passive.Features.ToVector());
-        Assert.False(saved.IsExternalCandidate);
+        Assert.True(passive.Features.IsExternalCandidate);
+        Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, passive.Features.FeatureDerivationVersion);
+        Assert.Equal(legacyExternal, saved.IsExternalCandidate);
+        Assert.Equal(0, saved.FeatureDerivationVersion);
+        Assert.Equal(original, saved.ToVector());
     }
 
     [Theory]
@@ -430,7 +435,7 @@ public sealed class TrainingPipelineIntegrityTests
     public void DiscoverySnapshot_PreservesPersonalInputsInsteadOfRebuildingWithGlobalMeans()
     {
         var user = Guid.NewGuid();
-        var entry = new DiscoveryFeedbackEntry { TmdbId = 123, RequestedAtUtc = Prediction.AddDays(1), PredictionEvidenceAtUtc = Prediction.AddDays(1), ShownAtUtc = Prediction, ScoringFeatures = new CandidateFeatures { IsExternalCandidate = true, CollaborativeScore = 0.6, GenreSimilarity = 0.3 } };
+        var entry = new DiscoveryFeedbackEntry { TmdbId = 123, RequestedAtUtc = Prediction.AddDays(1), PredictionEvidenceAtUtc = Prediction.AddDays(1), ShownAtUtc = Prediction, ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, CollaborativeScore = 0.6, GenreSimilarity = 0.3 } };
         var globalMeans = Enumerable.Repeat(0.2, CandidateFeatures.FeatureCount).ToArray();
         var built = DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([new DiscoveryFeedbackResult { UserId = user, Entries = [entry] }], new Dictionary<Guid, UserWatchProfile> { [user] = new() { UserId = user } }, null, globalMeans, CancellationToken.None);
 

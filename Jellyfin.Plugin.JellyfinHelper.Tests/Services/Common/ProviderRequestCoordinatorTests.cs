@@ -8,8 +8,16 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 
 /// <summary>Shared upstream cooldown, bounded response lifetimes and cancellation without real provider traffic.</summary>
-public sealed class ProviderRequestCoordinatorTests
+public sealed class ProviderRequestCoordinatorTests : IDisposable
 {
+    private readonly List<HttpResponseMessage> _ownedResponses = [];
+
+    public void Dispose()
+    {
+        foreach (var response in _ownedResponses) response.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
     private static ResourceBudget Healthy() => new(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
 
     [Theory]
@@ -27,6 +35,7 @@ public sealed class ProviderRequestCoordinatorTests
             InnerHandler = new Handler((_, _) =>
             {
                 var response = new HttpResponseMessage(++calls == 1 ? (HttpStatusCode)status : HttpStatusCode.OK) { Content = new StringContent("[]") };
+                _ownedResponses.Add(response); // Retain cleanup even if header setup fails before ownership reaches HttpClient.
                 if (calls == 1)
                 {
                     if (httpDate) response.Headers.RetryAfter = new RetryConditionHeaderValue(new DateTimeOffset(now.AddYears(50)));

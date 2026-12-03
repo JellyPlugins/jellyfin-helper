@@ -4030,7 +4030,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         var user = Guid.NewGuid();
         var first = new DiscoveryRecommendation
         {
-            TmdbId = 700, MediaType = "tv", Score = .7, ScoringFeatures = new CandidateFeatures { GenreSimilarity = .7 },
+            TmdbId = 700, MediaType = "tv", Score = .7, ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7 },
             TitleMetadata = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataSnapshot { TmdbId = 700, MediaType = "tv", FetchedAtUtc = predicted, Overview = "first captured metadata" }
         };
         var later = first.Clone();
@@ -4356,7 +4356,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         var user = Guid.NewGuid();
         var generated = DateTime.UtcNow.AddDays(-2);
         var metadata = new TitleMetadataSnapshot { TmdbId = 700, MediaType = "tv", Keywords = ["anime", "pirate", "friendship"], KeywordReferences = [new(42, "pirate"), new(43, "friendship")], OriginalLanguage = "ja", FetchedAtUtc = generated.AddMinutes(-1) };
-        var features = new CandidateFeatures { IsExternalCandidate = true, HasGenreEvidence = true, GenreSimilarity = .7, ContentFitSupport = .78, ContentTasteKey = Guid.NewGuid() };
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, HasGenreEvidence = true, GenreSimilarity = .7, ContentFitSupport = .78, ContentTasteKey = Guid.NewGuid() };
         var item = new DiscoveryRecommendation { TmdbId = 700, MediaType = "tv", Genres = ["Animation"], Popularity = 50, TitleMetadata = metadata, ScoringFeatures = features };
         store.RecordGenerated(user, "synthetic user", [item], generated);
         Assert.Null(Assert.Single(store.LoadForUser(user)!.Entries).TitleMetadata);
@@ -4481,11 +4481,18 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         var store = CreateStore();
         store.RecordRequested(user, item, DateTime.UtcNow.AddDays(-2));
         var feedback = CreateStore().LoadAll();
-        Assert.Null(Assert.Single(Assert.Single(feedback).Entries).KnownPeople);
+        var retained = Assert.Single(Assert.Single(feedback).Entries);
+        var original = System.Text.Json.JsonSerializer.Serialize(retained);
+        Assert.Null(retained.KnownPeople);
         var example = Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples(feedback,
             new Dictionary<Guid, UserWatchProfile>(), null, Enumerable.Repeat(0.6, CandidateFeatures.FeatureCount).ToArray(), TestContext.Current.CancellationToken).Examples);
-        Assert.Null(example.Features.HasPeopleMetadata);
-        Assert.Equal(stored.ToVector(), example.Features.ToVector());
+        Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, example.Features.FeatureDerivationVersion);
+        Assert.False(example.Features.HasPeopleMetadata);
+        Assert.Equal(0, example.Features.PeopleSimilarity);
+        Assert.Equal(.6, example.Features.ToModelVector(Enumerable.Repeat(.6, CandidateFeatures.FeatureCount).ToArray())[(int)FeatureIndex.PeopleSimilarity]);
+        Assert.Equal(stored.ToVector(), Assert.IsType<CandidateFeatures>(retained.ScoringFeatures).ToVector());
+        Assert.Equal(0, stored.FeatureDerivationVersion);
+        Assert.Equal(original, System.Text.Json.JsonSerializer.Serialize(retained));
         Assert.NotSame(stored, example.Features);
     }
 

@@ -133,7 +133,13 @@ public sealed class PluginTests : IDisposable
 
         Assert.Equal("original data still owned by a writer", File.ReadAllText(cache));
         Assert.Equal("original configuration", File.ReadAllText(plugin.ConfigurationFilePath));
-        Assert.Throws<IOException>(() => plugin.EnterDataMutation(cache));
+        using (var nested = plugin.EnterDataMutation(cache))
+        {
+            Assert.NotNull(nested);
+            AtomicFile.WriteAllText(cache, "admitted writer completed its nested write");
+        }
+
+        Assert.Equal("admitted writer completed its nested write", File.ReadAllText(cache));
         Assert.False(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
         writer.Dispose();
         Assert.True(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
@@ -714,17 +720,77 @@ public sealed class PluginTests : IDisposable
         var plugin = CreatePlugin();
         var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
         Directory.CreateDirectory(plugin.DataFolderPath);
-        File.WriteAllText(path, "original");
+        await File.WriteAllTextAsync(path, "original", TestContext.Current.CancellationToken);
         var lease = Assert.IsType<IDisposable>(plugin.EnterDataMutation(path), exactMatch: false);
         var drain = plugin.DataLifecycle.CloseAndDrainAsync();
         Assert.False(drain.IsCompleted);
-        Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late writer"));
+        Task newFlow;
+        using (ExecutionContext.SuppressFlow())
+        {
+            newFlow = Task.Run(() => Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late writer")), TestContext.Current.CancellationToken);
+        }
+
+        await newFlow.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await AtomicFile.WriteAllTextAsync(path, "admitted nested write", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal("admitted nested write", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
         lease.Dispose();
-        await drain.WaitAsync(TestContext.Current.CancellationToken);
+        await drain.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         plugin.OnUninstalling();
         Assert.False(File.Exists(path));
         Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "resurrected"));
         Assert.False(Directory.Exists(plugin.DataFolderPath));
+    }
+
+    [Fact]
+    public async Task AChildExecutionContextCannotRetainWriteAdmissionAfterItsCapturedLeaseAndDrainFinish()
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        var admitted = plugin.EnterDataMutation(path)!;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var child = Task.Run(async () =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(TestContext.Current.CancellationToken);
+            await AtomicFile.WriteAllTextAsync(path, "must not be resurrected", cancellationToken: TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken);
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            var drain = plugin.DataLifecycle.CloseAndDrainAsync();
+            Assert.False(drain.IsCompleted);
+            admitted.Dispose();
+            await drain.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            release.TrySetResult();
+            await Assert.ThrowsAsync<IOException>(() => child.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            admitted.Dispose();
+            release.TrySetResult();
+            var error = await Record.ExceptionAsync(() => child.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            if (error is not null) Assert.IsType<IOException>(error);
+        }
+    }
+
+    [Fact]
+    public async Task AClosedLifecycleStillDrainsAnAdmittedNestedLeaseAfterItsParentIsDisposed()
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        using var parent = plugin.EnterDataMutation(path)!;
+        var drain = plugin.DataLifecycle.CloseAndDrainAsync();
+        using var nested = plugin.EnterDataMutation(path)!;
+        parent.Dispose();
+        Assert.False(drain.IsCompleted);
+        await AtomicFile.WriteAllTextAsync(path, "nested owner completed", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.False(drain.IsCompleted);
+        nested.Dispose();
+        await drain.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal("nested owner completed", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+        Assert.Throws<IOException>(() => plugin.EnterDataMutation(path));
     }
 
     [Fact]

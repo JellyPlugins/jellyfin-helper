@@ -479,13 +479,23 @@ internal sealed class PlaylistExposureHistory
             throw new IOException("Required playlist exposure history is missing or exceeds its bounded size.");
         }
 
-        var stored = JsonSerializer.Deserialize<Envelope>(_files.File.ReadAllText(path));
+        Envelope? stored;
+        try
+        {
+            stored = JsonSerializer.Deserialize<Envelope>(_files.File.ReadAllText(path), PlaylistPredictionCodec.HistoryOptions);
+        }
+        catch (JsonException exception)
+        {
+            throw new IOException("Playlist exposure predictions are unreadable; existing history remains retained.", exception);
+        }
+
         if (stored is null || stored.Version is not (1 or 2) || stored.Owner != owner || stored.Entries is null || stored.Entries.Count > _maximumEntries
             || (stored.Version == 1 && stored.Selection is not null)
             || stored.Checksum != (stored.Version == 1 ? Digest(stored.Entries) : DigestPublication(stored.Entries, stored.Selection))
             || stored.Entries.Any(pair => pair.Value is null || pair.Key != pair.Value.Item.LibraryId || !IsValid(pair.Value.Item) || pair.Value.Playlist == Guid.Empty
                 || pair.Value.PublishedAtUtc <= DateTime.UnixEpoch)
-            || !IsReadableSelection(owner, stored.Selection))
+            || !IsReadableSelection(owner, stored.Selection)
+            || Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(stored, PlaylistPredictionCodec.HistorySizingOptions)) > _maximumBytes)
         {
             throw new IOException("Playlist exposure history integrity validation failed.");
         }
@@ -507,7 +517,8 @@ internal sealed class PlaylistExposureHistory
         }
 
         var envelope = new Envelope(2, owner, DigestPublication(entries, captured), entries, state.Checksum, captured);
-        if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope)) > _maximumBytes)
+        if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, PlaylistPredictionCodec.HistorySizingOptions)) > _maximumBytes
+            || Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, PlaylistPredictionCodec.HistoryOptions)) > _maximumBytes)
         {
             throw new IOException("Playlist exposure history exceeds the bounded publication budget.");
         }
@@ -531,13 +542,13 @@ internal sealed class PlaylistExposureHistory
 
             if (stored?.Checksum != envelope.Checksum)
             {
-                _write(path + PendingSuffix, JsonSerializer.Serialize(envelope));
+                _write(path + PendingSuffix, JsonSerializer.Serialize(envelope, PlaylistPredictionCodec.HistoryOptions));
                 if (!_files.File.Exists(path + RequiredSuffix))
                 {
                     _write(path + RequiredSuffix, owner.ToString("N"));
                 }
 
-                _write(path, JsonSerializer.Serialize(envelope));
+                _write(path, JsonSerializer.Serialize(envelope, PlaylistPredictionCodec.HistoryOptions));
             }
 
             _delete(path + PendingSuffix);

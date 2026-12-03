@@ -559,7 +559,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     {
         Title = movie.Title ?? string.Empty, Year = movie.Year, ImdbId = movie.ImdbId ?? string.Empty,
         TmdbId = movie.TmdbId, HasFile = movie.HasFile, Path = movie.Path ?? string.Empty,
-        Genres = movie.Genres?.ToArray(), Overview = movie.Overview,
+        Genres = CaptureGenres(movie.Genres), Overview = OptionalText(movie.Overview),
         CommunityRating = CaptureRating(movie.Ratings, movie: true), PremiereDate = CapturePremiere(movie.InCinemas)
     };
 
@@ -568,8 +568,8 @@ public sealed class ArrIntegrationService : IArrIntegrationService
         Title = series.Title ?? string.Empty, Year = series.Year, ImdbId = series.ImdbId ?? string.Empty,
         TvdbId = series.TvdbId, TmdbId = series.TmdbId, Path = series.Path ?? string.Empty,
         EpisodeFileCount = series.Statistics?.EpisodeFileCount ?? 0, TotalEpisodeCount = series.Statistics?.TotalEpisodeCount ?? 0,
-        Genres = series.Genres?.ToArray(), Overview = series.Overview, SeriesType = series.SeriesType,
-        CommunityRating = CaptureRating(series.Ratings, movie: false), PremiereDate = CapturePremiere(series.FirstAired), Status = series.Status
+        Genres = CaptureGenres(series.Genres), Overview = OptionalText(series.Overview), SeriesType = OptionalText(series.SeriesType),
+        CommunityRating = CaptureRating(series.Ratings, movie: false), PremiereDate = CapturePremiere(series.FirstAired), Status = OptionalText(series.Status)
     };
 
     private static float? CaptureRating(JsonElement ratings, bool movie)
@@ -584,8 +584,21 @@ public sealed class ArrIntegrationService : IArrIntegrationService
             : null;
     }
 
-    private static DateTime? CapturePremiere(string? value)
+    private static string? OptionalText(JsonElement value) => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static string[]? CaptureGenres(JsonElement value)
     {
+        if (value.ValueKind != JsonValueKind.Array || value.EnumerateArray().Any(genre => genre.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(genre.GetString())))
+        {
+            return null;
+        }
+
+        return value.EnumerateArray().Select(genre => genre.GetString()!).ToArray();
+    }
+
+    private static DateTime? CapturePremiere(JsonElement raw)
+    {
+        var value = OptionalText(raw);
         if (value is null || value.Length < 10 || !DateTime.TryParseExact(value.AsSpan(0, 10), "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out _))
         {
             return null;
@@ -629,16 +642,16 @@ public sealed class ArrIntegrationService : IArrIntegrationService
         string? Path)
     {
         [JsonInclude]
-        public IReadOnlyList<string>? Genres { get; init; }
+        public JsonElement Genres { get; init; }
 
         [JsonInclude]
-        public string? Overview { get; init; }
+        public JsonElement Overview { get; init; }
 
         [JsonInclude]
         public JsonElement Ratings { get; init; }
 
         [JsonInclude]
-        public string? InCinemas { get; init; }
+        public JsonElement InCinemas { get; init; }
     }
 
     private sealed record SonarrSeriesDto(
@@ -652,22 +665,22 @@ public sealed class ArrIntegrationService : IArrIntegrationService
         SonarrStatisticsDto? Statistics)
     {
         [JsonInclude]
-        public IReadOnlyList<string>? Genres { get; init; }
+        public JsonElement Genres { get; init; }
 
         [JsonInclude]
-        public string? Overview { get; init; }
+        public JsonElement Overview { get; init; }
 
         [JsonInclude]
-        public string? SeriesType { get; init; }
+        public JsonElement SeriesType { get; init; }
 
         [JsonInclude]
         public JsonElement Ratings { get; init; }
 
         [JsonInclude]
-        public string? FirstAired { get; init; }
+        public JsonElement FirstAired { get; init; }
 
         [JsonInclude]
-        public string? Status { get; init; }
+        public JsonElement Status { get; init; }
     }
 
     private sealed record SonarrStatisticsDto(int EpisodeFileCount, int TotalEpisodeCount);

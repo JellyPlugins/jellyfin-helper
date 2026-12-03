@@ -24,7 +24,7 @@ public sealed class DiscoveryFeedbackExampleBuilderLabelTests
         var outcome = DateTime.UtcNow.AddDays(-365);
         var entry = ShownEntry(outcome.AddDays(-1));
         entry.ImpressionAtUtc = DateTime.UtcNow.AddDays(-1);
-        entry.ScoringFeatures = new CandidateFeatures { GenreSimilarity = .7, IsExternalCandidate = true };
+        entry.ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7, IsExternalCandidate = true };
         if (kind == "dismissed") entry.DismissedAtUtc = outcome;
         else entry.RequestedAtUtc = outcome;
         if (kind is "watched" or "legacy-watched") entry.WasWatched = true;
@@ -149,7 +149,7 @@ public sealed class DiscoveryFeedbackExampleBuilderLabelTests
         var profiles = new Dictionary<Guid, UserWatchProfile> { [user] = profile };
         var reconstructed = Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([feedback], profiles, null, null, TestContext.Current.CancellationToken).Examples).Features;
         Assert.Equal(candidateGenres && profileGenres, reconstructed.HasGenreEvidence);
-        entry.ScoringFeatures = new CandidateFeatures { HasGenreEvidence = false, GenreSimilarity = 0.5 };
+        entry.ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, HasGenreEvidence = false, GenreSimilarity = 0.5 };
         entry.PredictionEvidenceAtUtc = shown;
         var confirmed = Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([feedback], profiles, null, null, TestContext.Current.CancellationToken).Examples).Features;
         Assert.False(confirmed.HasGenreEvidence);

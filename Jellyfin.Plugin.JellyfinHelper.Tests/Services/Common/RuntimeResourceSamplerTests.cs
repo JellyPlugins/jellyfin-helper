@@ -340,10 +340,10 @@ public sealed class RuntimeResourceSamplerTests
     public void CgroupCacheReclamationRequiresCompleteValidCountersAndNeverSubtractsDirtyOrWritebackCharges(string? statistics, long expectedFree)
     {
         var sample = RuntimeResourceSampler.ParseLinuxMemory("MemTotal: 8000 kB\nMemAvailable: 7200 kB\n", "2000", "1900", statistics);
-        Assert.NotNull(sample);
-        Assert.Equal(2000, sample.Value.TotalBytes);
-        Assert.Equal(expectedFree, sample.Value.AvailableBytes);
-        Assert.Equal(2000, sample.Value.AllowanceBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(sample);
+        Assert.Equal(2000, captured.TotalBytes);
+        Assert.Equal(expectedFree, captured.AvailableBytes);
+        Assert.Equal(2000, captured.AllowanceBytes);
     }
 
     [Theory]
@@ -357,9 +357,9 @@ public sealed class RuntimeResourceSamplerTests
     public void CgroupV1HierarchicalCacheCountersCannotBeCombinedWithOnlyLocalDirtyEvidence(string statistics, long expectedFree)
     {
         var sample = RuntimeResourceSampler.ParseLinuxMemory("MemTotal: 8000 kB\nMemAvailable: 7200 kB\n", "2000", "1900", statistics, unified: false);
-        Assert.NotNull(sample);
-        Assert.Equal(expectedFree, sample.Value.AvailableBytes);
-        Assert.Equal(2000, sample.Value.AllowanceBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(sample);
+        Assert.Equal(expectedFree, captured.AvailableBytes);
+        Assert.Equal(2000, captured.AllowanceBytes);
     }
 
     [Theory]
@@ -444,10 +444,10 @@ public sealed class RuntimeResourceSamplerTests
             ["/sys/fs/cgroup/services/memory.current"] = "190000"
         };
         var system = RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path));
-        Assert.NotNull(system);
-        Assert.Equal(200000, system.Value.TotalBytes);
-        Assert.Equal(10000, system.Value.AvailableBytes);
-        Assert.Equal(100000, system.Value.AllowanceBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(system);
+        Assert.Equal(200000, captured.TotalBytes);
+        Assert.Equal(10000, captured.AvailableBytes);
+        Assert.Equal(100000, captured.AllowanceBytes);
     }
 
     [Fact]
@@ -462,9 +462,9 @@ public sealed class RuntimeResourceSamplerTests
             ["/sys/fs/cgroup limited/helper/memory.current"] = "99000"
         };
         var system = RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path));
-        Assert.NotNull(system);
-        Assert.Equal(100000, system.Value.TotalBytes);
-        Assert.Equal(1000, system.Value.AvailableBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(system);
+        Assert.Equal(100000, captured.TotalBytes);
+        Assert.Equal(1000, captured.AvailableBytes);
     }
 
     [Theory]
@@ -482,9 +482,9 @@ public sealed class RuntimeResourceSamplerTests
             ["/proc/self/cgroup"] = membership, ["/proc/self/mountinfo"] = mounts
         };
         var system = RuntimeResourceSampler.CaptureLinuxMemory(path => { reads.Add(path); return files.GetValueOrDefault(path); });
-        Assert.NotNull(system);
-        Assert.Equal(1024000, system.Value.TotalBytes);
-        Assert.Equal(1024000, system.Value.AllowanceBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(system);
+        Assert.Equal(1024000, captured.TotalBytes);
+        Assert.Equal(1024000, captured.AllowanceBytes);
         Assert.DoesNotContain(reads, path => path.Contains("foreign", StringComparison.Ordinal) || path.Contains("/other/", StringComparison.Ordinal));
     }
 
@@ -500,9 +500,9 @@ public sealed class RuntimeResourceSamplerTests
             ["/sys/fs/own-memory/memory.max"] = "100000", ["/sys/fs/own-memory/memory.current"] = "95000"
         };
         var system = RuntimeResourceSampler.CaptureLinuxMemory(path => { reads.Add(path); return files.GetValueOrDefault(path); });
-        Assert.NotNull(system);
-        Assert.Equal(100000, system.Value.TotalBytes);
-        Assert.Equal(5000, system.Value.AvailableBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(system);
+        Assert.Equal(100000, captured.TotalBytes);
+        Assert.Equal(5000, captured.AvailableBytes);
         Assert.DoesNotContain("/sys/fs/memory.max", reads);
         Assert.DoesNotContain("/sys/fs/cgroup/memory.max", reads);
     }
@@ -600,9 +600,9 @@ public sealed class RuntimeResourceSamplerTests
     public void LinuxPressureUsesTheSmallerRealContainerAllowance(string limit, string usage, long expectedTotal, long expectedFree)
     {
         var sample = RuntimeResourceSampler.ParseLinuxMemory("MemTotal:       1000 kB\nMemAvailable:    900 kB\n", limit, usage);
-        Assert.NotNull(sample);
-        Assert.Equal(expectedTotal, sample.Value.TotalBytes);
-        Assert.Equal(expectedFree, sample.Value.AvailableBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(sample);
+        Assert.Equal(expectedTotal, captured.TotalBytes);
+        Assert.Equal(expectedFree, captured.AvailableBytes);
     }
 
     [Theory]
@@ -642,9 +642,9 @@ public sealed class RuntimeResourceSamplerTests
             ["/sys/fs/cgroup/memory.max"] = "0", ["/sys/fs/cgroup/memory.current"] = "0"
         };
         var sample = RuntimeResourceSampler.CaptureLinuxMemory(path => path switch { "/proc/self/cgroup" => membership, "/proc/self/mountinfo" => mounts, _ => files.GetValueOrDefault(path) });
-        Assert.NotNull(sample);
-        Assert.Equal(1024000, sample.Value.TotalBytes);
-        Assert.Equal(921600, sample.Value.AvailableBytes);
+        var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(sample);
+        Assert.Equal(1024000, captured.TotalBytes);
+        Assert.Equal(921600, captured.AvailableBytes);
     }
 
     [Fact]

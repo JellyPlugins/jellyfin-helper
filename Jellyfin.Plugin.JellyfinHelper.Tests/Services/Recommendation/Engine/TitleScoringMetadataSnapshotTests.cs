@@ -52,16 +52,17 @@ public sealed class TitleScoringMetadataSnapshotTests
         Assert.Equal(2010, captured.ObservedYear(acquired));
         Assert.Equal(independentlyIdentified ? 2010 : null, captured.ObservedYear(Prediction));
         Assert.Equal(independentlyIdentified ? 8f : null, captured.ObservedCommunityRating(Prediction));
-        Assert.NotNull(captured.SupplementalEvidence!.SourceObservations);
-        Assert.Equal(2, captured.SupplementalEvidence.SourceObservations.Value.Length);
-        Assert.All(captured.SupplementalEvidence.SourceObservations.Value, source =>
+        var evidence = Assert.IsType<TitleMetadataSnapshot>(captured.SupplementalEvidence);
+        var observations = Assert.IsType<ImmutableArray<TitleMetadataSnapshot>>(evidence.SourceObservations);
+        Assert.Equal(2, observations.Length);
+        Assert.All(observations, source =>
         {
             Assert.Null(source.Keywords);
             Assert.Null(source.Overview);
             Assert.Null(source.Credits);
             Assert.Null(source.SourceObservations);
         });
-        Assert.Equal(older, captured.SupplementalEvidence.SourceObservations.Value.Single(source => source.Source == "sonarr").FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Year)]);
+        Assert.Equal(older, observations.Single(source => source.Source == "sonarr").FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Year)]);
         Assert.NotNull(primary.Keywords);
         Assert.Equal(acquired, native.AcquiredAtUtc);
     }

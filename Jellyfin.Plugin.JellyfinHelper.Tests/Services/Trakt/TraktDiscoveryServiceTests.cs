@@ -92,12 +92,12 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     private TraktDiscoveryService CreateServiceWithFactory(IHttpClientFactory factory)
         => CreateServiceWithFactory(factory, () => DateTimeOffset.Now);
 
-    private TraktDiscoveryService CreateServiceWithFactory(IHttpClientFactory factory, Func<DateTimeOffset> now, TitleMetadataCache? metadataCache = null)
+    private TraktDiscoveryService CreateServiceWithFactory(IHttpClientFactory factory, Func<DateTimeOffset> now, TitleMetadataCache? metadataCache = null, TraktCacheService? cache = null)
         => new(
             factory,
             new TraktPersonalSourceService(_officialPlugin.Object, now),
             _discovery.Object,
-            _cache,
+            cache ?? _cache,
             _pluginLog,
             _userManager.Object,
             NullLogger<TraktDiscoveryService>.Instance)
@@ -667,6 +667,51 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task APoolPublishedBetweenTheInitialMissAndFlightDecisionDoesNotCauseAnotherHttpFetch()
+    {
+        var owner = Guid.NewGuid();
+        var pool = new[] { new ExternalDiscoveryCandidate { TmdbId = 33, MediaType = "movie" } };
+        var publish = false;
+        TraktCacheService? cache = null;
+        cache = new TraktCacheService(() =>
+        {
+            if (publish)
+            {
+                publish = false;
+                cache!.SetTrendingPool(pool);
+            }
+
+            return _cacheNow;
+        });
+        var expected = Scored(owner, (33, "movie", "published"));
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(owner, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>())).ReturnsAsync(expected);
+        var service = CreateServiceWithFactory(_factory.Object, () => DateTimeOffset.Now, cache: cache);
+        publish = true;
+        Assert.Same(expected, await service.GetTrendingAsync(owner, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(owner, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task ALastGoodPoolExpiringDuringItsScoringCannotPublishOrServeThatLateScore()
+    {
+        var owner = Guid.NewGuid();
+        var pool = new[] { new ExternalDiscoveryCandidate { TmdbId = 33, MediaType = "movie" } };
+        _cache.SetTrendingPool(pool);
+        _cacheNow = _cacheNow.AddHours(12).AddSeconds(-1);
+        _cache.RequestTrendingRefresh();
+        _responses.Enqueue((HttpStatusCode.ServiceUnavailable, "unavailable"));
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(owner, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            _cacheNow = _cacheNow.AddSeconds(2);
+            return Scored(owner, (33, "movie", "expired source"));
+        });
+        Assert.Null(await CreateService().GetTrendingAsync(owner, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Null(_cache.GetTrending(owner, TimeSpan.FromHours(12)));
+        Assert.Null(_cache.GetLastGoodTrendingPool(TimeSpan.FromHours(12)));
+    }
+
+    [Fact]
     public async Task RecoveredTrendingScoreIsReusedDuringBackoffAndAReplacementPoolInvalidatesIt()
     {
         var user = Guid.NewGuid();
@@ -712,19 +757,21 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         var service = CreateService();
         _cache.SetTrendingPool(oldPool);
         var previous = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
-        await oldStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
-        _cache.SetTrendingPool(newPool);
-        var current = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
-        var duplicate = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        Task<DiscoveryResult?>? current = null;
+        Task<DiscoveryResult?>? duplicate = null;
         try
         {
+            await oldStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            _cache.SetTrendingPool(newPool);
+            current = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+            duplicate = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
             await newStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             var expected = Scored(user, (22, "movie", "replacement"));
             newScore.TrySetResult(expected);
-            Assert.Same(expected, await current);
-            Assert.Same(expected, await duplicate);
+            Assert.Same(expected, await current.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.Same(expected, await duplicate.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
             oldScore.TrySetResult(Scored(user, (11, "movie", "old")));
-            Assert.Null(await previous);
+            Assert.Null(await previous.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
             Assert.Same(expected, _cache.GetTrending(user, TimeSpan.FromHours(12)));
             _discovery.Verify(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
         }
@@ -732,7 +779,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         {
             oldScore.TrySetResult(null);
             newScore.TrySetResult(null);
-            await Task.WhenAll(previous, current, duplicate);
+            await Task.WhenAll(new[] { previous, current, duplicate }.OfType<Task<DiscoveryResult?>>()).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         }
     }
 

@@ -13,6 +13,7 @@ using Jellyfin.Data;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
@@ -705,6 +706,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
             linkedChildren: _linkedChildren.Object,
             titleMetadataCache: _titleMetadata)
         {
+            Resources = new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)),
             SupplementalMetadata = new SupplementaryTitleMetadataService(_arr.Object, _titleMetadata, TestMockFactory.CreateSecretProtector(), pluginLog.Object, new Mock<ILogger<SupplementaryTitleMetadataService>>().Object)
             {
                 MetadataLanguage = () => _serverConfiguration.PreferredMetadataLanguage
@@ -1154,6 +1156,26 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         Assert.True(await (Task<bool>)enrich.Invoke(_sut, arguments)!);
         Assert.Single(_handler.Requests);
         Assert.Equal(acquired, second.TitleMetadata!.FetchedAtUtc);
+    }
+
+    [Theory]
+    [InlineData("{\"results\":null}")]
+    [InlineData("{}")]
+    [InlineData("null")]
+    public async Task MalformedDiscoverPagesCannotClearTheUsersLastGoodPool(string body)
+    {
+        var profile = NewProfile();
+        profile.GenreDistribution = new Dictionary<string, int> { ["Action"] = 3 };
+        profile.WatchedItems.Add(new WatchedItemInfo { ItemId = Guid.NewGuid(), Played = true, Genres = ["Action"] });
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles(profile));
+        var generated = DateTime.UtcNow.AddMinutes(-5);
+        Assert.True(await _cache.SaveAsync([new DiscoveryResult { UserId = profile.UserId, GeneratedAt = generated, Recommendations = [new() { TmdbId = 777, MediaType = "movie", Title = "last good" }] }], TestContext.Current.CancellationToken));
+        _handler.ResponseOverride = (_, _) => Task.FromResult(JsonResponse(body));
+        await _sut.GenerateDiscoveryRecommendationsAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        var retained = Assert.Single(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(generated, retained.GeneratedAt);
+        Assert.Equal(777, Assert.Single(retained.Recommendations).TmdbId);
+        Assert.Contains(_handler.Requests, request => request.Path.Contains("/discover/", StringComparison.Ordinal));
     }
 
     private sealed class OffsetClock : TimeProvider

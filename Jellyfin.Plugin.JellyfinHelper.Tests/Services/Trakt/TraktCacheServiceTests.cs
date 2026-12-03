@@ -37,6 +37,76 @@ public sealed class TraktCacheServiceTests
     private static DiscoveryResult Result(Guid userId) => new() { UserId = userId };
 
     [Fact]
+    public void LateScoringCannotRenewOrOutliveTheSourcePoolsOwnTtl()
+    {
+        var cache = Create();
+        var pool = Pool();
+        var owner = Guid.NewGuid();
+        var result = Result(owner);
+        cache.SetTrendingPool(pool);
+        _now = _now.Add(_ttl).AddSeconds(-1);
+        Assert.True(cache.TrySetTrending(owner, result, pool, _ttl));
+        Assert.Same(result, cache.GetTrending(owner, _ttl));
+        _now = _now.AddSeconds(2);
+        Assert.Null(cache.GetTrending(owner, _ttl));
+        Assert.Null(cache.GetLastGoodTrending(owner, _ttl, pool));
+        Assert.False(cache.TrySetTrending(owner, Result(owner), pool, _ttl));
+        Assert.Null(cache.GetTrendingPool(_ttl));
+    }
+
+    [Fact]
+    public void ADeletedSourcePoolCannotBeRepublishedByItsLateUserScore()
+    {
+        var cache = Create();
+        var pool = Pool();
+        var owner = Guid.NewGuid();
+        cache.SetTrendingPool(pool);
+        cache.InvalidateTrendingPool();
+        Assert.False(cache.TrySetTrending(owner, Result(owner), pool, _ttl));
+        Assert.Null(cache.GetTrending(owner, _ttl));
+        Assert.Equal(0, cache.CaptureStatistics().TrendingEntries);
+    }
+
+    [Fact]
+    public void PersonalInvalidationCannotRemoveAnEvictionCandidateDuringAnAdmittedResultTransaction()
+    {
+        var cache = new TraktCacheService(() => _now) { MaximumUserEntries = 1 };
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        cache.SetPersonal(owner, Result(owner));
+        using var started = new System.Threading.ManualResetEventSlim();
+        Exception? error = null;
+        var worker = new System.Threading.Thread(() =>
+        {
+            started.Set();
+            error = Record.Exception(() => cache.InvalidatePersonal(owner));
+        }) { IsBackground = true };
+        var gate = Assert.IsType<System.Threading.Lock>(typeof(TraktCacheService).GetField("_resultGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(cache));
+        try
+        {
+            using (gate.EnterScope())
+            {
+                worker.Start();
+                Assert.True(started.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+                Assert.True(System.Threading.SpinWait.SpinUntil(() => (worker.ThreadState & (System.Threading.ThreadState.WaitSleepJoin | System.Threading.ThreadState.Stopped)) != 0, TimeSpan.FromSeconds(5)));
+                Assert.False(worker.Join(0));
+                Assert.NotNull(cache.GetPersonal(owner, _ttl));
+            }
+
+            Assert.True(worker.Join(TimeSpan.FromSeconds(5)));
+            Assert.Null(error);
+            cache.SetPersonal(other, Result(other));
+            Assert.Null(cache.GetPersonal(owner, _ttl));
+            Assert.NotNull(cache.GetPersonal(other, _ttl));
+            Assert.Equal(1, cache.CaptureStatistics().PersonalEntries);
+        }
+        finally
+        {
+            if (worker.IsAlive) worker.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
     public void AFullBackoffRegistryKeepsAdmittedUsersAndAllowsTheirOwnDeadlineToBeExtended()
     {
         var cache = new TraktCacheService(() => _now) { MaximumUserEntries = 1 };

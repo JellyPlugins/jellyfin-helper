@@ -332,5 +332,5 @@ public sealed class DiscoveryImpressionStoreTests : IDisposable
         return store;
     }
 
-    private static DiscoveryRecommendation Item(int id) => new() { TmdbId = id, MediaType = "movie", Title = "title", Genres = ["Drama"], ScoringFeatures = new CandidateFeatures { GenreSimilarity = 0.3, IsExternalCandidate = true } };
+    private static DiscoveryRecommendation Item(int id) => new() { TmdbId = id, MediaType = "movie", Title = "title", Genres = ["Drama"], ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = 0.3, IsExternalCandidate = true } };
 }

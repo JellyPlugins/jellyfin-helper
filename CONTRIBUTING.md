@@ -414,6 +414,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │       ├── ExternalContentFitTests.cs            # Semantic keyword parity, unknown means and immutable confirmed predictions
 │   │       ├── DiscoveryFeedbackStoreConstructionTests.cs # NormalizeMediaType defaults, directory creation, graceful save degradation
 │   │       ├── DiscoveryFeedbackExampleBuilderLabelTests.cs # Label assignment, latest-interaction timestamp, people-similarity parity
+│   │       ├── DiscoveryFeedbackFeatureCompatibilityTests.cs # Current-capture fidelity, legacy evidence reconstruction, unchanged outcome age and model-owned imputation
 │   │       ├── SeerrDiscoveryServiceGenerationTests.cs   # GenerateDiscoveryRecommendationsAsync pipeline: guards, child/language routing, exclusions, credits, Arr exclusion
 │   │       ├── SeerrDiscoveryServicePersistenceFailureTests.cs # Feedback/cache persistence failures degrade gracefully
 │   │       ├── TmdbGenreMapReverseLookupTests.cs         # Reverse id→name lookup: known ids, unknown fallthrough
@@ -536,6 +537,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │       └── TrainingFeatureComputerTests.cs    # Train/serve parity and prediction-time cutoffs for target and historical-series metadata
 │       ├── Playlist/              # Playlist sync tests
 │       │   ├── PlaylistExposureHistoryTests.cs # Dated publication, 14-day repeat utility and conservative persistence
+│       │   ├── PlaylistPredictionCodecTests.cs # Lossless bounded prediction storage, legacy readback and corrupt-payload rejection
 │       │   ├── PlaylistPublicationProofTests.cs # Original/delivered membership, bounded proof bytes and fail-closed owner/attempt/UTC validation
 │       │   ├── RecommendationPlaylistServiceTests.cs
 │       │   ├── RecommendationPlaylistServiceDeletionFallbackTests.cs # Fallback delete path + OperationCanceled rethrow
@@ -864,6 +866,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── PlaylistOwnerOperations.cs # Bounded per-owner creation, recovery and cleanup leases
 │   │   │   ├── PlaylistCreationJournal.cs # Durable pre-create ownership inventory and marking state
 │   │   │   ├── PlaylistExposureHistory.cs # Publication-only repeat utility, bounded history and durable recovery
+│   │   │   ├── PlaylistPredictionCodec.cs # Storage-only compaction of dated prediction evidence within unchanged publication budgets
 │   │   │   ├── PlaylistPublicationProof.cs # Original owner/attempt/publication membership, never current manual additions
 │   │   │   └── PlaylistSyncResult.cs
 │   │   ├── IRecommendationEngine.cs
@@ -1210,6 +1213,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Playlist/`
 
 - `PlaylistExposureHistoryTests.cs`
+- `PlaylistPredictionCodecTests.cs`
 - `RecommendationPlaylistServiceTests.cs`
 
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Scoring/`
@@ -1589,6 +1593,7 @@ while the editor closes, including after Escape.
 - `PlaylistOwnerOperations.cs`
 - `PlaylistCreationJournal.cs`
 - `PlaylistExposureHistory.cs`
+- `PlaylistPredictionCodec.cs`
 
 `Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Scoring/`
 

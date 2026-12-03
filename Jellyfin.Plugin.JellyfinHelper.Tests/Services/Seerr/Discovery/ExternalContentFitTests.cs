@@ -121,10 +121,10 @@ public sealed class ExternalContentFitTests
     }
 
     [Fact]
-    public void ConfirmedFeedbackRetainsItsOriginalV6PredictionAfterMetadataImproves()
+    public void ConfirmedFeedbackRetainsItsOriginalCurrentV6PredictionAfterMetadataImproves()
     {
         var profile = Profile();
-        var original = new CandidateFeatures { IsExternalCandidate = true, GenreSimilarity = .7, TagSimilarity = .001, ContentNearestNeighborScore = .3 };
+        var original = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, GenreSimilarity = .7, TagSimilarity = .001, ContentNearestNeighborScore = .3 };
         var entry = new DiscoveryFeedbackEntry
         {
             TmdbId = 123, MediaType = "tv", Genres = ["Animation", "Action & Adventure"],
