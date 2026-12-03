@@ -73,7 +73,7 @@ test.describe.serial('HelperCleanup across modes', () => {
     // Earlier destructive specs and a prior attempt may already have consumed
     // these orphans. Every invocation needs its own observable deletion work.
     expect(hasDocker(), 'permanent-delete proof requires the isolated E2E container').toBe(true);
-    ensureCanariesPlanted();
+    const canaries = ensureCanariesPlanted();
     regenFixtures();
     const trickplay = '/media/Movies/Ghost Movie (2010)/Ghost Movie (2010).trickplay';
     const subtitle = '/media/Movies/Mixed Bag (2018)/Ghost Subtitle (2001).en.srt';
@@ -102,7 +102,7 @@ test.describe.serial('HelperCleanup across modes', () => {
     expect(after.TotalItemsDeleted).toBeGreaterThan(before.TotalItemsDeleted);
     expect(containerExists(trickplay), 'Activate must remove the seeded trickplay orphan').toBe(false);
     expect(containerFileExists(subtitle), 'Activate must remove the seeded subtitle orphan').toBe(false);
-    expect(verifyCanaries(), 'cleanup must not touch files outside the fixture libraries').toEqual([]);
+    expect(verifyCanaries(canaries), 'cleanup must not touch files outside the fixture libraries').toEqual([]);
     await assertPluginActive(ctx);
   });
 

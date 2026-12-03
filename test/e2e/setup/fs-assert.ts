@@ -166,12 +166,14 @@ export const CANARY_PATHS = [
 ] as const;
 
 const CANARY_CONTENT = 'CANARY-DO-NOT-TOUCH';
+let expectedCanaries: readonly string[] = [];
 
 /** * Plant the canary files (idempotent, best-effort). Call once in global-setup. */
 export function plantCanaries(): void {
   for (const path of CANARY_PATHS) {
     containerWriteFile(path, CANARY_CONTENT);
   }
+  expectedCanaries = plantedCanaries();
 }
 
 /** * The canary paths that are actually present on the container's disk right now, * with the expected content. */
@@ -179,7 +181,7 @@ export function plantedCanaries(): readonly string[] {
   return CANARY_PATHS.filter((path) => {
     if (!containerFileExists(path)) return false;
     try {
-      return readContainerFile(path).trim() === CANARY_CONTENT;
+      return readContainerFile(path) === CANARY_CONTENT;
     } catch {
       return false;
     }
@@ -191,23 +193,24 @@ export function canariesPresent(): boolean {
   return plantedCanaries().length > 0;
 }
 
-/** * Verify every canary that is CURRENTLY present on disk still has its original * content. Returns the list of violated paths (empty = all intact). */
-export function verifyCanaries(): string[] {
+/** Verify the pre-cleanup successful planting snapshot, never a post-cleanup list that could omit deleted files. */
+export function verifyCanaries(expectedPaths: readonly string[] = expectedCanaries): string[] {
+  if (expectedPaths.length === 0) return ['No successfully planted canaries were recorded before verification.'];
   const violated: string[] = [];
-  for (const path of CANARY_PATHS) {
+  for (const path of expectedPaths) {
     if (!containerFileExists(path)) {
-      // Absent is only a violation if it was planted (writable) this run. We can't distinguish "never planted" from "deleted" after the fact, so the authoritative pre-condition is the canariesPresent() beforeAll guard.
+      violated.push(`${path} (missing)`);
       continue;
     }
     let content: string;
     try {
-      content = readContainerFile(path).trim();
+      content = readContainerFile(path);
     } catch {
       violated.push(`${path} (unreadable)`);
       continue;
     }
     if (content !== CANARY_CONTENT) {
-      violated.push(`${path} (content changed: "${content.slice(0, 40)}")`);
+      violated.push(`${path} (content changed)`);
     }
   }
   return violated;
@@ -222,11 +225,13 @@ export function regenFixtures(): void {
 }
 
 /** * Destructive-spec `beforeAll` guard for the canary containment proof. * * global-setup plants the canaries once, but that runs in a separate process; a * worker that only ever *reads* module state would see none. */
-export function ensureCanariesPlanted(): void {
+export function ensureCanariesPlanted(): readonly string[] {
   test.skip(!hasDocker(), 'docker exec unavailable - cannot plant/verify canaries');
   plantCanaries();
+  const expected = [...expectedCanaries];
   expect(
-    plantedCanaries().length,
+    expected.length,
     'canary containment proof is meaningless without at least one planted canary',
   ).toBeGreaterThan(0);
+  return expected;
 }

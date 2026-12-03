@@ -169,6 +169,8 @@ not wait for its API or server setup.
 
 E2E temporary accounts use `test/e2e/setup/playlist-fixture.ts` to remove their own
 recommendation playlists before account deletion; Discovery fixtures isolate playlist sync.
+`test/ui/tests/e2e-canary-fixture.test.ts` checks the actual E2E filesystem helpers:
+pre-cleanup planting snapshots must retain every recorded file and its exact content.
 
 #### Discovery tab coverage (official Trakt plugin only)
 
