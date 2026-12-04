@@ -252,7 +252,8 @@ public sealed class TitleInterestEvidenceTests
         Assert.Equal(.6, means[(int)FeatureIndex.StudioMatch]);
         Assert.Equal(.4, unknown.ToModelVector(means)[(int)FeatureIndex.WriterAffinity]);
         Assert.Equal(.9, unknown.WriterAffinity);
-        Assert.True(double.IsNaN(unknown.ProducerAffinity.Value));
+        var producerAffinity = Assert.IsType<double>(unknown.ProducerAffinity);
+        Assert.True(double.IsNaN(producerAffinity));
         Assert.Equal(.37, prior[(int)FeatureIndex.WriterAffinity]);
         Assert.Equal(1, heldOut.WriterGenreAffinity);
     }

@@ -907,6 +907,47 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ALocalTrendingTransportDeferralRetainsTheCompletePoolAndItsOriginalRetryDeadline()
+    {
+        _pluginLog = TestMockFactory.CreatePluginLogService(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { PluginLogLevel = "DEBUG" });
+        var owner = Guid.NewGuid();
+        var previous = new[] { new ExternalDiscoveryCandidate { TmdbId = 11, MediaType = "movie", Title = "Complete previous pool" } };
+        _cache.SetTrendingPool(previous);
+        _cache.RequestTrendingRefresh();
+        using var movies = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(TrendingMoviesJson) };
+        using var shows = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(TrendingShowsJson) };
+        var calls = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup("Dispose", ItExpr.IsAny<bool>());
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>()).ReturnsAsync(() =>
+        {
+            if (++calls == 1) throw new ProviderDeferredException(TimeSpan.FromSeconds(2), HttpStatusCode.ServiceUnavailable, "Local provider request capacity is unavailable.");
+            return calls == 2 ? movies : shows;
+        });
+        using var client = new HttpClient(handler.Object);
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(value => value.CreateClient("Trakt")).Returns(client);
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(owner, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Guid _, IReadOnlyList<ExternalDiscoveryCandidate> pool, CancellationToken _) => Scored(owner, pool.Select(item => (item.TmdbId, item.MediaType, item.Title ?? string.Empty)).ToArray()));
+        var service = CreateServiceWithFactory(factory.Object, () => new DateTimeOffset(_cacheNow));
+        var recovered = Assert.IsType<DiscoveryResult>(await service.GetTrendingAsync(owner, TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(11, Assert.Single(recovered.Recommendations).TmdbId);
+        Assert.Same(previous, _cache.GetLastGoodTrendingPool(TimeSpan.FromHours(12)));
+        Assert.False(_cache.IsPersonalBackoffActive(owner));
+        _cacheNow = _cacheNow.AddSeconds(2).AddTicks(-1);
+        Assert.True(_cache.IsTrendingBackoffActive());
+        Assert.Equal(11, Assert.Single(Assert.IsType<DiscoveryResult>(await service.GetTrendingAsync(owner, TestContext.Current.CancellationToken).ConfigureAwait(true)).Recommendations).TmdbId);
+        Assert.Equal(1, calls);
+        _cacheNow = _cacheNow.AddTicks(1);
+        var replacement = Assert.IsType<DiscoveryResult>(await service.GetTrendingAsync(owner, TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(new[] { 33, 44 }, replacement.Recommendations.Select(item => item.TmdbId));
+        Assert.False(_cache.IsTrendingBackoffActive());
+        Assert.Equal(3, calls);
+        Assert.Equal(11, Assert.Single(previous).TmdbId);
+        Assert.DoesNotContain(_pluginLog.GetEntries(source: "Trakt"), entry => entry.Level is "WARN" or "ERROR");
+    }
+
+    [Fact]
     public async Task ACurrentPoolRequestNeverJoinsTheScoringFlightForAReplacedPool()
     {
         var user = Guid.NewGuid();
