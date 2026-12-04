@@ -84,7 +84,7 @@ internal static class DiversityReranker
     }
 
     /// <summary>
-    ///     Runs MMR-based diversity re-ranking on the top scored candidates and reserves the tail slots for exploration picks drawn from a widened low-relevance pool.
+    ///     Runs MMR-based diversity re-ranking and reserves tail slots for exploration within available evidenced interests, with generic backfill when matches are scarce.
     /// </summary>
     /// <param name="candidates">The scored candidate list.</param>
     /// <param name="count">The target number of recommendations.</param>
@@ -167,7 +167,7 @@ internal static class DiversityReranker
         // Build the disjoint exploration pool: * Start with the widened band ranks[mmrPoolSize .. explorationPoolSize].
         if (selected.Count < count)
         {
-            FillExplorationSlots(ranked, remaining, selected, count, mmrPoolSize, explorationPoolSize, new ExplorationContext(seed, retainedInterests, metadata.ExposurePenalties));
+            FillExplorationSlots(ranked, remaining, selected, count, mmrPoolSize, explorationPoolSize, new ExplorationContext(seed, retainedInterests, metadata.ExposurePenalties, contentSupported));
         }
 
         return selected;
@@ -319,23 +319,31 @@ internal static class DiversityReranker
         if (context.Seed.HasValue)
         {
             var seed = context.Seed.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            explorationPool = explorationPool.OrderBy(entry => ExposurePenalty(context.ExposurePenalties, entry.Item.Id))
+            explorationPool = explorationPool.OrderBy(entry => context.ContentSupported?.Contains(entry.Item.Id) != true)
+                .ThenBy(entry => ExposurePenalty(context.ExposurePenalties, entry.Item.Id))
                 .ThenBy(entry => TrainingExample.CreateObservationId(Guid.Empty, $"exploration:{seed}:{entry.Item.Id:N}")).ToList();
         }
 
         var explorationCount = Math.Min(count - selected.Count, explorationPool.Count);
         for (var e = 0; e < explorationCount; e++)
         {
-            var randIdx = context.Seed.HasValue ? 0 : RandomExplorationIndex(explorationPool, context.ExposurePenalties);
+            var randIdx = context.Seed.HasValue ? 0 : RandomExplorationIndex(explorationPool, context.ExposurePenalties, context.ContentSupported);
             selected.Add(explorationPool[randIdx]);
             explorationPool.RemoveAt(randIdx);
         }
     }
 
-    private static int RandomExplorationIndex(IReadOnlyList<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> pool, IReadOnlyDictionary<Guid, double>? penalties)
+    private static int RandomExplorationIndex(IReadOnlyList<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> pool, IReadOnlyDictionary<Guid, double>? penalties, IReadOnlySet<Guid>? contentSupported)
     {
-        var minimum = pool.Min(entry => ExposurePenalty(penalties, entry.Item.Id));
-        var preferred = pool.Select((entry, index) => (Entry: entry, Index: index))
+        var available = pool.Select((entry, index) => (Entry: entry, Index: index)).ToArray();
+        var supported = available.Where(entry => contentSupported?.Contains(entry.Entry.Item.Id) == true).ToArray();
+        if (supported.Length > 0)
+        {
+            available = supported;
+        }
+
+        var minimum = available.Min(entry => ExposurePenalty(penalties, entry.Entry.Item.Id));
+        var preferred = available
             .Where(entry => ExposurePenalty(penalties, entry.Entry.Item.Id) <= minimum + 1e-12).Select(entry => entry.Index).ToArray();
         return preferred[RandomNumberGenerator.GetInt32(preferred.Length)];
     }
@@ -343,7 +351,7 @@ internal static class DiversityReranker
     private static double ExposurePenalty(IReadOnlyDictionary<Guid, double>? penalties, Guid item)
         => penalties?.TryGetValue(item, out var value) == true && double.IsFinite(value) && value > 0 ? Math.Min(.30, value) : 0;
 
-    private sealed record ExplorationContext(int? Seed, IReadOnlySet<Guid>? RetainedInterests, IReadOnlyDictionary<Guid, double>? ExposurePenalties);
+    private sealed record ExplorationContext(int? Seed, IReadOnlySet<Guid>? RetainedInterests, IReadOnlyDictionary<Guid, double>? ExposurePenalties, IReadOnlySet<Guid>? ContentSupported);
 
     /// <summary>
     ///     Caches per-item genre/studio/year metadata and computes multi-dimensional similarity between two items.

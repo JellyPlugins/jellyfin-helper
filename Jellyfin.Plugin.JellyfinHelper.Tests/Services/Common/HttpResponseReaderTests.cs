@@ -227,14 +227,38 @@ public sealed class HttpResponseReaderTests
     public async Task AnAlreadyCanceledCatalogReadMustNotOpenTheBodyOrCountAMemoryPressureDeferral()
     {
         using var stream = new CountedCatalogStream("[]"u8.ToArray());
-        using var content = new StreamContent(stream);
+        using var content = new OpeningCountContent(stream);
         using var caller = new CancellationTokenSource();
         await caller.CancelAsync();
         var resources = new ResourceBudget(() => new ResourceUsage(99, 100, 0, 1000, 4));
         var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => item["value"], resources, caller.Token));
         Assert.Equal(caller.Token, error.CancellationToken);
+        Assert.Equal(0, content.StreamCreations);
+        Assert.Equal(0, content.BufferingStarts);
         Assert.Equal(0, stream.ReadCalls);
         Assert.Equal(0, resources.Deferrals);
+    }
+
+    private sealed class OpeningCountContent(Stream source) : HttpContent
+    {
+        internal int StreamCreations { get; private set; }
+        internal int BufferingStarts { get; private set; }
+
+        protected override Task<Stream> CreateContentReadStreamAsync()
+        {
+            StreamCreations++;
+            return Task.FromResult(source);
+        }
+
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) => CreateContentReadStreamAsync();
+
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
+        {
+            BufferingStarts++;
+            return source.CopyToAsync(stream);
+        }
+
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
     }
 
     [Fact]
@@ -455,6 +479,71 @@ public sealed class HttpResponseReaderTests
         var error = await Assert.ThrowsAsync<ResponseTooLargeException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, int>(content, new JsonSerializerOptions(), _ => 1, TestContext.Current.CancellationToken));
         Assert.Contains("100 MiB", error.Message, StringComparison.Ordinal);
         Assert.Contains(HttpResponseReader.CatalogMaxBytes.ToString(System.Globalization.CultureInfo.InvariantCulture), error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UnknownLengthCatalogOverflowAfterAValidProjectedRowCannotReturnItsPrefix()
+    {
+        using var stream = new GeneratedOverflowCatalogStream();
+        using var content = new StreamContent(stream);
+        Assert.Null(content.Headers.ContentLength);
+        var projected = 0;
+        var error = await Assert.ThrowsAsync<ResponseTooLargeException>(() => HttpResponseReader.ReadJsonArrayAsync<Dictionary<string, string>, string>(content, new JsonSerializerOptions(), item => { projected++; return item["value"]; }, TestContext.Current.CancellationToken));
+        Assert.Equal(1, projected);
+        Assert.Equal(HttpResponseReader.CatalogMaxBytes + 1L, stream.BytesReturned);
+        Assert.Contains("100 MiB", error.Message, StringComparison.Ordinal);
+    }
+
+    private sealed class GeneratedOverflowCatalogStream : Stream
+    {
+        private readonly byte[] _prefix = "[{\"value\":\"known\"},"u8.ToArray();
+        private readonly byte[] _suffix = "{\"value\":\"tail\"}]"u8.ToArray();
+        private int _prefixOffset;
+        private int _suffixOffset;
+        private long _whitespace = HttpResponseReader.CatalogMaxBytes;
+        internal long BytesReturned { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => ReadCore(buffer.AsSpan(offset, count));
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(ReadCore(buffer.Span));
+        }
+
+        private int ReadCore(Span<byte> buffer)
+        {
+            int count;
+            if (_prefixOffset < _prefix.Length)
+            {
+                count = Math.Min(buffer.Length, _prefix.Length - _prefixOffset);
+                _prefix.AsSpan(_prefixOffset, count).CopyTo(buffer);
+                _prefixOffset += count;
+            }
+            else if (_whitespace > 0)
+            {
+                count = (int)Math.Min(buffer.Length, _whitespace);
+                buffer[..count].Fill((byte)' ');
+                _whitespace -= count;
+            }
+            else
+            {
+                count = Math.Min(buffer.Length, _suffix.Length - _suffixOffset);
+                _suffix.AsSpan(_suffixOffset, count).CopyTo(buffer);
+                _suffixOffset += count;
+            }
+
+            BytesReturned += count;
+            return count;
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Fact]

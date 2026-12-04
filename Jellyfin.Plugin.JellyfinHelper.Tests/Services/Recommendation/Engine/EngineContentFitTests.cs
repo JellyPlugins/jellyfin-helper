@@ -190,6 +190,51 @@ public sealed class EngineContentFitTests
         Assert.All(result.Recommendations.Where(item => matching.Contains(item.ItemId)), item => Assert.Null(item.ScoringFeatures!.AudienceMismatch));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void AnExclusiveShonenProfileWithEnoughUnseenMatchesDoesNotExploreIntoGenericActionMovies(bool batch, bool declaredLiveAction)
+    {
+        var profile = new UserWatchProfile { UserId = Guid.Parse("11111111-2222-3333-4444-555555555555"), WatchedEpisodeCount = 4, WatchedSeriesCount = 4 };
+        string[] names = ["Naruto", "One Piece", "Hunter x Hunter", "Demon Slayer"];
+        var watched = names.Select((name, index) => Series(name, 1000 + index, StoryTags, "FSK-12", 7)).ToArray();
+        for (var index = 0; index < watched.Length; index++) watched[index].Id = new Guid(100 + index, 0, 0, new byte[8]);
+        for (var index = 0; index < names.Length; index++) profile.WatchedItems.Add(new WatchedItemInfo
+        {
+            ItemId = new Guid(10000 + index, 0, 0, new byte[8]), SeriesId = watched[index].Id, SeriesTmdbId = 1000 + index,
+            Name = names[index] + " episode", ItemType = "Episode", Played = true, PlayCount = 1, LastPlayedDate = DateTime.UtcNow.AddDays(-1),
+            Genres = Genres, Tags = StoryTags, SeriesTags = StoryTags, OwnTags = []
+        });
+        var matching = Enumerable.Range(0, 20).Select(index => Series("Unseen battle adventure " + index, 2000 + index, StoryTags, "FSK-12", 7)).ToArray();
+        for (var index = 0; index < matching.Length; index++) matching[index].Id = new Guid(20000 + index, 0, 0, new byte[8]);
+        var movies = Enumerable.Range(0, 100).Select(index => (BaseItem)new Movie
+        {
+            Id = new Guid(30000 + index, 0, 0, new byte[8]), Name = index == 0 ? "John Wick" : "Generic action " + index,
+            Path = "/media/action-" + index + ".mkv", Genres = ["Action", "Thriller"],
+            Tags = declaredLiveAction ? ["live action", "hitman", "revenge"] : ["hitman", "revenge"], CommunityRating = 10
+        }).ToArray();
+        var episodes = watched.Concat(matching).Select(series => (BaseItem)Episode(series, 0)).ToArray();
+        var harness = EngineTestFactory.Create(Predictor().Object);
+        using var engine = harness.Engine;
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Movie)) return movies;
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Series)) return watched.Concat(matching).Cast<BaseItem>().ToArray();
+            return query.IncludeItemTypes.Contains(BaseItemKind.Episode) ? episodes : [];
+        });
+        var result = batch ? Assert.Single(engine.GetAllRecommendations(20, TestContext.Current.CancellationToken)) : engine.GetRecommendations(profile.UserId, 20, TestContext.Current.CancellationToken)!;
+        var supported = matching.Select(series => series.Id).ToHashSet();
+        Assert.Equal(20, result.Recommendations.Count);
+        Assert.All(result.Recommendations, item => Assert.Contains(item.ItemId, supported));
+        Assert.All(result.Recommendations, item => Assert.InRange(item.ScoringFeatures!.ContentFitSupport ?? double.NaN, .5, 1));
+        Assert.Equal(4, profile.WatchedItems.Count);
+        Assert.All(profile.WatchedItems, item => Assert.Equal("Episode", item.ItemType));
+    }
+
     [Fact]
     public void OldConfirmedAnimationCannotHardBanARecentCoherentInterestWhoseRepresentationWasNotCaptured()
     {

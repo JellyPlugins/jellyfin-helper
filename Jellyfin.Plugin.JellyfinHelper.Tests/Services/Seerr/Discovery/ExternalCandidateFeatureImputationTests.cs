@@ -197,7 +197,7 @@ public sealed class ExternalCandidateFeatureImputationTests
     {
         var user = Guid.NewGuid();
         var shown = new DateTime(2026, 8, 15, 12, 0, 0, DateTimeKind.Utc);
-        var stored = new CandidateFeatures { IsExternalCandidate = true, HasPeopleMetadata = false, GenreSimilarity = 0.8, PeopleSimilarity = 0.2 };
+        var stored = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, HasPeopleMetadata = false, GenreSimilarity = 0.8, PeopleSimilarity = 0.2 };
         var entry = new DiscoveryFeedbackEntry { TmdbId = 700, ShownAtUtc = shown, RequestedAtUtc = shown.AddDays(1), PredictionEvidenceAtUtc = shown, ScoringFeatures = stored, KnownPeople = ["Later actor"] };
         var restored = System.Text.Json.JsonSerializer.Deserialize<DiscoveryFeedbackResult>(System.Text.Json.JsonSerializer.Serialize(new DiscoveryFeedbackResult { UserId = user, Entries = [entry] }))!;
         var features = Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([restored], new Dictionary<Guid, UserWatchProfile>(), null, DistinctMeans(), TestContext.Current.CancellationToken).Examples).Features;
@@ -351,23 +351,30 @@ public sealed class ExternalCandidateFeatureImputationTests
     }
 
     [Fact]
-    public void NumericSemanticsLegacyCapturedVectorsAreNotReinterpretedByLaterPresenceOrMeans()
+    public void NumericSemanticsLegacyCapturesStayIntactWhileRebuiltTrainingUsesOriginalPresenceEvidence()
     {
         var stored = System.Text.Json.JsonSerializer.Deserialize<CandidateFeatures>("{\"IsExternalCandidate\":true,\"GenreSimilarity\":0.8,\"CombinedCriticScore\":0.123,\"PopularityScore\":0.456,\"RecencyScore\":0.7}")!;
         var original = stored.ToVector();
         var shown = new DateTime(2026, 8, 15, 12, 0, 0, DateTimeKind.Utc);
         var entry = new DiscoveryFeedbackEntry { TmdbId = 700, ShownAtUtc = shown, RequestedAtUtc = shown.AddDays(1), PredictionEvidenceAtUtc = shown, ScoringFeatures = stored, HasRatingMetadata = false, HasPopularityMetadata = false };
         var features = Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples([new() { UserId = Guid.NewGuid(), Entries = [entry] }], new Dictionary<Guid, UserWatchProfile>(), null, NumericMeans(.65, .2), TestContext.Current.CancellationToken).Examples).Features;
-        Assert.Null(features.HasRatingMetadata);
-        Assert.Null(features.HasPopularityMetadata);
-        Assert.Equal(original, features.ToVector());
-        foreach (var vector in new[] { NumericMeans(.65, .2), NumericMeans(.25, .75) }.Select(features.ToModelVector))
+        Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, features.FeatureDerivationVersion);
+        Assert.False(features.HasRatingMetadata);
+        Assert.False(features.HasPopularityMetadata);
+        foreach (var means in new[] { NumericMeans(.65, .2), NumericMeans(.25, .75) })
         {
-            Assert.Equal(.123, vector[2]);
-            Assert.Equal(.456, vector[16]);
-            Assert.Equal(.8 * .123, vector[7]);
-            Assert.Equal(.7 * .123, vector[22]);
+            var legacyVector = stored.ToModelVector(means);
+            Assert.Equal(.123, legacyVector[2]);
+            Assert.Equal(.456, legacyVector[16]);
+            Assert.Equal(.8 * .123, legacyVector[7]);
+            Assert.Equal(.7 * .123, legacyVector[22]);
+            var rebuilt = features.ToModelVector(means);
+            Assert.Equal(means[2], rebuilt[2]);
+            Assert.Equal(means[16], rebuilt[16]);
         }
+        Assert.Null(stored.HasRatingMetadata);
+        Assert.Null(stored.HasPopularityMetadata);
+        Assert.Equal(0, stored.FeatureDerivationVersion);
         Assert.Equal(original, stored.ToVector());
     }
 

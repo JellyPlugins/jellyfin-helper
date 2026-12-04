@@ -47,14 +47,26 @@ public sealed class ResourceBudget
 
     internal void RequireCapacity() => RequireCapacity(Capture());
 
+    internal bool TryRequireCapacity() => TryAdmit(Capture());
+
     internal void RequireCapacityBeforeCatalogRead() => RequireCapacity(_captureBeforeCatalogRead());
 
     private void RequireCapacity(ResourceUsage usage)
     {
-        if (usage.IsPressured)
+        if (!TryAdmit(usage))
         {
-            Interlocked.Increment(ref _deferrals);
             throw new InvalidOperationException("New recommendation/provider work deferred under runtime memory pressure; existing results and evidence remain retained.");
         }
+    }
+
+    private bool TryAdmit(ResourceUsage usage)
+    {
+        if (!usage.IsPressured)
+        {
+            return true;
+        }
+
+        Interlocked.Increment(ref _deferrals);
+        return false;
     }
 }

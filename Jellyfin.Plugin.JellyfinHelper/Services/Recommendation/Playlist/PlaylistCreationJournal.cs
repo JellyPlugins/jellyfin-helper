@@ -169,9 +169,10 @@ internal sealed class PlaylistCreationJournal
     private Attempt Save(Attempt attempt, bool creating)
     {
         Validate(attempt);
-        var contents = JsonSerializer.Serialize(attempt, JsonDefaults.Options);
+        var principalLength = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(attempt, PlaylistPredictionCodec.JournalSizingOptions));
+        var contents = JsonSerializer.Serialize(attempt, PlaylistPredictionCodec.JournalOptions);
         var length = Encoding.UTF8.GetByteCount(contents);
-        if (length > MaximumEnvelopeBytes)
+        if (principalLength > MaximumEnvelopeBytes || length > MaximumEnvelopeBytes)
         {
             throw new IOException("Playlist publication receipt exceeds its reserved envelope limit.");
         }
@@ -253,7 +254,8 @@ internal sealed class PlaylistCreationJournal
         var maximum = current with { ReturnedId = proposed.Playlist, Marked = true, Exposure = proposed, ExposureRequired = true, ExposureCommitted = true };
         Validate(maximum);
         ValidatePredictionAdmission(owner, proposed);
-        if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(maximum, JsonDefaults.Options)) > MaximumEnvelopeBytes)
+        if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(maximum, PlaylistPredictionCodec.JournalSizingOptions)) > MaximumEnvelopeBytes
+            || Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(maximum, PlaylistPredictionCodec.JournalOptions)) > MaximumEnvelopeBytes)
         {
             throw new IOException("Playlist prediction receipt exceeds the reserved publication envelope; no host creation is authorized.");
         }
@@ -316,7 +318,7 @@ internal sealed class PlaylistCreationJournal
             Attempt value;
             try
             {
-                value = JsonSerializer.Deserialize<Attempt>(stream, JsonDefaults.Options) ?? throw new IOException("Playlist creation evidence is unavailable.");
+                value = JsonSerializer.Deserialize<Attempt>(stream, PlaylistPredictionCodec.JournalOptions) ?? throw new IOException("Playlist creation evidence is unavailable.");
             }
             catch (JsonException exception)
             {
@@ -324,6 +326,11 @@ internal sealed class PlaylistCreationJournal
             }
 
             Validate(value);
+            if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(value, PlaylistPredictionCodec.JournalSizingOptions)) > MaximumEnvelopeBytes)
+            {
+                throw new IOException("Existing playlist creation identities and prediction inputs exceed their bounded envelope.");
+            }
+
             RegisterRestoredAttempt(value, path, length);
         }
     }

@@ -541,6 +541,66 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Accepted, true)]
+    [InlineData(HttpStatusCode.Conflict, true)]
+    [InlineData(HttpStatusCode.Accepted, false)]
+    [InlineData(HttpStatusCode.Conflict, false)]
+    public async Task DuplicateConfirmationDoesNotReadOrBufferThePostDiagnosticBody(HttpStatusCode responseCode, bool confirmed)
+    {
+        var posted = false;
+        CountedResponse? postResponse = null;
+        using var diagnostic = new UnreadableDiagnosticContent();
+        _handler.ResponseOverride = (request, _) =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                posted = true;
+                postResponse = new CountedResponse(responseCode) { Content = diagnostic };
+                return Task.FromResult<HttpResponseMessage>(postResponse);
+            }
+
+            if (posted)
+            {
+                Assert.True(diagnostic.WasDisposed);
+                Assert.Equal(1, postResponse!.Disposals);
+            }
+            return Task.FromResult(Response(HttpStatusCode.OK, $$"""{"id":1234,"mediaInfo":{"status":{{(posted && confirmed ? 2 : 1)}} } }"""));
+        };
+        var result = await _sut.SubmitRequestAsync(1234, "movie", 42, null, null, null, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(confirmed, result.Success);
+        Assert.Equal(confirmed, result.AlreadyRequested);
+        Assert.Equal(0, diagnostic.BodyReads);
+        Assert.Equal(2, _handler.Requests.Count(request => request.Method == HttpMethod.Get));
+        Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
+        Assert.Equal(1, postResponse!.Disposals);
+    }
+
+    private sealed class CountedResponse(HttpStatusCode status) : HttpResponseMessage(status)
+    {
+        internal int Disposals { get; private set; }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Disposals++;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class UnreadableDiagnosticContent : HttpContent
+    {
+        internal int BodyReads { get; private set; }
+        internal bool WasDisposed { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            BodyReads++;
+            return Task.FromException(new IOException("The diagnostic body must not gate duplicate confirmation."));
+        }
+
+        protected override bool TryComputeLength(out long length) { length = HttpResponseReader.MetadataMaxBytes + 1L; return true; }
+        protected override void Dispose(bool disposing) { WasDisposed = true; base.Dispose(disposing); }
+    }
+
     [Fact]
     public async Task SingleResponseBudgetAllowsServiceDetailsAfterTheListBodyHasBeenConsumed()
     {
@@ -556,6 +616,26 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         Assert.Single(server.RootFolders);
         Assert.Equal(2, _handler.Requests.Count);
         Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    [Fact]
+    public async Task ServiceListResponseIsDisposedExactlyOnceBeforeEnrichmentStarts()
+    {
+        CountedResponse? listResponse = null;
+        _handler.ResponseOverride = (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/service/radarr")
+            {
+                listResponse = new CountedResponse(HttpStatusCode.OK) { Content = new StringContent("[{\"id\":5,\"name\":\"Radarr\"}]") };
+                return Task.FromResult<HttpResponseMessage>(listResponse);
+            }
+
+            Assert.Equal(1, listResponse!.Disposals);
+            return Task.FromResult(Response(HttpStatusCode.OK, "{\"id\":5,\"profiles\":[{\"id\":100,\"name\":\"1080p\"}]}"));
+        };
+        var server = Assert.Single(await _sut.GetServiceInfoAsync("radarr", TestContext.Current.CancellationToken));
+        Assert.Single(server.Profiles);
+        Assert.Equal(1, listResponse!.Disposals);
     }
 
     [Fact]

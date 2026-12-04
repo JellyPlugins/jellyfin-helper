@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -818,6 +819,8 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             }).ToList()
         };
 
+    private ResourceBudget _resources = new(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
+
     private SeerrDiscoveryService CreateService(Action<Mock<IDiscoveryFeedbackStore>>? configureFeedback = null, IServerConfigurationManager? serverConfiguration = null, Action<Mock<ILocalizationManager>>? configureLocalization = null, TitleMetadataCache? titleMetadataCache = null, IDiscoveryFeedbackStore? feedbackStoreOverride = null, TimeProvider? cacheWaitClock = null, Action<Mock<IArrIntegrationService>>? configureArr = null)
     {
         var factory = new Mock<System.Net.Http.IHttpClientFactory>();
@@ -926,7 +929,10 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             factory.Object, _history.Object, arr.Object, _libraryManager.Object,
             perUserRegistry, cache, feedbackStoreOverride ?? feedbackStore.Object, pluginLog.Object,
             TestMockFactory.CreateSecretProtector(),
-            TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object, localization.Object, serverConfiguration, titleMetadataCache: titleMetadataCache);
+            TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object, localization.Object, serverConfiguration, titleMetadataCache: titleMetadataCache)
+        {
+            Resources = _resources
+        };
     }
 
     [Fact]
@@ -2452,6 +2458,111 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         Assert.InRange(state.CachedDetails, 1, 99);
         var oversized = Assert.Throws<TargetInvocationException>(() => cache.Invoke(service, ["oversized", new SeerrMediaDetailResponse { Id = 101, Overview = new string('x', 300 * 1024) }, DateTime.UtcNow]));
         Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Common.ResponseTooLargeException>(oversized.InnerException);
+    }
+
+    [Fact]
+    public async Task CompletedAndCachedDetailsRemainUsableUnderPressureWhileOnlyANewAcquisitionDefers()
+    {
+        var pressured = false;
+        _resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2_147_483_648, 8));
+        var service = CreateService();
+        using var client = new HttpClient(new MetadataHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":77,\"keywords\":[]}") })));
+        var method = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Task<bool> Enrich(TmdbDiscoverItem candidate) => Assert.IsType<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", candidate, TestContext.Current.CancellationToken, false]), exactMatch: false);
+        var first = new TmdbDiscoverItem { Id = 77, MediaType = "movie" };
+        Assert.True(await Enrich(first).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        var at = first.TitleMetadata!.FetchedAtUtc;
+        pressured = true;
+        Assert.True(await Enrich(first).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        var cached = new TmdbDiscoverItem { Id = 77, MediaType = "movie" };
+        Assert.True(await Enrich(cached).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(at, cached.TitleMetadata!.FetchedAtUtc);
+        Assert.False(await Enrich(new TmdbDiscoverItem { Id = 78, MediaType = "movie" }).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(1, service.CaptureMetadataStatistics().CachedDetails);
+        Assert.Equal(0, service.CaptureMetadataStatistics().ActiveFlights);
+        Assert.Equal(1, _resources.Deferrals);
+    }
+
+    [Fact]
+    public async Task AQueuedDetailRechecksPressureWithoutAbortingTheAlreadyStartedAcquisitions()
+    {
+        var pressured = false;
+        _resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2_147_483_648, 8));
+        var service = CreateService();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        using var client = new HttpClient(new MetadataHandler(async (request, token) =>
+        {
+            if (Interlocked.Increment(ref calls) == 3) started.TrySetResult();
+            await release.Task.WaitAsync(token);
+            var id = request.RequestUri!.Segments[^1];
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":" + id + "}") };
+        }));
+        var method = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var tasks = Enumerable.Range(1, 4).Select(id => Assert.IsType<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", new TmdbDiscoverItem { Id = id, MediaType = "movie" }, TestContext.Current.CancellationToken, false]), exactMatch: false)).ToArray();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            pressured = true;
+            release.TrySetResult();
+            var results = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.All(results.Take(3), completed => Assert.True(completed));
+            Assert.False(results[3]);
+            Assert.Equal(3, calls);
+            Assert.Equal(1, _resources.Deferrals);
+            Assert.Equal(0, service.CaptureMetadataStatistics().ActiveFlights);
+            Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PressureRisingDuringOptionalEnrichmentCannotAbortScoringOrInventMissingCertification(bool restricted)
+    {
+        var owner = Guid.NewGuid();
+        SetupProfile(owner, maxParentalRating: restricted ? 6 : null);
+        var pressured = false;
+        _resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2_147_483_648, 8));
+        _onDetailFetch = () => pressured = true;
+        var service = CreateService();
+        var result = await service.ScoreExternalCandidatesAsync(owner, [Candidate(101), Candidate(102), Candidate(103)], TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.True(pressured);
+        // One optional acquisition can be followed by up to three independent
+        // mandatory status checks; pressure must not suppress those safeguards.
+        Assert.InRange(_detailCalls, 1, 4);
+        Assert.True(_resources.Deferrals > 0);
+        if (restricted)
+        {
+            Assert.True(result is null || result.Recommendations.All(item => item.CertificationScore is <= 6));
+        }
+        else
+        {
+            Assert.NotNull(result);
+            Assert.Equal(3, result.Recommendations.Count);
+            Assert.All(result.Recommendations, item => Assert.NotNull(item.ScoringFeatures));
+        }
+    }
+
+    [Fact]
+    public async Task AValidatedDetailAboveTheCacheEntryLimitStillSuppliesItsFullEvidenceAndCertification()
+    {
+        _detailById[101] = "{\"id\":101,\"overview\":\"" + new string('x', 300 * 1024) + "\",\"releases\":{\"results\":[{\"iso_3166_1\":\"DE\",\"release_dates\":[{\"certification\":\"6\"}]}]}}";
+        var service = CreateService();
+        using var client = new HttpClient(new MetadataHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_detailById[101]) })));
+        var method = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var candidate = new TmdbDiscoverItem { Id = 101, MediaType = "movie" };
+        Assert.True(await Assert.IsType<Task<bool>>(method.Invoke(service, [client, new Uri("https://seerr.example.com"), "seerr-key", candidate, TestContext.Current.CancellationToken, false]), exactMatch: false).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(300 * 1024, candidate.Overview!.Length);
+        Assert.Equal(6, candidate.CertificationScore);
+        Assert.Equal(0, service.CaptureMetadataStatistics().CachedDetails);
+        Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
     }
 
     [Fact]

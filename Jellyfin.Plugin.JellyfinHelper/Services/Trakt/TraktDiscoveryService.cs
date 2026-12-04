@@ -507,7 +507,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             }
 
             // The scored ranking is cached per user and never served across users.
-            return _cache.TrySetTrending(userId, scored, pool) ? scored : null;
+            return _cache.TrySetTrending(userId, scored, pool, CacheTtl) ? scored : null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
@@ -624,6 +624,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 return [];
             }
 
+            if (_cache.GetTrendingPool(CacheTtl) is { } published)
+            {
+                return published;
+            }
+
             if (_inflightTrendingPool is not { IsCompleted: false } active)
             {
                 fetch = FetchAndCacheTrendingPoolAsync(_cache.CaptureTrendingRevision());
@@ -658,12 +663,17 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         try
         {
             var candidates = await FetchTrendingAsync(timeout.Token).ConfigureAwait(false);
-            if (candidates.Count > 0 && !_cache.TrySetTrendingPool(candidates, revision))
+            lock (_trendingFlightLock)
             {
-                return [];
-            }
+                // Publish under the same gate as the miss/flight decision. A
+                // completed owner cannot leave a fresh pool behind a stale miss.
+                if (candidates.Count > 0 && !_cache.TrySetTrendingPool(candidates, revision))
+                {
+                    return [];
+                }
 
-            return candidates;
+                return candidates;
+            }
         }
         catch (Exception exception) when (!exception.IsFatal())
         {

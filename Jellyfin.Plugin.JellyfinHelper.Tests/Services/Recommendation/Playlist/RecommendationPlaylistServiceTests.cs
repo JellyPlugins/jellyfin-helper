@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using Jellyfin.Data;
 using Jellyfin.Data.Enums;
@@ -9,7 +10,9 @@ using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
@@ -69,6 +72,86 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         var penalty = history.CapturePenalties(result.UserId, [new(item.Id, 11, false)])[item.Id];
         if (creationFails) Assert.Equal(0, penalty);
         else Assert.InRange(penalty, .29, .30);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TwentyRichlyCapturedTitlesPublishWithAllPredictionEvidenceAndRecoverPriorPreCreateFailures(bool restoredAttempt)
+    {
+        var owner = new User("viewer", "test", "test");
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
+        ArrangeOwnedInventory(owner, inventory, hostPopulatesEntries: false);
+        var at = new DateTime(2026, 12, 3, 12, 0, 0, DateTimeKind.Utc);
+        var pool = Enumerable.Range(0, 25).Select(index => CreateRichPredictionItem(index, at)).ToArray();
+        var input = new RecommendationResult
+        {
+            UserId = owner.Id, UserName = owner.Username, GeneratedAt = at,
+            Recommendations = new Collection<RecommendedItem>(pool.Take(20).ToArray()), PlaylistCandidates = pool, PlaylistSelectionSeed = 1
+        };
+        var original = System.Text.Json.JsonSerializer.Serialize(input, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(original) > 256 * 1024);
+        var movies = pool.ToDictionary(item => item.ItemId, item => new Movie { Id = item.ItemId, Path = "/media/" + item.ItemId + ".mkv", ProviderIds = new() { ["Tmdb"] = item.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) } });
+        _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => movies.GetValueOrDefault(id) as BaseItem ?? inventory.GetValueOrDefault(id));
+        Guid[]? delivered = null;
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            delivered = request.ItemIdList.ToArray();
+            var replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, LinkedChildren = delivered.Select(id => LinkedChild.Create(movies[id])).ToArray() };
+            inventory.Add(replacement.Id, replacement);
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        if (restoredAttempt) new PlaylistCreationJournal(_recoveryDirectory).Begin(owner.Id, new HashSet<Guid> { incumbent.Id }, requireExposure: true);
+        var files = new System.IO.Abstractions.TestingHelpers.MockFileSystem();
+        var directory = Path.Join(_recoveryDirectory, "exposures");
+        var clock = new PublicationClock(at.AddMinutes(1));
+        var history = new PlaylistExposureHistory(directory, files, files.File.WriteAllText) { Clock = clock };
+        var sync = await CreateSut(libraryServices: new PlaylistLibraryServices(null, null) { ExposureHistory = history }).UpdatePlaylistsForAllUsersAsync([input], TestContext.Current.CancellationToken);
+        Assert.True(sync.PlaylistsFailed == 0, string.Join("\n", _pluginLogMock.Invocations.Select(invocation => string.Join(" ", invocation.Arguments))));
+        Assert.Equal(1, sync.PlaylistsCreated);
+        Assert.Equal(20, sync.TotalItemsAdded);
+        Assert.Equal(20, delivered!.Length);
+        _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Once);
+        Assert.DoesNotContain(incumbent.Id, inventory.Keys);
+        Assert.Empty(new PlaylistCreationJournal(_recoveryDirectory).Pending());
+        var published = new PlaylistExposureHistory(directory, files, files.File.WriteAllText) { Clock = clock }.LastPublishedSelection(owner.Id)!;
+        Assert.Equal(20, published.Recommendations.Count);
+        Assert.Equal(5, published.TrainingContrasts!.Count);
+        Assert.Equal(delivered, published.Recommendations.Select(item => item.ItemId));
+        foreach (var item in published.Recommendations.Concat(published.TrainingContrasts))
+        {
+            var captured = Assert.Single(pool, candidate => candidate.ItemId == item.ItemId);
+            Assert.Equal(System.Text.Json.JsonSerializer.Serialize(captured, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options), System.Text.Json.JsonSerializer.Serialize(item, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options));
+        }
+
+        Assert.Equal(original, System.Text.Json.JsonSerializer.Serialize(input, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options));
+    }
+
+    private static RecommendedItem CreateRichPredictionItem(int index, DateTime at)
+    {
+        var id = Guid.NewGuid();
+        var credits = new CreditMetadataSnapshot
+        {
+            SourceItemId = id, TmdbId = 1000 + index,
+            Cast = new CreditField
+            {
+                AcquiredAtUtc = at.AddMinutes(-2), Complete = true,
+                People = Enumerable.Range(0, 120).Select(person => new PersonCredit
+                {
+                    Name = "Captured actor " + index + " / " + person, Kind = PersonKind.Actor,
+                    Identities = [new("tmdb", ((index * 1000) + person + 1).ToString(System.Globalization.CultureInfo.InvariantCulture))], BillingWeight = 1.0 / (person + 1)
+                }).ToImmutableArray()
+            },
+            Crew = new CreditField { AcquiredAtUtc = at.AddMinutes(-3), Complete = true, People = [] },
+            ProductionCountries = ["JP"], CountriesAcquiredAtUtc = at.AddMinutes(-4)
+        };
+        return new RecommendedItem
+        {
+            ItemId = id, TmdbId = credits.TmdbId, ItemType = "Movie", Name = "Captured title " + index, Score = .9 - (index * .001), Genres = ["Action"],
+            Credits = credits, ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = 3, GenreSimilarity = .8, ContentFitAffinity = .8, ContentFitSupport = .8, Credits = credits, HasPeopleMetadata = true, ContentTasteKey = id },
+            TitleMetadata = new TitleMetadataSnapshot { TmdbId = credits.TmdbId, Source = "seerr", FetchedAtUtc = at.AddMinutes(-5), GenreIds = [28], Credits = credits with { SourceItemId = Guid.Empty } }
+        };
     }
 
     [Fact]
@@ -1308,6 +1391,65 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         journal.RecordMarked(owner, attempt.Id);
         Assert.Equal(attempt.ReservedBytes, journal.RecordExposureCommitted(owner, attempt.Id).ReservedBytes);
         Assert.True(journal.Complete(owner, attempt.Id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OversizedPredictionRewritesCannotDiscardTheReturnedPlaylistOrSpendItsReservedJournalSpace(bool oversizedInputs)
+    {
+        var journal = new PlaylistCreationJournal(_recoveryDirectory);
+        var owner = Guid.NewGuid();
+        var attempt = journal.Begin(owner, new HashSet<Guid>(), requireExposure: true);
+        var returned = Guid.NewGuid();
+        journal.RecordReturned(owner, attempt.Id, returned);
+        var path = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.json"));
+        var original = File.ReadAllText(path);
+        var item = new RecommendedItem
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", Name = oversizedInputs ? new string('x', 300 * 1024) : "bounded name",
+            TitleMetadata = new TitleMetadataSnapshot { TmdbId = 77, FetchedAtUtc = DateTime.UtcNow.AddDays(-1), Overview = oversizedInputs ? "small metadata" : Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(400 * 1024)) }
+        };
+        var selection = new RecommendationResult { UserId = owner, Recommendations = [item] };
+        var receipt = new PlaylistExposureHistory.Publication(returned, selection.GeneratedAt, [new(item.ItemId, 77, false)], [item.ItemId], selection);
+        var maximum = attempt with { ReturnedId = returned, ExposureRequired = true, Exposure = receipt };
+        var principal = System.Text.Encoding.UTF8.GetByteCount(System.Text.Json.JsonSerializer.Serialize(maximum, PlaylistPredictionCodec.JournalSizingOptions));
+        var physical = System.Text.Encoding.UTF8.GetByteCount(System.Text.Json.JsonSerializer.Serialize(maximum, PlaylistPredictionCodec.JournalOptions));
+        Assert.Equal(oversizedInputs, principal > 256 * 1024);
+        Assert.Equal(!oversizedInputs, physical > 256 * 1024);
+        Assert.Throws<IOException>(() => journal.RecordExposure(owner, attempt.Id, receipt));
+        Assert.Equal(original, File.ReadAllText(path));
+        var retained = journal.Get(owner)!;
+        Assert.Equal(returned, retained.ReturnedId);
+        Assert.Null(retained.Exposure);
+        Assert.Equal(attempt.ReservedBytes, retained.ReservedBytes);
+    }
+
+    [Fact]
+    public void ACompactRestoredReceiptCannotHideOversizedPredictionInputsFromAdmission()
+    {
+        var owner = Guid.NewGuid();
+        var returned = Guid.NewGuid();
+        var selection = new RecommendationResult
+        {
+            UserId = owner, Recommendations = [new()
+            {
+                ItemId = Guid.NewGuid(), Name = new string('x', 300 * 1024),
+                TitleMetadata = new() { TmdbId = 77, Source = "seerr", FetchedAtUtc = DateTime.UtcNow.AddDays(-1) }
+            }]
+        };
+        var item = selection.Recommendations[0];
+        var attempt = new PlaylistCreationJournal.Attempt(Guid.NewGuid(), owner, ImmutableArray<Guid>.Empty, returned)
+        {
+            ExposureRequired = true, Exposure = new(returned, selection.GeneratedAt, [new(item.ItemId, 77, false)], [item.ItemId], selection)
+        };
+        var original = System.Text.Json.JsonSerializer.Serialize(attempt, PlaylistPredictionCodec.JournalOptions);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(original) < 256 * 1024);
+        Directory.CreateDirectory(_recoveryDirectory);
+        var path = Path.Join(_recoveryDirectory, owner.ToString("N") + ".json");
+        File.WriteAllText(path, original);
+        Assert.Throws<IOException>(() => new PlaylistCreationJournal(_recoveryDirectory));
+        Assert.Equal(original, File.ReadAllText(path));
     }
 
     [Fact]

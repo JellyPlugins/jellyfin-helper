@@ -149,10 +149,13 @@ internal static class DiscoveryFeedbackExampleBuilder
         out bool hasLegacyPopularity)
     {
         hasLegacyPopularity = entry.HasPopularityMetadata is null && entry.Popularity <= 0;
-        // Recorded inputs belong to the prediction, not to the user's later request/watch state.
-        if (entry.HasConfirmedPrediction && entry.ScoringFeatures is not null)
+        // Current captures already have the fitting contract. Supported older captures
+        // need newly derived inputs from their original evidence, not a version stamp
+        // on legacy coordinates. Unsupported captures stay unchanged and ineligible.
+        if (entry.HasConfirmedPrediction && entry.ScoringFeatures is { } captured
+            && captured.FeatureDerivationVersion is not (>= 0 and < CandidateFeatures.CurrentFeatureDerivationVersion))
         {
-            return entry.ScoringFeatures.Copy();
+            return captured.Copy();
         }
 
         var featureProfile = userProfile is not null ? TrainingHistory.Before(userProfile, entry.ShownAtUtc) : null;
@@ -170,9 +173,19 @@ internal static class DiscoveryFeedbackExampleBuilder
         var credits = entry.ScoringFeatures?.Credits?.At(cutoff);
         if (credits is not null)
         {
+            var observedNames = features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
+            var nameSimilarity = features.PeopleSimilarity;
             var creditProfile = featureProfile ?? new UserWatchProfile { CreditMetadataCutoffUtc = cutoff };
             CreditPreferenceProfile.Create(creditProfile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits }, cutoff)
                 .Apply(features, credits);
+            if (observedNames && credits.Cast is null && features.HasPeopleMetadata == false)
+            {
+                // Missing historical cast cannot withdraw the original observed
+                // names. Available cast or a real typed director match still wins.
+                features.PeopleSimilarity = nameSimilarity;
+                features.HasPeopleMetadata = true;
+                features.MarkExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
+            }
         }
 
         // A legacy KnownPeople list already distinguishes observed empty from

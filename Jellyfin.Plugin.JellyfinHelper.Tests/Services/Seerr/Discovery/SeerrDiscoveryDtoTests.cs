@@ -233,7 +233,7 @@ public class SeerrDiscoveryDtoTests
         Assert.Equal(0, GetProp(obj, "Pages"));
     }
 
-    // TmdbDiscoverResponse - has a non-trivial Results setter that coalesces null -> []
+    // TmdbDiscoverResponse distinguishes explicit empty results from malformed missing/null results.
 
     [Fact]
     public void TmdbDiscoverResponse_DeserializesPagingFields()
@@ -244,39 +244,35 @@ public class SeerrDiscoveryDtoTests
         Assert.Equal(2, GetProp(obj, "Page"));
         Assert.Equal(10, GetProp(obj, "TotalPages"));
         Assert.Equal(195, GetProp(obj, "TotalResults"));
+        Assert.Empty(Assert.IsType<IList>(GetProp(obj, "Results"), exactMatch: false));
     }
 
     [Fact]
-    public void TmdbDiscoverResponse_NullResults_CoalescesToEmptyList()
+    public void TmdbDiscoverResponse_NullResults_RemainsInvalidEvidence()
     {
-        // Seerr's /api/v1/discover returns "results": null on empty pages.
-        // Without the null-coalescing setter, downstream `.Count` / `.Any()` would NRE.
         var t = Resolve("TmdbDiscoverResponse");
         var obj = Deserialize(t, "{\"page\":1,\"totalPages\":0,\"totalResults\":0,\"results\":null}");
         var results = GetProp(obj, "Results");
-        Assert.NotNull(results);
-        Assert.Empty((IEnumerable)results!);
+        Assert.Null(results);
     }
 
     [Fact]
-    public void TmdbDiscoverResponse_ResultsSetter_AssigningNull_YieldsEmptyList()
+    public void TmdbDiscoverResponse_ResultsSetter_AssigningNull_PreservesInvalidEvidence()
     {
         // Direct property assignment must exercise the same guard.
         var t = Resolve("TmdbDiscoverResponse");
         var obj = Activator.CreateInstance(t)!;
         obj.GetType().GetProperty("Results")!.SetValue(obj, null);
         var results = GetProp(obj, "Results");
-        Assert.NotNull(results);
-        Assert.Empty((IEnumerable)results!);
+        Assert.Null(results);
     }
 
     [Fact]
-    public void TmdbDiscoverResponse_MissingResults_DefaultsToEmptyList()
+    public void TmdbDiscoverResponse_MissingResults_RemainsInvalidEvidence()
     {
         var t = Resolve("TmdbDiscoverResponse");
         var obj = Deserialize(t, "{\"page\":1,\"totalPages\":0,\"totalResults\":0}");
-        Assert.NotNull(GetProp(obj, "Results"));
-        Assert.Empty((IEnumerable)GetProp(obj, "Results")!);
+        Assert.Null(GetProp(obj, "Results"));
     }
 
     // DiscoveryResult (public class)

@@ -16,6 +16,8 @@ public class ArrIntegrationServiceTests : IDisposable
 {
     private readonly List<HttpClient> _clients = [];
 
+    private static ResourceBudget HealthyResources() => new(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
+
     public void Dispose()
     {
         foreach (var client in _clients)
@@ -33,7 +35,7 @@ public class ArrIntegrationServiceTests : IDisposable
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient(clientName)).Returns(httpClient);
         var logger = TestMockFactory.CreateLogger<ArrIntegrationService>();
-        return new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object, new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)));
+        return new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object, HealthyResources());
     }
 
     // Variant that exposes the pluginLog mock so tests can verify log calls.
@@ -47,7 +49,7 @@ public class ArrIntegrationServiceTests : IDisposable
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient("ArrIntegration")).Returns(httpClient);
         var logger = TestMockFactory.CreateLogger<ArrIntegrationService>();
-        return new ArrIntegrationService(factoryMock.Object, pluginLogMock.Object, logger.Object, new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)));
+        return new ArrIntegrationService(factoryMock.Object, pluginLogMock.Object, logger.Object, HealthyResources());
     }
 
     private static Mock<HttpMessageHandler> CreateMockHandler(HttpStatusCode statusCode, string content)
@@ -117,6 +119,43 @@ public class ArrIntegrationServiceTests : IDisposable
             Assert.Equal(7, item.CommunityRating);
             Assert.Equal("ended", item.Status);
             Assert.Equal(new DateTime(2020, 6, 1, 0, 0, 0, DateTimeKind.Utc), item.PremiereDate);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, "0")]
+    [InlineData(false, "0")]
+    [InlineData(true, "true")]
+    [InlineData(false, "true")]
+    [InlineData(true, "{}")]
+    [InlineData(false, "{}")]
+    [InlineData(true, "[]")]
+    [InlineData(false, "[]")]
+    [InlineData(true, "null")]
+    [InlineData(false, "null")]
+    public async Task MalformedOptionalCatalogMetadataCannotDiscardEitherTheRowOrItsValidPredecessor(bool movie, string optional)
+    {
+        var json = $$$"""[{"title":"First","year":2020,"tmdbId":1,"tvdbId":11,"imdbId":"tt1","hasFile":true,"path":"/media/first","inCinemas":"2020-06-01","firstAired":"2020-06-01","status":"ended","genres":["Drama"],"overview":"known","seriesType":"anime","statistics":{"episodeFileCount":2}},{"title":"Second","year":2021,"tmdbId":2,"tvdbId":22,"imdbId":"tt2","hasFile":true,"path":"/media/second","inCinemas":{{{optional}}},"firstAired":{{{optional}}},"status":{{{optional}}},"genres":{{{optional}}},"overview":{{{optional}}},"seriesType":{{{optional}}},"statistics":{"episodeFileCount":3}}]""";
+        var service = CreateService(CreateMockHandler(HttpStatusCode.OK, json).Object);
+        if (movie)
+        {
+            var items = Assert.IsType<List<ArrMovie>>(await service.GetRadarrMoviesAsync("http://localhost:7878", "testapikey", cancellationToken: TestContext.Current.CancellationToken));
+            Assert.Equal(new[] { 1, 2 }, items.Select(item => item.TmdbId));
+            Assert.All(items, item => Assert.True(item.HasFile));
+            Assert.Equal(new DateTime(2020, 6, 1, 0, 0, 0, DateTimeKind.Utc), items[0].PremiereDate);
+            Assert.Null(items[1].PremiereDate);
+            Assert.Null(items[1].Overview);
+        }
+        else
+        {
+            var items = Assert.IsType<List<ArrSeries>>(await service.GetSonarrSeriesAsync("http://localhost:8989", "testapikey", cancellationToken: TestContext.Current.CancellationToken));
+            Assert.Equal(new[] { 1, 2 }, items.Select(item => item.TmdbId));
+            Assert.Equal(new[] { 2, 3 }, items.Select(item => item.EpisodeFileCount));
+            Assert.Equal("ended", items[0].Status);
+            Assert.Null(items[1].Status);
+            Assert.Null(items[1].SeriesType);
+            Assert.Null(items[1].PremiereDate);
+            Assert.Null(items[1].Overview);
         }
     }
 
@@ -700,7 +739,7 @@ public class ArrIntegrationServiceTests : IDisposable
         using var httpClient = new HttpClient(handler.Object);
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient("ArrIntegration")).Returns(httpClient);
-        var service = new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), TestMockFactory.CreateLogger<ArrIntegrationService>().Object);
+        var service = new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), TestMockFactory.CreateLogger<ArrIntegrationService>().Object, HealthyResources());
 
         await service.GetRadarrMoviesAsync("http://arr.local", "apikey", cancellationToken: CancellationToken.None);
 
@@ -716,7 +755,7 @@ public class ArrIntegrationServiceTests : IDisposable
         using var httpClient = new HttpClient(handler.Object);
         var factoryMock = new Mock<IHttpClientFactory>();
         factoryMock.Setup(f => f.CreateClient("ArrIntegration")).Returns(httpClient);
-        var service = new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), TestMockFactory.CreateLogger<ArrIntegrationService>().Object);
+        var service = new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), TestMockFactory.CreateLogger<ArrIntegrationService>().Object, HealthyResources());
 
         await service.GetSonarrSeriesAsync("http://arr.local", "apikey", cancellationToken: CancellationToken.None);
 
@@ -1083,7 +1122,7 @@ public class ArrIntegrationServiceTests : IDisposable
         factoryMock.Setup(f => f.CreateClient("ArrIntegration")).Returns(strictClient);
         factoryMock.Setup(f => f.CreateClient("ArrIntegrationInsecure")).Returns(insecureClient);
         var logger = TestMockFactory.CreateLogger<ArrIntegrationService>();
-        var service = new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object);
+        var service = new ArrIntegrationService(factoryMock.Object, TestMockFactory.CreatePluginLogService(), logger.Object, HealthyResources());
 
         var strictMovies = await service.GetRadarrMoviesAsync("https://strict.local:7878", "key1", false, CancellationToken.None);
         var insecureMovies = await service.GetRadarrMoviesAsync("https://selfsigned.local:7878", "key2", true, CancellationToken.None);

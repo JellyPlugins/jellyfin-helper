@@ -175,6 +175,77 @@ public class TrainingServiceTests
     private TrainingService CreateSut()
         => new(_watchHistoryMock.Object, _feedbackStoreMock.Object, _pluginLogMock.Object, _loggerMock.Object);
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void LegacyConfirmedDiscoveryActionsReachTheCurrentCohortWithoutMovingPermanentHoldouts(int version)
+    {
+        var user = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var prediction = DateTime.UtcNow.AddDays(-21);
+        var feedback = new DiscoveryFeedbackResult { UserId = user };
+        foreach (var heldout in new[] { false, true })
+        {
+            var ids = Enumerable.Range(1, 500).Where(id => new TrainingExample
+            {
+                Features = new CandidateFeatures(), HasStableObservationId = true,
+                ObservationId = TrainingExample.CreateProviderObservationId(user, id, "movie")
+            }.IsPermanentHoldout == heldout).Take(2).ToArray();
+            foreach (var (id, index) in ids.Select((id, index) => (id, index)))
+            {
+                feedback.Entries.Add(new DiscoveryFeedbackEntry
+                {
+                    TmdbId = id, MediaType = "movie", ShownAtUtc = prediction, ImpressionAtUtc = prediction.AddMinutes(1),
+                    PredictionEvidenceAtUtc = prediction.AddMinutes(1), Genres = ["Drama"], TmdbRating = 8, Popularity = 100,
+                    RequestedAtUtc = index == 0 ? prediction.AddDays(1) : null,
+                    DismissedAtUtc = index == 1 ? prediction.AddDays(2) : null,
+                    ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = version, IsExternalCandidate = true, GenreSimilarity = .87 }
+                });
+            }
+        }
+
+        var original = JsonSerializer.Serialize(feedback);
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user }]);
+        _feedbackStoreMock.Setup(store => store.LoadAll()).Returns([feedback]);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "legacy-discovery-cohort-identities.json"));
+        using var service = CreateSut();
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText);
+        service.ChoiceHistory = new RecommendationChoiceHistory();
+        var previous = new RecommendationResult { UserId = user, GeneratedAt = DateTime.UtcNow.AddDays(-1) };
+        var first = new RecordingStrategy();
+        Assert.True(service.Train(first, [previous], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(2, first.LastReceivedTrainSet!.Count);
+        Assert.Equal(2, first.LastReceivedHeldOutSet!.Count);
+        Assert.All(first.LastReceivedTrainSet, row => Assert.False(row.IsPermanentHoldout));
+        Assert.All(first.LastReceivedHeldOutSet, row => Assert.True(row.IsPermanentHoldout));
+        var examples = first.LastReceivedTrainSet.Concat(first.LastReceivedHeldOutSet).ToArray();
+        Assert.Equal(4, examples.Select(row => row.ObservationId).Distinct().Count());
+        Assert.Equal(2, examples.Count(row => row.Label <= .5));
+        Assert.Equal(2, examples.Count(row => row.Label > .5));
+        Assert.All(examples, row =>
+        {
+            Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, row.Features.FeatureDerivationVersion);
+            Assert.True(row.IsObserved);
+            Assert.False(row.IsPassiveSample);
+            Assert.False(row.IsContrastSample);
+            Assert.Null(row.Choice);
+            Assert.Equal(user, row.UserId);
+            Assert.InRange(row.ComputeEffectiveWeight(), LearnedScoringStrategy.MinSampleWeight, EngineConstants.DiscoveryFeedbackSampleWeight);
+            var source = Assert.Single(feedback.Entries, entry => TrainingExample.CreateProviderObservationId(user, entry.TmdbId, entry.MediaType) == row.ObservationId);
+            Assert.Equal(source.RequestedAtUtc.HasValue ? EngineConstants.DiscoveryRequestedLabel : EngineConstants.DiscoveryDismissedLabel, row.Label);
+            Assert.Equal(source.RequestedAtUtc ?? source.DismissedAtUtc, row.GeneratedAtUtc);
+        });
+
+        service.ObservationIdentities = new(path, files, files.File.WriteAllText);
+        service.ChoiceHistory = new RecommendationChoiceHistory();
+        var repeated = new RecordingStrategy();
+        Assert.True(service.Train(repeated, [new RecommendationResult { UserId = user }], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(JsonSerializer.Serialize(first.LastReceivedTrainSet), JsonSerializer.Serialize(repeated.LastReceivedTrainSet));
+        Assert.Equal(JsonSerializer.Serialize(first.LastReceivedHeldOutSet), JsonSerializer.Serialize(repeated.LastReceivedHeldOutSet));
+        Assert.Equal(original, JsonSerializer.Serialize(feedback));
+        Assert.All(feedback.Entries, entry => Assert.Equal(version, Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).FeatureDerivationVersion));
+    }
+
     [Fact]
     public void ScheduledFittingPublishesAliasesFirstAndKeepsTheOriginalPartitionAfterProviderResolution()
     {
@@ -1081,8 +1152,8 @@ public class TrainingServiceTests
         _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns(new Collection<UserWatchProfile> { new() { UserId = active } });
         _feedbackStoreMock.Setup(store => store.LoadAll()).Returns(new[]
         {
-            new DiscoveryFeedbackResult { UserId = active, Entries = [new DiscoveryFeedbackEntry { TmdbId = 1, RequestedAtUtc = DateTime.UtcNow, PredictionEvidenceAtUtc = DateTime.UtcNow, ScoringFeatures = new CandidateFeatures { IsExternalCandidate = true, GenreSimilarity = 0.4 } }] },
-            new DiscoveryFeedbackResult { UserId = inactive, Entries = [new DiscoveryFeedbackEntry { TmdbId = 2, RequestedAtUtc = DateTime.UtcNow, PredictionEvidenceAtUtc = DateTime.UtcNow, ScoringFeatures = new CandidateFeatures { IsExternalCandidate = true, GenreSimilarity = 0.9 } }] }
+            new DiscoveryFeedbackResult { UserId = active, Entries = [new DiscoveryFeedbackEntry { TmdbId = 1, RequestedAtUtc = DateTime.UtcNow, PredictionEvidenceAtUtc = DateTime.UtcNow, ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, GenreSimilarity = 0.4 } }] },
+            new DiscoveryFeedbackResult { UserId = inactive, Entries = [new DiscoveryFeedbackEntry { TmdbId = 2, RequestedAtUtc = DateTime.UtcNow, PredictionEvidenceAtUtc = DateTime.UtcNow, ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, IsExternalCandidate = true, GenreSimilarity = 0.9 } }] }
         });
         var previous = new[] { new RecommendationResult { UserId = inactive, Recommendations = [new RecommendedItem { ItemId = Guid.NewGuid(), Genres = ["Horror"] }] } };
         using var service = CreateSut();
@@ -1120,6 +1191,8 @@ public class TrainingServiceTests
             AllowedItemIds = keys.Keys.ToHashSet(), TitleKeysByItemId = keys
         };
         using var service = CreateSut();
+        service.ObservationIdentities = new TrainingObservationIdentityStore();
+        service.ChoiceHistory = new RecommendationChoiceHistory();
         var recorder = new RecordingStrategy();
         service.Train(recorder, [new RecommendationResult { UserId = user }], libraryItemMetadata: metadata, cancellationToken: TestContext.Current.CancellationToken);
         var examples = (recorder.LastReceivedTrainSet ?? []).Concat(recorder.LastReceivedHeldOutSet ?? []).ToArray();
@@ -1127,6 +1200,8 @@ public class TrainingServiceTests
         Assert.Equal(visibleCopy, examples.Any(row => row.ObservationId == TrainingExample.CreateProviderObservationId(user, 700, "movie")));
         Assert.Equal(2, feedback.Entries.Count);
         Assert.All(feedback.Entries, entry => Assert.Equal(at, entry.ShownAtUtc));
+        Assert.All(examples, row => Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, row.Features.FeatureDerivationVersion));
+        Assert.All(feedback.Entries, entry => Assert.Equal(0, Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).FeatureDerivationVersion));
     }
 
     [Theory]

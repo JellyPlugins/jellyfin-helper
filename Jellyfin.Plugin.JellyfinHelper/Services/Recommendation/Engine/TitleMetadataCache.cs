@@ -704,11 +704,39 @@ public sealed class TitleMetadataCache
     }
 
     internal bool DispatchRefresh(PluginConfiguration config, int id, string mediaType, string? language)
+        => DispatchRefresh(config, id, mediaType, language, out _);
+
+    internal bool DispatchRefresh(PluginConfiguration config, int id, string mediaType, string? language, out DateTime attemptedAtUtc)
     {
         lock (_gate)
         {
             var key = Key(config, id, mediaType, language);
-            return _reservations.Remove(key) && TryBeginRefresh(config, id, mediaType, language);
+            attemptedAtUtc = default;
+            if (!_reservations.Remove(key) || !TryBeginRefresh(config, id, mediaType, language))
+            {
+                return false;
+            }
+
+            attemptedAtUtc = _attempts[key];
+            return true;
+        }
+    }
+
+    /// <summary>Releases only the matching attempt rejected locally before HTTP dispatch; later real attempts retain their cooldown.</summary>
+    /// <param name="config">The original configured provider scope.</param>
+    /// <param name="id">The original title identity.</param>
+    /// <param name="mediaType">The movie or television namespace.</param>
+    /// <param name="language">The original requested metadata language.</param>
+    /// <param name="attemptedAtUtc">The exact attempt rejected before dispatch; default means none was recorded.</param>
+    internal void ReleaseDeferredAttempt(PluginConfiguration config, int id, string mediaType, string? language, DateTime attemptedAtUtc)
+    {
+        lock (_gate)
+        {
+            var key = Key(config, id, mediaType, language);
+            if (attemptedAtUtc != default && _attempts.TryGetValue(key, out var current) && current == attemptedAtUtc)
+            {
+                _attempts.Remove(key);
+            }
         }
     }
 

@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin plugin ecosystem.
 
+## [3.1.1.2] - 2026-12-03
+
+The existing V6 model schema is unchanged. Keep the recommendation task in Activate mode to refresh available title details and let learning adapt; your media, watch history and saved feedback stay intact.
+
+### Added
+
+- **Title details from your existing media services.** Recommendations can share cached genres, story keywords, ratings, release dates and series details from Seerr, Trakt, Radarr and Sonarr where available. Scheduled runs refresh these details without making every card wait for a new provider lookup.
+- **Improved learning from the titles you actually choose.** Recommendations learn relative preferences from a real choice among titles that were available at the time, alongside viewing history and explicit feedback. Model status distinguishes provisional learning from independently verified choice ranking.
+- **Recommendation diagnostics and playlist recovery for administrators.** Read-only diagnostics expose provider health, cached metadata and missing recommendation inputs without fetching or training. An explicit recovery action lets an administrator resolve ambiguous playlist creation without deleting playlists.
+
+### Changed
+
+- **Personal matches go beyond broad genres.** Available title and story details better distinguish anime, western animation, children's programs, live action and reality shows. A shared genre or language alone does not establish narrative confidence.
+- **More balanced, rotating recommendation lists.** Movies and series follow actual viewing preferences; exploration uses available coherent interests before generic alternatives, while preserving older evidenced interests and backfill when suitable matches are scarce. Known movie collections respect the next unfinished playable part, and recently published playlist titles become less prominent temporarily rather than permanently excluded.
+- **Taste signals use better-grounded, multilingual metadata.** Titles match by provider ID and movie/series type, genres use stable IDs or multilingual aliases, and cast, writer, studio and story-keyword matches use verified identities where available. Ratings, release dates, production countries and series lifecycle retain their own evidence; unknown text without IDs is not universally translated or turned into guessed matches.
+- **Learning preserves the original suggestion and outcome.** Confirmed requests and dismissals, including older feedback, retain their original action dates and prediction evidence across retries and restarts. Later metadata or visibility cannot renew old outcomes, starts and resumes are not completed viewing, and duplicate titles do not inflate independent learning evidence.
+- **Discovery stays usable when providers are busy.** Bounded requests, caches and memory-aware background work preserve working results when optional metadata is malformed, a provider is slow or a refresh is incomplete; a skipped or cancelled background refresh does not withdraw detail or certification still needed by another caller. Request confirmation and retries stay tied to the original card, and invalidated or expired Trakt results cannot resurface as fresh suggestions.
+- **Private playlists preserve their working list and context.** Metadata-rich selections retain their exact titles and prediction details through publication and recovery, with stable checksums across process restarts and operating systems and unchanged readback of older evidence; incomplete or unverifiable updates do not replace a working playlist. Current account, library and parental permissions remain authoritative, while replacement and uninstall cleanup protect manual playlists and unrelated files.
+
+### Tests
+
+- Published Codecov badges report **94% backend** and **98% UI** coverage. The full Docker E2E harness contains **411 tests in 58 files**.
+
 ## [3.1.1.1] - 2026-11-16
 
 ### Breaking

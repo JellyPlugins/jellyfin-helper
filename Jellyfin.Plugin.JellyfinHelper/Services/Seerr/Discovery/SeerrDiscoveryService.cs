@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -196,7 +197,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private readonly Lock _metadataCacheLock = new();
     private readonly Dictionary<string, CachedMediaDetail> _metadataCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _detailBytes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Task<MetadataDetailResponse>> _detailFlights = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MetadataDetailFlight> _detailFlights = new(StringComparer.Ordinal);
     private readonly Channel<byte> _metadataSlots = CreateMetadataSlots();
     private readonly SeerrRequestCoordinator _requestCoordinator = new();
     private long _detailCacheBytes;
@@ -462,6 +463,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 && (scope is null || LibraryPathResolver.IsAllowed(item.Path, scope))).ToArray();
         var library = TitleProviderIdentity.ResolveTmdbKeys(libraryItems, _titleMetadataCache, config, cancellationToken);
         var pending = _titleMetadataCache.ReserveRefreshes(config, history.Concat(library), TitleWarmupMaximum, language);
+        var unclaimed = new ConcurrentDictionary<(int TmdbId, string MediaType), byte>(pending.Select(key => new KeyValuePair<(int, string), byte>(key, 0)));
         var options = new ParallelOptions
         {
             MaxDegreeOfParallelism = MetadataEnrichmentParallelism, CancellationToken = cancellationToken
@@ -471,13 +473,21 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             await Parallel.ForEachAsync(pending, options, async (key, token) =>
             {
                 var candidate = new TmdbDiscoverItem { Id = key.TmdbId, MediaType = key.MediaType };
-                var request = new MetadataRequestContext(language, () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language));
+                var attemptedAt = default(DateTime);
+                var request = new MetadataRequestContext(
+                    language,
+                    () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language, out attemptedAt),
+                    () => _titleMetadataCache.ReleaseDeferredAttempt(config, key.TmdbId, key.MediaType, language, attemptedAt),
+                    () => unclaimed.TryRemove(key, out _),
+                    () => _titleMetadataCache.ReleaseRefreshes(config, [key], language));
                 await EnrichMetadataRequestAsync(client, baseUri, apiKey, candidate, token, false, request).ConfigureAwait(false);
             }).ConfigureAwait(false);
         }
         finally
         {
-            _titleMetadataCache.ReleaseRefreshes(config, pending, language);
+            // Once an owner flight claims a reservation, caller cancellation may
+            // release only its wait. A joined scoring caller still needs dispatch.
+            _titleMetadataCache.ReleaseRefreshes(config, unclaimed.Keys, language);
         }
     }
 
@@ -1386,21 +1396,19 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
 
             p.SendStarted?.Invoke();
-            using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            var body = await ReadRequestErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
+            var (statusCode, body) = await ReadSubmissionResponseAsync(client, request, cancellationToken).ConfigureAwait(false);
 
             // Seerr reports duplicate creates as 409, and TV requests with no new seasons as 202.
             // Neither status alone proves a successful intent; confirm the same title freshly.
-            if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.Accepted)
+            if (statusCode is HttpStatusCode.Conflict or HttpStatusCode.Accepted)
             {
-                response.Dispose(); // A small-RAM single response slot must be free before the independent GET.
                 var status = await FetchTitleStatusAsync(client, baseUri, apiKey, tmdbId, mediaType, cancellationToken, cancellationToken).ConfigureAwait(false);
                 if (status.Verified && status.AlreadyRequested)
                 {
                     return SeerrRequestResult.ExistingRequest();
                 }
             }
-            else if (response.IsSuccessStatusCode)
+            else if ((int)statusCode is >= 200 and < 300)
             {
                 var userInfo = seerrUserId is > 0 ? $" (as user #{seerrUserId})" : string.Empty;
                 _pluginLog.LogInfo(
@@ -1412,14 +1420,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
             _pluginLog.LogWarning(
                 LogCategory,
-                $"Request failed for TMDb#{tmdbId}: HTTP {(int)response.StatusCode} - {body}",
+                $"Request failed for TMDb#{tmdbId}: HTTP {(int)statusCode} - {body}",
                 null,
                 _logger);
 
             // The full error body is already logged above for admin diagnostics. Only return a generic status code to the client to avoid leaking internal Seerr server details (hostnames, config paths, stack traces).
-            return new(false, $"Seerr returned HTTP {(int)response.StatusCode}. Check the plugin log for details.")
+            return new(false, $"Seerr returned HTTP {(int)statusCode}. Check the plugin log for details.")
             {
-                SubmissionUncertain = (int)response.StatusCode >= 500 || response.StatusCode == System.Net.HttpStatusCode.Accepted
+                SubmissionUncertain = (int)statusCode >= 500 || statusCode == HttpStatusCode.Accepted
             };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1444,6 +1452,16 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 _logger);
             return new(false, "Request failed.") { SubmissionUncertain = true };
         }
+    }
+
+    private static async Task<(HttpStatusCode Status, string Body)> ReadSubmissionResponseAsync(HttpClient client, HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        var body = response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.Accepted
+            ? string.Empty
+            : await ReadRequestErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
+        // This scope releases exactly once before the independent confirmation GET.
+        return (response.StatusCode, body);
     }
 
     private static Task<string> ReadRequestErrorBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
@@ -1752,22 +1770,24 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
         try
         {
-            using var listRequest = BuildRequest(HttpMethod.Get, baseUri, $"api/v1/service/{serviceType}", apiKey);
-            using var listResponse = await client.SendAsync(listRequest, cancellationToken).ConfigureAwait(false);
-
-            if (!listResponse.IsSuccessStatusCode)
+            List<SeerrServiceInfo>? servers;
+            using (var listRequest = BuildRequest(HttpMethod.Get, baseUri, $"api/v1/service/{serviceType}", apiKey))
+            using (var listResponse = await client.SendAsync(listRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
             {
-                _pluginLog.LogWarning(
-                    LogCategory,
-                    $"Failed to fetch Seerr {serviceType} services: HTTP {(int)listResponse.StatusCode}.",
-                    null,
-                    _logger);
-                return ([], false);
+                if (!listResponse.IsSuccessStatusCode)
+                {
+                    _pluginLog.LogWarning(
+                        LogCategory,
+                        $"Failed to fetch Seerr {serviceType} services: HTTP {(int)listResponse.StatusCode}.",
+                        null,
+                        _logger);
+                    return ([], false);
+                }
+
+                var listJson = await HttpResponseReader.ReadLimitedAsync(listResponse.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
+                servers = JsonSerializer.Deserialize<List<SeerrServiceInfo>>(listJson, JsonOptions);
             }
 
-            var listJson = await HttpResponseReader.ReadLimitedAsync(listResponse.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
-            listResponse.Dispose(); // Service-detail calls cannot wait behind their already consumed parent response.
-            var servers = JsonSerializer.Deserialize<List<SeerrServiceInfo>>(listJson, JsonOptions);
             if (servers == null || servers.Count == 0)
             {
                 // Successfully fetched but no servers configured
@@ -3876,13 +3896,13 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
             var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
             var page = JsonSerializer.Deserialize<TmdbDiscoverResponse>(json, JsonOptions);
-            if (page is null)
+            if (page?.Results is not { } results)
             {
-                throw new JsonException("Provider discovery response was null.");
+                throw new JsonException("Provider discovery response or its results were null.");
             }
 
             delayAfter = true;
-            return page.Results ?? [];
+            return results;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -4531,7 +4551,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         MetadataRequestContext? requestContext = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Resources.RequireCapacity();
         if (!forceRefresh && candidate.MetadataFetchAttempted)
         {
             return candidate.MetadataFetchSucceeded;
@@ -4558,12 +4577,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         try
         {
             cts.Token.ThrowIfCancellationRequested();
-            if (requestContext?.BeginRequest() == false)
-            {
-                return false;
-            }
-
-            var fetched = await GetMetadataDetailAsync(new(client, baseUri, apiKey, mediaPath, cacheKey, candidate.Id, forceRefresh), cts.Token).ConfigureAwait(false);
+            var fetched = await GetMetadataDetailAsync(new(client, baseUri, apiKey, mediaPath, cacheKey, candidate.Id, forceRefresh, requestContext), cts.Token).ConfigureAwait(false);
             if (fetched.Detail is null || !ApplyDetail(candidate, fetched.Detail, fetched.AcquiredAtUtc, scope))
             {
                 return false;
@@ -4590,7 +4604,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private async Task<MetadataDetailResponse> GetMetadataDetailAsync(MetadataDetailRequest request, CancellationToken cancellationToken)
     {
-        Task<MetadataDetailResponse> fetch;
+        MetadataDetailFlight flight;
         var flightKey = request.ForceRefresh ? request.CacheKey + ":fresh:" + Guid.NewGuid().ToString("N") : request.CacheKey;
         lock (_metadataCacheLock)
         {
@@ -4599,38 +4613,88 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 return new(cached.Detail, cached.ExpiresAtUtc.Subtract(SeerrUserCacheTtl));
             }
 
-            if (_detailFlights.TryGetValue(flightKey, out var current) && !current.IsCompleted)
+            if (_detailFlights.TryGetValue(flightKey, out var current) && !current.Fetch.IsCompleted)
             {
-                fetch = current;
+                flight = current;
             }
             else
             {
-                if (_detailFlights.Count >= MaximumMetadataFlights)
-                {
-                    throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Metadata flight capacity is full.");
-                }
+                flight = StartMetadataDetailFlight(request, flightKey);
+            }
 
-                fetch = FetchMetadataDetailAsync(request);
-                _detailFlights[flightKey] = fetch;
-                _ = fetch.ContinueWith(
-                    completed =>
-                    {
-                        _ = completed.Exception; // Observe a failed owner flight even after every caller cancelled its wait.
-                        lock (_metadataCacheLock)
-                        {
-                            if (_detailFlights.TryGetValue(flightKey, out var active) && ReferenceEquals(active, fetch))
-                            {
-                                _detailFlights.Remove(flightKey);
-                            }
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+            if (request.Context is null)
+            {
+                flight.ScoringWaiters.Add(cancellationToken);
             }
         }
 
-        return await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await flight.Fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (request.Context is null)
+            {
+                lock (_metadataCacheLock)
+                {
+                    flight.ScoringWaiters.Remove(cancellationToken);
+                }
+            }
+        }
+    }
+
+    private MetadataDetailFlight StartMetadataDetailFlight(MetadataDetailRequest request, string flightKey)
+    {
+        // The caller holds _metadataCacheLock through admission and waiter
+        // registration, so a queued owner cannot skip ahead of a joining scorer.
+        if (_detailFlights.Count >= MaximumMetadataFlights)
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Metadata flight capacity is full.");
+        }
+
+        if (!Resources.TryRequireCapacity())
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "New optional metadata acquisition deferred under runtime memory pressure.");
+        }
+
+        request.Context?.ClaimReservation();
+        var scoringWaiters = new List<CancellationToken>();
+        var fetch = FetchMetadataDetailAsync(request, flightKey, scoringWaiters);
+        var flight = new MetadataDetailFlight(fetch, scoringWaiters);
+        _detailFlights[flightKey] = flight;
+        _ = fetch.ContinueWith(
+            completed =>
+            {
+                _ = completed.Exception; // Observe a failed owner flight even after every caller cancelled its wait.
+                lock (_metadataCacheLock)
+                {
+                    if (_detailFlights.TryGetValue(flightKey, out var active) && ReferenceEquals(active.Fetch, fetch))
+                    {
+                        _detailFlights.Remove(flightKey);
+                    }
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return flight;
+    }
+
+    private bool CanSkipWarmupMetadataFlight(string flightKey, List<CancellationToken> scoringWaiters)
+    {
+        lock (_metadataCacheLock)
+        {
+            if (scoringWaiters.Any(token => !token.IsCancellationRequested))
+            {
+                return false;
+            }
+
+            // Retire the skipped flight atomically with the demand check. A later
+            // scoring caller must create its own detail flight, not join this null result.
+            _detailFlights.Remove(flightKey);
+            return true;
+        }
     }
 
     private static Channel<byte> CreateMetadataSlots()
@@ -4644,14 +4708,26 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         return slots;
     }
 
-    private async Task<MetadataDetailResponse> FetchMetadataDetailAsync(MetadataDetailRequest input)
+    private async Task<MetadataDetailResponse> FetchMetadataDetailAsync(MetadataDetailRequest input, string flightKey, List<CancellationToken> scoringWaiters)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
         var admitted = false;
+        var dispatchChecked = false;
         try
         {
             await _metadataSlots.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
             admitted = true;
+            if (!Resources.TryRequireCapacity())
+            {
+                throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Queued metadata acquisition deferred under runtime memory pressure.");
+            }
+
+            dispatchChecked = true;
+            if (input.Context?.BeginRequest() == false && CanSkipWarmupMetadataFlight(flightKey, scoringWaiters))
+            {
+                return new(null, default);
+            }
+
             using var request = BuildRequest(HttpMethod.Get, input.BaseUri, input.MediaPath, input.ApiKey);
             request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, CancellationToken.None);
             using var response = await input.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
@@ -4663,8 +4739,24 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
 
             var acquired = DateTime.UtcNow;
-            CacheDetail(input.CacheKey, detail, acquired);
+            try
+            {
+                CacheDetail(input.CacheKey, detail, acquired);
+            }
+            catch (ResponseTooLargeException)
+            {
+                // Cache admission is optional. The bounded, validated response
+                // still supplies its current caller's evidence and certification.
+            }
+
             return new(detail, acquired);
+        }
+        catch (ProviderDeferredException)
+        {
+            // The shared HTTP coordinator rejects before its one transport send.
+            // Retire only this locally deferred attempt, never a started request.
+            input.Context?.ReleaseUndispatched();
+            throw; // Local admission/cooldown is not a failed provider fetch.
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
@@ -4673,6 +4765,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
         finally
         {
+            // Before dispatch, only this flight owns the original reservation.
+            // After the dispatch check it has already been consumed; releasing by
+            // title then could erase a later reservation after local deferral.
+            if (!dispatchChecked)
+            {
+                input.Context?.ReleaseReservation();
+            }
+
             if (admitted)
             {
                 _metadataSlots.Writer.TryWrite(0);
@@ -5237,7 +5337,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc);
 
-    private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest);
+    private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest, Action ReleaseUndispatched, Action ClaimReservation, Action ReleaseReservation);
 
     /// <summary>Separates verified detail keys from the completion of the required provider pass.</summary>
     /// <param name="EnrichedKeys">Successfully fetched provider identities.</param>
@@ -5307,7 +5407,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     internal sealed record MetadataCacheStatistics(int CachedDetails, long CachedBytes, int ActiveFlights, long FailedFetches, int CacheByteCapacity, int EntryByteCapacity);
 
-    private sealed record MetadataDetailRequest(HttpClient Client, Uri BaseUri, string ApiKey, string MediaPath, string CacheKey, int ExpectedId, bool ForceRefresh);
+    private sealed record MetadataDetailRequest(HttpClient Client, Uri BaseUri, string ApiKey, string MediaPath, string CacheKey, int ExpectedId, bool ForceRefresh, MetadataRequestContext? Context);
+
+    private sealed record MetadataDetailFlight(Task<MetadataDetailResponse> Fetch, List<CancellationToken> ScoringWaiters);
 
     private sealed record MetadataDetailResponse(SeerrMediaDetailResponse? Detail, DateTime AcquiredAtUtc);
 }
