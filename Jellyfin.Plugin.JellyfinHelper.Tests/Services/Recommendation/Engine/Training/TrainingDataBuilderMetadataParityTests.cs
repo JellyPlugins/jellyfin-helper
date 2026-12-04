@@ -344,6 +344,107 @@ public sealed class TrainingDataBuilderMetadataParityTests
         Assert.NotEmpty(examples);
     }
 
+    [Theory]
+    [InlineData("space pirates", "medieval intrigue", true)]
+    [InlineData("medieval intrigue", "space pirates", false)]
+    [InlineData("", "medieval intrigue", true)]
+    public void LegacyContextAffinitiesUsePredictionTagsNotLaterLibraryTags(string recordedTag, string currentTag, bool matching)
+    {
+        var profile = ContextProfile();
+        var candidate = new RecommendedItem
+        {
+            ItemId = Guid.NewGuid(), TmdbId = 20, ItemType = "Movie", Genres = ["Action"],
+            Tags = [recordedTag], TitleMetadata = ContextMetadata(20)
+        };
+        candidate.Credits = ContextCredits(candidate.ItemId);
+        var result = new RecommendationResult { UserId = profile.UserId, GeneratedAt = Anchor, Recommendations = [candidate] };
+        var current = candidate.TitleMetadata with
+        {
+            FetchedAtUtc = Anchor.AddDays(1), Keywords = [currentTag],
+            FieldFetchedAtUtc = System.Collections.Immutable.ImmutableDictionary<string, DateTime>.Empty
+                .Add(nameof(TitleMetadataSnapshot.ProductionCompanies), Anchor.AddDays(-2))
+                .Add(nameof(TitleMetadataSnapshot.Keywords), Anchor.AddDays(1))
+        };
+        var library = new LibraryItemMetadata(new Dictionary<Guid, IReadOnlyList<string>> { [candidate.ItemId] = ["Company"] },
+            new Dictionary<Guid, IReadOnlyList<string>> { [candidate.ItemId] = [currentTag] }, new Dictionary<Guid, IReadOnlyList<Guid>>())
+        {
+            ProducerMetadata = new Dictionary<Guid, TitleMetadataSnapshot?> { [candidate.ItemId] = current }
+        };
+        var originalProfile = System.Text.Json.JsonSerializer.Serialize(profile);
+        var originalResult = System.Text.Json.JsonSerializer.Serialize(result);
+        var example = BuildRecExample([result], [profile], library);
+        AssertContextAffinity(example.Features, matching);
+        Assert.Equal(Anchor, example.GeneratedAtUtc);
+        Assert.Equal(originalProfile, System.Text.Json.JsonSerializer.Serialize(profile));
+        Assert.Equal(originalResult, System.Text.Json.JsonSerializer.Serialize(result));
+        Assert.Equal(Anchor.AddDays(1), current.FieldFetchedAtUtc[nameof(TitleMetadataSnapshot.Keywords)]);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void OrganicContextAffinitiesUseCapturedMovieOrParentTagsNotTheLibraryOverlay(bool series, bool matching)
+    {
+        var profile = ContextProfile();
+        var title = Guid.NewGuid();
+        var tag = matching ? "space pirates" : "medieval intrigue";
+        var target = new WatchedItemInfo
+        {
+            ItemId = series ? Guid.NewGuid() : title, ItemType = series ? "Episode" : "Movie", SeriesId = series ? title : null,
+            TmdbId = series ? 0 : 20, SeriesTmdbId = series ? 20 : 0, Played = true, LastPlayedDate = Anchor,
+            Genres = ["Action"], Tags = [tag], TitleMetadata = ContextMetadata(20, series)
+        };
+        if (series) target.SeriesCredits = ContextCredits(title);
+        else target.Credits = ContextCredits(title);
+        profile.WatchedItems.Add(target);
+        var currentTag = matching ? "medieval intrigue" : "space pirates";
+        var library = new LibraryItemMetadata(new Dictionary<Guid, IReadOnlyList<string>> { [title] = ["Company"] },
+            new Dictionary<Guid, IReadOnlyList<string>> { [title] = [currentTag] }, new Dictionary<Guid, IReadOnlyList<Guid>>())
+        {
+            ProducerMetadata = new Dictionary<Guid, TitleMetadataSnapshot?> { [title] = target.TitleMetadata }
+        };
+        var original = System.Text.Json.JsonSerializer.Serialize(profile);
+        var examples = TrainingDataBuilder.BuildExamples([], [profile], null, null, null, (library, null), TestContext.Current.CancellationToken).Examples;
+        var example = Assert.Single(examples, row => row.ObservationAliases?.Contains(TrainingExample.CreateLibraryObservationId(profile.UserId, title)) == true);
+        AssertContextAffinity(example.Features, matching);
+        Assert.Equal(Anchor, example.GeneratedAtUtc);
+        Assert.True(example.IsObserved);
+        Assert.Equal(original, System.Text.Json.JsonSerializer.Serialize(profile));
+    }
+
+    private static UserWatchProfile ContextProfile()
+    {
+        var prior = new WatchedItemInfo
+        {
+            ItemId = Guid.NewGuid(), TmdbId = 10, ItemType = "Movie", Played = true, LastPlayedDate = Anchor.AddDays(-1),
+            Genres = ["Action"], Tags = ["space pirates"], TitleMetadata = ContextMetadata(10)
+        };
+        prior.Credits = ContextCredits(prior.ItemId);
+        return new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [prior] };
+    }
+
+    private static TitleMetadataSnapshot ContextMetadata(int title, bool series = false)
+        => new() { TmdbId = title, MediaType = series ? "tv" : "movie", FetchedAtUtc = Anchor.AddDays(-2), ProductionCompanies = [new("tmdb", ProducerEvidence.CompanyKind, 70, "Company")] };
+
+    private static CreditMetadataSnapshot ContextCredits(Guid title)
+        => new()
+        {
+            SourceItemId = title,
+            Cast = new() { AcquiredAtUtc = Anchor.AddDays(-2), Complete = true, People = [new() { Name = "Actor", Kind = Jellyfin.Data.Enums.PersonKind.Actor, Identities = [new("tmdb", "50")] }] },
+            Crew = new() { AcquiredAtUtc = Anchor.AddDays(-2), Complete = true, People = [new() { Name = "Writer", Kind = Jellyfin.Data.Enums.PersonKind.Writer, Identities = [new("tmdb", "60")] }] }
+        };
+
+    private static void AssertContextAffinity(CandidateFeatures features, bool matching)
+    {
+        var weight = Math.Exp(-Math.Log(2) / EngineConstants.GenreDecayHalfLifeDays);
+        var expected = matching ? weight / (1 + weight) : 0;
+        Assert.Equal(expected, features.ProducerAffinity!.Value, precision: 12);
+        Assert.Equal(expected, features.PersonGenreAffinity!.Value, precision: 12);
+        Assert.Equal(expected, features.WriterGenreAffinity!.Value, precision: 12);
+    }
+
     private static TrainingExample BuildRecExample(
         List<RecommendationResult> results,
         Collection<UserWatchProfile> profiles,

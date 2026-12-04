@@ -193,7 +193,7 @@ internal static class DiscoveryFeedbackExampleBuilder
 
         // A legacy KnownPeople list already distinguishes observed empty from
         // missing. Do not erase that evidence merely because typed IDs were absent.
-        if (entry.KnownPeople is { Count: 0 } && features.PeopleSimilarity == 0)
+        if (entry.KnownPeople is { Count: 0 } && features.PeopleSimilarity <= 0)
         {
             features.PersonGenreAffinity = 0;
             features.HasPersonGenreMetadata = true;
@@ -203,7 +203,7 @@ internal static class DiscoveryFeedbackExampleBuilder
         if (metadata?.ProductionCompanies is not null)
         {
             var producers = featureProfile is null ? ProducerPreferenceProfile.Empty : ProducerPreferenceProfile.Create(featureProfile, null, cutoff);
-            features.ProducerAffinity = producers.Affinity(metadata, cutoff, entryGenres, metadata?.Keywords);
+            features.ProducerAffinity = producers.Affinity(metadata, cutoff, entryGenres, metadata.Keywords);
             features.StudioMatch = features.ProducerAffinity is > 0;
             if (features.ProducerAffinity.HasValue)
             {

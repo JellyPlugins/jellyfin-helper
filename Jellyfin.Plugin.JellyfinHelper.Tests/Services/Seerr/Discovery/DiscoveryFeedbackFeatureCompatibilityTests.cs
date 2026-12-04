@@ -265,6 +265,41 @@ public sealed class DiscoveryFeedbackFeatureCompatibilityTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(18000)]
+    public void ObservedEmptyNamesCannotEraseEvenVerySmallPositiveDirectorContextInTrainingOrServing(int playbackAgeDays)
+    {
+        var entry = Entry(0, requested: true);
+        var profile = PeopleProfile();
+        profile.CreditMetadataCutoffUtc = Prediction;
+        var credits = new CreditMetadataSnapshot
+        {
+            TmdbId = entry.TmdbId, MediaType = entry.MediaType,
+            Cast = new() { Complete = true, AcquiredAtUtc = Prediction.AddDays(-3), People = [] },
+            Crew = new() { Complete = true, AcquiredAtUtc = Prediction.AddDays(-3), People = [new() { Name = "Director", Kind = Jellyfin.Data.Enums.PersonKind.Director, Identities = [new("tmdb", "70")] }] }
+        };
+        var index = 0;
+        foreach (var row in profile.WatchedItems)
+        {
+            row.LastPlayedDate = Prediction.AddDays(-playbackAgeDays - ++index);
+            row.Credits = credits with { SourceItemId = row.ItemId, TmdbId = 0 };
+        }
+
+        Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).Credits = credits;
+        var historical = Build(entry, profile).Features;
+        var genres = PreferenceBuilder.BuildGenrePreferenceVector(profile);
+        var serving = ExternalCandidateFeatureBuilder.Build(new TmdbDiscoverItem { Id = entry.TmdbId, MediaType = entry.MediaType, GenreIds = [28], KnownPeople = [], Credits = credits },
+            genres, [], 2015, PreferenceBuilder.BuildGenreExposureAnalysis(genres, profile), profile);
+        Assert.True(historical.PeopleSimilarity > 0);
+        Assert.True(historical.PersonGenreAffinity > 0);
+        Assert.True(historical.HasPersonGenreMetadata);
+        Assert.Equal(historical.PeopleSimilarity, serving.PeopleSimilarity);
+        Assert.Equal(historical.PersonGenreAffinity, serving.PersonGenreAffinity);
+        if (playbackAgeDays > 0) Assert.True(historical.PersonGenreAffinity < 1e-20);
+        Assert.Equal(0, Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).FeatureDerivationVersion);
+    }
+
+    [Theory]
     [InlineData(-1, false, false)]
     [InlineData(-1, true, false)]
     [InlineData(1, false, false)]

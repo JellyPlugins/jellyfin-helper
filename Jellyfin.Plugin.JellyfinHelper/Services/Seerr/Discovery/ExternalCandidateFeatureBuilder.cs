@@ -157,7 +157,9 @@ internal static class ExternalCandidateFeatureBuilder
             preferences.Apply(features, credits, genres, candidate.TitleMetadata, candidate.KnownKeywords);
         }
 
-        if (candidate.KnownPeople is { Count: 0 } && features.PeopleSimilarity == 0)
+        // The normalized score is nonnegative: only the absence of a positive
+        // typed person/director match permits observed-empty names to establish zero.
+        if (candidate.KnownPeople is { Count: 0 } && features.PeopleSimilarity <= 0)
         {
             features.PersonGenreAffinity = 0;
             features.HasPersonGenreMetadata = true;

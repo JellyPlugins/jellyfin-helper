@@ -52,15 +52,14 @@ internal sealed class ProducerPreferenceProfile
 
     internal double? Affinity(TitleMetadataSnapshot? candidate, DateTime referenceTimeUtc, IReadOnlyList<string>? genres = null, IEnumerable<string>? tags = null)
     {
-        var companies = ProducerEvidence.Keys(candidate, referenceTimeUtc);
-        if (companies is null)
+        if (candidate is null || ProducerEvidence.Keys(candidate, referenceTimeUtc) is not { } companies)
         {
             return null;
         }
 
         // One unit of uncommitted evidence keeps a single watched title from
         // asserting certainty. Each matching title contributes at most once.
-        var allowed = candidate?.At(referenceTimeUtc);
+        var allowed = candidate.At(referenceTimeUtc);
         var candidateGenres = ContentDescriptor.GenreEvidence(genres, allowed);
         var descriptor = ContentDescriptor.Create(candidateGenres, tags, allowed);
         var matched = _entries.Where(entry => entry.Companies.Overlaps(companies))

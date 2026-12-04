@@ -152,7 +152,7 @@ internal static class PlaylistPredictionCodec
             _journalSizing = JsonSerializer.SerializeToElement(snapshot, JournalSizingOptions);
             _historySizing = JsonSerializer.SerializeToElement(snapshot, HistorySizingOptions);
             _packed = packed;
-            _needsPacking = raw.Length >= MinimumPackedBytes && snapshot.Recommendations.Concat(snapshot.TrainingContrasts ?? []).Any(HasBulkEvidence);
+            _needsPacking = raw.Length >= MinimumPackedBytes && (snapshot.Recommendations ?? []).Concat(snapshot.TrainingContrasts ?? []).Any(HasBulkEvidence);
             _owner = snapshot.UserId;
             _readable = PlaylistExposureHistory.IsReadableSelection(_owner, snapshot);
             _contentHash = Convert.ToHexString(SHA256.HashData(raw));

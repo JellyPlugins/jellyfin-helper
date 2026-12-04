@@ -215,6 +215,30 @@ public sealed class PlaylistPredictionCodecTests
         Assert.Throws<ArgumentException>(() => new PlaylistExposureHistory().ReplayPublished(original.UserId, new(Guid.NewGuid(), original.GeneratedAt, [], [], restored)));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void LargeStoredNullRecommendationsRemainUnreadableWithoutBreakingReceiptLoading(bool journal, bool contrasts)
+    {
+        var original = RichSelection();
+        var stored = JsonSerializer.SerializeToNode(original, JsonDefaults.Options)!;
+        if (contrasts) stored["trainingContrasts"] = stored["recommendations"]!.DeepClone();
+        stored["recommendations"] = null;
+        stored["userName"] = new string('x', 20 * 1024);
+        var options = journal ? PlaylistPredictionCodec.JournalOptions : PlaylistPredictionCodec.HistoryOptions;
+        var prepared = JsonSerializer.Deserialize<PlaylistPredictionCodec.PreparedPrediction>(stored.ToJsonString(), options)!;
+        Assert.False(prepared.IsReadable(original.UserId));
+        var rewritten = JsonSerializer.Serialize(prepared.ForStorage(), options);
+        var restored = JsonSerializer.Deserialize<RecommendationResult>(rewritten, options)!;
+        Assert.Null(restored.Recommendations);
+        Assert.Equal(original.GeneratedAt, restored.GeneratedAt);
+        Assert.Equal(contrasts, restored.TrainingContrasts is not null);
+        var receipt = new PlaylistExposureHistory.Publication(Guid.NewGuid(), original.GeneratedAt, [], []) { Prediction = prepared };
+        Assert.Throws<ArgumentException>(() => new PlaylistExposureHistory().ReplayPublished(original.UserId, receipt));
+    }
+
     private static RecommendationResult RichSelection()
     {
         var at = new DateTime(2026, 12, 3, 12, 0, 0, DateTimeKind.Utc);

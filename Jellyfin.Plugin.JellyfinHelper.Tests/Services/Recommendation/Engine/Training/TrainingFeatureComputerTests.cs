@@ -952,6 +952,54 @@ public class TrainingFeatureComputerTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PreparedContentFitCannotLetMissingProducerPreferencesLearnFromTheTargetSeries(bool matchingPrior)
+    {
+        var (series, profile, episodes) = BuildSeriesEpisodes(totalEpisodes: 2, playedEpisodes: 2);
+        var prediction = episodes.Max(row => row.LastPlayedDate!.Value);
+        var metadata = new TitleMetadataSnapshot
+        {
+            TmdbId = 20, MediaType = "tv", FetchedAtUtc = prediction.AddDays(-4),
+            ProductionCompanies = [new("tmdb", ProducerEvidence.CompanyKind, 70, "Company")]
+        };
+        foreach (var episode in episodes) { episode.SeriesTmdbId = 20; episode.TitleMetadata = metadata; }
+        profile.WatchedItems.Add(new WatchedItemInfo
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, SeriesTmdbId = 20, Played = true,
+            LastPlayedDate = prediction.AddDays(-2), Genres = ["Drama"], TitleMetadata = metadata
+        });
+        profile.WatchedItems.Add(new WatchedItemInfo
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 10, Played = true, LastPlayedDate = prediction.AddDays(-3), Genres = ["Drama"],
+            TitleMetadata = metadata with { TmdbId = 10, MediaType = "movie", ProductionCompanies = [new("tmdb", ProducerEvidence.CompanyKind, matchingPrior ? 70 : 71, "Company")] }
+        });
+        var excluded = ContentScoring.BuildSeriesExcludeSet(series, profile);
+        var prepared = ContentFitProfile.Create(TrainingHistory.Before(profile, prediction, excluded), metadataCutoff: prediction);
+        var original = System.Text.Json.JsonSerializer.Serialize(profile);
+        TrainingExample Emit(ContentFitProfile? content)
+        {
+            var output = new List<TrainingExample>();
+            var preferences = new Dictionary<string, double> { ["Drama"] = 1 };
+            TrainingFeatureComputer.AddAggregatedSeriesExample(output, episodes, series, profile, new TrainingFeatureComputer.SeriesFeatureInputs
+            {
+                GenrePreferences = preferences, GenreExposure = BuildExposure(preferences, profile), OrganicFallbackTimestamp = prediction,
+                SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(ContentFit: content)
+            });
+            return Assert.Single(output);
+        }
+
+        var fallback = Emit(null);
+        var reused = Emit(prepared);
+        var weight = Math.Exp(-3 * Math.Log(2) / EngineConstants.GenreDecayHalfLifeDays);
+        Assert.Equal(matchingPrior ? weight / (1 + weight) : 0, reused.Features.ProducerAffinity!.Value, precision: 12);
+        Assert.Equal(fallback.Features.ProducerAffinity, reused.Features.ProducerAffinity);
+        Assert.Equal(fallback.Label, reused.Label);
+        Assert.Equal(prediction, reused.GeneratedAtUtc);
+        Assert.Equal(original, System.Text.Json.JsonSerializer.Serialize(profile));
+    }
+
+    [Theory]
     [InlineData(-1, true)]
     [InlineData(1, false)]
     public void AggregateFallbackAndPreparedHistoryRejectFutureMetadataOnOtherHistoricalTitles(int acquiredDays, bool available)

@@ -518,9 +518,14 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(input.GeneratedAt, new PlaylistExposureHistory(directory, files, files.File.WriteAllText).LastPublishedSelection(owner.Id)!.GeneratedAt);
     }
 
-    [Fact]
-    public async Task AnUnreadableLegacyPredictionReceiptOnlyPausesItsOwner()
+    [Theory]
+    [InlineData("undated")]
+    [InlineData("null-small")]
+    [InlineData("null-large")]
+    [InlineData("null-large-with-contrasts")]
+    public async Task AnUnreadableLegacyPredictionReceiptOnlyPausesItsOwner(string damage)
     {
+        ArgumentNullException.ThrowIfNull(damage);
         var broken = new User("broken", "test", "test");
         var healthy = new User("healthy", "test", "test");
         var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = broken.Id, Name = RecommendationPlaylistService.BuildPlaylistName(broken.Username) };
@@ -546,8 +551,21 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         replacement.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = attempt.Id.ToString("N");
         Directory.CreateDirectory(_recoveryDirectory);
         var path = Path.Join(_recoveryDirectory, broken.Id.ToString("N") + ".json");
-        var legacy = System.Text.Json.JsonSerializer.Serialize(attempt, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options);
+        var stored = System.Text.Json.JsonSerializer.SerializeToNode(attempt, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options)!;
+        if (damage != "undated")
+        {
+            var selection = stored["exposure"]!["selection"]!;
+            selection["generatedAt"] = brokenInput.GeneratedAt;
+            selection["recommendations"] = null;
+            if (damage.StartsWith("null-large", StringComparison.Ordinal)) selection["userName"] = new string('x', 20 * 1024);
+            if (damage == "null-large-with-contrasts") selection["trainingContrasts"] = System.Text.Json.JsonSerializer.SerializeToNode(new[] { CreateRichPredictionItem(1, brokenInput.GeneratedAt) }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options);
+        }
+
+        var legacy = stored.ToJsonString();
         File.WriteAllText(path, legacy);
+        var restored = new PlaylistCreationJournal(_recoveryDirectory).Get(broken.Id)!;
+        Assert.Equal(attempt.Id, restored.Id);
+        Assert.False(restored.Exposure!.Prediction!.IsReadable(broken.Id));
         _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
         {
             var created = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = request.UserId, LinkedChildren = [LinkedChild.Create(available)] };
