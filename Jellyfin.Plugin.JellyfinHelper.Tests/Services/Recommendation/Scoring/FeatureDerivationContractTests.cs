@@ -34,7 +34,7 @@ public class FeatureDerivationContractTests
         var original = JsonSerializer.Serialize(neural.ExportParameters(), NamedNumberOptions);
         var learned = LearnedScoringStrategy.FromAcceptedParameters(new() { Version = 6, Weights = new double[41], Bias = .85, TrainingGeneration = 1 });
         var prior = new AcceptedPrediction(new HeuristicScoringStrategy(1), learned.CapturePredictionSnapshot(), neural, new AdmissionMixture(.3, .15), .3, priorVersion);
-        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), null, null, .3, .75, 1, ownsNeural: false);
+        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), blendBounds: new(.3, .75, 1), ownsNeural: false);
         personal.InitializeOperatingPrior(prior);
         personal.SetPinnedNeuralTrainingPrior(neural);
         Assert.True(personal.TrainValidated(CurrentFittingExamples(300, 10), CurrentFittingExamples(100, 11), false, TestContext.Current.CancellationToken));
@@ -69,7 +69,7 @@ public class FeatureDerivationContractTests
         var neural = ConstantNeural(CandidateFeatures.CurrentFeatureDerivationVersion);
         try
         {
-            using (var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), null, state, .3, .75, 1, ownsNeural: false))
+            using (var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: state, blendBounds: new(.3, .75, 1), ownsNeural: false))
             {
                 personal.SetPinnedNeuralTrainingPrior(neural);
                 Assert.True(personal.TrainValidated(CurrentFittingExamples(300, 12), CurrentFittingExamples(100, 13), false, TestContext.Current.CancellationToken));
@@ -86,7 +86,7 @@ public class FeatureDerivationContractTests
             }
 
             var before = File.ReadAllBytes(path);
-            using var restarted = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), null, state, .3, .75, 1, ownsNeural: false);
+            using var restarted = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: state, blendBounds: new(.3, .75, 1), ownsNeural: false);
             var diagnostics = restarted.GetDiagnosticsSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion);
             Assert.Equal(removeMarker ? 0 : saved.Mixture.Neural, diagnostics.NeuralShare, 12);
             var restored = new AcceptedModelStore(state, null).Read()!;
@@ -133,7 +133,7 @@ public class FeatureDerivationContractTests
             return new AcceptedPrediction(new HeuristicScoringStrategy(1), learned.CapturePredictionSnapshot(), null, new AdmissionMixture(.6, 0), 0, 2);
         }
 
-        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), null, null, .3, .75, 1, ownsNeural: false);
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), blendBounds: new(.3, .75, 1), ownsNeural: false);
         ensemble.InitializeOperatingPrior(Prior(.9, .2));
         var features = new CandidateFeatures { FeatureDerivationVersion = 2, GenreSimilarity = .4, CombinedCriticScore = .5 };
         var original = features.ToVector();
@@ -158,7 +158,7 @@ public class FeatureDerivationContractTests
         {
             Version = 6, Weights = new double[41], Bias = .9, TrainingGeneration = 1
         });
-        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), genrePenaltyFloor: 1);
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         var features = new CandidateFeatures { FeatureDerivationVersion = inputVersion, GenreSimilarity = .1, CombinedCriticScore = .5 };
         var original = features.ToVector();
         var snapshot = ensemble.CaptureServingSnapshot(.2);
@@ -245,7 +245,7 @@ public class FeatureDerivationContractTests
             Version = 6, Weights = new double[41], Bias = .9, TrainingGeneration = 1
         });
         var prior = new AcceptedPrediction(new HeuristicScoringStrategy(1), learned.CapturePredictionSnapshot(), null, new AdmissionMixture(.6, 0), 0, modelVersion);
-        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), null, null, .3, .75, 1, ownsNeural: false);
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), blendBounds: new(.3, .75, 1), ownsNeural: false);
         ensemble.InitializeOperatingPrior(prior);
         var current = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .4, CombinedCriticScore = .5 };
         var original = current.ToVector();
@@ -427,7 +427,7 @@ public class FeatureDerivationContractTests
             Version = 6, Weights = new double[41], Bias = .8, TrainingGeneration = 1
         });
         var prior = new AcceptedPrediction(new HeuristicScoringStrategy(1), learned.CapturePredictionSnapshot(), null, new AdmissionMixture(.6, 0), 0, version);
-        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), null, null, .3, .75, .1, ownsNeural: false);
+        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), blendBounds: new(.3, .75, .1), ownsNeural: false);
         personal.InitializeOperatingPrior(prior);
         var diagnostics = personal.GetDiagnosticsSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion);
 

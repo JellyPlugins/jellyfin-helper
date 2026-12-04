@@ -594,7 +594,7 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
         // Reject keys containing CR, LF, tab, or NUL to prevent header injection via TryAddWithoutValidation.
         EnsureApiKeyHeaderSafe(apiKey);
 
-        var baseUri = new Uri(parsedBaseUrl.AbsoluteUri.TrimEnd('/') + "/");
+        var baseUri = ProviderUri.AsDirectory(parsedBaseUrl);
         // Do NOT dispose: IHttpClientFactory manages the underlying handler lifetime. The insecure
         // client is a separate named registration with identical hardening except validation.
         var client = _httpClientFactory.CreateClient(skipCertificateValidation ? "SeerrIntegrationInsecure" : "SeerrIntegration");

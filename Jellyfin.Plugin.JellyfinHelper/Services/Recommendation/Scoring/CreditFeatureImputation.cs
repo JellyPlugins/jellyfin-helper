@@ -7,19 +7,23 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 /// <summary>Fixed, fitting-only missing-credit coordinates; raw captured vectors and labels are never rewritten.</summary>
 internal static class CreditFeatureImputation
 {
-    private static readonly FeatureIndex[] Coordinates = [FeatureIndex.PeopleSimilarity, FeatureIndex.WriterAffinity, FeatureIndex.BillingWeightedPeople];
+    private static readonly FeatureIndex[] Coordinates = [FeatureIndex.PeopleSimilarity, FeatureIndex.WriterAffinity, FeatureIndex.BillingWeightedPeople, FeatureIndex.PeopleGenreInteraction, FeatureIndex.StudioMatch];
 
     private static bool? Known(CandidateFeatures features, FeatureIndex coordinate) => coordinate switch
     {
         FeatureIndex.PeopleSimilarity => features.HasPeopleMetadata,
-        FeatureIndex.WriterAffinity => features.HasWriterMetadata,
+        FeatureIndex.WriterAffinity => features.HasWriterGenreMetadata == true ? true : features.HasWriterMetadata ?? features.HasWriterGenreMetadata,
+        FeatureIndex.PeopleGenreInteraction => features.HasPersonGenreMetadata,
+        FeatureIndex.StudioMatch => features.HasProducerMetadata,
         _ => features.HasBillingMetadata
     };
 
     private static double Value(CandidateFeatures features, FeatureIndex coordinate) => coordinate switch
     {
         FeatureIndex.PeopleSimilarity => features.PeopleSimilarity,
-        FeatureIndex.WriterAffinity => features.WriterAffinity,
+        FeatureIndex.WriterAffinity => features.WriterGenreAffinity ?? features.WriterAffinity,
+        FeatureIndex.PeopleGenreInteraction => features.PersonGenreAffinity ?? 0,
+        FeatureIndex.StudioMatch => features.ProducerAffinity ?? 0,
         _ => features.BillingWeightedPeople
     };
 
@@ -35,7 +39,10 @@ internal static class CreditFeatureImputation
             vector[(int)coordinate] = double.IsFinite(value) ? Math.Clamp(value, 0, 1) : 0;
         }
 
-        vector[(int)FeatureIndex.PeopleGenreInteraction] = features.GenreSimilarity * vector[(int)FeatureIndex.PeopleSimilarity];
+        if (features.HasPersonGenreMetadata is null && features.PersonGenreAffinity is null)
+        {
+            vector[(int)FeatureIndex.PeopleGenreInteraction] = features.GenreSimilarity * vector[(int)FeatureIndex.PeopleSimilarity];
+        }
     }
 
     /// <summary>Fits only evidenced fitting members, with no labels, held-out rows or fabricated metadata.</summary>
@@ -46,7 +53,7 @@ internal static class CreditFeatureImputation
     internal static double[]? Fit(IReadOnlyList<TrainingExample> examples, IReadOnlyList<int> fitting, double[]? prior)
     {
         if (!fitting.Any(index => examples[index].Features.Credits is not null
-            || examples[index].Features.HasWriterMetadata.HasValue || examples[index].Features.HasBillingMetadata.HasValue))
+            || examples[index].Features.HasWriterMetadata.HasValue || examples[index].Features.HasBillingMetadata.HasValue || examples[index].Features.HasPersonGenreMetadata.HasValue || examples[index].Features.HasProducerMetadata.HasValue || examples[index].Features.HasWriterGenreMetadata.HasValue))
         {
             return prior;
         }
@@ -58,7 +65,7 @@ internal static class CreditFeatureImputation
         {
             var values = fitting.Order().Select(index => examples[index].Features)
                 .Where(features => Known(features, coordinate) == true && (!features.IsExternalCandidate || features.IsExternalFeatureKnown(coordinate)))
-                .Select(features => Value(features, coordinate)).ToArray();
+                .Select(features => Value(features, coordinate)).Where(double.IsFinite).Select(value => Math.Clamp(value, 0, 1)).ToArray();
             var fallback = double.IsFinite(means[(int)coordinate]) ? Math.Clamp(means[(int)coordinate], 0, 1) : 0;
             means[(int)coordinate] = values.Length > 0 ? values.Average() : fallback;
         }

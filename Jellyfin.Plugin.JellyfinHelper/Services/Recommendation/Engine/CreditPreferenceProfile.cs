@@ -9,16 +9,20 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 /// <summary>Shared own/parent credit resolution, typed title units and person affinities; no outcomes or network calls.</summary>
 internal sealed class CreditPreferenceProfile
 {
-    private static readonly CreditPreferenceProfile Empty = new(new CreditIdentityIndex([]), new(StringComparer.OrdinalIgnoreCase), new(StringComparer.OrdinalIgnoreCase), false, false);
+    internal static readonly CreditPreferenceProfile Empty = new(new CreditIdentityIndex([]), new(StringComparer.OrdinalIgnoreCase), new(StringComparer.OrdinalIgnoreCase), false, false);
     private readonly CreditIdentityIndex _identities;
     private readonly Dictionary<string, double> _people;
     private readonly Dictionary<string, double> _writers;
+    private readonly ContextEntry[] _contexts;
+    private readonly DateTime _reference;
 
-    private CreditPreferenceProfile(CreditIdentityIndex identities, Dictionary<string, double> people, Dictionary<string, double> writers, bool peopleComplete, bool writersComplete)
+    private CreditPreferenceProfile(CreditIdentityIndex identities, Dictionary<string, double> people, Dictionary<string, double> writers, bool peopleComplete, bool writersComplete, ContextEntry[]? contexts = null, DateTime reference = default)
     {
         _identities = identities;
         _people = people;
         _writers = writers;
+        _contexts = contexts ?? [];
+        _reference = reference;
         PeopleComplete = peopleComplete;
         WritersComplete = writersComplete;
     }
@@ -56,21 +60,30 @@ internal sealed class CreditPreferenceProfile
         var identities = new CreditIdentityIndex(metadata.SelectMany(snapshot => snapshot.People().Concat(snapshot.People(writers: true))));
         var people = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var writers = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var contexts = new List<ContextEntry>();
         var peopleComplete = rows.Length > 0;
         var writersComplete = rows.Length > 0;
-        foreach (var title in rows.GroupBy(TitleKey, StringComparer.OrdinalIgnoreCase))
+        foreach (var title in TitleInterestEvidence.Create(profile, reference))
         {
-            var titleSources = title.Select(row => sources[row]).OfType<CreditMetadataSnapshot>().ToArray();
+            var titleSources = title.Rows.Select(row => sources[row]).OfType<CreditMetadataSnapshot>().ToArray();
             peopleComplete &= titleSources.Any(snapshot => snapshot.PeopleComplete)
                 && titleSources.SelectMany(snapshot => snapshot.People()).All(person => identities.Key(person) is not null);
             writersComplete &= titleSources.Any(snapshot => snapshot.WritersComplete)
                 && titleSources.SelectMany(snapshot => snapshot.People(writers: true)).All(person => identities.Key(person) is not null);
-            Accumulate(people, titleSources.SelectMany(snapshot => snapshot.People()), identities, 1);
-            var writerWeight = title.Select(row => PreferenceBuilder.ComputeCreditRowWeight(row, reference)).DefaultIfEmpty(0).Max();
-            Accumulate(writers, titleSources.SelectMany(snapshot => snapshot.People(writers: true)), identities, writerWeight);
+            Accumulate(people, titleSources.SelectMany(snapshot => snapshot.People()), identities, title.Weight);
+            Accumulate(writers, titleSources.SelectMany(snapshot => snapshot.People(writers: true)), identities, title.Weight);
+            var roleKeys = titleSources.SelectMany(snapshot => snapshot.People()).Select(person => RoleKey(identities, person)).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var writerKeys = titleSources.SelectMany(snapshot => snapshot.People(writers: true)).Select(person => RoleKey(identities, person)).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (roleKeys.Count > 0 || writerKeys.Count > 0)
+            {
+                var titleMetadata = title.Rows.Select(row => ProducerEvidence.MetadataForWatch(row, atUtc: reference)).OfType<TitleMetadataSnapshot>().MaxBy(value => value.FetchedAtUtc);
+                var titleGenres = ContentDescriptor.GenreEvidence(title.Rows.SelectMany(row => row.Genres), titleMetadata);
+                var descriptor = ContentDescriptor.Create(titleGenres, title.Rows.SelectMany(row => row.Tags), titleMetadata);
+                contexts.Add(new ContextEntry(roleKeys, writerKeys, titleGenres, title.Weight, descriptor));
+            }
         }
 
-        return new CreditPreferenceProfile(identities, people, writers, peopleComplete, writersComplete);
+        return new CreditPreferenceProfile(identities, people, writers, peopleComplete, writersComplete, contexts.ToArray(), reference);
     }
 
     private static bool HasCreditFields(CreditMetadataSnapshot? snapshot) => snapshot?.Cast is not null || snapshot?.Crew is not null;
@@ -86,16 +99,6 @@ internal sealed class CreditPreferenceProfile
         var weights = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         Accumulate(weights, people, identities, 1);
         return new CreditPreferenceProfile(identities, weights, new Dictionary<string, double>(), names.Count > 0 && people.All(person => identities.Key(person) is not null), false);
-    }
-
-    private static string TitleKey(WatchedItemInfo row)
-    {
-        var series = row.SeriesId.GetValueOrDefault();
-        var television = series != Guid.Empty || string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase);
-        var provider = series != Guid.Empty ? row.SeriesTmdbId : row.TmdbId;
-        var item = series != Guid.Empty ? series : row.ItemId;
-        var identity = provider > 0 ? provider.ToString(System.Globalization.CultureInfo.InvariantCulture) : item.ToString("N");
-        return (television ? "tv:" : "movie:") + identity;
     }
 
     private static void Accumulate(Dictionary<string, double> weights, IEnumerable<PersonCredit> people, CreditIdentityIndex identities, double amount)
@@ -236,7 +239,10 @@ internal sealed class CreditPreferenceProfile
     /// <summary>Sets only the owned credit coordinates and explicit availability; saved vectors are never mutated.</summary>
     /// <param name="features">New prediction/organic features only.</param>
     /// <param name="snapshot">Candidate metadata permitted at its prediction boundary.</param>
-    internal void Apply(CandidateFeatures features, CreditMetadataSnapshot? snapshot)
+    /// <param name="genres">Actual candidate genres; null preserves legacy standalone credit derivation.</param>
+    /// <param name="metadata">Candidate title metadata permitted at the same boundary.</param>
+    /// <param name="tags">Actual own/source tags, not library-folder labels.</param>
+    internal void Apply(CandidateFeatures features, CreditMetadataSnapshot? snapshot, IReadOnlyList<string>? genres = null, TitleMetadataSnapshot? metadata = null, IEnumerable<string>? tags = null)
     {
         var people = PeopleAffinity(snapshot);
         var writers = WriterAffinity(snapshot);
@@ -247,35 +253,74 @@ internal sealed class CreditPreferenceProfile
         features.HasWriterMetadata = writers.Known;
         features.BillingWeightedPeople = billing.Score;
         features.HasBillingMetadata = billing.Known;
-        features.Credits = snapshot;
-        if (features.IsExternalCandidate)
+        if (genres is not null)
         {
-            if (people.Known)
-            {
-                features.MarkExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
-            }
-            else
-            {
-                features.KnownExternalFeatures &= ~(1UL << (int)FeatureIndex.PeopleSimilarity);
-            }
-
-            if (writers.Known)
-            {
-                features.MarkExternalFeatureKnown(FeatureIndex.WriterAffinity);
-            }
-            else
-            {
-                features.KnownExternalFeatures &= ~(1UL << (int)FeatureIndex.WriterAffinity);
-            }
-
-            if (billing.Known)
-            {
-                features.MarkExternalFeatureKnown(FeatureIndex.BillingWeightedPeople);
-            }
-            else
-            {
-                features.KnownExternalFeatures &= ~(1UL << (int)FeatureIndex.BillingWeightedPeople);
-            }
+            var allowedMetadata = _reference == default ? metadata : metadata?.At(_reference);
+            var contentGenres = ContentDescriptor.GenreEvidence(genres, allowedMetadata).ToArray();
+            var descriptor = ContentDescriptor.Create(contentGenres, tags, allowedMetadata);
+            var context = ContextAffinity(snapshot, contentGenres, descriptor, writers: false);
+            features.PersonGenreAffinity = context.Score;
+            features.HasPersonGenreMetadata = context.Known;
+            var writerContext = ContextAffinity(snapshot, contentGenres, descriptor, writers: true);
+            features.WriterGenreAffinity = writerContext.Score;
+            features.HasWriterGenreMetadata = writerContext.Known;
+            SetExternalKnown(features, FeatureIndex.PeopleGenreInteraction, context.Known);
         }
+
+        features.Credits = snapshot;
+        SetExternalKnown(features, FeatureIndex.PeopleSimilarity, people.Known);
+        SetExternalKnown(features, FeatureIndex.WriterAffinity, features.HasWriterGenreMetadata == true || writers.Known);
+        SetExternalKnown(features, FeatureIndex.BillingWeightedPeople, billing.Known);
+    }
+
+    private static void SetExternalKnown(CandidateFeatures features, FeatureIndex coordinate, bool known)
+    {
+        if (!features.IsExternalCandidate)
+        {
+            return;
+        }
+
+        if (known)
+        {
+            features.MarkExternalFeatureKnown(coordinate);
+        }
+        else
+        {
+            features.KnownExternalFeatures &= ~(1UL << (int)coordinate);
+        }
+    }
+
+    private (double? Score, bool Known) ContextAffinity(CreditMetadataSnapshot? snapshot, IReadOnlyList<string> genres, ContentDescriptor descriptor, bool writers)
+    {
+        var candidateGenres = GenreNormalizer.Set(genres);
+        var contexts = _contexts.Where(entry => entry.Keys(writers).Count > 0).ToArray();
+        var personalComplete = writers ? WritersComplete : PeopleComplete;
+        if (snapshot is null || candidateGenres.Count == 0)
+        {
+            return (null, false);
+        }
+
+        if (contexts.Length == 0)
+        {
+            var hasPreferences = writers ? HasWriterPreferences : HasPeoplePreferences;
+            var emptyKnown = !hasPreferences && personalComplete && Complete(snapshot, writers);
+            return (emptyKnown ? 0.0 : null, emptyKnown);
+        }
+
+        var people = snapshot.People(writers).Select(person => RoleKey(_identities, person)).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var matched = contexts.Where(entry => entry.Keys(writers).Overlaps(people)).ToArray();
+        var support = matched.Where(entry => entry.Genres.Count > 0)
+            .Sum(entry => entry.Weight * SimilarityComputer.ComputeJaccardFromSets(entry.Genres, candidateGenres) * ContentDescriptor.ContextMatch(entry.Descriptor, descriptor));
+        var score = Math.Clamp(support / (1 + contexts.Sum(entry => entry.Weight)), 0, 1);
+        var known = score > 0 || (personalComplete && Complete(snapshot, writers) && matched.All(entry => entry.Genres.Count > 0));
+        return (known ? score : null, known);
+    }
+
+    private static string? RoleKey(CreditIdentityIndex identities, PersonCredit person)
+        => identities.Key(person) is { } key ? key + ":" + person.Kind : null;
+
+    private sealed record ContextEntry(HashSet<string> People, HashSet<string> Writers, HashSet<string> Genres, double Weight, ContentDescriptor Descriptor)
+    {
+        internal HashSet<string> Keys(bool writers) => writers ? Writers : People;
     }
 }

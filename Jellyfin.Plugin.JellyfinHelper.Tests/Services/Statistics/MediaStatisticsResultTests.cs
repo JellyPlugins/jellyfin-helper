@@ -373,7 +373,7 @@ public class MediaStatisticsResultTests
         result.Libraries.Add(lib1);
         result.Libraries.Add(lib2);
 
-        Assert.Equal(2, result.TotalVideosWithoutSubtitlesPaths.Count);
+        Assert.Equal(2, result.TotalVideosWithoutSubtitlesPaths.Count());
         Assert.Contains("/a.mkv", result.TotalVideosWithoutSubtitlesPaths);
         Assert.Contains("/b.mkv", result.TotalVideosWithoutSubtitlesPaths);
     }
@@ -409,7 +409,7 @@ public class MediaStatisticsResultTests
     }
 
     [Fact]
-    public void HealthPathProperties_ReturnIndependentSnapshotsAndSerializeCurrentSources()
+    public void HealthPathMethodsReturnIndependentSnapshotsAndPropertiesSerializeCurrentSources()
     {
         var result = new MediaStatisticsResult();
         var lib = new LibraryStatistics();
@@ -420,10 +420,10 @@ public class MediaStatisticsResultTests
         lib.OrphanedMetadataDirectoriesPaths.Add("/first");
         var fields = new[]
         {
-            (Name: nameof(result.TotalVideosWithoutSubtitlesPaths), Source: lib.VideosWithoutSubtitlesPaths, Snapshot: result.TotalVideosWithoutSubtitlesPaths),
-            (Name: nameof(result.TotalVideosWithoutImagesPaths), Source: lib.VideosWithoutImagesPaths, Snapshot: result.TotalVideosWithoutImagesPaths),
-            (Name: nameof(result.TotalVideosWithoutNfoPaths), Source: lib.VideosWithoutNfoPaths, Snapshot: result.TotalVideosWithoutNfoPaths),
-            (Name: nameof(result.TotalOrphanedMetadataDirectoriesPaths), Source: lib.OrphanedMetadataDirectoriesPaths, Snapshot: result.TotalOrphanedMetadataDirectoriesPaths),
+            (Name: nameof(result.TotalVideosWithoutSubtitlesPaths), Source: lib.VideosWithoutSubtitlesPaths, Snapshot: result.SnapshotVideosWithoutSubtitlesPaths()),
+            (Name: nameof(result.TotalVideosWithoutImagesPaths), Source: lib.VideosWithoutImagesPaths, Snapshot: result.SnapshotVideosWithoutImagesPaths()),
+            (Name: nameof(result.TotalVideosWithoutNfoPaths), Source: lib.VideosWithoutNfoPaths, Snapshot: result.SnapshotVideosWithoutNfoPaths()),
+            (Name: nameof(result.TotalOrphanedMetadataDirectoriesPaths), Source: lib.OrphanedMetadataDirectoriesPaths, Snapshot: result.SnapshotOrphanedMetadataDirectoriesPaths()),
         };
         foreach (var field in fields)
         {

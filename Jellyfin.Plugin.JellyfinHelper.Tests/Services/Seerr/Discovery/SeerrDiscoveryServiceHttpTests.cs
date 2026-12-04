@@ -130,11 +130,7 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         var ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
         var pluginLog = new Mock<IPluginLogService>();
         _cache = new DiscoveryCacheService(pluginLog.Object, new Mock<ILogger<DiscoveryCacheService>>().Object);
         var feedbackStore = new Mock<IDiscoveryFeedbackStore>();
@@ -151,17 +147,9 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         _perUserRegistry = perUserRegistry;
 
         _sut = new SeerrDiscoveryService(
-            _httpFactoryMock.Object,
-            history.Object,
-            arr.Object,
-            libraryManager.Object,
-            perUserRegistry,
-            _cache,
-            feedbackStore.Object,
-            pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-            new Mock<ILogger<SeerrDiscoveryService>>().Object);
+            new(_httpFactoryMock.Object, history.Object, arr.Object, libraryManager.Object),
+            new(perUserRegistry, _cache, feedbackStore.Object),
+            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
     }
 
     public void Dispose()
@@ -280,8 +268,10 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
             _handler.RegisterResponse(HttpMethod.Get, "requestedBy=42", HttpStatusCode.OK, """{"pageInfo":{"pages":1,"results":1},"results":[{"id":70,"status":2,"media":{"tmdbId":700,"mediaType":"movie","status":3}}]}""");
             var library = TestMockFactory.CreateLibraryManager();
             library.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([]);
-            var service = new SeerrDiscoveryService(_httpFactoryMock.Object, Mock.Of<IWatchHistoryService>(), Mock.Of<IArrIntegrationService>(), library.Object, _perUserRegistry, _cache, restored,
-                Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>());
+            var service = new SeerrDiscoveryService(
+                new(_httpFactoryMock.Object, Mock.Of<IWatchHistoryService>(), Mock.Of<IArrIntegrationService>(), library.Object),
+                new(_perUserRegistry, _cache, restored),
+                new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
             Assert.Equal(failConfirmation || sourceChanges ? 0 : 1, await service.ReconcileRequestedItemsAsync(user, TestContext.Current.CancellationToken));
             if (sourceChanges) Assert.Equal(1, writes);
             if (failConfirmation)
@@ -358,8 +348,10 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
             var library = TestMockFactory.CreateLibraryManager();
             library.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([]);
             var log = new Mock<IPluginLogService>();
-            var service = new SeerrDiscoveryService(_httpFactoryMock.Object, Mock.Of<IWatchHistoryService>(), Mock.Of<IArrIntegrationService>(), library.Object, _perUserRegistry, _cache, store,
-                log.Object, TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>());
+            var service = new SeerrDiscoveryService(
+                new(_httpFactoryMock.Object, Mock.Of<IWatchHistoryService>(), Mock.Of<IArrIntegrationService>(), library.Object),
+                new(_perUserRegistry, _cache, store),
+                new(log.Object, TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
 
             clock.Now = clock.Now.AddMinutes(20);
             failObservation = true;
@@ -1787,26 +1779,7 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
             Requests.Add((request.Method, request.RequestUri?.PathAndQuery ?? string.Empty));
         }
 
-        if (DetailResponseDelay > TimeSpan.Zero && request.RequestUri?.AbsolutePath.StartsWith("/api/v1/movie/", StringComparison.Ordinal) == true)
-        {
-            lock (_delayLock)
-            {
-                _activeDelayedDetails++;
-                MaxConcurrentDelayedDetails = Math.Max(MaxConcurrentDelayedDetails, _activeDelayedDetails);
-            }
-
-            try
-            {
-                await Task.Delay(DetailResponseDelay, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                lock (_delayLock)
-                {
-                    _activeDelayedDetails--;
-                }
-            }
-        }
+        await DelayMovieDetailsAsync(request, cancellationToken).ConfigureAwait(false);
 
         if (ThrowNext is not null)
         {
@@ -1843,7 +1816,31 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
 
         var url = request.RequestUri?.AbsolutePath ?? string.Empty;
         var fullUrl = request.RequestUri?.PathAndQuery ?? string.Empty;
-        var scriptedFailure = _failures.FirstOrDefault(pair => pair.Key.Method == request.Method && fullUrl.EndsWith(pair.Key.PathSuffix, StringComparison.Ordinal)).Value;
+        return ResolveScriptedResponse(request.Method, url, fullUrl);
+    }
+
+    private async Task DelayMovieDetailsAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (DetailResponseDelay <= TimeSpan.Zero || request.RequestUri?.AbsolutePath.StartsWith("/api/v1/movie/", StringComparison.Ordinal) != true) return;
+        lock (_delayLock)
+        {
+            _activeDelayedDetails++;
+            MaxConcurrentDelayedDetails = Math.Max(MaxConcurrentDelayedDetails, _activeDelayedDetails);
+        }
+
+        try
+        {
+            await Task.Delay(DetailResponseDelay, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_delayLock) _activeDelayedDetails--;
+        }
+    }
+
+    private HttpResponseMessage ResolveScriptedResponse(HttpMethod method, string url, string fullUrl)
+    {
+        var scriptedFailure = _failures.FirstOrDefault(pair => pair.Key.Method == method && fullUrl.EndsWith(pair.Key.PathSuffix, StringComparison.Ordinal)).Value;
         if (scriptedFailure is not null)
         {
             throw scriptedFailure;
@@ -1851,7 +1848,7 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
 
         foreach (var kvp in _routes)
         {
-            if (kvp.Key.Method == request.Method &&
+            if (kvp.Key.Method == method &&
                 (url.EndsWith(kvp.Key.PathSuffix, StringComparison.Ordinal) ||
                  fullUrl.EndsWith(kvp.Key.PathSuffix, StringComparison.Ordinal)))
             {
@@ -1859,7 +1856,7 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
             }
         }
 
-        if (EmptyStandardDiscoveryRoutes && request.Method == HttpMethod.Get
+        if (EmptyStandardDiscoveryRoutes && method == HttpMethod.Get
             && (url.StartsWith("/api/v1/discover/movies/", StringComparison.Ordinal) || url.StartsWith("/api/v1/discover/tv/", StringComparison.Ordinal))
             && (url.Contains("/genre/", StringComparison.Ordinal) || url.Contains("/language/", StringComparison.Ordinal)))
         {
@@ -1867,6 +1864,6 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
         }
 
         // No registered route -> 404 so unregistered calls surface as failed assertions.
-        return CreateResponse(HttpStatusCode.NotFound, $"No route registered for {request.Method} {url}");
+        return CreateResponse(HttpStatusCode.NotFound, $"No route registered for {method} {url}");
     }
 }

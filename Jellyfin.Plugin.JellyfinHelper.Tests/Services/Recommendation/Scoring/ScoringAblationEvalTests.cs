@@ -184,14 +184,13 @@ public class ScoringAblationEvalTests(ITestOutputHelper output)
 
                 // --- Features: derived from the SAME taste category via realistic quantities ---
                 // Independent seeded noise per feature so features are not a copy of the label.
-                var completion = isLiked
-                    ? 0.85 + (rng.NextDouble() - 0.5) * 0.2 // high completion for liked genre
-                    : 0.10 + (rng.NextDouble() - 0.5) * 0.15; // low completion (abandoned) for disliked
+                var engagement = isLiked
+                    ? (CompletionBase: .85, CompletionSpread: .2, AbandonBase: .05, AbandonSpread: .10)
+                    : (CompletionBase: .10, CompletionSpread: .15, AbandonBase: .80, AbandonSpread: .15);
+                var completion = engagement.CompletionBase + (rng.NextDouble() - .5) * engagement.CompletionSpread;
                 completion = Math.Clamp(completion, 0.0, 1.0);
 
-                var abandonRate = isLiked
-                    ? 0.05 + rng.NextDouble() * 0.10 // rarely abandons liked genre
-                    : 0.80 + rng.NextDouble() * 0.15; // frequently abandons disliked genre
+                var abandonRate = engagement.AbandonBase + rng.NextDouble() * engagement.AbandonSpread;
                 abandonRate = Math.Clamp(abandonRate, 0.0, 1.0);
 
                 // GenreSimilarity is deliberately AMBIGUOUS: liked and disliked overlap heavily
@@ -199,14 +198,13 @@ public class ScoringAblationEvalTests(ITestOutputHelper output)
                 // on its own. That leaves genuine ranking headroom for the new engagement + affinity
                 // signals to disambiguate - which is exactly what the ablation measures. It still
                 // correlates weakly with taste (a slight lift for liked) because both share the cause.
-                var genreSimilarity = isLiked
-                    ? 0.55 + rng.NextDouble() * 0.10
-                    : 0.45 + rng.NextDouble() * 0.10;
+                var affinities = isLiked
+                    ? (GenreBase: .55, SeriesBase: .70, SeriesSpread: .25)
+                    : (GenreBase: .45, SeriesBase: .05, SeriesSpread: .15);
+                var genreSimilarity = affinities.GenreBase + rng.NextDouble() * .10;
                 genreSimilarity = Math.Clamp(genreSimilarity, 0.0, 1.0);
 
-                var seriesAffinity = isLiked
-                    ? 0.70 + rng.NextDouble() * 0.25
-                    : 0.05 + rng.NextDouble() * 0.15;
+                var seriesAffinity = affinities.SeriesBase + rng.NextDouble() * affinities.SeriesSpread;
                 seriesAffinity = Math.Clamp(seriesAffinity, 0.0, 1.0);
 
                 var features = new CandidateFeatures

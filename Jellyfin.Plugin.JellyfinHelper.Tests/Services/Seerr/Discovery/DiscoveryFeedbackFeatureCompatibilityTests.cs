@@ -233,7 +233,8 @@ public sealed class DiscoveryFeedbackFeatureCompatibilityTests
         Assert.True(features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
         Assert.Equal(expected, features.PeopleSimilarity);
         Assert.Equal(expected, features.ToModelVector(means)[(int)FeatureIndex.PeopleSimilarity]);
-        Assert.Equal(features.GenreSimilarity * expected, features.ToModelVector(means)[(int)FeatureIndex.PeopleGenreInteraction]);
+        Assert.Equal(observedEmpty ? 0 : .37, features.ToModelVector(means)[(int)FeatureIndex.PeopleGenreInteraction]);
+        Assert.Equal(observedEmpty, features.HasPersonGenreMetadata);
         Assert.Equal(Prediction.AddDays(1), example.GeneratedAtUtc);
         Assert.Equal(EngineConstants.DiscoveryRequestedLabel, example.Label);
         Assert.Equal(originalEntry, JsonSerializer.Serialize(entry));
@@ -256,11 +257,102 @@ public sealed class DiscoveryFeedbackFeatureCompatibilityTests
         };
         var example = Build(entry, PeopleProfile());
         var expected = castAvailable ? 0d : 1d;
-        if (matchingDirector) expected = .4;
+        if (matchingDirector) expected = (Math.Exp(-Math.Log(2) / EngineConstants.GenreDecayHalfLifeDays) + Math.Exp(-2 * Math.Log(2) / EngineConstants.GenreDecayHalfLifeDays)) / EngineConstants.WeightedPeopleSimilarityMinDenominator;
         Assert.Equal(expected, example.Features.PeopleSimilarity);
         Assert.True(example.Features.HasPeopleMetadata);
         Assert.True(example.Features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity));
         Assert.Equal(0, Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).FeatureDerivationVersion);
+    }
+
+    [Theory]
+    [InlineData(-1, false, false)]
+    [InlineData(-1, true, false)]
+    [InlineData(1, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(-1, false, true)]
+    public void RebuiltLegacyKeywordsRetainOnlyTheOriginalTitleEvidenceAvailableWhenShown(int acquiredDays, bool empty, bool wrongTitle)
+    {
+        var entry = Entry(2, requested: true);
+        var profile = Profile();
+        Assert.Single(profile.WatchedItems).Tags = ["pirate", "friendship"];
+        entry.TitleMetadata = new TitleMetadataSnapshot
+        {
+            TmdbId = wrongTitle ? entry.TmdbId + 1 : entry.TmdbId, MediaType = entry.MediaType,
+            FetchedAtUtc = Prediction.AddDays(-2), Keywords = empty ? [] : ["PIRATE", "friendship"],
+            FieldFetchedAtUtc = System.Collections.Immutable.ImmutableDictionary<string, DateTime>.Empty
+                .Add(nameof(TitleMetadataSnapshot.Keywords), Prediction.AddDays(acquiredDays))
+        };
+        Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).TagSimilarity = 1;
+        var original = JsonSerializer.Serialize(entry);
+        var means = Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray();
+        var example = Build(entry, profile, means);
+        var known = acquiredDays < 0 && !wrongTitle;
+        var expected = .37;
+        if (known) expected = empty ? 0 : 1;
+        Assert.Equal(known, example.Features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
+        Assert.Equal(expected, example.Features.ToModelVector(means)[(int)FeatureIndex.TagSimilarity]);
+        Assert.Equal(original, JsonSerializer.Serialize(entry));
+        Assert.Equal(Prediction.AddDays(1), example.GeneratedAtUtc);
+    }
+
+    [Theory]
+    [InlineData("matching")]
+    [InlineData("different")]
+    [InlineData("missing-history")]
+    [InlineData("no-profile")]
+    [InlineData("network")]
+    public void LegacyProducerReconstructionUsesQualifiedHistoricalEvidenceAndPreservesTheOriginalAction(string evidence)
+    {
+        var entry = Entry(0, requested: true);
+        var profile = Profile();
+        var watched = Assert.Single(profile.WatchedItems);
+        watched.TmdbId = 600;
+        watched.TitleMetadata = new TitleMetadataSnapshot
+        {
+            TmdbId = 600, FetchedAtUtc = Prediction.AddDays(-3),
+            ProductionCompanies = [new("tmdb", ProducerEvidence.CompanyKind, 1, "Observed company")]
+        };
+        if (evidence == "missing-history") watched.TitleMetadata = null;
+        entry.TitleMetadata = new TitleMetadataSnapshot
+        {
+            TmdbId = entry.TmdbId, MediaType = entry.MediaType, FetchedAtUtc = Prediction.AddDays(-2), Keywords = ["space pirates"],
+            ProductionCompanies = [new("tmdb", evidence == "network" ? ProducerEvidence.NetworkKind : ProducerEvidence.CompanyKind, evidence == "different" ? 2 : 1, "Translated company label")]
+        };
+        var originalEntry = JsonSerializer.Serialize(entry);
+        var originalProfile = JsonSerializer.Serialize(profile);
+        var profiles = evidence == "no-profile" ? new Dictionary<Guid, UserWatchProfile>() : new Dictionary<Guid, UserWatchProfile> { [User] = profile };
+        var means = Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray();
+        var example = Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples(
+            [new DiscoveryFeedbackResult { UserId = User, Entries = [entry] }], profiles, null, means, TestContext.Current.CancellationToken).Examples);
+        var unknown = evidence is "missing-history" or "network";
+        Assert.Equal(!unknown, example.Features.HasProducerMetadata);
+        Assert.Equal(!unknown, example.Features.IsExternalFeatureKnown(FeatureIndex.StudioMatch));
+        if (evidence == "matching") Assert.InRange(example.Features.ProducerAffinity!.Value, .1, .5);
+        else Assert.Equal(unknown ? .37 : 0, example.Features.ToModelVector(means)[(int)FeatureIndex.StudioMatch]);
+        Assert.Equal(TrainingExample.CreateProviderObservationId(User, entry.TmdbId, entry.MediaType), example.ObservationId);
+        Assert.Equal(Prediction.AddDays(1), example.GeneratedAtUtc);
+        Assert.Equal(originalEntry, JsonSerializer.Serialize(entry));
+        Assert.Equal(originalProfile, JsonSerializer.Serialize(profile));
+    }
+
+    [Theory]
+    [InlineData("wrong-type")]
+    [InlineData("wrong-id")]
+    [InlineData("future")]
+    public void LegacyContextCannotUseKeywordsOrCompaniesFromAFutureOrDifferentTitle(string evidence)
+    {
+        var entry = Entry(0, requested: true);
+        entry.TitleMetadata = new TitleMetadataSnapshot
+        {
+            TmdbId = evidence == "wrong-id" ? 999 : entry.TmdbId,
+            MediaType = evidence == "wrong-type" ? "tv" : entry.MediaType,
+            FetchedAtUtc = evidence == "future" ? Prediction.AddDays(1) : Prediction.AddDays(-1),
+            Keywords = ["space pirates"], ProductionCompanies = [new("tmdb", ProducerEvidence.CompanyKind, 1, "Observed company")]
+        };
+        var features = Build(entry, Profile(), Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray()).Features;
+        Assert.False(features.HasProducerMetadata);
+        Assert.False(features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
+        Assert.Equal(.37, features.ToModelVector(Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray())[(int)FeatureIndex.StudioMatch]);
     }
 
     private static UserWatchProfile PeopleProfile()

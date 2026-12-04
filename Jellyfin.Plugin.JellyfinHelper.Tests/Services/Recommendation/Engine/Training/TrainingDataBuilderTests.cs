@@ -210,7 +210,7 @@ public sealed class TrainingDataBuilderTests
         results[0].Recommendations[0].Credits = CreditMetadataCapture.Native(new MediaBrowser.Controller.Entities.Movies.Movie { Id = itemId },
             [new MediaBrowser.Controller.Entities.PersonInfo { Name = "Keanu Reeves", Type = Jellyfin.Data.Enums.PersonKind.Actor, SortOrder = 0 }], Anchor.AddDays(-3));
 
-        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, metadata, null, CancellationToken.None);
+        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (metadata, null), CancellationToken.None);
 
         var example = Assert.Single(examples, e => e.ObservationId == TrainingExample.CreateObservationId(user, "library:" + itemId.ToString("N")));
         Assert.True(example.Features.StudioMatch);

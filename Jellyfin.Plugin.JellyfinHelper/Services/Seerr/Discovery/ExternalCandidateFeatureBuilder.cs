@@ -88,6 +88,8 @@ internal static class ExternalCandidateFeatureBuilder
         var features = new CandidateFeatures
         {
             FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion,
+            HasPersonGenreMetadata = false,
+            HasWriterGenreMetadata = false,
             IsExternalCandidate = true,
             HasGenreEvidence = genres.Count > 0 && genrePreferences.Count > 0,
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(genres, genrePreferences),
@@ -139,17 +141,28 @@ internal static class ExternalCandidateFeatureBuilder
         features.GenreAffinityGap = affinityGap;
 
         ApplyAvailableMetadata(features, candidate, userContext, context.WatchedCollections);
+        ApplyCreditMetadata(features, candidate, userContext, preferredPeople, genres);
+        userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences, candidate.TitleMetadata);
+        return features;
+    }
+
+    private static void ApplyCreditMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlySet<string> preferredPeople, IReadOnlyList<string> genres)
+    {
         if (candidate.Credits is { } credits)
         {
             var profile = userContext.CreditProfile;
             var preferences = profile is not null && profile.WatchedItems.Any(row => row.Credits is not null || row.SeriesCredits is not null)
                 ? CreditPreferenceProfile.Create(profile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits })
                 : CreditPreferenceProfile.Legacy(preferredPeople, credits);
-            preferences.Apply(features, credits);
+            preferences.Apply(features, credits, genres, candidate.TitleMetadata, candidate.KnownKeywords);
         }
 
-        userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences, candidate.TitleMetadata);
-        return features;
+        if (candidate.KnownPeople is { Count: 0 } && features.PeopleSimilarity == 0)
+        {
+            features.PersonGenreAffinity = 0;
+            features.HasPersonGenreMetadata = true;
+            features.MarkExternalFeatureKnown(FeatureIndex.PeopleGenreInteraction);
+        }
     }
 
     /// <summary>Uses mapped provider IDs first, with the same source-label fallback for scoring, display and reasons.</summary>
@@ -259,7 +272,8 @@ internal static class ExternalCandidateFeatureBuilder
             CreditProfile = profile,
             HasPeoplePreferences = credits?.HasPeoplePreferences == true,
             HasWriterPreferences = credits?.HasWriterPreferences == true,
-            Countries = profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildProductionCountryPreferenceVector(profile)
+            Countries = profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildProductionCountryPreferenceVector(profile),
+            ProducerPreferences = profile is null ? ProducerPreferenceProfile.Empty : ProducerPreferenceProfile.Create(profile, null, profile.CreditMetadataCutoffUtc ?? DateTime.UtcNow)
         };
     }
 
@@ -298,10 +312,17 @@ internal static class ExternalCandidateFeatureBuilder
             features.MarkExternalFeatureKnown(FeatureIndex.TagSimilarity);
         }
 
-        if (ProducerEvidence.Keys(candidate.TitleMetadata) is { } producers)
+        var producerMetadata = CurrentMetadata(candidate, DateTime.UtcNow);
+        features.HasProducerMetadata = false;
+        if (ProducerEvidence.Keys(producerMetadata) is { } producers)
         {
             features.StudioMatch = producers.Any(userContext.Studios.Contains);
-            features.MarkExternalFeatureKnown(FeatureIndex.StudioMatch);
+            features.ProducerAffinity = userContext.ProducerPreferences.Affinity(producerMetadata, DateTime.UtcNow, ResolveGenres(candidate), candidate.KnownKeywords);
+            features.HasProducerMetadata = features.ProducerAffinity.HasValue;
+            if (features.HasProducerMetadata == true)
+            {
+                features.MarkExternalFeatureKnown(FeatureIndex.StudioMatch);
+            }
         }
 
         ApplySeriesLifecycle(features, candidate);
@@ -405,6 +426,9 @@ internal static class ExternalCandidateFeatureBuilder
 
         /// <summary>Gets current detached personal credits for identity-safe external affinity.</summary>
         public UserWatchProfile? CreditProfile { get; init; }
+
+        /// <summary>Gets production-company evidence from this user's independent titles.</summary>
+        public ProducerPreferenceProfile ProducerPreferences { get; init; } = ProducerPreferenceProfile.Empty;
 
         /// <summary>Gets or initializes a value indicating whether typed current history establishes actor/director preferences.</summary>
         public bool HasPeoplePreferences { get; init; }

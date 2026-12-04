@@ -90,7 +90,9 @@ internal sealed class PlaylistCreationJournal
     internal Attempt RecordExposure(Guid owner, Guid attemptId, PlaylistExposureHistory.Publication publication)
     {
         ValidatePredictionAdmission(owner, publication);
-        return Save(Require(owner, attemptId) with { Exposure = publication, ExposureRequired = true }, creating: false);
+        var current = Require(owner, attemptId);
+        var captured = publication with { Prediction = publication.Prediction?.ForStorage(current.AdmittedPrediction) };
+        return Save(current with { Exposure = captured, ExposureRequired = true, AdmittedPrediction = null }, creating: false);
     }
 
     internal Attempt RecordExposureCommitted(Guid owner, Guid attemptId)
@@ -251,13 +253,25 @@ internal sealed class PlaylistCreationJournal
     internal void CheckExposureSize(Guid owner, Guid attemptId, PlaylistExposureHistory.Publication proposed)
     {
         var current = Require(owner, attemptId);
+        ValidatePredictionAdmission(owner, proposed);
+        proposed = proposed with { Prediction = proposed.Prediction?.ForStorage(current.AdmittedPrediction) };
         var maximum = current with { ReturnedId = proposed.Playlist, Marked = true, Exposure = proposed, ExposureRequired = true, ExposureCommitted = true };
         Validate(maximum);
-        ValidatePredictionAdmission(owner, proposed);
         if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(maximum, PlaylistPredictionCodec.JournalSizingOptions)) > MaximumEnvelopeBytes
             || Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(maximum, PlaylistPredictionCodec.JournalOptions)) > MaximumEnvelopeBytes)
         {
             throw new IOException("Playlist prediction receipt exceeds the reserved publication envelope; no host creation is authorized.");
+        }
+
+        lock (_gate)
+        {
+            current = _entries.GetValueOrDefault(owner) ?? throw new IOException("Playlist receipt admission lost its creation attempt.");
+            if (current.Id != attemptId || _writingOwners.Contains(owner))
+            {
+                throw new IOException("Playlist receipt admission changed during preparation.");
+            }
+
+            _entries[owner] = current with { AdmittedPrediction = proposed.Prediction };
         }
     }
 
@@ -265,7 +279,7 @@ internal sealed class PlaylistCreationJournal
     {
         // Admission rejects new unreadable inputs. Loading still retains owner-valid
         // legacy receipts so their prediction failure pauses only that owner's replay.
-        if (!PlaylistExposureHistory.IsReadableSelection(owner, publication.Selection))
+        if (publication.Prediction?.IsReadable(owner) == false)
         {
             throw new IOException("Playlist prediction inputs are undated or unreadable; no publication is authorized.");
         }
@@ -421,5 +435,7 @@ internal sealed class PlaylistCreationJournal
         internal long FileBytes { get; init; }
 
         internal long ReservedBytes { get; init; }
+
+        internal PlaylistPredictionCodec.PreparedPrediction? AdmittedPrediction { get; init; }
     }
 }

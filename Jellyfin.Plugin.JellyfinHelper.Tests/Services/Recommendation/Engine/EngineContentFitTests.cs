@@ -236,6 +236,48 @@ public sealed class EngineContentFitTests
     }
 
     [Fact]
+    public void MultipleIndependentCompanyTitlesStrengthenAffinityWithoutCountingDuplicateCopies()
+    {
+        var one = CompanyAffinity(1, false);
+        var frequent = CompanyAffinity(10, false);
+        var copies = CompanyAffinity(10, true);
+        Assert.True(frequent > one);
+        Assert.Equal(one, copies, precision: 4);
+        Assert.InRange(one, 0, 1);
+        Assert.InRange(frequent, 0, 1);
+    }
+
+    private static double CompanyAffinity(int watchedCount, bool duplicateCopies)
+    {
+        var cache = new TitleMetadataCache();
+        var harness = EngineTestFactory.Create(titleMetadataCache: cache);
+        using var engine = harness.Engine;
+        var config = harness.ConfigService.Object.GetConfiguration();
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid() };
+        var watched = Enumerable.Range(0, watchedCount).Select(index => new Movie
+        {
+            Id = Guid.NewGuid(), Name = "Observed company title " + index, Path = "/media/company-" + index + ".mkv",
+            Genres = ["Animation", "Action"], Tags = ["anime", "tournament", "friendship"],
+            ProviderIds = new() { ["Tmdb"] = (duplicateCopies ? 100 : 100 + index).ToString(System.Globalization.CultureInfo.InvariantCulture) }
+        }).ToArray();
+        foreach (var item in watched)
+        {
+            var id = int.Parse(item.ProviderIds["Tmdb"], System.Globalization.CultureInfo.InvariantCulture);
+            cache.Store(config, new TitleMetadataSnapshot { TmdbId = id, FetchedAtUtc = DateTime.UtcNow, ProductionCompanies = [new("tmdb", "production-company", 701, "MAPPA")] });
+            profile.WatchedItems.Add(new() { ItemId = item.Id, TmdbId = id, ItemType = "Movie", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1), Genres = item.Genres, Tags = item.Tags });
+        }
+
+        var candidate = new Movie { Id = Guid.NewGuid(), Name = "Unseen verified company title", Path = "/media/company-candidate.mkv", Genres = ["Animation", "Action"], Tags = ["anime", "tournament", "friendship"], ProviderIds = new() { ["Tmdb"] = "9001" } };
+        cache.Store(config, new TitleMetadataSnapshot { TmdbId = 9001, FetchedAtUtc = DateTime.UtcNow, ProductionCompanies = [new("tmdb", "production-company", 701, "MAPPA")] });
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [.. watched, candidate] : []);
+        var result = Assert.Single(engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)!.Recommendations);
+        Assert.Equal(candidate.Id, result.ItemId);
+        return result.ScoringFeatures!.ToVector()[(int)FeatureIndex.StudioMatch];
+    }
+
+    [Fact]
     public void OldConfirmedAnimationCannotHardBanARecentCoherentInterestWhoseRepresentationWasNotCaptured()
     {
         var now = DateTime.UtcNow;
@@ -384,9 +426,11 @@ public sealed class EngineContentFitTests
 
         var renewedSuitability = false;
         var qualifiedContrastFitted = false;
-        double Score(CandidateFeatures features) => features.CombinedCriticScore < .02
-            ? (renewedSuitability || !qualifiedContrastFitted ? .95 : features.CombinedCriticScore)
-            : features.CombinedCriticScore;
+        double Score(CandidateFeatures features)
+        {
+            if (features.CombinedCriticScore < .02) return renewedSuitability || !qualifiedContrastFitted ? .95 : features.CombinedCriticScore;
+            return features.CombinedCriticScore;
+        }
         var model = new Mock<IScoringStrategy>();
         var fitter = model.As<ITrainableStrategy>();
         fitter.Setup(strategy => strategy.Train(It.IsAny<IReadOnlyList<TrainingExample>>(), It.IsAny<IReadOnlyList<TrainingExample>?>())).Returns((IReadOnlyList<TrainingExample> rows, IReadOnlyList<TrainingExample>? _) =>
@@ -494,11 +538,17 @@ public sealed class EngineContentFitTests
         var episodes = series.Select(parent => (BaseItem)new Episode { Id = Guid.NewGuid(), SeriesId = parent.Id, Path = parent.Path + "/episode.mkv" }).ToArray();
         harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
         harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
-        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? movies : query.IncludeItemTypes.Contains(BaseItemKind.Series) ? series : query.IncludeItemTypes.Contains(BaseItemKind.Episode) ? episodes : []);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Movie)) return movies;
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Series)) return series;
+            return query.IncludeItemTypes.Contains(BaseItemKind.Episode) ? episodes : [];
+        });
         var result = engine.GetRecommendations(profile.UserId, 20, TestContext.Current.CancellationToken)!;
         var selectedSeries = result.Recommendations.Count(item => item.ItemType == "Series");
         Assert.Equal(20, result.Recommendations.Count);
-        Assert.InRange(selectedSeries, seriesTenths == 1 ? 2 : seriesTenths == 9 ? 13 : 8, seriesTenths == 1 ? 7 : seriesTenths == 9 ? 18 : 12);
+        var bounds = seriesTenths switch { 1 => (Minimum: 2, Maximum: 7), 9 => (Minimum: 13, Maximum: 18), _ => (Minimum: 8, Maximum: 12) };
+        Assert.InRange(selectedSeries, bounds.Minimum, bounds.Maximum);
         Assert.All(result.Recommendations, item => Assert.Equal(41, item.ScoringFeatures!.ToVector().Length));
         Assert.Equal(result.Recommendations.OrderByDescending(item => item.Score), result.Recommendations);
     }

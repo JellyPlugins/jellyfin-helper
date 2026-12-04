@@ -233,7 +233,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             var neural = sp.GetRequiredService<NeuralScoringStrategy>();
             var logger = sp.GetRequiredService<ILogger<EnsembleScoringStrategy>>();
 
-            return new EnsembleScoringStrategy(learned, heuristic, neural, statePath, alphaMin, alphaMax, genrePenaltyFloor, logger);
+            return new EnsembleScoringStrategy(learned, heuristic, neural, statePath, new(alphaMin, alphaMax, genrePenaltyFloor), logger);
         });
         // Always use Ensemble strategy - no user-selectable strategy choice.
         // Ensemble combines all methods (Heuristic + Learned + Neural) for best results.
@@ -321,26 +321,38 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             MetadataLanguage = () => sp.GetService<MediaBrowser.Controller.Configuration.IServerConfigurationManager>()?.Configuration?.PreferredMetadataLanguage
         });
         serviceCollection.AddSingleton<ISeerrDiscoveryService>(sp => new SeerrDiscoveryService(
-            sp.GetRequiredService<System.Net.Http.IHttpClientFactory>(),
-            sp.GetRequiredService<IWatchHistoryService>(),
-            sp.GetRequiredService<IArrIntegrationService>(),
-            sp.GetRequiredService<ILibraryManager>(),
-            sp.GetRequiredService<IPerUserEnsembleRegistry>(),
-            sp.GetRequiredService<DiscoveryCacheService>(),
-            sp.GetRequiredService<IDiscoveryFeedbackStore>(),
-            sp.GetRequiredService<IPluginLogService>(),
-            sp.GetRequiredService<Services.Security.ISecretProtector>(),
-            sp.GetRequiredService<VirtualItemDetector>(),
-            sp.GetRequiredService<ILogger<SeerrDiscoveryService>>(),
-            sp.GetService<MediaBrowser.Model.Globalization.ILocalizationManager>(),
-            sp.GetService<MediaBrowser.Controller.Configuration.IServerConfigurationManager>(),
-            sp.GetService<ILinkedChildrenService>(),
-            sp.GetRequiredService<TitleMetadataCache>())
+            new(sp.GetRequiredService<System.Net.Http.IHttpClientFactory>(), sp.GetRequiredService<IWatchHistoryService>(), sp.GetRequiredService<IArrIntegrationService>(), sp.GetRequiredService<ILibraryManager>()),
+            new(sp.GetRequiredService<IPerUserEnsembleRegistry>(), sp.GetRequiredService<DiscoveryCacheService>(), sp.GetRequiredService<IDiscoveryFeedbackStore>()),
+            new(sp.GetRequiredService<IPluginLogService>(), sp.GetRequiredService<Services.Security.ISecretProtector>(), sp.GetRequiredService<VirtualItemDetector>(), sp.GetRequiredService<ILogger<SeerrDiscoveryService>>()),
+            new(Localization: sp.GetService<MediaBrowser.Model.Globalization.ILocalizationManager>(), ServerConfiguration: sp.GetService<MediaBrowser.Controller.Configuration.IServerConfigurationManager>(), LinkedChildren: sp.GetService<ILinkedChildrenService>(), TitleMetadataCache: sp.GetRequiredService<TitleMetadataCache>()))
         {
             SupplementalMetadata = sp.GetRequiredService<SupplementaryTitleMetadataService>(),
             Resources = sp.GetRequiredService<ResourceBudget>(),
             Coverage = sp.GetRequiredService<MetadataCoverage>()
         });
+
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupHostServices(
+            sp.GetRequiredService<ILibraryManager>(),
+            sp.GetRequiredService<MediaBrowser.Model.IO.IFileSystem>(),
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILoggerFactory>(),
+            sp.GetRequiredService<IMediaStatisticsService>(),
+            sp.GetRequiredService<IStatisticsCacheService>(),
+            sp.GetRequiredService<IGrowthTimelineService>()));
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupExecutionServices(
+            sp.GetRequiredService<ICleanupConfigHelper>(),
+            sp.GetRequiredService<ICleanupTrackingService>(),
+            sp.GetRequiredService<ITrashService>(),
+            sp.GetRequiredService<ILinkRepairService>(),
+            sp.GetRequiredService<ISeerrIntegrationService>(),
+            sp.GetRequiredService<Services.Security.ISecretProtector>()));
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupActivityServices(sp.GetRequiredService<IUserActivityInsightsService>(), sp.GetRequiredService<IUserActivityCacheService>()));
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupRecommendationServices(
+            sp.GetRequiredService<IRecommendationEngine>(),
+            sp.GetRequiredService<IRecommendationCacheService>(),
+            sp.GetRequiredService<IRecommendationPlaylistService>(),
+            sp.GetRequiredService<ISeerrDiscoveryService>(),
+            sp.GetRequiredService<Services.Trakt.ITraktDiscoveryService>()));
 
         // Action filter for surfacing model-binding failures into the plugin log before [ApiController]'s auto-400 short-circuits the request.
         serviceCollection.AddScoped<ModelBindingLogFilter>();

@@ -351,8 +351,10 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         using var history = new WatchHistoryService(_libraryManager.Object, configuration.Object, users.Object, data.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<WatchHistoryService>>());
         var factory = new Mock<IHttpClientFactory>();
         factory.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(_handler, disposeHandler: false));
-        var service = new SeerrDiscoveryService(factory.Object, history, _arr.Object, _libraryManager.Object, _perUserRegistry, _cache, _feedbackStore.Object,
-            Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>());
+        var service = new SeerrDiscoveryService(
+            new(factory.Object, history, _arr.Object, _libraryManager.Object),
+            new(_perUserRegistry, _cache, _feedbackStore.Object),
+            new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
         var deleted = Guid.NewGuid();
         Assert.True(await _cache.SaveAsync([new() { UserId = user.Id }, new() { UserId = deleted }], TestContext.Current.CancellationToken));
         _cache.BeforeSaveWait = () => users.Raise(manager => manager.OnUserUpdated += null, new Jellyfin.Data.Events.GenericEventArgs<Jellyfin.Database.Implementations.Entities.User>(user));
@@ -392,8 +394,10 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         using var history = new WatchHistoryService(_libraryManager.Object, configuration.Object, users.Object, Mock.Of<IUserDataManager>(), Mock.Of<IPluginLogService>(), Mock.Of<ILogger<WatchHistoryService>>());
         var factory = new Mock<IHttpClientFactory>();
         factory.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(_handler, disposeHandler: false));
-        var service = new SeerrDiscoveryService(factory.Object, history, _arr.Object, _libraryManager.Object, _perUserRegistry, _cache, _feedbackStore.Object,
-            Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>());
+        var service = new SeerrDiscoveryService(
+            new(factory.Object, history, _arr.Object, _libraryManager.Object),
+            new(_perUserRegistry, _cache, _feedbackStore.Object),
+            new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
         var generated = DateTime.UtcNow.AddDays(-2);
         Assert.True(await _cache.SaveAsync([new() { UserId = user.Id, GeneratedAt = generated, Recommendations = [new() { TmdbId = 700, MediaType = "tv", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .2 } }] }, new() { UserId = Guid.NewGuid(), GeneratedAt = generated }], TestContext.Current.CancellationToken));
 
@@ -656,11 +660,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         var ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
 
         var pluginLog = new Mock<IPluginLogService>();
         // Explicit temp file so Save() actually persists and RecordShown is reached.
@@ -691,21 +691,10 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         server.SetupGet(manager => manager.Configuration).Returns(_serverConfiguration);
         _titleMetadata = new TitleMetadataCache(server.Object, clock: _metadataClock);
         _sut = new SeerrDiscoveryService(
-            _httpFactory.Object,
-            _history.Object,
-            _arr.Object,
-            libraryManager.Object,
-            perUserRegistry,
-            _cache,
-            _feedbackStore.Object,
-            pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-            new Mock<ILogger<SeerrDiscoveryService>>().Object,
-            localization.Object,
-            serverConfiguration: server.Object,
-            linkedChildren: _linkedChildren.Object,
-            titleMetadataCache: _titleMetadata)
+            new(_httpFactory.Object, _history.Object, _arr.Object, libraryManager.Object),
+            new(perUserRegistry, _cache, _feedbackStore.Object),
+            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object),
+            new(Localization: localization.Object, ServerConfiguration: server.Object, LinkedChildren: _linkedChildren.Object, TitleMetadataCache: _titleMetadata))
         {
             Resources = new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8)),
             SupplementalMetadata = new SupplementaryTitleMetadataService(_arr.Object, _titleMetadata, TestMockFactory.CreateSecretProtector(), pluginLog.Object, new Mock<ILogger<SupplementaryTitleMetadataService>>().Object)
@@ -782,8 +771,11 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         };
         var factory = new Mock<IHttpClientFactory>();
         factory.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(_handler, disposeHandler: false));
-        var service = new SeerrDiscoveryService(factory.Object, _history.Object, _arr.Object, _libraryManager.Object, _perUserRegistry, _cache, feedback,
-            Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>(), titleMetadataCache: _titleMetadata);
+        var service = new SeerrDiscoveryService(
+            new(factory.Object, _history.Object, _arr.Object, _libraryManager.Object),
+            new(_perUserRegistry, _cache, feedback),
+            new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()),
+            new(TitleMetadataCache: _titleMetadata));
         var gate = (SemaphoreSlim)typeof(DiscoveryCacheService).GetField("_fileLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_cache)!;
         var generation = Task.Run(() => service.GenerateDiscoveryRecommendationsAsync(TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
         var held = false;
@@ -888,9 +880,48 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         }
 
         Assert.Equal(300, _handler.Requests.Select(request => request.Path).Distinct().Count());
-        // The extra 84 refresh reservations reuse the service's short-lived detail cache.
+        // Extra refresh reservations reuse the service's short-lived detail cache.
         Assert.Equal(300, _handler.Requests.Count);
         Assert.NotNull(_titleMetadata.Get(Plugin.Instance!.Configuration, 300, "movie"));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task BoundedWarmupEventuallyEnrichesEveryHistoryOnlyTitleWithoutARecentTitleCutoff(int userCount)
+    {
+        var profiles = new Collection<UserWatchProfile>();
+        for (var user = 0; user < userCount; user++)
+        {
+            var profile = NewProfile();
+            for (var index = 0; index < 450; index++) profile.WatchedItems.Add(new WatchedItemInfo
+            {
+                ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = (user * 10000) + index + 1,
+                Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-index - 1)
+            });
+            profiles.Add(profile);
+        }
+
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(profiles);
+        _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([]);
+        _handler.ResponseOverride = (request, _) =>
+        {
+            var id = int.Parse(request.RequestUri!.Segments[^1], System.Globalization.CultureInfo.InvariantCulture);
+            return Task.FromResult(JsonResponse($$"""{"id":{{id}},"keywords":[],"genres":[{"id":28}]}"""));
+        };
+        for (var pass = 0; pass < 5; pass++)
+        {
+            var before = _handler.Requests.Count;
+            await _sut.WarmTitleMetadataAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+            Assert.InRange(_handler.Requests.Count - before, 0, 200);
+            if (pass == 0) Assert.Equal(200, _handler.Requests.Count);
+        }
+
+        Assert.Equal(userCount * 450, _handler.Requests.Select(request => request.Path).Distinct().Count());
+        Assert.Equal(userCount * 450, _handler.Requests.Count);
+        for (var user = 0; user < userCount; user++)
+            Assert.NotNull(_titleMetadata.Get(Plugin.Instance!.Configuration, (user * 10000) + 450, "movie"));
+        Assert.All(profiles, profile => Assert.Equal(450, profile.WatchedItems.Count));
     }
 
     [Fact]
@@ -1015,7 +1046,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
             _metadataClock.Days = pass * 8;
             var before = _handler.Requests.Count;
             await _sut.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
-            Assert.InRange(_handler.Requests.Count - before, 1, 128);
+            Assert.InRange(_handler.Requests.Count - before, 1, SeerrDiscoveryService.TitleWarmupMaximum);
         }
 
         Assert.All(Enumerable.Range(1000, 300), id => Assert.NotNull(_titleMetadata.Get(Plugin.Instance!.Configuration, id, "movie")));
@@ -1679,6 +1710,79 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task WarmupJoiningScoringRetainsTransportCooldownButReleasesLocalDeferrals(bool queued, bool defer, bool cancelWarmup)
+    {
+        var joined = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pressured = false;
+        var resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2147483648, 8));
+        using var coordinator = new ProviderRequestCoordinator(resources, () => _metadataClock.GetUtcNow().UtcDateTime, 1, 4, 4);
+        _handler.ResponseOverride = async (_, token) =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(token).ConfigureAwait(true);
+            return JsonResponse("{}", HttpStatusCode.ServiceUnavailable);
+        };
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = _handler });
+        _httpFactory.Setup(factory => factory.CreateClient(It.IsAny<string>())).Returns(client);
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles());
+        _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([new Movie { Id = Guid.NewGuid(), Path = "/media/shared-77.mkv", ProviderIds = new() { ["Tmdb"] = "77" } }]);
+        var service = CreateWarmupService(resources, afterMetadataJoin: () => joined.TrySetResult());
+        var slots = (Channel<byte>)typeof(SeerrDiscoveryService).GetField("_metadataSlots", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(service)!;
+        var held = new List<byte>();
+        if (queued) while (slots.Reader.TryRead(out var slot)) held.Add(slot);
+        var enrich = typeof(SeerrDiscoveryService).GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var scoring = (Task<bool>)enrich.Invoke(service, [client, new Uri("https://seerr.example.com/"), "test-api-key", new TmdbDiscoverItem { Id = 77 }, TestContext.Current.CancellationToken, false])!;
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task? warming = null;
+        try
+        {
+            if (!queued) await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken).ConfigureAwait(true);
+            warming = service.WarmTitleMetadataAsync(cancellation.Token);
+            await joined.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken).ConfigureAwait(true);
+            if (cancelWarmup)
+            {
+                await cancellation.CancelAsync().ConfigureAwait(true);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => warming).ConfigureAwait(true);
+            }
+
+            pressured = defer;
+            release.TrySetResult();
+            if (queued)
+            {
+                Assert.True(slots.Writer.TryWrite(held[0]));
+                held.RemoveAt(0);
+            }
+
+            Assert.False(await scoring.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ConfigureAwait(true));
+            if (!cancelWarmup) await warming.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ConfigureAwait(true);
+            Assert.Equal(defer ? 0 : 1, _handler.Requests.Count);
+            pressured = false;
+            _metadataClock.Minutes = 1;
+            await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+            Assert.Single(_handler.Requests);
+            _metadataClock.Minutes = 16;
+            await service.WarmTitleMetadataAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+            Assert.Equal(2, _handler.Requests.Count);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await cancellation.CancelAsync().ConfigureAwait(true);
+            foreach (var slot in held) slots.Writer.TryWrite(slot);
+            if (warming is { IsCompleted: false }) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => warming).ConfigureAwait(true);
+            if (!scoring.IsCompleted) await scoring.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ConfigureAwait(true);
+        }
+    }
+
     private void StoreRecentScoringFields(int id, DateTime acquired)
         => _titleMetadata.Store(Plugin.Instance!.Configuration, new TitleMetadataSnapshot
         {
@@ -1721,10 +1825,12 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
     }
 
-    private SeerrDiscoveryService CreateWarmupService(ResourceBudget resources, IServerConfigurationManager? serverConfiguration = null, ILocalizationManager? localization = null)
-        => new(_httpFactory.Object, _history.Object, _arr.Object, _libraryManager.Object, _perUserRegistry, _cache,
-            _feedbackStore.Object, Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(),
-            Mock.Of<ILogger<SeerrDiscoveryService>>(), localization ?? Mock.Of<ILocalizationManager>(), serverConfiguration: serverConfiguration, titleMetadataCache: _titleMetadata) { Resources = resources };
+    private SeerrDiscoveryService CreateWarmupService(ResourceBudget resources, IServerConfigurationManager? serverConfiguration = null, ILocalizationManager? localization = null, Action? afterMetadataJoin = null)
+        => new(
+            new(_httpFactory.Object, _history.Object, _arr.Object, _libraryManager.Object),
+            new(_perUserRegistry, _cache, _feedbackStore.Object),
+            new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()),
+            new(Localization: localization ?? Mock.Of<ILocalizationManager>(), ServerConfiguration: serverConfiguration, TitleMetadataCache: _titleMetadata)) { Resources = resources, AfterMetadataFlightJoin = afterMetadataJoin };
 
     [Fact]
     public async Task SharedMetadataWarmupBudgetDoesNotLetRepeatedEpisodesHideAnotherUsersTaste()
@@ -1753,13 +1859,13 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         var reserved = selector.ReserveRefreshes(
             Plugin.Instance!.Configuration,
             history.Concat(libraryTitles.Select(item => (int.Parse(item.ProviderIds["Tmdb"], System.Globalization.CultureInfo.InvariantCulture), "movie"))),
-            128,
+            SeerrDiscoveryService.TitleWarmupMaximum,
             _serverConfiguration.PreferredMetadataLanguage);
-        Assert.Equal(128, reserved.Length);
+        Assert.Equal(SeerrDiscoveryService.TitleWarmupMaximum, reserved.Length);
         Assert.Contains((500, "tv"), reserved.Take(3));
         Assert.Single(reserved, title => title == (1, "tv"));
         await _sut.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(128, _handler.Requests.Count);
+        Assert.Equal(SeerrDiscoveryService.TitleWarmupMaximum, _handler.Requests.Count);
         Assert.Contains(_handler.Requests, request => request.Path == "/api/v1/tv/500");
         Assert.NotNull(_titleMetadata.Get(Plugin.Instance!.Configuration, 500, "tv"));
     }
@@ -2206,6 +2312,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         if (signal == "franchise") row.TmdbCollectionId = 123;
         if (signal == "person")
         {
+            row.LastPlayedDate = DateTime.UtcNow.AddDays(-1);
             profile.PeopleProfile["Director A"] = 5;
             row.Credits = new CreditMetadataSnapshot
             {
@@ -2216,7 +2323,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
             for (var index = 0; index < 4; index++)
             {
                 var id = Guid.NewGuid();
-                profile.WatchedItems.Add(new WatchedItemInfo { ItemId = id, ItemType = "Movie", Played = true, Credits = row.Credits with { SourceItemId = id } });
+                profile.WatchedItems.Add(new WatchedItemInfo { ItemId = id, ItemType = "Movie", Played = true, LastPlayedDate = row.LastPlayedDate, Credits = row.Credits with { SourceItemId = id } });
             }
         }
         _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles(profile));

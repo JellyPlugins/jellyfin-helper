@@ -169,29 +169,72 @@ internal static class DiscoveryFeedbackExampleBuilder
         features.CompletionRatio = completion;
         features.IsAbandoned = abandonment;
         features.UserRatingScore = featureProfile is not null ? ContentScoring.ComputeGenreRatingScore(entryGenres, featureProfile) : 0.5;
+        ApplyLegacyMetadata(features, entry, featureProfile, entryGenres);
+        ExternalCandidateFeatureBuilder.ApplyMeanImputation(features, featureMeans);
+        return features;
+    }
+
+    private static void ApplyLegacyMetadata(CandidateFeatures features, DiscoveryFeedbackEntry entry, UserWatchProfile? featureProfile, IReadOnlyList<string> entryGenres)
+    {
         var cutoff = DateTimeNormalization.ToUtc(entry.ShownAtUtc);
-        var credits = entry.ScoringFeatures?.Credits?.At(cutoff);
-        if (credits is not null)
+        var metadata = entry.TitleMetadata is { } original && original.TmdbId == entry.TmdbId && original.MediaType == entry.MediaType
+            ? original.At(cutoff)
+            : null;
+        if (metadata?.Keywords is { } keywords)
         {
-            var observedNames = features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
-            var nameSimilarity = features.PeopleSimilarity;
-            var creditProfile = featureProfile ?? new UserWatchProfile { CreditMetadataCutoffUtc = cutoff };
-            CreditPreferenceProfile.Create(creditProfile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits }, cutoff)
-                .Apply(features, credits);
-            if (observedNames && credits.Cast is null && features.HasPeopleMetadata == false)
-            {
-                // Missing historical cast cannot withdraw the original observed
-                // names. Available cast or a real typed director match still wins.
-                features.PeopleSimilarity = nameSimilarity;
-                features.HasPeopleMetadata = true;
-                features.MarkExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
-            }
+            var tags = featureProfile is null
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                : PreferenceBuilder.BuildMetadataPreferenceSet(featureProfile, _ => null, row => (row.Tags, row.OwnTags, row.SeriesTags));
+            features.TagSimilarity = SimilarityComputer.ComputeJaccardFromSets(new HashSet<string>(keywords, StringComparer.OrdinalIgnoreCase), tags);
+            features.MarkExternalFeatureKnown(FeatureIndex.TagSimilarity);
         }
+
+        ApplyLegacyCredits(features, entry, featureProfile, entryGenres, metadata, cutoff);
 
         // A legacy KnownPeople list already distinguishes observed empty from
         // missing. Do not erase that evidence merely because typed IDs were absent.
-        ExternalCandidateFeatureBuilder.ApplyMeanImputation(features, featureMeans);
-        return features;
+        if (entry.KnownPeople is { Count: 0 } && features.PeopleSimilarity == 0)
+        {
+            features.PersonGenreAffinity = 0;
+            features.HasPersonGenreMetadata = true;
+            features.MarkExternalFeatureKnown(FeatureIndex.PeopleGenreInteraction);
+        }
+
+        if (metadata?.ProductionCompanies is not null)
+        {
+            var producers = featureProfile is null ? ProducerPreferenceProfile.Empty : ProducerPreferenceProfile.Create(featureProfile, null, cutoff);
+            features.ProducerAffinity = producers.Affinity(metadata, cutoff, entryGenres, metadata?.Keywords);
+            features.StudioMatch = features.ProducerAffinity is > 0;
+            if (features.ProducerAffinity.HasValue)
+            {
+                features.MarkExternalFeatureKnown(FeatureIndex.StudioMatch);
+            }
+        }
+
+        features.HasProducerMetadata = features.ProducerAffinity.HasValue;
+    }
+
+    private static void ApplyLegacyCredits(CandidateFeatures features, DiscoveryFeedbackEntry entry, UserWatchProfile? featureProfile, IReadOnlyList<string> entryGenres, TitleMetadataSnapshot? metadata, DateTime cutoff)
+    {
+        var credits = entry.ScoringFeatures?.Credits?.At(cutoff);
+        if (credits is null)
+        {
+            return;
+        }
+
+        var observedNames = features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
+        var nameSimilarity = features.PeopleSimilarity;
+        var creditProfile = featureProfile ?? new UserWatchProfile { CreditMetadataCutoffUtc = cutoff };
+        CreditPreferenceProfile.Create(creditProfile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits }, cutoff)
+            .Apply(features, credits, entryGenres, metadata, metadata?.Keywords);
+        if (observedNames && credits.Cast is null && features.HasPeopleMetadata == false)
+        {
+            // Missing historical cast cannot withdraw the original observed
+            // names. Available cast or a real typed director match still wins.
+            features.PeopleSimilarity = nameSimilarity;
+            features.HasPeopleMetadata = true;
+            features.MarkExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
+        }
     }
 
     /// <summary>
@@ -310,6 +353,8 @@ internal static class DiscoveryFeedbackExampleBuilder
         var features = new CandidateFeatures
         {
             FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion,
+            HasPersonGenreMetadata = false,
+            HasWriterGenreMetadata = false,
             IsExternalCandidate = true,
             HasGenreEvidence = genreSet.Count > 0 && genrePreferences.Count > 0,
             GenreSimilarity = genreSimilarity,

@@ -92,26 +92,10 @@ public sealed class HelperCleanupTaskErrorHandlingTests
         _seerrDiscoveryServiceMock = new Mock<ISeerrDiscoveryService>();
 
         _task = new HelperCleanupTask(
-            libraryManagerMock.Object,
-            fileSystemMock.Object,
-            TestMockFactory.CreatePluginLogService(),
-            loggerFactoryMock.Object,
-            _statisticsServiceMock.Object,
-            cacheServiceMock.Object,
-            _growthServiceMock.Object,
-            _configHelperMock.Object,
-            trackingServiceMock.Object,
-            _trashServiceMock.Object,
-            linkRepairServiceMock.Object,
-            seerrServiceMock.Object,
-            TestMockFactory.CreateSecretProtector(),
-            userActivityInsightsMock.Object,
-            userActivityCacheMock.Object,
-            recsEngineMock.Object,
-            recsCacheMock.Object,
-            playlistServiceMock.Object,
-            _seerrDiscoveryServiceMock.Object,
-            Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>());
+            new(libraryManagerMock.Object, fileSystemMock.Object, TestMockFactory.CreatePluginLogService(), loggerFactoryMock.Object, _statisticsServiceMock.Object, cacheServiceMock.Object, _growthServiceMock.Object),
+            new(_configHelperMock.Object, trackingServiceMock.Object, _trashServiceMock.Object, linkRepairServiceMock.Object, seerrServiceMock.Object, TestMockFactory.CreateSecretProtector()),
+            new(userActivityInsightsMock.Object, userActivityCacheMock.Object),
+            new(recsEngineMock.Object, recsCacheMock.Object, playlistServiceMock.Object, _seerrDiscoveryServiceMock.Object, Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>()));
     }
 
     [Fact]

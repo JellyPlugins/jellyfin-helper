@@ -237,6 +237,10 @@ internal sealed class TmdbDiscoverItem
     [JsonIgnore]
     public bool MetadataFetchSucceeded { get; set; }
 
+    /// <summary>Gets or sets a value indicating whether local admission deferred this acquisition, distinct from an observed provider failure.</summary>
+    [JsonIgnore]
+    public bool MetadataFetchLocallyDeferred { get; set; }
+
     /// <summary>
     ///     Gets or sets the Trakt URL slug, carried through from external candidates so recommendations can
     ///     link to the canonical trakt.tv page. Never serialized: it is internal pipeline state.

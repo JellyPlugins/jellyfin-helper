@@ -12,7 +12,7 @@ public sealed class ChoiceRankingTrainingTests
     {
         var user = Guid.NewGuid();
         var now = DateTime.UtcNow;
-        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), genrePenaltyFloor: 1);
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         var chosen = Features(chosen: true);
         var alternative = Features(chosen: false);
         Assert.True(new HeuristicScoringStrategy(1).Score(chosen) < new HeuristicScoringStrategy(1).Score(alternative));

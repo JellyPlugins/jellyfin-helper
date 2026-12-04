@@ -64,7 +64,7 @@ public sealed class TrainingDataBuilderOrganicTests
             ids.ToDictionary(id => id, _ => (IReadOnlyList<string>)[]),
             ids.ToDictionary(id => id, _ => (IReadOnlyList<Guid>)[box]),
             profile.WatchedItems.ToDictionary(row => row.ItemId, row => row.TmdbId));
-        var examples = TrainingDataBuilder.BuildExamples([], [profile], null, null, null, metadata, null, TestContext.Current.CancellationToken).Examples;
+        var examples = TrainingDataBuilder.BuildExamples([], [profile], null, null, null, (metadata, null), TestContext.Current.CancellationToken).Examples;
         var example = Assert.Single(examples, row => row.ObservationId == TrainingExample.CreateTitleObservationId(user, target, targetAlias ? 701 : 703, false) && row.GeneratedAtUtc == Anchor);
         Assert.Equal(.3, example.Features.CollectionProgressionBoost, 12);
         Assert.Equal(41, example.Features.ToVector().Length);
@@ -269,7 +269,7 @@ public sealed class TrainingDataBuilderOrganicTests
             }
         };
 
-        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, metadata, null, CancellationToken.None);
+        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (metadata, null), CancellationToken.None);
 
         // The organic movie example for B (weight 0.7, not a series).
         var movieExample = Assert.Single(examples, e => e.ObservationId == TrainingExample.CreateObservationId(userB, "library:" + movieId.ToString("N")));

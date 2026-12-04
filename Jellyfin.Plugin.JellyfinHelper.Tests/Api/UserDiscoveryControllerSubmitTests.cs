@@ -186,8 +186,10 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             };
 
             var delivered = await PrepareConcreteCardRequestAsync(user, store);
-            var native = new SeerrDiscoveryService(http.Object, history.Object, Mock.Of<IArrIntegrationService>(), TestMockFactory.CreateLibraryManager().Object, registry, _cache, store,
-                Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>());
+            var native = new SeerrDiscoveryService(
+                new(http.Object, history.Object, Mock.Of<IArrIntegrationService>(), TestMockFactory.CreateLibraryManager().Object),
+                new(registry, _cache, store),
+                new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
             var response = await CreateController(user, store, native).SubmitMyRequest(delivered.Request, TestContext.Current.CancellationToken);
             Assert.Equal(failMark ? 503 : 201, Assert.IsType<ObjectResult>(response.Result).StatusCode);
             Assert.Equal(failMark ? 0 : 1, posts);

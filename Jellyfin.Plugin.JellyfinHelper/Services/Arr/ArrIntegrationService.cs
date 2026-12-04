@@ -513,7 +513,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     private async Task<HttpResponseMessage> FetchResponseAsync(string baseUrl, string apiKey, string relPath, bool skipCertificateValidation, CancellationToken callerCancellation, CancellationToken cancellationToken)
     {
         ValidateArrUrl(baseUrl);
-        var url = new Uri(new Uri(baseUrl.TrimEnd('/', '\\') + '/'), relPath);
+        var url = new Uri(ProviderUri.AsDirectory(new Uri(baseUrl)), relPath);
         // Do NOT dispose: IHttpClientFactory manages the underlying handler lifetime. The insecure
         // client is a separate named registration with identical hardening except validation.
         var httpClient = _httpClientFactory.CreateClient(skipCertificateValidation ? InsecureClientName : LogSource);

@@ -181,7 +181,7 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <param name="mediaType">The media type ("movie" or "tv").</param>
     /// <param name="userId">The Jellyfin user ID. Only removes from this user's list.</param>
     /// <remarks>
-    ///     Uses _fileLock synchronously (matching the MarkAsRequested pattern) and calls synchronous I/O, avoiding the sync-over-async pitfall that the previous Task.Run wrapper was designed to work around.
+    ///     Uses the scheduled-thread synchronous bridge; the shared atomic write does not capture a synchronization context.
     /// </remarks>
     public void RemoveItem(int tmdbId, string mediaType, Guid userId)
     {
@@ -189,7 +189,7 @@ public sealed class DiscoveryCacheService : IDisposable
         _fileLock.Wait();
         try
         {
-            RemoveItemLocked(tmdbId, mediaType, userId, useAsyncWrite: false, CancellationToken.None)
+            RemoveItemLocked(tmdbId, mediaType, userId, CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();
         }
@@ -213,7 +213,7 @@ public sealed class DiscoveryCacheService : IDisposable
         await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await RemoveItemLocked(tmdbId, mediaType, userId, useAsyncWrite: true, cancellationToken).ConfigureAwait(false);
+            await RemoveItemLocked(tmdbId, mediaType, userId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -224,7 +224,7 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <summary>
     ///     Core removal logic shared by RemoveItem and RemoveItemAsync. Must be called while holding _fileLock.
     /// </summary>
-    private async Task RemoveItemLocked(int tmdbId, string mediaType, Guid userId, bool useAsyncWrite, CancellationToken cancellationToken)
+    private async Task RemoveItemLocked(int tmdbId, string mediaType, Guid userId, CancellationToken cancellationToken)
     {
         try
         {
@@ -270,20 +270,7 @@ public sealed class DiscoveryCacheService : IDisposable
             {
                 var updatedJson = JsonSerializer.Serialize(cache, JsonOptions);
 
-                // Use AtomicFile: bounded retry on transient AV/indexer locks +
-                // internal temp-file cleanup, so no manual .tmp handling required.
-                if (useAsyncWrite)
-                {
-                    // cancellationToken is passed by name because AtomicFile.WriteAllTextAsync orders parameters as (path, contents, maxAttempts, cancellationToken) to satisfy the CA1068 "CancellationToken is last" convention.
-                    await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    // This branch is only ever taken when the caller is the synchronous RemoveItem overload, which invokes us via .GetAwaiter().GetResult() on a background scheduled-task thread.
-#pragma warning disable CA1849 // Call async methods when in an async method
-                    AtomicFile.WriteAllText(_filePath, updatedJson);
-#pragma warning restore CA1849
-                }
+                await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -332,7 +319,7 @@ public sealed class DiscoveryCacheService : IDisposable
         _fileLock.Wait();
         try
         {
-            MarkAsRequestedLocked(tmdbId, mediaType, userId: null, useAsyncWrite: false, CancellationToken.None)
+            MarkAsRequestedLocked(tmdbId, mediaType, userId: null, CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();
         }
@@ -369,7 +356,7 @@ public sealed class DiscoveryCacheService : IDisposable
         await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await MarkAsRequestedLocked(tmdbId, mediaType, userId, useAsyncWrite: true, cancellationToken).ConfigureAwait(false);
+            await MarkAsRequestedLocked(tmdbId, mediaType, userId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -380,7 +367,7 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <summary>
     ///     Core mark-as-requested logic shared by MarkAsRequested and MarkAsRequestedAsync(int,string,Guid?,CancellationToken).
     /// </summary>
-    private async Task MarkAsRequestedLocked(int tmdbId, string mediaType, Guid? userId, bool useAsyncWrite, CancellationToken cancellationToken)
+    private async Task MarkAsRequestedLocked(int tmdbId, string mediaType, Guid? userId, CancellationToken cancellationToken)
     {
         EnsureLoadedLocked();
         var cache = _memoryCache ??= [];
@@ -409,20 +396,7 @@ public sealed class DiscoveryCacheService : IDisposable
         {
             var updatedJson = JsonSerializer.Serialize(cache, JsonOptions);
 
-            // Use AtomicFile: bounded retry on transient AV/indexer locks +
-            // internal temp-file cleanup, so no manual .tmp handling required.
-            if (useAsyncWrite)
-            {
-                // cancellationToken is passed by name because AtomicFile.WriteAllTextAsync orders parameters as (path, contents, maxAttempts, cancellationToken) to satisfy the CA1068 "CancellationToken is last" convention.
-                await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                // Same rationale as the identical branch in RemoveItemLocked - the sync branch is only entered from the synchronous MarkAsRequested overload via .GetAwaiter().GetResult() on a background thread.
-#pragma warning disable CA1849 // Call async methods when in an async method
-                AtomicFile.WriteAllText(_filePath, updatedJson);
-#pragma warning restore CA1849
-            }
+            await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

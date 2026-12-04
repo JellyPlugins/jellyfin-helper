@@ -502,7 +502,7 @@ public sealed class TitleMetadataCacheTests
         var incoming = new TitleMetadataSnapshot
         {
             TmdbId = 77, Source = "trakt", SourceGenres = ["Animation"], Keywords = ["preschool"],
-            ObservationScope = boundary == "unscoped" ? null : boundary == "changed-source" ? "different" : scope,
+            ObservationScope = boundary switch { "unscoped" => null, "changed-source" => "different", _ => scope },
             FetchedAtUtc = DateTime.UtcNow.AddDays(boundary == "expired" ? -31 : -1)
         };
         Assert.Null(cache.Get(_config, 77, "movie"));

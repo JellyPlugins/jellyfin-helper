@@ -49,9 +49,11 @@ public sealed class MetadataDiagnosticsControllerTests : IDisposable
         library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Returns(() => items);
         var history = new Mock<IWatchHistoryService>();
         history.Setup(value => value.GetAllUserWatchProfiles()).Returns(new Collection<UserWatchProfile>());
-        var seerr = new SeerrDiscoveryService(factory.Object, history.Object, Mock.Of<IArrIntegrationService>(), library.Object, models, cache,
-            Mock.Of<IDiscoveryFeedbackStore>(), TestMockFactory.CreatePluginLogService(), TestMockFactory.CreateSecretProtector(),
-            TestMockFactory.CreateVirtualItemDetector(), TestMockFactory.CreateLogger<SeerrDiscoveryService>().Object, titleMetadataCache: titles) { Resources = resources };
+        var seerr = new SeerrDiscoveryService(
+            new(factory.Object, history.Object, Mock.Of<IArrIntegrationService>(), library.Object),
+            new(models, cache, Mock.Of<IDiscoveryFeedbackStore>()),
+            new(TestMockFactory.CreatePluginLogService(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), TestMockFactory.CreateLogger<SeerrDiscoveryService>().Object),
+            new(TitleMetadataCache: titles)) { Resources = resources };
         var coverage = new MetadataCoverage();
         var prediction = new CandidateFeatures { FeatureDerivationVersion = 3, IsExternalCandidate = true };
         var original = prediction.ToVector();

@@ -345,45 +345,20 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.True(store.Commit(incumbent));
         var user = Guid.NewGuid();
         var now = DateTime.UtcNow;
-        CandidateFeatures Features(bool chosen) => new() { GenreSimilarity = chosen ? .1 : .9, TagSimilarity = chosen ? 1 : 0, HasGenreEvidence = true, CombinedCriticScore = .8, RecencyScore = .5 };
-        TrainingExample Held(bool acceptance, bool positive)
-        {
-            Guid id;
-            do { id = Guid.NewGuid(); } while (((SHA256.HashData(id.ToByteArray())[0] & 1) != 0) != acceptance);
-            var features = Features(true);
-            if (!acceptance) features.RecencyScore = positive ? .85 : 0;
-            var row = new TrainingExample
-            {
-                UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
-                Features = features, GeneratedAtUtc = now.AddDays(-3), Label = positive ? .85 : 0
-            };
-            if (positive)
-            {
-                row.Choice = new RecommendationChoiceEvidence
-                {
-                    ChosenObservationId = id, ChosenFeatures = features.Copy(), RecommendedAtUtc = now.AddDays(-3),
-                    AvailableAtUtc = now.AddDays(-10), ChosenAtUtc = now.AddDays(-2),
-                    Alternatives = [new(Guid.NewGuid(), Features(false))]
-                };
-            }
-
-            return row;
-        }
-
         var fit = Enumerable.Range(0, 160).Select(index => new TrainingExample
         {
             UserId = user, ObservationId = Guid.NewGuid(), HasStableObservationId = true,
-            IsObserved = index % 2 == 0, IsContrastSample = index % 2 != 0, Features = Features(index % 2 == 0),
+            IsObserved = index % 2 == 0, IsContrastSample = index % 2 != 0, Features = ArchiveChoiceFeatures(index % 2 == 0),
             GeneratedAtUtc = now.AddDays(-3), Label = index % 2 == 0 ? .85 : .05, SampleWeight = index % 2 == 0 ? 1 : .25
         }).ToArray();
-        var cal = Enumerable.Range(0, 24).Select(_ => Held(false, true)).ToArray();
-        var acceptance = Enumerable.Range(0, 24).Select(_ => Held(true, true)).ToList();
+        var cal = Enumerable.Range(0, 24).Select(_ => ArchivedHeldChoice(user, now, false, true)).ToArray();
+        var acceptance = Enumerable.Range(0, 24).Select(_ => ArchivedHeldChoice(user, now, true, true)).ToList();
         if (unrelatedMixedUser)
         {
             var unrelated = Guid.NewGuid();
             for (var index = 0; index < 48; index++)
             {
-                var row = Held(true, index % 2 == 0);
+                var row = ArchivedHeldChoice(user, now, true, index % 2 == 0);
                 row.UserId = unrelated;
                 row.Choice = null;
                 acceptance.Add(row);
@@ -1210,13 +1185,13 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.True(global.TrainValidated(Examples(600, 371), Examples(400, 372), true, TestContext.Current.CancellationToken));
         Assert.True(global.GetDiagnosticsSnapshot().NeuralShare > 0);
         var statePath = Path.Join(_directory, "borrow-personal-state.json");
-        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), global.NeuralStrategy, statePath, genrePenaltyFloor: 1, ownsNeural: false);
+        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), global.NeuralStrategy, statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 }, ownsNeural: false);
         personal.SetSharedPredictionProvider(global.GetAcceptedNeuralPrediction);
         Assert.True(personal.TrainValidated(Examples(600, 373), Examples(400, 374), false, TestContext.Current.CancellationToken));
         Assert.True(personal.GetDiagnosticsSnapshot().NeuralShare > 0);
         var probe = Examples(1, 375)[0].Features;
         var score = personal.Score(probe);
-        using var restarted = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), global.NeuralStrategy, statePath, genrePenaltyFloor: 1, ownsNeural: false);
+        using var restarted = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), global.NeuralStrategy, statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 }, ownsNeural: false);
         Assert.Equal(score, restarted.Score(probe));
         personal.Dispose();
         Assert.NotNull(global.GetAcceptedNeuralPrediction());
@@ -1456,7 +1431,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
             Assert.True(trained.GetDiagnosticsSnapshot().NeuralShare > 0);
         }
 
-        using var restored = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), neural: null, statePath: statePath, genrePenaltyFloor: 1);
+        using var restored = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), neural: null, statePath: statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         var diagnostics = restored.GetDiagnosticsSnapshot();
         Assert.True(diagnostics.NeuralEnabled);
         Assert.True(diagnostics.NeuralShare > 0);
@@ -1713,7 +1688,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         WriteWorkingProvisionalAssessment(statePath, original);
         var calibration = ConstantExamples(100, 611, .85);
         var prior = ConstantNeural(neuralScore);
-        using (var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, genrePenaltyFloor: 1))
+        using (var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 }))
         {
             personal.SetPinnedNeuralTrainingPrior(prior);
             Assert.True(personal.TrainValidated(ConstantExamples(300, 612, .05), calibration, false, TestContext.Current.CancellationToken));
@@ -1731,7 +1706,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
             Assert.False(personal.IsQualityGateFrozen);
         }
 
-        using var restarted = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, genrePenaltyFloor: 1);
+        using var restarted = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         restarted.SetPinnedNeuralTrainingPrior(prior);
         var bytes = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
         Assert.False(restarted.TrainValidated(ConstantExamples(300, 612, .05), calibration, false, TestContext.Current.CancellationToken));
@@ -1755,7 +1730,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var data = ConstantNeural(failure == "bad-quality" ? .05 : .95).ExportParameters();
         if (failure == "untrained") data.TrainingGeneration = 0;
         if (failure == "corrupt") data.BiasOutput = double.NaN;
-        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, genrePenaltyFloor: 1);
+        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         personal.SetPinnedNeuralTrainingPrior(failure == "missing" ? null : new NeuralScoringStrategy.PredictionSnapshot(data));
         Assert.True(personal.TrainValidated(ConstantExamples(300, 622, .05), ConstantExamples(100, 621, .85), false, TestContext.Current.CancellationToken));
         var retained = store.Read()!;
@@ -1782,7 +1757,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var store = new AcceptedModelStore(statePath);
         Assert.True(store.Commit(original));
         WriteWorkingProvisionalAssessment(statePath, original);
-        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: ownsNeural, genrePenaltyFloor: 1);
+        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: ownsNeural, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         personal.SetPinnedNeuralTrainingPrior(null);
         Assert.True(personal.TrainValidated(ConstantExamples(300, 632, .05), ConstantExamples(100, 631, .85), false, TestContext.Current.CancellationToken));
         var retained = store.Read()!;
@@ -1803,7 +1778,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var store = new AcceptedModelStore(statePath);
         Assert.True(store.Commit(original));
         WriteWorkingProvisionalAssessment(statePath, original);
-        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, genrePenaltyFloor: 1);
+        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         personal.SetPinnedNeuralTrainingPrior(null);
         Assert.True(personal.TrainValidated(ConstantExamples(300, 642, .05), ConstantExamples(100, 641, .85), false, TestContext.Current.CancellationToken));
         Assert.Equal(0, store.Read()!.Mixture.Neural);
@@ -1820,7 +1795,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var store = new AcceptedModelStore(statePath);
         Assert.True(store.Commit(original));
         WriteWorkingProvisionalAssessment(statePath, original);
-        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, genrePenaltyFloor: 1);
+        using var personal = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), statePath: statePath, ownsNeural: false, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         personal.SetPinnedNeuralTrainingPrior(ConstantNeural(.55));
         Assert.True(personal.TrainValidated(ConstantExamples(300, 652, .05), ConstantExamples(100, 651, .85), false, TestContext.Current.CancellationToken));
         var retained = store.Read()!;
@@ -1858,7 +1833,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var store = new AcceptedModelStore(statePath);
         Assert.True(store.Commit(original));
         WriteWorkingProvisionalAssessment(statePath, original);
-        using var owned = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), new NeuralScoringStrategy(), statePath, genrePenaltyFloor: 1);
+        using var owned = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1), new NeuralScoringStrategy(), statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         var fit = Examples(600, 691);
         var holdout = Examples(100, 692).Where(row => row.Label > .5).ToArray();
         foreach (var row in fit.Concat(holdout))
@@ -2023,10 +1998,37 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         };
     }
 
+    private static CandidateFeatures ArchiveChoiceFeatures(bool chosen)
+        => new() { GenreSimilarity = chosen ? .1 : .9, TagSimilarity = chosen ? 1 : 0, HasGenreEvidence = true, CombinedCriticScore = .8, RecencyScore = .5 };
+
+    private static TrainingExample ArchivedHeldChoice(Guid user, DateTime now, bool acceptance, bool positive)
+    {
+        Guid id;
+        do { id = Guid.NewGuid(); } while (((SHA256.HashData(id.ToByteArray())[0] & 1) != 0) != acceptance);
+        var features = ArchiveChoiceFeatures(true);
+        if (!acceptance) features.RecencyScore = positive ? .85 : 0;
+        var row = new TrainingExample
+        {
+            UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
+            Features = features, GeneratedAtUtc = now.AddDays(-3), Label = positive ? .85 : 0
+        };
+        if (positive)
+        {
+            row.Choice = new RecommendationChoiceEvidence
+            {
+                ChosenObservationId = id, ChosenFeatures = features.Copy(), RecommendedAtUtc = now.AddDays(-3),
+                AvailableAtUtc = now.AddDays(-10), ChosenAtUtc = now.AddDays(-2),
+                Alternatives = [new(Guid.NewGuid(), ArchiveChoiceFeatures(false))]
+            };
+        }
+
+        return row;
+    }
+
     private EnsembleScoringStrategy Create(string scope)
         => new(new LearnedScoringStrategy(Path.Join(_directory, scope + "-ml.json")),
             new HeuristicScoringStrategy(genrePenaltyFloor: 1), new NeuralScoringStrategy(),
-            statePath: Path.Join(_directory, scope + "-state.json"), genrePenaltyFloor: 1);
+            statePath: Path.Join(_directory, scope + "-state.json"), blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
 
     private static TrainingExample[] Examples(int count, int seed)
     {

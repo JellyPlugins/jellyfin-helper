@@ -176,7 +176,7 @@ public sealed class CollectionContinuationCatalogTests
         {
             Continuation = CollectionContinuationCatalog.Create(movies, memberships, new HashSet<Guid> { box }, true)
         };
-        var built = TrainingDataBuilder.BuildExamples([], [profile], null, null, null, metadata, null, TestContext.Current.CancellationToken);
+        var built = TrainingDataBuilder.BuildExamples([], [profile], null, null, null, (metadata, null), TestContext.Current.CancellationToken);
         var id = TrainingExample.CreateTitleObservationId(profile.UserId, movies[3].Id, 103, false);
         var fourth = Assert.Single(built.Examples, example => example.ObservationId == id);
         Assert.Equal(.75, fourth.Features.CollectionContinuationSupport);

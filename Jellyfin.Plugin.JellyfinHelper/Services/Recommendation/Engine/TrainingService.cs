@@ -444,7 +444,7 @@ internal sealed class TrainingService : IDisposable
             LearnedScoringStrategy learned => learned.GetFeatureMeans(),
             _ => null
         };
-        var (examples, organicCount, _, discoveryCount) = TrainingDataBuilder.BuildExamples(scopedResults, allProfiles, discoveryFeedback, seriesEpisodeCounts, genreStudioIdf, libraryItemMetadata, featureMeans, cancellationToken);
+        var (examples, organicCount, _, discoveryCount) = TrainingDataBuilder.BuildExamples(scopedResults, allProfiles, discoveryFeedback, seriesEpisodeCounts, genreStudioIdf, (libraryItemMetadata, featureMeans), cancellationToken);
         var captures = examples.Where(row => row.Choice is not null).ToArray();
         var deferredIdentities = 0;
         try

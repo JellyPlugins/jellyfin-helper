@@ -111,25 +111,17 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
     public void ImprovedNdcgAtTwentyCannotAdmitAChoiceModelThatLosesAllTopTenChoices()
     {
         var user = Guid.NewGuid();
-        TrainingExample[] Slice()
+        var heuristic = Predictor(features =>
         {
-            var rows = Rows(user, 24);
-            for (var index = 0; index < rows.Length; index++)
-            {
-                var above = index < 12 ? 9 : 19;
-                rows[index].Choice = rows[index].Choice! with
-                {
-                    Alternatives = Enumerable.Range(0, 20).Select(alternative => new RecommendationChoiceAlternative(Guid.NewGuid(),
-                        new CandidateFeatures { GenreSimilarity = 0, CollaborativeScore = alternative < above ? 1 : 0, TagSimilarity = alternative < 10 ? 1 : 0 })).ToImmutableArray()
-                };
-            }
-
-            return rows;
-        }
-
-        var heuristic = Predictor(features => features.GenreSimilarity > .5 ? .5 : features.CollaborativeScore > .5 ? .9 : .1);
-        var learned = Predictor(features => features.GenreSimilarity > .5 ? .8 : features.TagSimilarity > .5 ? 1 : 0);
-        var decision = ChoiceRankingAdmissionEvaluator.Evaluate(Slice(), Slice(), new(heuristic, learned), Now, (.75, 0), null)!;
+            if (features.GenreSimilarity > .5) return .5;
+            return features.CollaborativeScore > .5 ? .9 : .1;
+        });
+        var learned = Predictor(features =>
+        {
+            if (features.GenreSimilarity > .5) return .8;
+            return features.TagSimilarity > .5 ? 1 : 0;
+        });
+        var decision = ChoiceRankingAdmissionEvaluator.Evaluate(LosingTopTenChoices(user), LosingTopTenChoices(user), new(heuristic, learned), Now, (.75, 0), null)!;
         Assert.False(decision.Accepted);
         Assert.Equal("RejectedChoiceRanking", decision.Reason);
         Assert.True(decision.Utility.LowerHeuristicImprovement > 0);
@@ -202,6 +194,22 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
             new(Predictor(_ => .4), Predictor(features => features.GenreSimilarity > .5 ? .9 : .1)), Now, .75, 0, _ => "AcceptanceLedgerUnavailable");
         Assert.False(decision.Accepted);
         Assert.Equal("AcceptanceLedgerUnavailable", decision.Reason);
+    }
+
+    private static TrainingExample[] LosingTopTenChoices(Guid user)
+    {
+        var rows = Rows(user, 24);
+        for (var index = 0; index < rows.Length; index++)
+        {
+            var above = index < 12 ? 9 : 19;
+            rows[index].Choice = rows[index].Choice! with
+            {
+                Alternatives = Enumerable.Range(0, 20).Select(alternative => new RecommendationChoiceAlternative(Guid.NewGuid(),
+                    new CandidateFeatures { GenreSimilarity = 0, CollaborativeScore = alternative < above ? 1 : 0, TagSimilarity = alternative < 10 ? 1 : 0 })).ToImmutableArray()
+            };
+        }
+
+        return rows;
     }
 
     private static TrainingExample[] Rows(Guid user, int count, bool good = true, Guid? lane = null)
@@ -285,7 +293,11 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         var user = Guid.NewGuid();
         var calibration = Rows(user, 24);
         var acceptance = Rows(user, 24);
-        var models = new AdmissionModels(Predictor(_ => .4), Predictor(features => features.IsSeries ? double.NaN : features.GenreSimilarity > .5 ? .9 : .1));
+        var models = new AdmissionModels(Predictor(_ => .4), Predictor(features =>
+        {
+            if (features.IsSeries) return double.NaN;
+            return features.GenreSimilarity > .5 ? .9 : .1;
+        }));
         var accepted = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0);
         Assert.True(accepted.Accepted);
         var reserved = false;

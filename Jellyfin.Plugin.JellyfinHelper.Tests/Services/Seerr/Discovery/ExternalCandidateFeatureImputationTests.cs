@@ -123,7 +123,7 @@ public sealed class ExternalCandidateFeatureImputationTests
     }
 
     [Fact]
-    public void MissingPeopleMetadata_UsesEachModelsMeanAndRecomputesItsGenreInteraction()
+    public void MissingPeopleAndRoleContextUseEachModelsOwnIndependentMeans()
     {
         var profile = BuildActionHeavyProfile();
         var preferences = PreferenceBuilder.BuildGenrePreferenceVector(profile);
@@ -139,7 +139,8 @@ public sealed class ExternalCandidateFeatureImputationTests
         {
             var vector = features.ToModelVector(means);
             Assert.Equal(means[(int)FeatureIndex.PeopleSimilarity], vector[(int)FeatureIndex.PeopleSimilarity]);
-            Assert.Equal(features.GenreSimilarity * means[(int)FeatureIndex.PeopleSimilarity], vector[(int)FeatureIndex.PeopleGenreInteraction]);
+            Assert.Equal(means[(int)FeatureIndex.PeopleGenreInteraction], vector[(int)FeatureIndex.PeopleGenreInteraction]);
+            Assert.Equal(means[(int)FeatureIndex.WriterAffinity], vector[(int)FeatureIndex.WriterAffinity]);
             Assert.Equal(vector, features.Copy().ToModelVector(means));
             Assert.Equal(vector, features.WithoutSignal(FeatureIndex.PeopleSimilarity).ToModelVector(means));
         }
@@ -157,7 +158,7 @@ public sealed class ExternalCandidateFeatureImputationTests
     [InlineData("empty", 0.0)]
     [InlineData("nonmatch", 0.0)]
     [InlineData("match", 1.0)]
-    public void ObservedCredits_PreserveRealMatchesAndKnownZeroValuesAcrossModelMeans(string credits, double expected)
+    public void ObservedNamesPreserveDirectMatchesWithoutInventingRoleGenreEvidence(string credits, double expected)
     {
         var profile = BuildActionHeavyProfile();
         var preferences = PreferenceBuilder.BuildGenrePreferenceVector(profile);
@@ -169,8 +170,8 @@ public sealed class ExternalCandidateFeatureImputationTests
         Assert.Equal(expected, features.PeopleSimilarity);
         var vector = features.ToModelVector(Enumerable.Repeat(0.6, CandidateFeatures.FeatureCount).ToArray());
         Assert.Equal(expected, vector[(int)FeatureIndex.PeopleSimilarity]);
-        Assert.Equal(expected * features.GenreSimilarity, vector[(int)FeatureIndex.PeopleGenreInteraction]);
-        Assert.Equal(0.0, features.WithoutSignal(FeatureIndex.PeopleSimilarity).ToModelVector(DistinctMeans())[(int)FeatureIndex.PeopleGenreInteraction]);
+        Assert.Equal(credits == "empty" ? 0 : .6, vector[(int)FeatureIndex.PeopleGenreInteraction]);
+        Assert.Equal(credits == "empty" ? 0 : DistinctMeans()[(int)FeatureIndex.PeopleGenreInteraction], features.WithoutSignal(FeatureIndex.PeopleSimilarity).ToModelVector(DistinctMeans())[(int)FeatureIndex.PeopleGenreInteraction]);
     }
 
     [Theory]
@@ -189,7 +190,7 @@ public sealed class ExternalCandidateFeatureImputationTests
         Assert.Equal(0, features.PeopleSimilarity);
         var vector = features.ToModelVector(means);
         Assert.Equal(hasCredits ? 0 : means[(int)FeatureIndex.PeopleSimilarity], vector[(int)FeatureIndex.PeopleSimilarity]);
-        Assert.Equal(vector[(int)FeatureIndex.PeopleSimilarity] * features.GenreSimilarity, vector[(int)FeatureIndex.PeopleGenreInteraction]);
+        Assert.Equal(hasCredits ? 0 : means[(int)FeatureIndex.PeopleGenreInteraction], vector[(int)FeatureIndex.PeopleGenreInteraction]);
     }
 
     [Fact]

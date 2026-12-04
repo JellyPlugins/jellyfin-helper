@@ -538,9 +538,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
                 _sharedHeuristic,
                 _sharedNeural,
                 statePath,
-                bounds.AlphaMin,
-                bounds.AlphaMax,
-                bounds.GenrePenaltyFloor,
+                bounds,
                 _logger,
                 ownsNeural: false);
             ensemble.SetSharedPredictionProvider(_globalEnsemble.GetAcceptedNeuralPrediction);

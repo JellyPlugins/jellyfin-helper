@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 
@@ -16,6 +17,9 @@ internal sealed record ContentDescriptor(string? Family, string? Representation 
     /// <summary>Gets verified documentary topics; absent topic evidence is an empty set.</summary>
     internal IReadOnlySet<string> Topics { get; init; } = new HashSet<string>(StringComparer.Ordinal);
 
+    /// <summary>Gets actual thematic terms for conditional person/company matching, excluding genres and technical labels.</summary>
+    internal IReadOnlySet<string> Themes { get; init; } = ImmutableHashSet<string>.Empty;
+
     internal static ContentDescriptor Create(IEnumerable<string>? genres, IEnumerable<string>? tags, TitleMetadataSnapshot? metadata = null)
     {
         var canonical = GenreEvidence(genres, metadata);
@@ -31,13 +35,14 @@ internal sealed record ContentDescriptor(string? Family, string? Representation 
         var representation = RepresentationFamily(canonical, keywords);
         var probable = representation is null ? ProbableAnimationFamily(canonical, keywords, metadata) : null;
         var topics = DocumentaryTopics(narrative, keywords);
+        var themes = ContentFitProfile.ContextTerms(tags, metadata);
         if (narrative is not null)
         {
             var family = topics.Contains(TrueCrime) ? TrueCrime : narrative;
-            return new(narrative == "scripted" ? representation : family, representation, narrative, probable) { Topics = topics };
+            return new(narrative == "scripted" ? representation : family, representation, narrative, probable) { Topics = topics, Themes = themes };
         }
 
-        return new(representation, representation, ProbableRepresentation: probable) { Topics = topics };
+        return new(representation, representation, ProbableRepresentation: probable) { Topics = topics, Themes = themes };
     }
 
     internal static HashSet<string> GenreEvidence(IEnumerable<string>? genres, TitleMetadataSnapshot? metadata)
@@ -50,6 +55,28 @@ internal sealed record ContentDescriptor(string? Family, string? Representation 
         }
 
         return canonical;
+    }
+
+    /// <summary>Only jointly observed content differences reduce conditional affinity; absent descriptors remain neutral.</summary>
+    /// <param name="observed">The liked title's observed content.</param>
+    /// <param name="candidate">The candidate's observed content.</param>
+    /// <returns>Whether the two evidenced content contexts are compatible.</returns>
+    internal static double ContextMatch(ContentDescriptor observed, ContentDescriptor candidate)
+    {
+        if ((observed.Representation is { } first && candidate.Representation is { } second && first != second)
+            || (observed.Narrative is { } narrative && candidate.Narrative is { } other && narrative != other)
+            || (observed.Topics.Count > 0 && candidate.Topics.Count > 0 && !observed.Topics.Overlaps(candidate.Topics)))
+        {
+            return 0;
+        }
+
+        if (observed.Themes.Count == 0 || candidate.Themes.Count == 0)
+        {
+            return 1;
+        }
+
+        var intersection = observed.Themes.Count(candidate.Themes.Contains);
+        return (double)intersection / (observed.Themes.Count + candidate.Themes.Count - intersection);
     }
 
     private static string? ProbableAnimationFamily(HashSet<string> genres, HashSet<string> keywords, TitleMetadataSnapshot? metadata)

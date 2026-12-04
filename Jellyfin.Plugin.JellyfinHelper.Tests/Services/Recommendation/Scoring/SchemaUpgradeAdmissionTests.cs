@@ -420,7 +420,7 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     {
         var statePath = Path.Join(_directory, "global-upgrade.json");
         WritePreviousSnapshot(statePath, PreviousBundle(Rows(520, 1)));
-        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), new NeuralScoringStrategy(), statePath: statePath, genrePenaltyFloor: 1);
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), new NeuralScoringStrategy(), statePath: statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 });
         Assert.Null(ensemble.GetAcceptedNeuralPrediction());
         Assert.True(ensemble.TrainValidated(Rows(520, 1), Holdout(), true, TestContext.Current.CancellationToken));
         var fresh = Assert.IsType<AcceptedModelBundle>(new AcceptedModelStore(statePath).Read());
@@ -532,7 +532,7 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
 
     private static EnsembleScoringStrategy Create(string statePath)
     {
-        var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: statePath, genrePenaltyFloor: 1, ownsNeural: false);
+        var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 }, ownsNeural: false);
         ensemble.SetSharedPredictionProvider(() => null);
         return ensemble;
     }

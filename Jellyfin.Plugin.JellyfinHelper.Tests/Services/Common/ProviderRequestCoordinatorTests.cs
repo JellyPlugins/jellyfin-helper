@@ -10,7 +10,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 /// <summary>Shared upstream cooldown, bounded response lifetimes and cancellation without real provider traffic.</summary>
 public sealed class ProviderRequestCoordinatorTests : IDisposable
 {
-    private readonly List<HttpResponseMessage> _ownedResponses = [];
+    private readonly System.Collections.Concurrent.ConcurrentBag<HttpResponseMessage> _ownedResponses = [];
 
     public void Dispose()
     {
@@ -80,7 +80,7 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         {
             InnerHandler = new Handler((_, _) =>
             {
-                var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("[]") };
+                var response = OwnResponse(HttpStatusCode.ServiceUnavailable, new StringContent("[]"));
                 response.Headers.TryAddWithoutValidation("Retry-After", supplied);
                 return Task.FromResult(response);
             })
@@ -138,7 +138,7 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr", () => TimeSpan.FromSeconds(30), clock)
         {
-            InnerHandler = new Handler((_, _) => { calls++; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") }); })
+            InnerHandler = new Handler((_, _) => { calls++; return Task.FromResult(OwnResponse(HttpStatusCode.OK, new StringContent("[]"))); })
         }) { Timeout = Timeout.InfiniteTimeSpan };
         using var firstRequest = Request();
         using var first = await client.SendAsync(firstRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
@@ -174,10 +174,8 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = ++calls == 1 ? new StreamContent(broken) : new StringContent("[]")
-            }))
+            InnerHandler = new Handler((_, _) => Task.FromResult(OwnResponse(HttpStatusCode.OK,
+                ++calls == 1 ? new StreamContent(broken) : new StringContent("[]"))))
         });
         using var request = Request();
         await Assert.ThrowsAsync<IOException>(() => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken));
@@ -230,10 +228,8 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = ++calls == 3 ? new StringContent("[]") : new StreamContent(new TruncatedBodyStream())
-            }))
+            InnerHandler = new Handler((_, _) => Task.FromResult(OwnResponse(HttpStatusCode.OK,
+                ++calls == 3 ? new StringContent("[]") : new StreamContent(new TruncatedBodyStream()))))
         });
         for (var attempt = 1; attempt <= 4; attempt++)
         {
@@ -265,7 +261,7 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => { Interlocked.Increment(ref calls); return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") }); })
+            InnerHandler = new Handler((_, _) => { Interlocked.Increment(ref calls); return Task.FromResult(OwnResponse(HttpStatusCode.OK, new StringContent("[]"))); })
         });
         using var firstRequest = Request();
         using var secondRequest = Request();
@@ -309,10 +305,8 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = ++calls == 2 ? new StreamContent(delayed) : new StreamContent(new TruncatedBodyStream())
-            }))
+            InnerHandler = new Handler((_, _) => Task.FromResult(OwnResponse(HttpStatusCode.OK,
+                ++calls == 2 ? new StreamContent(delayed) : new StreamContent(new TruncatedBodyStream()))))
         });
         using (var request = Request())
         using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
@@ -385,10 +379,8 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = ++calls == 2 ? new ByteArrayContent("known"u8.ToArray()) : new StreamContent(new TruncatedBodyStream())
-            }))
+            InnerHandler = new Handler((_, _) => Task.FromResult(OwnResponse(HttpStatusCode.OK,
+                ++calls == 2 ? new ByteArrayContent("known"u8.ToArray()) : new StreamContent(new TruncatedBodyStream()))))
         });
         using (var request = Request())
         using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
@@ -426,10 +418,8 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(calls == 1 && completion == "no-content" ? HttpStatusCode.NoContent : HttpStatusCode.OK)
-            {
-                Content = ++calls == 2 ? CompletionBody(completion) : new StreamContent(new TruncatedBodyStream())
-            }))
+            InnerHandler = new Handler((_, _) => Task.FromResult(OwnResponse(calls == 1 && completion == "no-content" ? HttpStatusCode.NoContent : HttpStatusCode.OK,
+                ++calls == 2 ? CompletionBody(completion) : new StreamContent(new TruncatedBodyStream()))))
         });
         using (var request = Request())
         using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
@@ -491,10 +481,8 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = ++calls == 2 ? SeekProbeContent(movement) : new StreamContent(new TruncatedBodyStream())
-            }))
+            InnerHandler = new Handler((_, _) => Task.FromResult(OwnResponse(HttpStatusCode.OK,
+                ++calls == 2 ? SeekProbeContent(movement) : new StreamContent(new TruncatedBodyStream()))))
         });
         using (var request = Request())
         using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
@@ -566,10 +554,8 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         var calls = 0;
         using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "arr")
         {
-            InnerHandler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = ++calls == 1 ? new ByteArrayContent("[]"u8.ToArray()) : new StreamContent(new TruncatedBodyStream())
-            }))
+            InnerHandler = new Handler((_, _) => Task.FromResult(OwnResponse(HttpStatusCode.OK,
+                ++calls == 1 ? new ByteArrayContent("[]"u8.ToArray()) : new StreamContent(new TruncatedBodyStream()))))
         });
         using var completeRequest = Request();
         using var complete = await client.SendAsync(completeRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
@@ -1178,6 +1164,13 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
         Assert.Equal(1, resources.Deferrals);
         Assert.Equal(0, coordinator.CaptureStatistics().ScopeEntries);
         Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    private HttpResponseMessage OwnResponse(HttpStatusCode status, HttpContent content)
+    {
+        var response = new HttpResponseMessage(status) { Content = content };
+        _ownedResponses.Add(response);
+        return response;
     }
 
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler

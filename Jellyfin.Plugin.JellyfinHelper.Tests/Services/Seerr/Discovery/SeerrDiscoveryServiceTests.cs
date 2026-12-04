@@ -42,11 +42,7 @@ public class SeerrDiscoveryServiceTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         var ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
         var pluginLog = new Mock<IPluginLogService>();
         var cacheLogger = new Mock<ILogger<DiscoveryCacheService>>();
         var cache = new DiscoveryCacheService(pluginLog.Object, cacheLogger.Object, filePath: Path.GetTempFileName());
@@ -63,10 +59,9 @@ public class SeerrDiscoveryServiceTests : IDisposable
             pluginLog.Object);
         _registries.Add(perUserRegistry);
         return new SeerrDiscoveryService(
-            factory.Object, history.Object, arr.Object, libraryManager.Object,
-            perUserRegistry, cache, feedbackStore.Object, pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(), logger.Object);
+            new(factory.Object, history.Object, arr.Object, libraryManager.Object),
+            new(perUserRegistry, cache, feedbackStore.Object),
+            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), logger.Object));
     }
 
     [Fact]

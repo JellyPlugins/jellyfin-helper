@@ -56,6 +56,15 @@ internal static class ProducerEvidence
     /// <param name="completeCurrentScope">True when missing IDs are outside the current physical/title intersection.</param>
     /// <returns>Known title-level producer identities or unknown.</returns>
     internal static IReadOnlyList<string>? ForWatch(WatchedItemInfo row, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? captured = null, DateTime? atUtc = null, bool completeCurrentScope = false)
+        => Keys(MetadataForWatch(row, captured, atUtc, completeCurrentScope), atUtc);
+
+    /// <summary>Resolves only the bound title's allowed metadata; explicit current unknown remains authoritative.</summary>
+    /// <param name="row">An allowed history row.</param>
+    /// <param name="captured">Current identity-keyed title observations.</param>
+    /// <param name="atUtc">The actual prediction boundary.</param>
+    /// <param name="completeCurrentScope">Whether absent map entries are outside the current title population.</param>
+    /// <returns>Identity-checked, temporally allowed title metadata or unknown.</returns>
+    internal static TitleMetadataSnapshot? MetadataForWatch(WatchedItemInfo row, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? captured = null, DateTime? atUtc = null, bool completeCurrentScope = false)
     {
         var title = row.SeriesId.GetValueOrDefault() is var parent && parent != Guid.Empty ? parent : row.ItemId;
         TitleMetadataSnapshot? metadata;
@@ -69,13 +78,13 @@ internal static class ProducerEvidence
         }
 
         var tmdb = row.SeriesId.GetValueOrDefault() != Guid.Empty ? row.SeriesTmdbId : row.TmdbId;
-        var type = row.SeriesId.GetValueOrDefault() != Guid.Empty || row.ItemType == "Series" ? "tv" : "movie";
+        var type = row.SeriesId.GetValueOrDefault() != Guid.Empty || string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase) ? "tv" : "movie";
         if (metadata is not null && (metadata.MediaType != type || (tmdb > 0 && metadata.TmdbId > 0 && metadata.TmdbId != tmdb)))
         {
             return null;
         }
 
-        return Keys(metadata, atUtc);
+        return atUtc.HasValue ? metadata?.At(atUtc.Value) : metadata;
     }
 
     /// <summary>Builds positive, title-qualified producer preferences without reading legacy studio name arrays.</summary>

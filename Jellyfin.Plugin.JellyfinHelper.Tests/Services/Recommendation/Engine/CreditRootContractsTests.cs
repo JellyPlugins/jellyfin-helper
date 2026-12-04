@@ -158,11 +158,11 @@ public sealed class CreditRootContractsTests
         {
             Credits = new Dictionary<Guid, CreditMetadataSnapshot> { [prior.ItemId] = prior.Credits!, [target] = Snapshot(target) }
         };
-        var example = TrainingDataBuilder.BuildExamples([previous], [profile], null, null, null, metadata, null, TestContext.Current.CancellationToken).Examples
+        var example = TrainingDataBuilder.BuildExamples([previous], [profile], null, null, null, (metadata, null), TestContext.Current.CancellationToken).Examples
             .Single(row => row.ObservationId == TrainingExample.CreateLibraryObservationId(user, target) && row.GeneratedAtUtc == Clock);
         Assert.Equal(expectedNeighbour, example.Features.ContentNearestNeighborScore, 12);
         Assert.Equal(!future, example.Features.HasPeopleMetadata);
-        Assert.Equal(future ? 0 : .2, example.Features.PeopleSimilarity, 12);
+        Assert.Equal(future ? 0 : Math.Exp(-3 * Math.Log(2) / EngineConstants.GenreDecayHalfLifeDays) / EngineConstants.WeightedPeopleSimilarityMinDenominator, example.Features.PeopleSimilarity, 12);
         Assert.Equal(Clock, example.GeneratedAtUtc);
         Assert.Equal(dtoCredits ? targetCredits : null, rec.Credits);
         Assert.Null(rec.ScoringFeatures);
@@ -175,7 +175,7 @@ public sealed class CreditRootContractsTests
         var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [.. rows] };
         var examples = TrainingDataBuilder.BuildExamples([], [profile], Clock, TestContext.Current.CancellationToken).Examples;
         var target = examples.Single(e => e.ObservationId == TrainingExample.CreateTitleObservationId(profile.UserId, rows[2].ItemId, 0, false));
-        Assert.Equal(.4, target.Features.PeopleSimilarity, 12);
+        Assert.Equal((Math.Exp(-Math.Log(2) / EngineConstants.GenreDecayHalfLifeDays) + Math.Exp(-2 * Math.Log(2) / EngineConstants.GenreDecayHalfLifeDays)) / EngineConstants.WeightedPeopleSimilarityMinDenominator, target.Features.PeopleSimilarity, 12);
         Assert.Equal(.8, target.Features.ContentNearestNeighborScore, 12);
         Assert.Equal(1, target.Features.BillingWeightedPeople);
         Assert.True(target.Features.HasPeopleMetadata);
@@ -191,10 +191,9 @@ public sealed class CreditRootContractsTests
         var episodes = new List<WatchedItemInfo> { new() { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = parent.SourceItemId, SeriesCredits = parent, LastPlayedDate = Clock, Played = true, Genres = ["Drama"] } };
         var examples = new List<TrainingExample>();
         var genres = new Dictionary<string, double> { ["Drama"] = 1 };
-        TrainingFeatureComputer.AddAggregatedSeriesExample(examples, episodes, parent.SourceItemId, history, genres, [], 0, 2000,
-            PreferenceBuilder.BuildGenreExposureAnalysis(genres, history), [], new Dictionary<string, double>(), [], [], [], [],
-            new Dictionary<string, double>(), new Dictionary<string, double>(), [], new Dictionary<string, double>(), null, Clock,
-            seriesMetadata: new TrainingFeatureComputer.SeriesMetadata(Credits: CreditPreferenceProfile.Create(history), CandidateCredits: parent));
+        TrainingFeatureComputer.AddAggregatedSeriesExample(examples, episodes, parent.SourceItemId, history,
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genres, GenreExposure = PreferenceBuilder.BuildGenreExposureAnalysis(genres, history), AvgYear = 2000, OrganicFallbackTimestamp = Clock,
+                SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(Credits: CreditPreferenceProfile.Create(history), CandidateCredits: parent) });
         Assert.True(examples.Single().Features.PeopleSimilarity > 0);
         Assert.True(examples.Single().Features.WriterAffinity > 0);
         Assert.Equal(1, examples.Single().Features.BillingWeightedPeople);

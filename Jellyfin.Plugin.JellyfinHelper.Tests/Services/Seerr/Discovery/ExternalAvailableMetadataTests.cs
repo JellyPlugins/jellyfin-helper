@@ -93,7 +93,9 @@ public sealed class ExternalAvailableMetadataTests
         Assert.True(features.StudioMatch);
         var vector = features.ToModelVector(Means());
         Assert.Equal(1, vector[(int)FeatureIndex.TagSimilarity]);
-        Assert.Equal(1, vector[(int)FeatureIndex.StudioMatch]);
+        Assert.True(features.HasProducerMetadata);
+        Assert.InRange(vector[(int)FeatureIndex.StudioMatch], double.Epsilon, .5);
+        Assert.Equal(features.ProducerAffinity, vector[(int)FeatureIndex.StudioMatch]);
     }
 
     [Fact]

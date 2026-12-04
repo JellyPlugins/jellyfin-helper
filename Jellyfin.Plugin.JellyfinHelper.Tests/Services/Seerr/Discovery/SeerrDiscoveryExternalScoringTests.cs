@@ -502,8 +502,10 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         };
         CreateService();
         _libraryManager.Setup(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns(() => nowOwned ? [owned] : []);
-        var service = new SeerrDiscoveryService(Mock.Of<IHttpClientFactory>(), history, Mock.Of<IArrIntegrationService>(), _libraryManager.Object, Mock.Of<IPerUserEnsembleRegistry>(), _lastCache!, store,
-            Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>());
+        var service = new SeerrDiscoveryService(
+            new(Mock.Of<IHttpClientFactory>(), history, Mock.Of<IArrIntegrationService>(), _libraryManager.Object),
+            new(Mock.Of<IPerUserEnsembleRegistry>(), _lastCache!, store),
+            new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
         try
         {
             var pool = new DiscoveryResult { UserId = user.Id, Recommendations = [new() { TmdbId = 77, MediaType = "movie" }, new() { TmdbId = 78, MediaType = "movie" }] };
@@ -833,50 +835,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
                 "SendAsync",
                 ItExpr.IsAny<System.Net.Http.HttpRequestMessage>(),
                 ItExpr.IsAny<CancellationToken>())
-            .Returns(async (System.Net.Http.HttpRequestMessage request, CancellationToken token) =>
-            {
-                Interlocked.Increment(ref _detailCalls);
-                if (_detailDelay > TimeSpan.Zero)
-                {
-                    lock (_detailDelayLock)
-                    {
-                        _activeDelayedDetails++;
-                        _maxConcurrentDelayedDetails = Math.Max(_maxConcurrentDelayedDetails, _activeDelayedDetails);
-                    }
-
-                    try
-                    {
-                        await Task.Delay(_detailDelay, token);
-                    }
-                    finally
-                    {
-                        lock (_detailDelayLock) { _activeDelayedDetails--; }
-                    }
-                }
-                _onDetailFetch?.Invoke();
-                if (_detailFailure is not null) throw _detailFailure;
-                if (_detailStatus != HttpStatusCode.OK) return new System.Net.Http.HttpResponseMessage(_detailStatus);
-                var segments = request.RequestUri?.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
-                    ?? [];
-                var last = segments.Length > 0 ? segments[^1] : string.Empty;
-                lock (_detailDelayLock)
-                {
-                    if (int.TryParse(last, out var requestedId)) _detailRequestedIds.Add(requestedId);
-                }
-                if (int.TryParse(last, out var id) && _detailById.TryGetValue(id, out var json))
-                {
-                    return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
-                    {
-                        Content = new System.Net.Http.StringContent(json),
-                    };
-                }
-
-                if (id <= 0) return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
-                return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
-                {
-                    Content = new System.Net.Http.StringContent($$"""{"id":{{id}}}""")
-                };
-            });
+            .Returns(HandleDetailRequestAsync);
         factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new System.Net.Http.HttpClient(handler.Object));
         var arr = new Mock<IArrIntegrationService>();
         _history.Setup(history => history.GetCurrentMediaTarget(It.IsAny<Guid>())).Returns((Guid owner) =>
@@ -890,12 +849,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         var ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object,
-            ownsNeural: false);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object, ownsNeural: false);
         var pluginLog = new Mock<IPluginLogService>();
         _lastPluginLog = pluginLog;
         var cache = new DiscoveryCacheService(pluginLog.Object, new Mock<ILogger<DiscoveryCacheService>>().Object, filePath: Path.GetTempFileName())
@@ -926,13 +880,53 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         localization.Setup(mapper => mapper.GetRatingScore("XXX", "US")).Returns(new ParentalRatingScore(1000, null));
         configureLocalization?.Invoke(localization);
         return new SeerrDiscoveryService(
-            factory.Object, _history.Object, arr.Object, _libraryManager.Object,
-            perUserRegistry, cache, feedbackStoreOverride ?? feedbackStore.Object, pluginLog.Object,
-            TestMockFactory.CreateSecretProtector(),
-            TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object, localization.Object, serverConfiguration, titleMetadataCache: titleMetadataCache)
+            new(factory.Object, _history.Object, arr.Object, _libraryManager.Object),
+            new(perUserRegistry, cache, feedbackStoreOverride ?? feedbackStore.Object),
+            new(pluginLog.Object, TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object),
+            new(Localization: localization.Object, ServerConfiguration: serverConfiguration, TitleMetadataCache: titleMetadataCache))
         {
             Resources = _resources
         };
+    }
+
+    private async Task<System.Net.Http.HttpResponseMessage> HandleDetailRequestAsync(System.Net.Http.HttpRequestMessage request, CancellationToken token)
+    {
+        Interlocked.Increment(ref _detailCalls);
+        if (_detailDelay > TimeSpan.Zero)
+        {
+            lock (_detailDelayLock)
+            {
+                _activeDelayedDetails++;
+                _maxConcurrentDelayedDetails = Math.Max(_maxConcurrentDelayedDetails, _activeDelayedDetails);
+            }
+
+            try
+            {
+                await Task.Delay(_detailDelay, token).ConfigureAwait(true);
+            }
+            finally
+            {
+                lock (_detailDelayLock) _activeDelayedDetails--;
+            }
+        }
+
+        _onDetailFetch?.Invoke();
+        if (_detailFailure is not null) throw _detailFailure;
+        if (_detailStatus != HttpStatusCode.OK) return new System.Net.Http.HttpResponseMessage(_detailStatus);
+        var segments = request.RequestUri?.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries) ?? [];
+        var last = segments.Length > 0 ? segments[^1] : string.Empty;
+        lock (_detailDelayLock)
+        {
+            if (int.TryParse(last, out var requestedId)) _detailRequestedIds.Add(requestedId);
+        }
+
+        if (int.TryParse(last, out var id) && _detailById.TryGetValue(id, out var json))
+        {
+            return new System.Net.Http.HttpResponseMessage(HttpStatusCode.OK) { Content = new System.Net.Http.StringContent(json) };
+        }
+
+        if (id <= 0) return new System.Net.Http.HttpResponseMessage(HttpStatusCode.NotFound);
+        return new System.Net.Http.HttpResponseMessage(HttpStatusCode.OK) { Content = new System.Net.Http.StringContent($$"""{"id":{{id}}}""") };
     }
 
     [Fact]
@@ -1846,7 +1840,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var seerr = new TitleMetadataSnapshot
         {
             TmdbId = 101, GenreIds = [16], Source = "seerr", ObservationScope = scope, FetchedAtUtc = now.AddMinutes(-1),
-            Keywords = field == "clear" ? [] : field == "expired" ? ["expired Seerr term"] : null,
+            Keywords = field switch { "clear" => [], "expired" => ["expired Seerr term"], _ => null },
             FieldFetchedAtUtc = field == "expired" ? System.Collections.Immutable.ImmutableDictionary<string, DateTime>.Empty.Add(nameof(TitleMetadataSnapshot.Keywords), now.AddDays(-31)) : null
         };
         var combined = TitleMetadataMerger.Combine([independent, seerr]);
@@ -2024,6 +2018,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         if (signal == "tag") { row.Tags = ["own tag"]; }
         if (signal == "person")
         {
+            row.LastPlayedDate = DateTime.UtcNow.AddDays(-1);
             profile.PeopleProfile["Director A"] = 5;
             row.Credits = new CreditMetadataSnapshot
             {
@@ -2034,7 +2029,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             for (var index = 0; index < 4; index++)
             {
                 var id = Guid.NewGuid();
-                profile.WatchedItems.Add(new WatchedItemInfo { ItemId = id, ItemType = "Movie", Played = true, Credits = row.Credits with { SourceItemId = id } });
+                profile.WatchedItems.Add(new WatchedItemInfo { ItemId = id, ItemType = "Movie", Played = true, LastPlayedDate = row.LastPlayedDate, Credits = row.Credits with { SourceItemId = id } });
             }
         }
         _history.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
@@ -2410,7 +2405,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             {
                 Assert.False(item.AvailabilityVerified);
                 Assert.Equal(41, item.ScoringFeatures!.ToVector().Length);
-                Assert.Equal(3, item.ScoringFeatures.FeatureDerivationVersion);
+                Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, item.ScoringFeatures.FeatureDerivationVersion);
             });
         }
     }
@@ -2521,13 +2516,11 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         }
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task PressureRisingDuringOptionalEnrichmentCannotAbortScoringOrInventMissingCertification(bool restricted)
+    [Fact]
+    public async Task PressureRisingDuringOptionalEnrichmentCannotAbortUnrestrictedScoring()
     {
         var owner = Guid.NewGuid();
-        SetupProfile(owner, maxParentalRating: restricted ? 6 : null);
+        SetupProfile(owner, maxParentalRating: null);
         var pressured = false;
         _resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2_147_483_648, 8));
         _onDetailFetch = () => pressured = true;
@@ -2538,16 +2531,38 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         // mandatory status checks; pressure must not suppress those safeguards.
         Assert.InRange(_detailCalls, 1, 4);
         Assert.True(_resources.Deferrals > 0);
-        if (restricted)
-        {
-            Assert.True(result is null || result.Recommendations.All(item => item.CertificationScore is <= 6));
-        }
-        else
-        {
-            Assert.NotNull(result);
-            Assert.Equal(3, result.Recommendations.Count);
-            Assert.All(result.Recommendations, item => Assert.NotNull(item.ScoringFeatures));
-        }
+        Assert.NotNull(result);
+        Assert.Equal(3, result.Recommendations.Count);
+        Assert.All(result.Recommendations, item => Assert.NotNull(item.ScoringFeatures));
+    }
+
+    [Fact]
+    [Trait("Category", "Security")]
+    public async Task RestrictedFixturesWithoutCertificatesCannotInventAnAllowedRating()
+    {
+        var owner = Guid.NewGuid();
+        SetupProfile(owner, maxParentalRating: 6);
+        var result = await CreateService().ScoreExternalCandidatesAsync(owner,
+            [Candidate(101), Candidate(102), Candidate(103)], TestContext.Current.CancellationToken).ConfigureAwait(true);
+        Assert.True(result is null || result.Recommendations.Count == 0);
+    }
+
+    [Fact]
+    [Trait("Category", "Security")]
+    public async Task ALocalRequiredMetadataDeferralCannotPublishOnlyTheCandidateWhoseCertificateWasAlreadyFetched()
+    {
+        var owner = Guid.NewGuid();
+        SetupProfile(owner, maxParentalRating: 6);
+        _detailById[101] = """{"id":101,"genres":[{"id":28}],"releases":{"results":[{"iso_3166_1":"DE","release_dates":[{"certification":"6"}]}]}}""";
+        var pressured = false;
+        _resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2147483648, 8));
+        _onDetailFetch = () => pressured = true;
+        var service = CreateService();
+        await Assert.ThrowsAsync<ProviderDeferredException>(() => service.ScoreExternalCandidatesAsync(owner,
+            [Candidate(101), Candidate(102), Candidate(103)], TestContext.Current.CancellationToken)).ConfigureAwait(true);
+        Assert.True(pressured);
+        Assert.True(_resources.Deferrals > 0);
+        Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
     }
 
     [Fact]

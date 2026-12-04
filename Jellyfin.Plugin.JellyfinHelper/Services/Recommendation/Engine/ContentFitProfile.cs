@@ -200,6 +200,25 @@ internal sealed class ContentFitProfile
             && !RepresentationLabels.Contains(name) && !GenreNormalizer.IsKnownGenreKeyword(name) && !FormatLabels.Contains(name)
             && !ChildrenLabels.Contains(name);
 
+    /// <summary>Shares real thematic terms with conditional credit/company inputs, without making missing labels into facts.</summary>
+    /// <param name="tags">Actual own/source title tags.</param>
+    /// <param name="metadata">The same title's allowed provider keywords.</param>
+    /// <returns>Normalized theme labels and corroborated keyword identities.</returns>
+    internal static IReadOnlySet<string> ContextTerms(IEnumerable<string>? tags, TitleMetadataSnapshot? metadata)
+    {
+        if ((tags is null || !tags.Any()) && metadata?.Keywords is not { IsDefaultOrEmpty: false }
+            && metadata?.KeywordReferences is not { IsDefaultOrEmpty: false })
+        {
+            return System.Collections.Immutable.ImmutableHashSet<string>.Empty;
+        }
+
+        var terms = Keywords((tags ?? []).Concat(metadata?.Keywords ?? []));
+        terms.RemoveWhere(name => RepresentationLabels.Contains(name) || GenreNormalizer.IsKnownGenreKeyword(name)
+            || FormatLabels.Contains(name) || ChildrenLabels.Contains(name));
+        terms.UnionWith(IdentityTerms(metadata));
+        return terms;
+    }
+
     private static Dictionary<Guid, TitleKeywords> BuildTitleKeywords(UserWatchProfile profile, Func<Guid, IReadOnlyList<string>?> lookup, IReadOnlySet<Guid>? excluded, SourceCache cache, DateTime? metadataCutoff)
     {
         var titles = new Dictionary<Guid, TitleKeywords>();

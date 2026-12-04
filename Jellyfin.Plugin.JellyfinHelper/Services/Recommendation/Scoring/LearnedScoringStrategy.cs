@@ -958,10 +958,8 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
 
         trainIndices = (int[])trainIndices.Clone();
 
-        var bestLoss = double.MaxValue;
-        var patienceCounter = 0;
         var bestWeights = (double[])_weights.Clone();
-        var bestBias = _bias;
+        var best = (Loss: double.MaxValue, Bias: _bias, Patience: 0);
 
         var maxEpochs = useEarlyStopping ? MaxTrainingEpochs : MaxEpochsWithoutEarlyStopping;
 
@@ -988,16 +986,14 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
                     effectiveWeights,
                     valIndices,
                     bestWeights,
-                    ref bestLoss,
-                    ref bestBias,
-                    ref patienceCounter))
+                    ref best))
             {
                 break;
             }
         }
 
-        return bestLoss < double.MaxValue
-            ? bestLoss
+        return best.Loss < double.MaxValue
+            ? best.Loss
             : ComputeTrainingLoss(examples, precomputedVectors, effectiveWeights, _weights, _bias);
     }
 
@@ -1052,9 +1048,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     /// <param name="effectiveWeights">Per-example temporal-decay sample weights.</param>
     /// <param name="valIndices">Indices of the validation subset.</param>
     /// <param name="bestWeights">The best-so-far weight snapshot buffer (updated in-place).</param>
-    /// <param name="bestLoss">The best-so-far validation loss (updated in-place).</param>
-    /// <param name="bestBias">The best-so-far bias (updated in-place).</param>
-    /// <param name="patienceCounter">The consecutive-no-improvement counter (updated in-place).</param>
+    /// <param name="best">Best validation loss, corresponding bias and consecutive-no-improvement count.</param>
     /// <returns>True if early stopping should break the epoch loop; otherwise false.</returns>
     private bool CheckEarlyStopping(
         IReadOnlyList<TrainingExample> examples,
@@ -1062,9 +1056,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         double[] effectiveWeights,
         int[] valIndices,
         double[] bestWeights,
-        ref double bestLoss,
-        ref double bestBias,
-        ref int patienceCounter)
+        ref (double Loss, double Bias, int Patience) best)
     {
         var valLoss = ComputeMseLoss(
             examples,
@@ -1074,20 +1066,20 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             _weights,
             _bias);
 
-        if (valLoss < bestLoss - EarlyStoppingMinDelta)
+        if (valLoss < best.Loss - EarlyStoppingMinDelta)
         {
-            bestLoss = valLoss;
-            patienceCounter = 0;
+            best.Loss = valLoss;
+            best.Patience = 0;
             Array.Copy(_weights, bestWeights, _weights.Length);
-            bestBias = _bias;
+            best.Bias = _bias;
         }
         else
         {
-            patienceCounter++;
-            if (patienceCounter >= EarlyStoppingPatience)
+            best.Patience++;
+            if (best.Patience >= EarlyStoppingPatience)
             {
                 Array.Copy(bestWeights, _weights, _weights.Length);
-                _bias = bestBias;
+                _bias = best.Bias;
                 return true;
             }
         }
