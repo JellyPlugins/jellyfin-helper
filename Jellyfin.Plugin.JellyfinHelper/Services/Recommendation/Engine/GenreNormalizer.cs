@@ -235,7 +235,10 @@ internal static class GenreNormalizer
         return best;
     }
 
-    private static bool IsCompound(string name)
+    /// <summary>Tests a canonical label before opting into combined-TV-genre expansion.</summary>
+    /// <param name="name">The already normalized genre label.</param>
+    /// <returns>Whether the shared set projection splits this label into components.</returns>
+    internal static bool IsCompound(string name)
         => name is "Action & Adventure" or "Sci-Fi & Fantasy" or "War & Politics";
 
     private static string? NormalizeGenreKeyword(string label)

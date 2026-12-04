@@ -90,20 +90,7 @@ public sealed class ContributingDocCoverageTests
         var repoRoot = FindRepoRoot();
         Assert.NotNull(repoRoot);
 
-        var realFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var root in ProjectDirs.Select(projectDir => Path.Join(repoRoot!, projectDir)))
-        {
-            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-            {
-                var relative = Path.GetRelativePath(repoRoot!, file);
-                if (IsInBuildOutput(relative))
-                {
-                    continue;
-                }
-
-                realFileNames.Add(Path.GetFileName(file));
-            }
-        }
+        var realFileNames = BackingFileNames(repoRoot);
 
         var contributingLines = File.ReadAllLines(Path.Join(repoRoot!, "CONTRIBUTING.md"));
         var phantom = new List<string>();
@@ -150,6 +137,20 @@ public sealed class ContributingDocCoverageTests
             + "fix the name or remove the line:"
             + Environment.NewLine
             + string.Join(Environment.NewLine, phantom.OrderBy(p => p, StringComparer.Ordinal)));
+    }
+
+    private static HashSet<string> BackingFileNames(string repoRoot)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in ProjectDirs.Select(projectDir => Path.Join(repoRoot, projectDir)))
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                if (!IsInBuildOutput(Path.GetRelativePath(repoRoot, file))) names.Add(Path.GetFileName(file));
+            }
+        }
+
+        return names;
     }
 
     private static bool IsInBuildOutput(string relativePath)

@@ -86,11 +86,7 @@ public sealed class SeerrDiscoveryServiceCacheStampedeTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         var ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
         var pluginLog = new Mock<IPluginLogService>();
         var feedbackStore = configuredFeedback ?? new Mock<IDiscoveryFeedbackStore>();
 
@@ -106,18 +102,10 @@ public sealed class SeerrDiscoveryServiceCacheStampedeTests : IDisposable
         _registries.Add(perUserRegistry);
 
         return new SeerrDiscoveryService(
-            httpFactoryMock.Object,
-            history.Object,
-            arr.Object,
-            libraryManager.Object,
-            perUserRegistry,
-            _cache,
-            feedbackStore.Object,
-            pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-            new Mock<ILogger<SeerrDiscoveryService>>().Object,
-            titleMetadataCache: metadata) { BeforeRosterCacheSelection = beforeRosterSelection };
+            new(httpFactoryMock.Object, history.Object, arr.Object, libraryManager.Object),
+            new(perUserRegistry, _cache, feedbackStore.Object),
+            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object),
+            new(TitleMetadataCache: metadata)) { BeforeRosterCacheSelection = beforeRosterSelection };
     }
 
     // Tests

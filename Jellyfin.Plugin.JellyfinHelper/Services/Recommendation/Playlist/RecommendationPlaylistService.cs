@@ -627,8 +627,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
         var exposure = CapturePublication(owner, playlist, persistedItems, plan);
         var journal = EnsureCreationRecovery();
-        journal.RecordExposure(owner, journal.Get(owner)!.Id, exposure);
-        return exposure;
+        return journal.RecordExposure(owner, journal.Get(owner)!.Id, exposure).Exposure;
     }
 
     private void CommitPublicationExposure(Guid owner, PlaylistExposureHistory.Publication? exposure)
@@ -656,7 +655,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         var receipt = attempt.Exposure ?? RecoverExposureReceipt(attempt);
         if (attempt.Exposure is null)
         {
-            journal.RecordExposure(owner, attempt.Id, receipt);
+            receipt = journal.RecordExposure(owner, attempt.Id, receipt).Exposure!;
         }
 
         // The durable receipt describes the original publication, not later edits.

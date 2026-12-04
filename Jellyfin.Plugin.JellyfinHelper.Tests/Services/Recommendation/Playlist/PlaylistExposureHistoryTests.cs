@@ -255,8 +255,43 @@ public sealed class PlaylistExposureHistoryTests
         Assert.Equal(before, files.File.ReadAllText(OwnerPath));
         Assert.False(files.File.Exists(OwnerPath + ".pending"));
         selection.GeneratedAt = Start;
-        history.ReplayPublished(Owner, receipt);
+        Assert.Throws<ArgumentException>(() => history.ReplayPublished(Owner, receipt));
+        history.ReplayPublished(Owner, new PlaylistExposureHistory.Publication(receipt.Playlist, Start, [First], [First.LibraryId], selection));
         Assert.Equal(Start, new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText).LastPublishedSelection(Owner)!.GeneratedAt);
+    }
+
+    [Fact]
+    public async Task DetachedPredictionPreparationDoesNotHoldTheGlobalHistoryGate()
+    {
+        using var preparing = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var history = new PlaylistExposureHistory
+        {
+            Clock = new Clock(Start),
+            BeforePredictionEncoding = () =>
+            {
+                preparing.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            }
+        };
+        var selection = new RecommendationResult { UserId = Owner, GeneratedAt = Start, Recommendations = [new() { ItemId = First.LibraryId, TitleMetadata = new() { TmdbId = First.TmdbId, FetchedAtUtc = Start.AddDays(-1), Overview = new string('x', 64 * 1024) } }] };
+        var receipt = new PlaylistExposureHistory.Publication(Guid.NewGuid(), Start, [First], [First.LibraryId], selection);
+        var publishing = Task.Run(() => history.ReplayPublished(Owner, receipt), TestContext.Current.CancellationToken);
+        try
+        {
+            Assert.True(preparing.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            var otherOwner = Guid.NewGuid();
+            var reading = Task.Run(() => history.CapturePenalties(otherOwner, [First]), TestContext.Current.CancellationToken);
+            var penalties = await reading.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken).ConfigureAwait(true);
+            Assert.Equal(0, penalties[First.LibraryId]);
+        }
+        finally
+        {
+            release.Set();
+            await publishing.ConfigureAwait(true);
+        }
+
+        Assert.Equal(Start, history.LastPublishedSelection(Owner)!.GeneratedAt);
     }
 
     [Theory]
@@ -332,22 +367,7 @@ public sealed class PlaylistExposureHistoryTests
         var active = false;
         var failMain = pendingOnly;
         var clock = new Clock(Start);
-        void Delete(string path)
-        {
-            if (cleanupFails && path.EndsWith(".pruning", StringComparison.Ordinal)) throw new IOException("veto cleanup unavailable");
-            files.File.Delete(path);
-        }
-
-        var history = new PlaylistExposureHistory(DirectoryPath, files, (path, text) =>
-        {
-            if (failMain && path == OwnerPath) throw new IOException("first publication cannot commit");
-            files.File.WriteAllText(path, text);
-            if (path.EndsWith(".pruning", StringComparison.Ordinal) && JsonNode.Parse(text)!["Confirmed"]!.GetValue<bool>())
-            {
-                active = true;
-                if (confirmationThrows) throw new IOException("confirmation persisted before the failure");
-            }
-        }, delete: Delete) { Clock = clock };
+        var history = ConfirmationPruneHistory(files, clock, () => failMain, () => active = true, cleanupFails, confirmationThrows);
         if (pendingOnly) Assert.Throws<IOException>(() => history.RecordPublished(Owner, Guid.NewGuid(), [First]));
         else history.RecordPublished(Owner, Guid.NewGuid(), [First]);
         var source = pendingOnly ? OwnerPath + ".pending" : OwnerPath;
@@ -357,7 +377,7 @@ public sealed class PlaylistExposureHistoryTests
         Assert.Equal(before, files.File.ReadAllText(source));
         failMain = false;
         clock.Now = Start.AddDays(7);
-        Assert.Equal(.175, new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText, delete: Delete) { Clock = clock }.CapturePenalties(Owner, [First])[First.LibraryId], 12);
+        Assert.Equal(.175, new PlaylistExposureHistory(DirectoryPath, files, files.File.WriteAllText, delete: path => DeleteVetoMarker(files, cleanupFails, path)) { Clock = clock }.CapturePenalties(Owner, [First])[First.LibraryId], 12);
         Assert.Equal(.175, history.CapturePenalties(Owner, [First])[First.LibraryId], 12);
     }
 
@@ -382,39 +402,11 @@ public sealed class PlaylistExposureHistoryTests
     {
         ArgumentNullException.ThrowIfNull(fault);
         var files = new MockFileSystem();
-        var armed = false;
-        var failOnce = true;
-        var history = new PlaylistExposureHistory(DirectoryPath, files, (path, text) =>
-        {
-            if (!armed && pendingOnly && path == OwnerPath) throw new IOException("first publication pending");
-            files.File.WriteAllText(path, text);
-        }, delete: path =>
-        {
-            var target = fault switch
-            {
-                "pending-delete" => OwnerPath + ".pending",
-                "required-delete" => OwnerPath + ".required",
-                "retired-before" or "retired-after" => OwnerPath + ".retired",
-                "marker-before" or "marker-after" => OwnerPath + ".pruning",
-                _ => string.Empty
-            };
-            if (armed && failOnce && path == target)
-            {
-                failOnce = false;
-                if (fault.EndsWith("after", StringComparison.Ordinal)) files.File.Delete(path);
-                throw new IOException("cleanup interrupted");
-            }
-
-            files.File.Delete(path);
-        }, move: (source, target) =>
-        {
-            if (armed && failOnce && fault == "before-retire") { failOnce = false; throw new IOException("retirement not started"); }
-            files.File.Move(source, target);
-            if (armed && failOnce && fault == "after-retire") { failOnce = false; throw new IOException("retirement started"); }
-        }) { Clock = new Clock(Start) };
+        var interruptions = new PruneInterruption(files, pendingOnly, fault);
+        var history = new PlaylistExposureHistory(DirectoryPath, files, interruptions.Write, delete: interruptions.Delete, move: interruptions.Move) { Clock = new Clock(Start) };
         if (pendingOnly) Assert.Throws<IOException>(() => history.RecordPublished(Owner, Guid.NewGuid(), [First]));
         else history.RecordPublished(Owner, Guid.NewGuid(), [First]);
-        armed = true;
+        interruptions.Armed = true;
         Assert.Throws<IOException>(() => history.PruneInactive(new HashSet<Guid>(), _ => true));
         var expected = fault == "before-retire" ? .30 : 0;
         Assert.Equal(expected, history.CapturePenalties(Owner, [First])[First.LibraryId]);
@@ -635,6 +627,63 @@ public sealed class PlaylistExposureHistoryTests
 
     private static string DirectoryPath => Path.GetFullPath(Path.Join(Path.GetTempPath(), "playlist-exposure-tests"));
     private static string OwnerPath => Path.Join(DirectoryPath, Owner.ToString("N") + ".json");
+
+    private static PlaylistExposureHistory ConfirmationPruneHistory(MockFileSystem files, TimeProvider clock, Func<bool> failMain, Action reenable, bool cleanupFails, bool confirmationThrows)
+        => new(DirectoryPath, files, (path, text) =>
+        {
+            if (failMain() && path == OwnerPath) throw new IOException("first publication cannot commit");
+            files.File.WriteAllText(path, text);
+            if (path.EndsWith(".pruning", StringComparison.Ordinal) && JsonNode.Parse(text)!["Confirmed"]!.GetValue<bool>())
+            {
+                reenable();
+                if (confirmationThrows) throw new IOException("confirmation persisted before the failure");
+            }
+        }, delete: path => DeleteVetoMarker(files, cleanupFails, path)) { Clock = clock };
+
+    private static void DeleteVetoMarker(MockFileSystem files, bool cleanupFails, string path)
+    {
+        if (cleanupFails && path.EndsWith(".pruning", StringComparison.Ordinal)) throw new IOException("veto cleanup unavailable");
+        files.File.Delete(path);
+    }
+
+    private sealed class PruneInterruption(MockFileSystem files, bool pendingOnly, string fault)
+    {
+        private bool _failOnce = true;
+        internal bool Armed { get; set; }
+
+        internal void Write(string path, string text)
+        {
+            if (!Armed && pendingOnly && path == OwnerPath) throw new IOException("first publication pending");
+            files.File.WriteAllText(path, text);
+        }
+
+        internal void Delete(string path)
+        {
+            var target = fault switch
+            {
+                "pending-delete" => OwnerPath + ".pending",
+                "required-delete" => OwnerPath + ".required",
+                "retired-before" or "retired-after" => OwnerPath + ".retired",
+                "marker-before" or "marker-after" => OwnerPath + ".pruning",
+                _ => string.Empty
+            };
+            if (Armed && _failOnce && path == target)
+            {
+                _failOnce = false;
+                if (fault.EndsWith("after", StringComparison.Ordinal)) files.File.Delete(path);
+                throw new IOException("cleanup interrupted");
+            }
+
+            files.File.Delete(path);
+        }
+
+        internal void Move(string source, string target)
+        {
+            if (Armed && _failOnce && fault == "before-retire") { _failOnce = false; throw new IOException("retirement not started"); }
+            files.File.Move(source, target);
+            if (Armed && _failOnce && fault == "after-retire") { _failOnce = false; throw new IOException("retirement started"); }
+        }
+    }
 
     private sealed class Clock(DateTime now) : TimeProvider
     {

@@ -1149,6 +1149,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             CollaborativeMax = collaborativeMax,
             AverageYear = averageYear,
             PreferredStudios = preferredStudios,
+            ProducerPreferences = ProducerPreferenceProfile.Create(userProfile, producerMetadata, scoringAt),
             PreferredPeople = preferredPeople,
             PreferredPeopleWeights = preferredPeopleWeights,
             CreditPreferences = creditPreferences,
@@ -1741,6 +1742,7 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             IsAbandoned = isAbandoned,
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
+            ProducerAffinity = context.ProducerPreferences.Affinity(content.TitleMetadata, context.ScoringAt, genres, content.OwnTags),
             SeriesAffinity = seriesAffinity,
             PopularityScore = popularityScore,
             DayOfWeekAffinity = TemporalFeatures.ComputeDayOfWeekAffinity(genres, context.Profile, context.ScoringAt, candidate.Id, candidate is Series ? candidate.Id : null),
@@ -1783,7 +1785,8 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         features.GenreUnderexposure = underexposure;
         features.GenreDominanceRatio = dominanceRatio;
         features.GenreAffinityGap = affinityGap;
-        context.CreditPreferences.Apply(features, content.Credits);
+        features.HasProducerMetadata = features.ProducerAffinity.HasValue;
+        context.CreditPreferences.Apply(features, content.Credits, genres, content.TitleMetadata, content.OwnTags);
 
         context.ContentFit.Apply(features, genres, content.OwnTags, content.OfficialRating, context.GenrePreferences, content.TitleMetadata);
         features.CollectionContinuationSupport = context.CollectionContinuation.TryGetValue(candidate.Id, out var continuationSupport) ? continuationSupport : null;
@@ -3348,6 +3351,9 @@ public sealed class Engine : IRecommendationEngine, IDisposable
 
         /// <summary>Gets the preferred studios used by features and reasons.</summary>
         public required HashSet<string> PreferredStudios { get; init; }
+
+        /// <summary>Gets captured, title-balanced production-company and content-context evidence.</summary>
+        public ProducerPreferenceProfile ProducerPreferences { get; init; } = ProducerPreferenceProfile.Empty;
 
         /// <summary>Gets the preferred people used by readable reasons.</summary>
         public required HashSet<string> PreferredPeople { get; init; }

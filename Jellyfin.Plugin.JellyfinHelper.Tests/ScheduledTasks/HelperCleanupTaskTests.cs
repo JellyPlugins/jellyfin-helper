@@ -109,26 +109,10 @@ public class HelperCleanupTaskTests
         _traktDiscoveryMock = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>();
 
         _task = new HelperCleanupTask(
-            libraryManagerMock.Object,
-            fileSystemMock.Object,
-            TestMockFactory.CreatePluginLogService(),
-            loggerFactoryMock.Object,
-            statisticsServiceMock.Object,
-            cacheServiceMock.Object,
-            growthServiceMock.Object,
-            configHelperMock.Object,
-            trackingServiceMock.Object,
-            trashServiceMock.Object,
-            linkRepairServiceMock.Object,
-            _seerrServiceMock.Object,
-            TestMockFactory.CreateSecretProtector(),
-            userActivityInsightsMock.Object,
-            userActivityCacheMock.Object,
-            recsEngineMock.Object,
-            recsCacheMock.Object,
-            _playlistServiceMock.Object,
-            _seerrDiscoveryServiceMock.Object,
-            _traktDiscoveryMock.Object);
+            new(libraryManagerMock.Object, fileSystemMock.Object, TestMockFactory.CreatePluginLogService(), loggerFactoryMock.Object, statisticsServiceMock.Object, cacheServiceMock.Object, growthServiceMock.Object),
+            new(configHelperMock.Object, trackingServiceMock.Object, trashServiceMock.Object, linkRepairServiceMock.Object, _seerrServiceMock.Object, TestMockFactory.CreateSecretProtector()),
+            new(userActivityInsightsMock.Object, userActivityCacheMock.Object),
+            new(recsEngineMock.Object, recsCacheMock.Object, _playlistServiceMock.Object, _seerrDiscoveryServiceMock.Object, _traktDiscoveryMock.Object));
     }
 
     [Fact]

@@ -158,9 +158,7 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
     /// </param>
     /// <param name="neural">Optional neural (MLP) sub-strategy. When provided, it is blended in after sufficient training data is available.</param>
     /// <param name="statePath">Optional file path for persisting ensemble state.</param>
-    /// <param name="alphaMin">Minimum blending factor.</param>
-    /// <param name="alphaMax">Maximum blending factor.</param>
-    /// <param name="genrePenaltyFloor">Minimum genre penalty multiplier.</param>
+    /// <param name="blendBounds">Cohesive blend and genre-penalty bounds; null uses the existing defaults.</param>
     /// <param name="logger">Optional logger for training diagnostics.</param>
     /// <param name="ownsNeural">
     ///     Whether this instance owns the neural sub-strategy's lifetime. When <c>true</c> (the default),
@@ -173,9 +171,7 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
         HeuristicScoringStrategy heuristic,
         NeuralScoringStrategy? neural = null,
         string? statePath = null,
-        double alphaMin = DefaultAlphaMin,
-        double alphaMax = DefaultAlphaMax,
-        double genrePenaltyFloor = DefaultGenrePenaltyFloor,
+        EnsembleBlendBounds? blendBounds = null,
         ILogger? logger = null,
         bool ownsNeural = true)
     {
@@ -191,9 +187,10 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
                 nameof(heuristic));
         }
 
-        _alphaMin = Math.Clamp(alphaMin, 0.0, 1.0);
-        _alphaMax = Math.Clamp(alphaMax, _alphaMin, 1.0);
-        _genrePenaltyFloor = Math.Clamp(genrePenaltyFloor, 0.0, 1.0);
+        var bounds = blendBounds ?? EnsembleBlendBounds.FromConfiguration(null);
+        _alphaMin = Math.Clamp(bounds.AlphaMin, 0.0, 1.0);
+        _alphaMax = Math.Clamp(bounds.AlphaMax, _alphaMin, 1.0);
+        _genrePenaltyFloor = Math.Clamp(bounds.GenrePenaltyFloor, 0.0, 1.0);
         _alpha = _alphaMin;
 
         _learned = learned;
@@ -226,9 +223,7 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
             new HeuristicScoringStrategy(genrePenaltyFloor: 1.0), // disable penalty in sub-strategy
             neural: null,
             statePath: DeriveStatePath(weightsPath),
-            alphaMin: alphaMin,
-            alphaMax: alphaMax,
-            genrePenaltyFloor: genrePenaltyFloor)
+            blendBounds: new(alphaMin, alphaMax, genrePenaltyFloor))
     {
     }
 

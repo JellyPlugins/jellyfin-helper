@@ -394,7 +394,7 @@ public sealed class TitleMetadataCache
     public bool TryBeginRefresh(PluginConfiguration config, int tmdbId, string mediaType)
         => TryBeginRefresh(config, tmdbId, mediaType, MetadataLanguage);
 
-    private bool TryBeginRefresh(PluginConfiguration config, int tmdbId, string mediaType, string? language)
+    private bool TryBeginRefresh(PluginConfiguration config, int tmdbId, string mediaType, string? language, bool requireScoringRefresh = true)
     {
         ArgumentNullException.ThrowIfNull(config);
         if (tmdbId <= 0 || mediaType is not (MovieMediaType or "tv"))
@@ -405,7 +405,7 @@ public sealed class TitleMetadataCache
         var key = Key(config, tmdbId, mediaType, language);
         lock (_gate)
         {
-            if ((_entries.TryGetValue(key, out var snapshot) && HasRecentScoringFields(snapshot, Now))
+            if ((requireScoringRefresh && _entries.TryGetValue(key, out var snapshot) && HasRecentScoringFields(snapshot, Now))
                 || (_attempts.TryGetValue(key, out var attempted) && attempted > Now.AddMinutes(-15)))
             {
                 return false;
@@ -706,13 +706,13 @@ public sealed class TitleMetadataCache
     internal bool DispatchRefresh(PluginConfiguration config, int id, string mediaType, string? language)
         => DispatchRefresh(config, id, mediaType, language, out _);
 
-    internal bool DispatchRefresh(PluginConfiguration config, int id, string mediaType, string? language, out DateTime attemptedAtUtc)
+    internal bool DispatchRefresh(PluginConfiguration config, int id, string mediaType, string? language, out DateTime attemptedAtUtc, bool requireScoringRefresh = true)
     {
         lock (_gate)
         {
             var key = Key(config, id, mediaType, language);
             attemptedAtUtc = default;
-            if (!_reservations.Remove(key) || !TryBeginRefresh(config, id, mediaType, language))
+            if (!_reservations.Remove(key) || !TryBeginRefresh(config, id, mediaType, language, requireScoringRefresh))
             {
                 return false;
             }

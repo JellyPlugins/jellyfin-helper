@@ -417,44 +417,7 @@ public sealed class PluginTests : IDisposable
         var foreign = new List<string>();
         foreach (var root in roots)
         {
-            Directory.CreateDirectory(root);
-            foreach (var name in new[]
-            {
-                "title-metadata-v1.json", "recommendation-choice-history-v1.json", "training-observation-identities.json", "training-observation-identities.json.required",
-                "jellyfin-helper-growth-timeline.json", "jellyfin-helper-growth-baseline.json", "jellyfin-helper-discovery-feedback.json",
-                "ensemble_state.json.accepted-model.json", "ensemble_state.json.accepted-model.json.history.0.json",
-                "ensemble_state.json.assessment.json", "ensemble_state.json.acceptance-ledger.txt",
-                $"ensemble_state_{Guid.NewGuid():N}.json.accepted-model.json.history.1.json", $"title-metadata-v1.json.{Guid.NewGuid():N}.tmp"
-            })
-            {
-                var path = Path.Join(root, name);
-                File.WriteAllText(path, "owned historical data");
-                files.Add(path);
-            }
-
-            foreach (var directory in PluginDataManifest.Directories)
-            {
-                var path = Path.Join(root, directory);
-                Directory.CreateDirectory(path);
-                var name = directory == "keys" ? $"key-{Guid.NewGuid():D}.xml" : $"{Guid.NewGuid():N}.json";
-                var data = Path.Join(path, name);
-                File.WriteAllText(data, "owned recovery/key data");
-                var temporary = Path.Join(path, directory == "keys" ? $"{Guid.NewGuid():D}.tmp" : $"{Guid.NewGuid():N}.json.{Guid.NewGuid():N}.tmp");
-                File.WriteAllText(temporary, "owned atomic remainder");
-                var retainedWithoutInventory = PluginDataManifest.IsPlaylistEvidenceDirectory(directory) || (root == _dataPath && directory == "keys");
-                (retainedWithoutInventory ? foreign : files).Add(data);
-                (retainedWithoutInventory ? foreign : files).Add(temporary);
-                var manual = Path.Join(path, "manual-note.txt");
-                File.WriteAllText(manual, "preserve");
-                foreign.Add(manual);
-            }
-
-            foreach (var name in new[] { "jellyfin-helper-user-export.json", "jellyfin-helper-cleanup-tracking.json" })
-            {
-                var unrelated = Path.Join(root, name);
-                File.WriteAllText(unrelated, "preserve");
-                foreign.Add(unrelated);
-            }
+            SeedUninstallArtifacts(root, files, foreign);
         }
 
         var official = Path.Join(_dataPath, "Trakt.xml");
@@ -464,6 +427,50 @@ public sealed class PluginTests : IDisposable
         Assert.All(files, file => Assert.False(File.Exists(file), file));
         Assert.All(foreign, file => Assert.True(File.Exists(file), file));
         Assert.Equal("foreign tokens", File.ReadAllText(official));
+    }
+
+    private void SeedUninstallArtifacts(string root, List<string> owned, List<string> foreign)
+    {
+        Directory.CreateDirectory(root);
+        foreach (var name in new[]
+        {
+            "title-metadata-v1.json", "recommendation-choice-history-v1.json", "training-observation-identities.json", "training-observation-identities.json.required",
+            "jellyfin-helper-growth-timeline.json", "jellyfin-helper-growth-baseline.json", "jellyfin-helper-discovery-feedback.json",
+            "ensemble_state.json.accepted-model.json", "ensemble_state.json.accepted-model.json.history.0.json",
+            "ensemble_state.json.assessment.json", "ensemble_state.json.acceptance-ledger.txt",
+            $"ensemble_state_{Guid.NewGuid():N}.json.accepted-model.json.history.1.json", $"title-metadata-v1.json.{Guid.NewGuid():N}.tmp"
+        })
+        {
+            var path = Path.Join(root, name);
+            File.WriteAllText(path, "owned historical data");
+            owned.Add(path);
+        }
+
+        foreach (var directory in PluginDataManifest.Directories) SeedRecoveryDirectory(root, directory, owned, foreign);
+        foreach (var name in new[] { "jellyfin-helper-user-export.json", "jellyfin-helper-cleanup-tracking.json" })
+        {
+            var path = Path.Join(root, name);
+            File.WriteAllText(path, "preserve");
+            foreign.Add(path);
+        }
+    }
+
+    private void SeedRecoveryDirectory(string root, string directory, List<string> owned, List<string> foreign)
+    {
+        var path = Path.Join(root, directory);
+        Directory.CreateDirectory(path);
+        var name = directory == "keys" ? $"key-{Guid.NewGuid():D}.xml" : $"{Guid.NewGuid():N}.json";
+        var data = Path.Join(path, name);
+        File.WriteAllText(data, "owned recovery/key data");
+        var temporary = Path.Join(path, directory == "keys" ? $"{Guid.NewGuid():D}.tmp" : $"{Guid.NewGuid():N}.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(temporary, "owned atomic remainder");
+        var retained = PluginDataManifest.IsPlaylistEvidenceDirectory(directory) || (root == _dataPath && directory == "keys");
+        var destinations = retained ? foreign : owned;
+        destinations.Add(data);
+        destinations.Add(temporary);
+        var manual = Path.Join(path, "manual-note.txt");
+        File.WriteAllText(manual, "preserve");
+        foreign.Add(manual);
     }
 
     [Theory]

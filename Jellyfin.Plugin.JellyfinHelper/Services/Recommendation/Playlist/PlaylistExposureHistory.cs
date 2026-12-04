@@ -64,6 +64,8 @@ internal sealed class PlaylistExposureHistory
     /// <summary>Gets verified current managed playlists for first-load recovery, never manual playlists or undated guesses.</summary>
     internal Func<Guid, IReadOnlyList<Publication>>? RecoverPublished { get; init; }
 
+    internal Action? BeforePredictionEncoding { get; init; }
+
     internal IReadOnlyDictionary<Guid, double> CapturePenalties(Guid owner, IReadOnlyList<Title> current)
     {
         lock (_gate)
@@ -108,18 +110,20 @@ internal sealed class PlaylistExposureHistory
     /// <param name="owner">The verified publication owner.</param>
     /// <param name="receipt">The durable verified publication.</param>
     internal void ReplayPublished(Guid owner, Publication receipt)
-        => Record(owner, receipt.Playlist, receipt.Titles, receipt.PublishedAtUtc, committedReceipt: true, receipt.Selection);
+        => Record(owner, receipt.Playlist, receipt.Titles, receipt.PublishedAtUtc, committedReceipt: true, receipt.Prediction);
 
     /// <summary>Gets the latest actual playlist prediction inputs, never the generic API candidate pool.</summary>
     /// <param name="owner">The current verified owner.</param>
     /// <returns>A detached published selection or null when no prediction snapshot exists.</returns>
     internal RecommendationResult? LastPublishedSelection(Guid owner)
     {
+        PlaylistPredictionCodec.PreparedPrediction? selection;
         lock (_gate)
         {
-            var selection = Load(owner).LastSelection;
-            return selection is null ? null : CloneSelection(selection);
+            selection = Load(owner).LastSelection;
         }
+
+        return selection?.CloneSelection();
     }
 
     /// <summary>Shares prediction-snapshot readability between admission, persistence and readback; committed dates may outlive a clock correction.</summary>
@@ -131,18 +135,26 @@ internal sealed class PlaylistExposureHistory
             && selection.Recommendations is { Count: <= 100 } && selection.Recommendations.All(item => item is not null)
             && (selection.TrainingContrasts is null || selection.TrainingContrasts.All(item => item is not null)));
 
-    private void Record(Guid owner, Guid playlist, IReadOnlyList<Title> actualTitles, DateTime? publishedAtUtc, bool committedReceipt, RecommendationResult? selection = null)
+    private void Record(Guid owner, Guid playlist, IReadOnlyList<Title> actualTitles, DateTime? publishedAtUtc, bool committedReceipt, PlaylistPredictionCodec.PreparedPrediction? selection = null)
     {
         if (playlist == Guid.Empty)
         {
             throw new ArgumentException("A verified published playlist identity is required.", nameof(playlist));
         }
 
-        if (!IsReadableSelection(owner, selection))
+        if (selection?.IsReadable(owner) == false)
         {
             throw new ArgumentException("Publication predictions must be dated and readable for their verified owner.", nameof(selection));
         }
 
+        // Encoding belongs to the detached receipt, never the global history gate.
+        // Loaded/pending history only reads or writes its already prepared bytes.
+        if (selection is not null)
+        {
+            BeforePredictionEncoding?.Invoke();
+        }
+
+        var prepared = selection?.ForStorage();
         lock (_gate)
         {
             var state = Load(owner);
@@ -162,7 +174,7 @@ internal sealed class PlaylistExposureHistory
                 }
             }
 
-            Publish(owner, state, Bounded(next), selection ?? state.LastSelection);
+            Publish(owner, state, Bounded(next), prepared ?? state.LastSelection);
         }
     }
 
@@ -499,7 +511,7 @@ internal sealed class PlaylistExposureHistory
             || !HasValidChecksum(stored, contents)
             || stored.Entries.Any(pair => pair.Value is null || pair.Key != pair.Value.Item.LibraryId || !IsValid(pair.Value.Item) || pair.Value.Playlist == Guid.Empty
                 || pair.Value.PublishedAtUtc <= DateTime.UnixEpoch)
-            || !IsReadableSelection(owner, stored.Selection)
+            || stored.Selection?.IsReadable(owner) == false
             || Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(stored, PlaylistPredictionCodec.HistorySizingOptions)) > _maximumBytes)
         {
             throw new IOException("Playlist exposure history integrity validation failed.");
@@ -508,20 +520,19 @@ internal sealed class PlaylistExposureHistory
         return stored;
     }
 
-    private void Publish(Guid owner, OwnerState state, Dictionary<Guid, Exposure> entries, RecommendationResult? selection)
+    private void Publish(Guid owner, OwnerState state, Dictionary<Guid, Exposure> entries, PlaylistPredictionCodec.PreparedPrediction? selection)
     {
         if (entries.Count == state.Entries.Count && entries.All(pair => state.Entries.GetValueOrDefault(pair.Key) == pair.Value) && state.Checksum is not null && ReferenceEquals(selection, state.LastSelection))
         {
             return;
         }
 
-        var captured = selection is null ? null : CloneSelection(selection);
-        if (!IsReadableSelection(owner, captured))
+        if (selection?.IsReadable(owner) == false)
         {
             throw new IOException("Playlist prediction snapshot changed before durable publication.");
         }
 
-        var envelope = new Envelope(3, owner, DigestPublication(entries, captured), entries, state.Checksum, captured);
+        var envelope = new Envelope(3, owner, DigestPublication(entries, selection), entries, state.Checksum, selection);
         var contents = JsonSerializer.Serialize(envelope, PlaylistPredictionCodec.HistoryOptions);
         if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, PlaylistPredictionCodec.HistorySizingOptions)) > _maximumBytes
             || Encoding.UTF8.GetByteCount(contents) > _maximumBytes)
@@ -594,8 +605,8 @@ internal sealed class PlaylistExposureHistory
     private static string Digest(Dictionary<Guid, Exposure> entries)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entries.OrderBy(pair => pair.Key)))));
 
-    private static string DigestPublication(Dictionary<Guid, Exposure> entries, RecommendationResult? selection)
-        => PlaylistPublicationChecksum.Compute(JsonSerializer.Serialize(entries.OrderBy(pair => pair.Key)), selection);
+    private static string DigestPublication(Dictionary<Guid, Exposure> entries, PlaylistPredictionCodec.PreparedPrediction? selection)
+        => PlaylistPublicationChecksum.ComputePrepared(JsonSerializer.Serialize(entries.OrderBy(pair => pair.Key)), selection);
 
     private static bool HasValidChecksum(Envelope envelope, string contents)
     {
@@ -614,16 +625,18 @@ internal sealed class PlaylistExposureHistory
         return PlaylistPublicationChecksum.MatchesLegacy(JsonSerializer.Serialize(envelope.Entries.OrderBy(pair => pair.Key)), selection, envelope.Checksum);
     }
 
-    private static RecommendationResult CloneSelection(RecommendationResult selection)
-        => JsonSerializer.Deserialize<RecommendationResult>(JsonSerializer.Serialize(selection, JsonDefaults.Options), JsonDefaults.Options)!;
-
     internal readonly record struct Title(Guid LibraryId, int TmdbId, bool IsSeries);
 
-    internal sealed record Publication(Guid Playlist, DateTime PublishedAtUtc, IReadOnlyList<Title> Titles, IReadOnlyList<Guid>? PublishedItems = null, RecommendationResult? Selection = null);
+    internal sealed record Publication(Guid Playlist, DateTime PublishedAtUtc, IReadOnlyList<Title> Titles, IReadOnlyList<Guid>? PublishedItems = null, RecommendationResult? Selection = null)
+    {
+        internal PlaylistPredictionCodec.PreparedPrediction? Prediction { get; init; } = Selection is null ? null : PlaylistPredictionCodec.Capture(Selection);
+
+        public RecommendationResult? Selection => Prediction?.CloneSelection();
+    }
 
     private sealed record Exposure(Title Item, DateTime PublishedAtUtc, Guid Playlist);
 
-    private sealed record Envelope(int Version, Guid Owner, string Checksum, Dictionary<Guid, Exposure> Entries, string? PreviousChecksum, RecommendationResult? Selection = null);
+    private sealed record Envelope(int Version, Guid Owner, string Checksum, Dictionary<Guid, Exposure> Entries, string? PreviousChecksum, PlaylistPredictionCodec.PreparedPrediction? Selection = null);
 
     private sealed record PendingPublication(Envelope Envelope, string Contents);
 
@@ -634,6 +647,6 @@ internal sealed class PlaylistExposureHistory
         internal Dictionary<Guid, Exposure> Entries { get; set; } = [];
         internal string? Checksum { get; set; }
         internal PendingPublication? Pending { get; set; }
-        internal RecommendationResult? LastSelection { get; set; }
+        internal PlaylistPredictionCodec.PreparedPrediction? LastSelection { get; set; }
     }
 }

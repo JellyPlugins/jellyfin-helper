@@ -68,11 +68,7 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         _neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         _ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, _neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, _neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
 
         var libraryManager = TestMockFactory.CreateLibraryManager();
         libraryManager.Setup(lm => lm.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([]);
@@ -89,17 +85,9 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
         _perUserRegistry = perUserRegistry;
 
         _sut = new SeerrDiscoveryService(
-            httpFactory.Object,
-            new Mock<IWatchHistoryService>().Object,
-            new Mock<IArrIntegrationService>().Object,
-            libraryManager.Object,
-            perUserRegistry,
-            _cache,
-            _feedbackStore.Object,
-            pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-            new Mock<ILogger<SeerrDiscoveryService>>().Object);
+            new(httpFactory.Object, new Mock<IWatchHistoryService>().Object, new Mock<IArrIntegrationService>().Object, libraryManager.Object),
+            new(perUserRegistry, _cache, _feedbackStore.Object),
+            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
     }
 
     public void Dispose()

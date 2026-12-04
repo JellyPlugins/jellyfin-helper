@@ -256,7 +256,7 @@ public sealed class TrainingPipelineIntegrityTests
         var item = Guid.NewGuid();
         var cached = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [new RecommendedItem { ItemId = item, ItemType = "Movie", ScoringFeatures = new CandidateFeatures() }] };
         var metadata = new LibraryItemMetadata(new Dictionary<Guid, IReadOnlyList<string>>(), new Dictionary<Guid, IReadOnlyList<string>>(), new Dictionary<Guid, IReadOnlyList<Guid>>(), new Dictionary<Guid, int> { [item] = 555 });
-        var result = TrainingDataBuilder.BuildExamples([cached], [new UserWatchProfile { UserId = user }], null, null, null, metadata, null, CancellationToken.None);
+        var result = TrainingDataBuilder.BuildExamples([cached], [new UserWatchProfile { UserId = user }], null, null, null, (metadata, null), CancellationToken.None);
         var contrast = Assert.Single(result.Examples);
         Assert.Equal(TrainingExample.CreateProviderObservationId(user, 555, "movie"), contrast.ObservationId);
         Assert.False(contrast.IsContrastSample);

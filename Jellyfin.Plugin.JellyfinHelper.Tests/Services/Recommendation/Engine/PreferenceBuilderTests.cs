@@ -885,8 +885,9 @@ public class PreferenceBuilderTests
         // Anchor is the vector max, so it normalises to 1.0.
         Assert.InRange(anchorWeight, 0.999, 1.0001);
 
-        // Fringe must sit inside the "with-floor" range. The lower bound 0.03 is strictly higher than the ~0.010 a floor-less implementation would produce, so a regression that drops or zeroes ProgressionFloor fails this test.
-        Assert.InRange(fringeWeight, 0.03, 0.07);
+        // Both series are one title: five completed anchor episodes do not count
+        // as five independent preferences. The unchanged progression floor still applies.
+        Assert.Equal((.3 + (.05 * 1.2)) / 1.5, fringeWeight, precision: 12);
 
         Assert.True(anchorWeight > fringeWeight,
             "Fully-completed anchor series must still out-weigh an abandoned one.");
@@ -1816,11 +1817,8 @@ public class PreferenceBuilderTests
             $"Zero-total series must use the neutral 1.0 multiplier, not the ceiling. Got zeroRatio={zeroRatio:F4}, mappedRatio={mappedRatio:F4}");
     }
 
-    // The direct-vector loop skips phantom-series rows, but ExpandGenreProximity has no phantom guard,
-    // so a genre appearing ONLY on phantom rows can still be inserted as a new proximity entry.
-
     [Fact]
-    public void BuildGenrePreferenceVector_PhantomMultiGenreRows_InsertNewProximityGenre()
+    public void UnverifiedPhantomEpisodesCannotManufactureIndependentGenreProximity()
     {
         var liveSeries = Guid.NewGuid();
         var phantomSeries = Guid.NewGuid();
@@ -1842,7 +1840,8 @@ public class PreferenceBuilderTests
             });
         }
 
-        // Phantom rows: their series is absent from counts so the direct-vector loop skips them, but ExpandGenreProximity has no phantom guard, so Action<->Ghost co-occurs and Ghost (never a direct entry) is inserted via the new-genre proximity path.
+        // Missing current series totals and no provider identity cannot establish
+        // independent allowed titles, either directly or through proximity.
         for (var i = 0; i < 3; i++)
         {
             profile.WatchedItems.Add(new WatchedItemInfo
@@ -1857,9 +1856,7 @@ public class PreferenceBuilderTests
 
         var vector = PreferenceBuilder.BuildGenrePreferenceVector(profile, counts);
 
-        // Ghost never contributed a direct row (all its rows are phantom), yet proximity inserts it.
-        Assert.True(vector.TryGetValue("Ghost", out var ghostWeight), "Ghost must be inserted via the new-genre proximity path.");
-        Assert.InRange(ghostWeight, 0.0000001, 1.0);
+        Assert.DoesNotContain("Ghost", vector.Keys);
 
         // Vector stays max-normalized.
         var max = vector.Values.Max();

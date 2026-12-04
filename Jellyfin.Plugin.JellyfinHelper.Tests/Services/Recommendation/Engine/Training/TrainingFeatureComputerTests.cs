@@ -758,25 +758,8 @@ public class TrainingFeatureComputerTests
             episodes,
             seriesId,
             profile,
-            genrePreferences,
-            new Dictionary<Guid, double>(),
-            0.0,
-            2020.0,
-            exposure,
-            new Dictionary<Guid, HashSet<string>>(),
-            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            new Dictionary<string, double>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow,
-            seriesAffinityContext: context,
-            parentSeriesRating: parentRating);
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020,
+                OrganicFallbackTimestamp = DateTime.UtcNow, SeriesAffinityContext = context, ParentSeriesRating = parentRating });
 
         return Assert.Single(examples);
     }
@@ -834,10 +817,6 @@ public class TrainingFeatureComputerTests
         var examples = new List<TrainingExample>();
         var genrePreferences = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["Drama"] = 1.0 };
         var exposure = BuildExposure(genrePreferences, profile);
-        var itemStudiosLookup = new Dictionary<Guid, IReadOnlyList<string>>
-        {
-            [seriesId] = new[] { "PremiumStudio" }
-        };
         var itemTagsLookup = new Dictionary<Guid, IReadOnlyList<string>>
         {
             [seriesId] = new[] { "SlowBurn", "PrestigeTV" }
@@ -871,24 +850,10 @@ public class TrainingFeatureComputerTests
             episodes,
             seriesId,
             profile,
-            genrePreferences,
-            coOccurrence: new Dictionary<Guid, double>(),
-            collaborativeMax: 0.0,
-            avgYear: 2020.0,
-            exposure,
-            peopleLookup,
-            preferredPeopleWeights,
-            itemStudiosLookup,
-            preferredStudios,
-            itemTagsLookup,
-            preferredTags,
-            preferredFranchises: new Dictionary<string, double>(),
-            preferredCountries: new Dictionary<string, double>(),
-            preferredInheritedTags: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            preferredWriterWeights: new Dictionary<string, double>(),
-            genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow,
-            seriesMetadata: new TrainingFeatureComputer.SeriesMetadata(ProducerMetadata: new Dictionary<Guid, TitleMetadataSnapshot?> { [seriesId] = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.TestMockFactory.CreateProducerMetadata(1, "PremiumStudio", "tv", episodes.Max(episode => episode.LastPlayedDate)!.Value.AddMinutes(-1)) }));
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020,
+                CachedPeopleLookup = peopleLookup, PreferredPeopleWeights = preferredPeopleWeights, PreferredStudios = preferredStudios,
+                ItemTagsLookup = itemTagsLookup, PreferredTags = preferredTags, OrganicFallbackTimestamp = DateTime.UtcNow,
+                SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(ProducerMetadata: new Dictionary<Guid, TitleMetadataSnapshot?> { [seriesId] = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.TestMockFactory.CreateProducerMetadata(1, "PremiumStudio", "tv", episodes.Max(episode => episode.LastPlayedDate)!.Value.AddMinutes(-1)) }) });
 
         var ex = Assert.Single(examples);
 
@@ -934,12 +899,9 @@ public class TrainingFeatureComputerTests
         TrainingExample Emit(ContentFitProfile? content)
         {
             var output = new List<TrainingExample>();
-            TrainingFeatureComputer.AddAggregatedSeriesExample(output, episodes, series, profile, preferences,
-                coOccurrence: [], collaborativeMax: 0, avgYear: 2020, BuildExposure(preferences, profile),
-                cachedPeopleLookup: [], preferredPeopleWeights: new Dictionary<string, double>(), itemStudiosLookup: [], preferredStudios: [],
-                itemTagsLookup: tags, preferredTags: [], preferredFranchises: new Dictionary<string, double>(), preferredCountries: new Dictionary<string, double>(),
-                preferredInheritedTags: [], preferredWriterWeights: new Dictionary<string, double>(), genreStudioIdf: null,
-                organicFallbackTimestamp: DateTime.UtcNow, seriesMetadata: new TrainingFeatureComputer.SeriesMetadata(ContentFit: content));
+            TrainingFeatureComputer.AddAggregatedSeriesExample(output, episodes, series, profile,
+                new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = preferences, GenreExposure = BuildExposure(preferences, profile), AvgYear = 2020,
+                    ItemTagsLookup = tags, OrganicFallbackTimestamp = DateTime.UtcNow, SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(ContentFit: content) });
             return Assert.Single(output);
         }
 
@@ -970,12 +932,8 @@ public class TrainingFeatureComputerTests
         profile.WatchedItems.Add(new WatchedItemInfo { ItemId = Guid.NewGuid(), Played = true, LastPlayedDate = prediction.AddDays(-2), Genres = ["Adventure"], TitleMetadata = metadata });
         var preferences = new Dictionary<string, double> { ["Adventure"] = 1 };
         var output = new List<TrainingExample>();
-        TrainingFeatureComputer.AddAggregatedSeriesExample(output, episodes, series, profile, preferences,
-            coOccurrence: [], collaborativeMax: 0, avgYear: 2020, BuildExposure(preferences, profile),
-            cachedPeopleLookup: [], preferredPeopleWeights: new Dictionary<string, double>(), itemStudiosLookup: [], preferredStudios: [],
-            itemTagsLookup: [], preferredTags: [], preferredFranchises: new Dictionary<string, double>(), preferredCountries: new Dictionary<string, double>(),
-            preferredInheritedTags: [], preferredWriterWeights: new Dictionary<string, double>(), genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow);
+        TrainingFeatureComputer.AddAggregatedSeriesExample(output, episodes, series, profile,
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = preferences, GenreExposure = BuildExposure(preferences, profile), AvgYear = 2020, OrganicFallbackTimestamp = DateTime.UtcNow });
         var example = Assert.Single(output);
         if (available)
         {
@@ -1006,11 +964,8 @@ public class TrainingFeatureComputerTests
         profile.WatchedItems.Add(prior);
         var preferences = new Dictionary<string, double> { ["Adventure"] = 1 };
         var direct = new List<TrainingExample>();
-        TrainingFeatureComputer.AddAggregatedSeriesExample(direct, episodes, series, profile, preferences,
-            coOccurrence: [], collaborativeMax: 0, avgYear: 2020, BuildExposure(preferences, profile),
-            cachedPeopleLookup: [], preferredPeopleWeights: new Dictionary<string, double>(), itemStudiosLookup: [], preferredStudios: [],
-            itemTagsLookup: [], preferredTags: [], preferredFranchises: new Dictionary<string, double>(), preferredCountries: new Dictionary<string, double>(),
-            preferredInheritedTags: [], preferredWriterWeights: new Dictionary<string, double>(), genreStudioIdf: null, organicFallbackTimestamp: prediction);
+        TrainingFeatureComputer.AddAggregatedSeriesExample(direct, episodes, series, profile,
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = preferences, GenreExposure = BuildExposure(preferences, profile), AvgYear = 2020, OrganicFallbackTimestamp = prediction });
         var expected = Assert.Single(direct);
         Assert.Equal(available, expected.Features.ContentTasteKey.HasValue);
         var prepared = TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples;
@@ -1047,23 +1002,7 @@ public class TrainingFeatureComputerTests
             episodes,
             seriesId,
             profile,
-            genrePreferences,
-            new Dictionary<Guid, double>(),
-            0.0,
-            2020.0,
-            exposure,
-            new Dictionary<Guid, HashSet<string>>(),
-            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            new Dictionary<string, double>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow);
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020, OrganicFallbackTimestamp = DateTime.UtcNow });
 
         var example = Assert.Single(examples);
         Assert.Equal(0.65, example.Label);
@@ -1084,23 +1023,7 @@ public class TrainingFeatureComputerTests
             episodes,
             seriesId,
             profile,
-            genrePreferences,
-            new Dictionary<Guid, double>(),
-            0.0,
-            2020.0,
-            exposure,
-            new Dictionary<Guid, HashSet<string>>(),
-            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            new Dictionary<string, double>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow);
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020, OrganicFallbackTimestamp = DateTime.UtcNow });
 
         var example = Assert.Single(examples);
         Assert.False(example.IsObserved);
@@ -1125,7 +1048,7 @@ public class TrainingFeatureComputerTests
                 SeriesId = seriesId,
                 Played = true,
                 PlayCount = 1,
-                LastPlayedDate = i == 0 ? oldest : (i == 1 ? oldest.AddMonths(1) : newest),
+                LastPlayedDate = i switch { 0 => oldest, 1 => oldest.AddMonths(1), _ => newest },
                 Genres = DramaGenre
             };
             episodes.Add(w);
@@ -1141,23 +1064,7 @@ public class TrainingFeatureComputerTests
             episodes,
             seriesId,
             profile,
-            genrePreferences,
-            new Dictionary<Guid, double>(),
-            0.0,
-            2020.0,
-            exposure,
-            new Dictionary<Guid, HashSet<string>>(),
-            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            new Dictionary<string, double>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow);
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020, OrganicFallbackTimestamp = DateTime.UtcNow });
 
         var example = Assert.Single(examples);
         Assert.Equal(newest, example.GeneratedAtUtc);
@@ -1173,10 +1080,6 @@ public class TrainingFeatureComputerTests
         var examples = new List<TrainingExample>();
         var genrePreferences = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["Drama"] = 1.0 };
         var exposure = BuildExposure(genrePreferences, profile);
-        var itemStudiosLookup = new Dictionary<Guid, IReadOnlyList<string>>
-        {
-            [seriesId] = new[] { "SomeStudio" }
-        };
         var preferredStudios = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // deliberately empty
 
         TrainingFeatureComputer.AddAggregatedSeriesExample(
@@ -1184,23 +1087,8 @@ public class TrainingFeatureComputerTests
             episodes,
             seriesId,
             profile,
-            genrePreferences,
-            new Dictionary<Guid, double>(),
-            0.0,
-            2020.0,
-            exposure,
-            new Dictionary<Guid, HashSet<string>>(),
-            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-            itemStudiosLookup,
-            preferredStudios,
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            new Dictionary<string, double>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(),
-            genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow);
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020,
+                PreferredStudios = preferredStudios, OrganicFallbackTimestamp = DateTime.UtcNow });
 
         var example = Assert.Single(examples);
         Assert.False(example.Features.StudioMatch);
@@ -1248,23 +1136,9 @@ public class TrainingFeatureComputerTests
             episodes,
             seriesId,
             profile,
-            genrePreferences,
-            new Dictionary<Guid, double>(),
-            0.0,
-            2020.0,
-            exposure,
-            new Dictionary<Guid, HashSet<string>>(),
-            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<Guid, IReadOnlyList<string>>(),
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            preferredFranchises,
-            preferredCountries,
-            preferredInheritedTags,
-            preferredWriterWeights,
-            genreStudioIdf: null,
-            organicFallbackTimestamp: DateTime.UtcNow);
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020,
+                PreferredFranchises = preferredFranchises, PreferredCountries = preferredCountries, PreferredInheritedTags = preferredInheritedTags,
+                PreferredWriterWeights = preferredWriterWeights, OrganicFallbackTimestamp = DateTime.UtcNow });
 
         var ex = Assert.Single(examples);
 

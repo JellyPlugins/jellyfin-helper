@@ -69,8 +69,10 @@ public sealed class RecommendationAuditRegressionTests
         var features = ExternalCandidateFeatureBuilder.Build(candidate, context);
 
         Assert.True(features.HasWriterMetadata);
+        Assert.False(features.HasWriterGenreMetadata);
         Assert.True(features.WriterAffinity > 0);
         Assert.True(features.IsExternalFeatureKnown(FeatureIndex.WriterAffinity));
+        Assert.Equal(features.WriterAffinity, features.ToModelVector(Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray())[(int)FeatureIndex.WriterAffinity]);
         Assert.True(HasPersonalEvidence(candidate, features, context));
     }
 
@@ -154,7 +156,9 @@ public sealed class RecommendationAuditRegressionTests
         typeof(SeerrDiscoveryService).GetMethod("ApplyReleaseMetadata", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [candidate, detail]);
         var unchanged = supplied is null or "malformed";
         Assert.Equal(unchanged, candidate.ReleaseDateFromYear);
-        Assert.Equal(unchanged ? original : supplied == "" ? null : DateTime.Parse(supplied!, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal), candidate.EffectiveReleaseDate);
+        DateTime? expectedRelease = original;
+        if (!unchanged) expectedRelease = supplied == "" ? null : DateTime.Parse(supplied!, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal);
+        Assert.Equal(expectedRelease, candidate.EffectiveReleaseDate);
         var features = ExternalCandidateFeatureBuilder.Build(candidate, Context(new UserWatchProfile()));
         Assert.Equal(!unchanged && supplied != "", features.HasRecencyMetadata);
         Assert.True(features.HasYearMetadata);

@@ -72,6 +72,18 @@ public sealed class PlaylistPublicationChecksumTests
     }
 
     [Fact]
+    public void V3DigestPinsScientificNotationAndNonAsciiTextAcrossSerializerUpgrades()
+    {
+        var selection = new RecommendationResult
+        {
+            UserId = Owner, GeneratedAt = At,
+            Recommendations = [new() { ItemId = Title.LibraryId, Name = "Été – 海賊", Score = .00001 }]
+        };
+        Assert.Equal("1E0FF4636EF70E02A4EDA3E45FEB421B409145C0FE921F35E97525E48270CC98",
+            PlaylistPublicationChecksum.Compute("[]", selection));
+    }
+
+    [Fact]
     public void NewReceiptsHaveTheSameChecksumForEquivalentMetadataWithDifferentHashIterationOrders()
     {
         var first = Publish(Selection(new FieldOrderComparer(false)));

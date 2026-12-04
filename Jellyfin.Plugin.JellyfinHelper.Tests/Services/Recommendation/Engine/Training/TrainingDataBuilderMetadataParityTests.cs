@@ -172,8 +172,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
             ProducerMetadata = new Dictionary<Guid, TitleMetadataSnapshot?> { [itemId] = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.TestMockFactory.CreateProducerMetadata(2, "NewStudio", fetchedAt: Anchor.AddDays(-2)) }
         };
 
-        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(
-            results, profiles, discoveryFeedback: null, seriesEpisodeCounts: null, genreStudioIdf: null, libraryMetadata, featureMeans: null, CancellationToken.None);
+        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (libraryMetadata, null), CancellationToken.None);
 
         // The probe rec (2 genres) matches only if the library studio "NewStudio" won over cache "OldStudio".
         var probe = examples.Single(e => e.Features.GenreCount == 2);
@@ -219,8 +218,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
             new Dictionary<Guid, IReadOnlyList<string>>(),
             new Dictionary<Guid, IReadOnlyList<Guid>>());
 
-        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(
-            results, profiles, discoveryFeedback: null, seriesEpisodeCounts: null, genreStudioIdf: null, libraryMetadata, featureMeans: null, CancellationToken.None);
+        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (libraryMetadata, null), CancellationToken.None);
 
         var seriesExample = Assert.Single(examples);
         Assert.Equal(0.65, seriesExample.Label, 9);
@@ -276,8 +274,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
             }
         };
 
-        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(
-            results, profiles, discoveryFeedback: null, seriesEpisodeCounts: null, genreStudioIdf: null, libraryItemMetadata: null, featureMeans: null, CancellationToken.None);
+        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (null, null), CancellationToken.None);
 
         var seriesExample = Assert.Single(examples);
 
@@ -301,8 +298,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
 
         var (shortExamples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, CancellationToken.None);
         var (discoveryOverload, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, discoveryFeedback: null, CancellationToken.None);
-        var (fullNulls, _, _, _) = TrainingDataBuilder.BuildExamples(
-            results, profiles, discoveryFeedback: null, seriesEpisodeCounts: null, genreStudioIdf: null, libraryItemMetadata: null, featureMeans: null, CancellationToken.None);
+        var (fullNulls, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (null, null), CancellationToken.None);
 
         Assert.Equal(fullNulls.Count, shortExamples.Count);
         Assert.Equal(fullNulls.Count, discoveryOverload.Count);
@@ -343,8 +339,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
             new Dictionary<Guid, IReadOnlyList<string>> { [watchedItemId] = ["heist"] },
             new Dictionary<Guid, IReadOnlyList<Guid>> { [watchedItemId] = [Guid.NewGuid()] });
 
-        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(
-            results, profiles, discoveryFeedback: null, seriesEpisodeCounts: null, genreStudioIdf: null, libraryMetadata, featureMeans: null, CancellationToken.None);
+        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (libraryMetadata, null), CancellationToken.None);
 
         Assert.NotEmpty(examples);
     }
@@ -354,8 +349,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
         Collection<UserWatchProfile> profiles,
         LibraryItemMetadata? libraryItemMetadata)
     {
-        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(
-            results, profiles, discoveryFeedback: null, seriesEpisodeCounts: null, genreStudioIdf: null, libraryItemMetadata, featureMeans: null, CancellationToken.None);
+        var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (libraryItemMetadata, null), CancellationToken.None);
 
         // The Phase 1 recommendation-feedback example is the one whose genre is Action (the probe rec).
         return examples.Single(e => e.Features.GenreCount == 1 && !e.Features.IsSeries && Math.Abs(e.SampleWeight - 1.0) < 1e-9);

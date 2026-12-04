@@ -376,6 +376,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── LanguageIdentityTests.cs       # Canonical code resolution, display names, tag cleaning, flag words
 │   │   ├── HttpResponseReaderTests.cs     # Size-bounded read: under/at/over limit (EOF probe at exact limit), Content-Length fast-reject, null, cancellation
 │   │   ├── ProviderRequestCoordinatorTests.cs # Shared Retry-After, user isolation, bounded response ownership/queue/scopes and cancellation
+│   │   ├── ProviderUriTests.cs # URI-native reverse-proxy paths, idempotence and platform-independent endpoint resolution
 │   │   ├── PluginDataManifestTests.cs       # Exact artifact selectors and real ancestry/link boundaries; foreign exports/media/keys stay outside ownership
 │   │   ├── PluginDataCleanerTests.cs        # Uninstall retention by unresolved owner, independent inspection failures and real reparse races
 │   │   ├── ResourceBudgetTests.cs          # Non-destructive full-batch/model/Trakt capacity deferral and invalid-bound guards
@@ -491,6 +492,8 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │   ├── EngineHelperTests.cs                   # Pure-static internal helpers untestable end-to-end
 │       │   ├── EngineFeatureSnapshotTests.cs           # Selected-only snapshots preserve exact scoring-time inputs without rescoring all candidates
 │       │   ├── EngineContentFitTests.cs               # Full-pipeline thematic ranking, Shonen-only exploration and long unseen series without private fixtures
+│       │   ├── TitleInterestEvidenceTests.cs           # Positive title units, person/content context, legacy vectors and missing-input imputation
+│       │   ├── ProducerPreferenceProfileTests.cs       # Independent company/title coverage, genre/story context and truthful metadata availability
 │       │   ├── RecommendationPrecisionScenarioTests.cs # Original Anime, children, mixed-interest and personal format-mix acceptance cases
 │       │   ├── MediaTypeBalanceTests.cs               # Completed-runtime mix, title-balanced fallback, sparse evidence and resume/duplicate invariance
 │       │   ├── MovieSequencePolicyTests.cs            # Verified movie prerequisites, selected-slot substitution, permission/progress boundaries and standalone exemptions
@@ -754,6 +757,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── ResourceUsage.cs         # Runtime/container memory and processor measurements
 │   │   ├── RuntimeResourceSampler.cs # Fresh host/current-cgroup/ancestor pressure with independent heap allowance; bounded GC fallback without forced collections
 │   │   ├── ProviderRequestCoordinator.cs # Bounded shared provider/app cooldown, queue and response-lifetime admission
+│   │   ├── ProviderUri.cs # Configured HTTP base directories retain URI rather than host filesystem separators
 │   │   ├── ProviderResilienceHandler.cs # Full-response deadlines, body-completion backoff streaks and caller/timeout separation; no unsafe mutation replay
 │   │   ├── ProviderDeferredException.cs # Typed capacity/cooldown deferral preserving retry deadlines
 │   │   ├── PluginDataLifecycle.cs   # Uninstall-only write close/drain; normal operation retains histories
@@ -798,6 +802,8 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   ├── ContentAffinityResolver.cs # Shared library-free resolvers for content-affinity source data
 │   │   │   ├── ContentScoring.cs    # Recency, rating, engagement scoring
 │   │   │   ├── ContentFitProfile.cs # Title-balanced semantic keywords; weak audience hints, not rating bans
+│   │   │   ├── TitleInterestEvidence.cs # Independent positive title strength with original playback dates and explicit opinions
+│   │   │   ├── ProducerPreferenceProfile.cs # Qualified company affinity weighted by independent titles and content context
 │   │   │   ├── ContentDescriptor.cs # Evidence-based content families, independent of language and parental permission
 │   │   │   ├── TitleMetadataSnapshot.cs # Immutable metadata, dated native alias bridges and lean per-source numeric witnesses for historical replay
 │   │   │   ├── MetadataSourceScope.cs # Captured provider scope; credentials are hashed for cache persistence
@@ -906,6 +912,10 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   └── Discovery/               # Seerr Discovery (external recommendations)
 │   │       ├── ISeerrDiscoveryService.cs
 │   │       ├── SeerrDiscoveryService.cs  # Orchestrator: profiles → TMDb query → scoring → results
+│   │       ├── SeerrDiscoveryCoreServices.cs # Typed transport and current watch/library services
+│   │       ├── SeerrDiscoveryModelServices.cs # Typed model, cache and feedback services
+│   │       ├── SeerrDiscoveryRuntimeServices.cs # Typed logging, secrets and virtual-item services
+│   │       ├── SeerrDiscoveryOptionalServices.cs # Optional ratings, server, memberships and title metadata
 │   │       ├── SeerrRequestResult.cs     # Explicit submitted/already-requested intent outcome
 │   │       ├── SeerrRequestCoordinator.cs # Per-title async coordination, independent cancellation and idle-lock disposal
 │   │       ├── SeerrTitleStatus.cs       # Status-only detail parsing, separate from scoring enrichment and certification
@@ -979,6 +989,10 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │       └── OfficialTraktPluginGuids.cs    # The foreign plugin id (4fe3201e-…) + config file name (Trakt.xml); central foreign-schema constants
 ├── ScheduledTasks/
 │   ├── HelperCleanupTask.cs         # Main orchestrator task
+│   ├── HelperCleanupHostServices.cs # Host library, filesystem, logging and statistics services
+│   ├── HelperCleanupExecutionServices.cs # Cleanup execution, configuration and credential services
+│   ├── HelperCleanupActivityServices.cs # Observed activity services
+│   ├── HelperCleanupRecommendationServices.cs # Recommendation, playlist and Discovery services
 │   ├── CleanTrickplayTask.cs
 │   ├── CleanEmptyMediaFoldersTask.cs
 │   ├── CleanOrphanedSubtitlesTask.cs
@@ -1091,6 +1105,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `CleanTrickplayTaskTests.cs` - Tests CleanTrickplayTask orphaned .trickplay folder detection, media-match keeps, and error handling
 - `CleanTrickplayTrashExclusionTests.cs`
 - `HelperCleanupTaskTests.cs` - Tests HelperCleanupTask orchestration: sub-task activate/dry-run/skip, Seerr, progress, trash purge
+- `ServiceDependencyGroupTests.cs` - Required cleanup and Discovery groups fail before member access; logger categories remain owned by the consumer
 - `RecommendationsTaskTests.cs`
 - `RepairLinksTaskTests.cs`
 - `UserActivityUpdateTaskTests.cs`

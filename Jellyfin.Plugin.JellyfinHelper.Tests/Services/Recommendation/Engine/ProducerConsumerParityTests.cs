@@ -114,7 +114,7 @@ public sealed class ProducerConsumerParityTests
         var liveMetadata = engine.BuildTrainingLibraryMetadata([watched, candidate], []);
         var reconstructed = new RecommendedItem { ItemId = candidate.Id, ItemType = "Movie", TmdbId = 456, Name = candidate.Name, Genres = serving.Genres, Studios = ["Same broadcaster"], CommunityRating = 7, TitleMetadata = serving.TitleMetadata };
         var prior = new RecommendationResult { UserId = profile.UserId, UserName = profile.UserName, GeneratedAt = at.AddDays(-1), Recommendations = [reconstructed] };
-        var examples = TrainingDataBuilder.BuildExamples([prior], new Collection<UserWatchProfile> { profile }, null, null, engine.BuildGenreStudioIdfTable([watched, candidate]), liveMetadata, null, TestContext.Current.CancellationToken).Examples;
+        var examples = TrainingDataBuilder.BuildExamples([prior], new Collection<UserWatchProfile> { profile }, null, null, engine.BuildGenreStudioIdfTable([watched, candidate]), (liveMetadata, null), TestContext.Current.CancellationToken).Examples;
         var captured = Assert.Single(examples, example => example.GeneratedAtUtc == prior.GeneratedAt);
         Assert.Equal(matches, captured.Features.StudioMatch);
         Assert.Equal(serving.ScoringFeatures.ContentNearestNeighborScore, captured.Features.ContentNearestNeighborScore);

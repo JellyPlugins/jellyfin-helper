@@ -162,6 +162,59 @@ public sealed class PlaylistPredictionCodecTests
         Assert.NotNull(selection.Recommendations[0].TitleMetadata!.Overview);
     }
 
+    [Fact]
+    public void GenericMutableDtosAreReencodedAndNeverBorrowStalePreparedPayloads()
+    {
+        var selection = RichSelection();
+        var prepared = PlaylistPredictionCodec.Capture(selection).ForStorage();
+        var first = JsonSerializer.Serialize(selection, PlaylistPredictionCodec.JournalOptions);
+        selection.Recommendations[0].Name = "different actual prediction";
+        var second = JsonSerializer.Serialize(selection, PlaylistPredictionCodec.JournalOptions);
+        Assert.NotEqual(first, second);
+        Assert.Equal("different actual prediction", JsonSerializer.Deserialize<RecommendationResult>(second, PlaylistPredictionCodec.JournalOptions)!.Recommendations[0].Name);
+        Assert.NotEqual(selection.Recommendations[0].Name, prepared.CloneSelection().Recommendations[0].Name);
+        var readBack = JsonSerializer.Deserialize<RecommendationResult>(first, PlaylistPredictionCodec.JournalOptions)!;
+        readBack.Recommendations[0].Score = .01;
+        var rewritten = JsonSerializer.Serialize(readBack, PlaylistPredictionCodec.HistoryOptions);
+        Assert.Equal(.01, JsonSerializer.Deserialize<RecommendationResult>(rewritten, PlaylistPredictionCodec.HistoryOptions)!.Recommendations[0].Score);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Security")]
+    public void UndatedStoredPredictionsCannotBorrowTheDtosCurrentClock(bool packed)
+    {
+        var selection = RichSelection();
+        var original = JsonSerializer.SerializeToNode(selection, JsonDefaults.Options)!;
+        original.AsObject().Remove("generatedAt");
+        var json = original.ToJsonString();
+        if (packed)
+        {
+            var raw = Encoding.UTF8.GetBytes(json);
+            using var compressed = new MemoryStream();
+            using (var compressor = new BrotliStream(compressed, CompressionLevel.Optimal, leaveOpen: true)) compressor.Write(raw);
+            json = JsonSerializer.Serialize(new { format = "jellyfin-helper-playlist-prediction", version = 1, decodedBytes = raw.Length, checksum = Convert.ToHexString(SHA256.HashData(raw)), payload = compressed.ToArray() });
+        }
+
+        var restored = JsonSerializer.Deserialize<RecommendationResult>(json, PlaylistPredictionCodec.JournalOptions)!;
+        Assert.Equal(DateTime.MinValue, restored.GeneratedAt);
+        Assert.False(PlaylistExposureHistory.IsReadableSelection(selection.UserId, restored));
+        var receipt = new PlaylistExposureHistory.Publication(Guid.NewGuid(), selection.GeneratedAt, [], [], restored);
+        Assert.Throws<ArgumentException>(() => new PlaylistExposureHistory().ReplayPublished(selection.UserId, receipt));
+    }
+
+    [Fact]
+    public void APartlyNullRichSelectionRemainsUnreadableAndCannotAuthorizePublication()
+    {
+        var original = RichSelection();
+        var selection = new RecommendationResult { UserId = original.UserId, GeneratedAt = original.GeneratedAt, Recommendations = [null!, original.Recommendations[0]] };
+        var json = JsonSerializer.Serialize(selection, PlaylistPredictionCodec.JournalOptions);
+        var restored = JsonSerializer.Deserialize<RecommendationResult>(json, PlaylistPredictionCodec.JournalOptions)!;
+        Assert.False(PlaylistExposureHistory.IsReadableSelection(original.UserId, restored));
+        Assert.Throws<ArgumentException>(() => new PlaylistExposureHistory().ReplayPublished(original.UserId, new(Guid.NewGuid(), original.GeneratedAt, [], [], restored)));
+    }
+
     private static RecommendationResult RichSelection()
     {
         var at = new DateTime(2026, 12, 3, 12, 0, 0, DateTimeKind.Utc);

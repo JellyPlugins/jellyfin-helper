@@ -13,10 +13,11 @@ public class TrashServicePathLengthTests : IDisposable
     /// <summary>
     ///     Returns the platform-specific maximum path length, matching the production logic in TrashService (259 on Windows, 1023 on macOS, 4095 on Linux).
     /// </summary>
-    private static int GetExpectedMaxPathLength() =>
-        OperatingSystem.IsWindows() ? 259 :
-        OperatingSystem.IsMacOS() ? 1023 :
-        4095;
+    private static int GetExpectedMaxPathLength()
+    {
+        if (OperatingSystem.IsWindows()) return 259;
+        return OperatingSystem.IsMacOS() ? 1023 : 4095;
+    }
 
     public void Dispose()
     {

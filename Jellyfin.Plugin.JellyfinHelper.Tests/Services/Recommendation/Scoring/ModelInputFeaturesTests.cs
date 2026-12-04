@@ -84,7 +84,8 @@ public sealed class ModelInputFeaturesTests
         var features = new CandidateFeatures { GenreSimilarity = .7 };
         var captured = JsonSerializer.Serialize(features);
         var buffer = features.ToVector();
-        double[]? means = kind == "none" ? null : new double[kind == "wrong-schema" ? 40 : CandidateFeatures.FeatureCount];
+        var meanCount = kind == "wrong-schema" ? 40 : CandidateFeatures.FeatureCount;
+        double[]? means = kind == "none" ? null : new double[meanCount];
         if (kind == "nonfinite")
         {
             means![38] = double.NaN;

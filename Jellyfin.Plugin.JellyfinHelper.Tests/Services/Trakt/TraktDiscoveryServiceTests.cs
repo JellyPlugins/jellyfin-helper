@@ -1498,9 +1498,9 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             {
                 // First call (movies) 401 to set the backoff; later calls succeed with real payloads.
                 step++;
-                return step == 1
-                    ? new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("{}") }
-                    : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(step % 2 == 0 ? MoviesJson : ShowsJson) };
+                if (step == 1) return new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("{}") };
+                var body = step % 2 == 0 ? MoviesJson : ShowsJson;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
             });
         var factory = new Mock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient("Trakt")).Returns(() => new HttpClient(handler.Object));

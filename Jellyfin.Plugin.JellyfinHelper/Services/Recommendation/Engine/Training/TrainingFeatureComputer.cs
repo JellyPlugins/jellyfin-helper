@@ -99,56 +99,35 @@ internal static class TrainingFeatureComputer
     /// <param name="episodes">Episodes belonging to the series.</param>
     /// <param name="seriesId">Series identifier.</param>
     /// <param name="userProfile">Watch profile for the user being trained.</param>
-    /// <param name="genrePreferences">Precomputed genre preference weights.</param>
-    /// <param name="coOccurrence">Item co occurrence counts.</param>
-    /// <param name="collaborativeMax">Maximum co occurrence value for normalization.</param>
-    /// <param name="avgYear">Average production year for the user's library.</param>
-    /// <param name="genreExposure">Genre exposure analysis for the user.</param>
-    /// <param name="cachedPeopleLookup">Cached item to people lookup.</param>
-    /// <param name="preferredPeopleWeights">Weights for preferred people.</param>
-    /// <param name="itemStudiosLookup">Item to studios lookup.</param>
-    /// <param name="preferredStudios">Preferred studios for the user.</param>
-    /// <param name="itemTagsLookup">Item to tags lookup.</param>
-    /// <param name="preferredTags">Preferred tags for the user.</param>
-    /// <param name="preferredFranchises">Preferred franchises.</param>
-    /// <param name="preferredCountries">Preferred production countries.</param>
-    /// <param name="preferredInheritedTags">Preferred inherited tags.</param>
-    /// <param name="preferredWriterWeights">Weights for preferred writers.</param>
-    /// <param name="genreStudioIdf">Optional genre studio IDF weights.</param>
-    /// <param name="organicFallbackTimestamp">Fallback timestamp when no watch date exists.</param>
-    /// <param name="seriesAffinityContext">Optional series affinity context.</param>
-    /// <param name="parentSeriesRating">The current explicit parent-series outcome rating, never a historical feature.</param>
-    /// <param name="seriesTmdbId">The known provider identity of the aggregated title, or zero for a library fallback.</param>
-    /// <param name="collectionProgressionBoost">Confirmed parent-series membership scored against the historical, self-excluded sibling counts.</param>
-    /// <param name="seriesMetadata">Self-excluded semantic and credit evidence and qualified producer snapshots from the same prediction boundary.</param>
+    /// <param name="inputs">Historical numerical, preference and metadata inputs from the same self-excluded boundary.</param>
     internal static void AddAggregatedSeriesExample(
         List<TrainingExample> examples,
         List<WatchedItemInfo> episodes,
         Guid seriesId,
         UserWatchProfile userProfile,
-        Dictionary<string, double> genrePreferences,
-        Dictionary<Guid, double> coOccurrence,
-        double collaborativeMax,
-        double avgYear,
-        PreferenceBuilder.GenreExposureAnalysis genreExposure,
-        Dictionary<Guid, HashSet<string>> cachedPeopleLookup,
-        IReadOnlyDictionary<string, double> preferredPeopleWeights,
-        Dictionary<Guid, IReadOnlyList<string>> itemStudiosLookup,
-        HashSet<string> preferredStudios,
-        Dictionary<Guid, IReadOnlyList<string>> itemTagsLookup,
-        HashSet<string> preferredTags,
-        IReadOnlyDictionary<string, double> preferredFranchises,
-        IReadOnlyDictionary<string, double> preferredCountries,
-        HashSet<string> preferredInheritedTags,
-        IReadOnlyDictionary<string, double> preferredWriterWeights,
-        IReadOnlyDictionary<string, double>? genreStudioIdf,
-        DateTime organicFallbackTimestamp,
-        ContentScoring.SeriesAffinityContext? seriesAffinityContext = null,
-        double? parentSeriesRating = null,
-        int seriesTmdbId = 0,
-        double collectionProgressionBoost = 0.0,
-        SeriesMetadata? seriesMetadata = null)
+        SeriesFeatureInputs inputs)
     {
+        var genrePreferences = inputs.GenrePreferences;
+        var coOccurrence = inputs.CoOccurrence;
+        var collaborativeMax = inputs.CollaborativeMax;
+        var avgYear = inputs.AvgYear;
+        var genreExposure = inputs.GenreExposure;
+        var cachedPeopleLookup = inputs.CachedPeopleLookup;
+        var preferredPeopleWeights = inputs.PreferredPeopleWeights;
+        var preferredStudios = inputs.PreferredStudios;
+        var itemTagsLookup = inputs.ItemTagsLookup;
+        var preferredTags = inputs.PreferredTags;
+        var preferredFranchises = inputs.PreferredFranchises;
+        var preferredCountries = inputs.PreferredCountries;
+        var preferredInheritedTags = inputs.PreferredInheritedTags;
+        var preferredWriterWeights = inputs.PreferredWriterWeights;
+        var genreStudioIdf = inputs.GenreStudioIdf;
+        var organicFallbackTimestamp = inputs.OrganicFallbackTimestamp;
+        var seriesAffinityContext = inputs.SeriesAffinityContext;
+        var parentSeriesRating = inputs.ParentSeriesRating;
+        var seriesTmdbId = inputs.SeriesTmdbId;
+        var collectionProgressionBoost = inputs.CollectionProgressionBoost;
+        var seriesMetadata = inputs.SeriesMetadata;
         var preparedContentFit = seriesMetadata?.ContentFit;
         var producerMetadata = seriesMetadata?.ProducerMetadata;
         var preparedCredits = seriesMetadata?.Credits;
@@ -233,6 +212,7 @@ internal static class TrainingFeatureComputer
             IsAbandoned = genreAbandonRate3,
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
+            ProducerAffinity = (seriesMetadata?.ProducerPreferences ?? ProducerPreferenceProfile.Create(languageProfile, producerMetadata, predictionTime)).Affinity(producerSnapshot, predictionTime, genreList, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags),
             SeriesAffinity = seriesAffinity,
             DayOfWeekAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: true, predictionTimeUtc: predictionTime),
             HourOfDayAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: false, predictionTimeUtc: predictionTime),
@@ -267,7 +247,8 @@ internal static class TrainingFeatureComputer
         features.GenreUnderexposure = underexp;
         features.GenreDominanceRatio = domRatio;
         features.GenreAffinityGap = affGap;
-        credits.Apply(features, candidateCredits);
+        features.HasProducerMetadata = features.ProducerAffinity.HasValue;
+        credits.Apply(features, candidateCredits, genreList, producerSnapshot, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags);
         var neighbors = seriesMetadata?.Neighbors ?? BuildNeighborInputs(languageProfile, credits, producerMetadata, predictionTime);
         features.ContentNearestNeighborScore = ComputeContentNearestNeighborFromCache(
             genreList, credits.Keys(candidateCredits).ToArray(), producerKeys ?? [], neighbors.Genres, neighbors.People, neighbors.Studios);
@@ -714,7 +695,32 @@ internal static class TrainingFeatureComputer
     }
 
     /// <summary>One metadata boundary for aggregated historical series features; never an outcome label.</summary>
-    internal sealed record SeriesMetadata(ContentFitProfile? ContentFit = null, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? ProducerMetadata = null, CreditPreferenceProfile? Credits = null, CreditMetadataSnapshot? CandidateCredits = null, NeighborInputs? Neighbors = null);
+    internal sealed record SeriesFeatureInputs
+    {
+        public required Dictionary<string, double> GenrePreferences { get; init; }
+        public Dictionary<Guid, double> CoOccurrence { get; init; } = [];
+        public double CollaborativeMax { get; init; }
+        public double AvgYear { get; init; }
+        public required PreferenceBuilder.GenreExposureAnalysis GenreExposure { get; init; }
+        public Dictionary<Guid, HashSet<string>> CachedPeopleLookup { get; init; } = [];
+        public IReadOnlyDictionary<string, double> PreferredPeopleWeights { get; init; } = new Dictionary<string, double>();
+        public HashSet<string> PreferredStudios { get; init; } = [];
+        public Dictionary<Guid, IReadOnlyList<string>> ItemTagsLookup { get; init; } = [];
+        public HashSet<string> PreferredTags { get; init; } = [];
+        public IReadOnlyDictionary<string, double> PreferredFranchises { get; init; } = new Dictionary<string, double>();
+        public IReadOnlyDictionary<string, double> PreferredCountries { get; init; } = new Dictionary<string, double>();
+        public HashSet<string> PreferredInheritedTags { get; init; } = [];
+        public IReadOnlyDictionary<string, double> PreferredWriterWeights { get; init; } = new Dictionary<string, double>();
+        public IReadOnlyDictionary<string, double>? GenreStudioIdf { get; init; }
+        public DateTime OrganicFallbackTimestamp { get; init; } = DateTime.UnixEpoch;
+        public ContentScoring.SeriesAffinityContext? SeriesAffinityContext { get; init; }
+        public double? ParentSeriesRating { get; init; }
+        public int SeriesTmdbId { get; init; }
+        public double CollectionProgressionBoost { get; init; }
+        public SeriesMetadata? SeriesMetadata { get; init; }
+    }
+
+    internal sealed record SeriesMetadata(ContentFitProfile? ContentFit = null, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? ProducerMetadata = null, CreditPreferenceProfile? Credits = null, CreditMetadataSnapshot? CandidateCredits = null, NeighborInputs? Neighbors = null, ProducerPreferenceProfile? ProducerPreferences = null);
 
     /// <summary>Aligned, already scoped historical neighbor facets; metadata is not reacquired per aggregate.</summary>
     internal sealed record NeighborInputs(List<HashSet<string>> Genres, List<HashSet<string>> People, List<HashSet<string>> Studios);

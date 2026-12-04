@@ -178,7 +178,7 @@ public sealed class CandidateFeatures
     public const int FeatureCount = 41;
 
     /// <summary>Raw model-independent inputs and dated numeric evidence; not the v6 parameter version.</summary>
-    public const int CurrentFeatureDerivationVersion = 3;
+    public const int CurrentFeatureDerivationVersion = 4;
 
     /// <summary>
     ///     Normalization ceiling for genre count (items with >= this many genres map to 1.0).
@@ -433,6 +433,30 @@ public sealed class CandidateFeatures
     /// <summary>Gets or sets a value indicating whether the item is from a studio the user has watched before.</summary>
     public bool StudioMatch { get; set; }
 
+    /// <summary>Gets or sets title-balanced production-company affinity; absent legacy evidence retains its original binary coordinate.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public double? ProducerAffinity { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether production-company evidence was available, or null for legacy inputs.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HasProducerMetadata { get; set; }
+
+    /// <summary>Gets or sets observed person-and-genre support; absent legacy snapshots retain their original product coordinate.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public double? PersonGenreAffinity { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether person-and-genre evidence was available, or null for legacy inputs.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HasPersonGenreMetadata { get; set; }
+
+    /// <summary>Gets or sets observed writer-and-content support; legacy snapshots retain their standalone writer coordinate.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public double? WriterGenreAffinity { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether writer-and-content evidence was available, or null for legacy inputs.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HasWriterGenreMetadata { get; set; }
+
     /// <summary>Gets or sets series affinity (0-1). Max Jaccard to progressing series.</summary>
     public double SeriesAffinity
     {
@@ -670,14 +694,20 @@ public sealed class CandidateFeatures
         buffer[(int)FeatureIndex.IsAbandoned] = IsAbandoned;
         buffer[(int)FeatureIndex.HasInteraction] = HasUserInteraction ? 1.0 : 0.0;
         buffer[(int)FeatureIndex.PeopleSimilarity] = PeopleSimilarity;
-        buffer[(int)FeatureIndex.StudioMatch] = StudioMatch ? 1.0 : 0.0;
+        var producerCoordinate = StudioMatch ? 1.0 : 0.0;
+        if (ProducerAffinity is { } affinity)
+        {
+            producerCoordinate = Clamp01(affinity, 0);
+        }
+
+        buffer[(int)FeatureIndex.StudioMatch] = producerCoordinate;
         buffer[(int)FeatureIndex.SeriesProgressionBoost] = SeriesProgressionBoost;
         buffer[(int)FeatureIndex.PopularityScore] = PopularityScore;
         buffer[(int)FeatureIndex.DayOfWeekAffinity] = DayOfWeekAffinity;
         buffer[(int)FeatureIndex.HourOfDayAffinity] = HourOfDayAffinity;
         buffer[(int)FeatureIndex.IsWeekend] = IsWeekend ? 1.0 : 0.0;
         buffer[(int)FeatureIndex.TagSimilarity] = TagSimilarity;
-        buffer[(int)FeatureIndex.PeopleGenreInteraction] = PeopleSimilarity * GenreSimilarity;
+        buffer[(int)FeatureIndex.PeopleGenreInteraction] = PersonGenreAffinity is { } contextAffinity ? Clamp01(contextAffinity, 0) : PeopleSimilarity * GenreSimilarity;
         buffer[(int)FeatureIndex.RecencyCriticInteraction] = RecencyScore * CombinedCriticScore;
         buffer[(int)FeatureIndex.GenreUnderexposure] = GenreUnderexposure;
         buffer[(int)FeatureIndex.GenreDominanceRatio] = GenreDominanceRatio;
@@ -691,7 +721,7 @@ public sealed class CandidateFeatures
         buffer[(int)FeatureIndex.ProductionLocationAffinity] = ProductionLocationAffinity;
         buffer[(int)FeatureIndex.InheritedTagSimilarity] = InheritedTagSimilarity;
         buffer[(int)FeatureIndex.SeriesCompletability] = SeriesCompletability;
-        buffer[(int)FeatureIndex.WriterAffinity] = WriterAffinity;
+        buffer[(int)FeatureIndex.WriterAffinity] = WriterGenreAffinity is { } writerContext ? Clamp01(writerContext, 0) : WriterAffinity;
         buffer[(int)FeatureIndex.BillingWeightedPeople] = BillingWeightedPeople;
         buffer[(int)FeatureIndex.GenreStudioIdfPrior] = GenreStudioIdfPrior;
         buffer[(int)FeatureIndex.ContentFitAffinity] = ContentFitAffinity.GetValueOrDefault();
@@ -763,9 +793,11 @@ public sealed class CandidateFeatures
                 break;
             case FeatureIndex.PeopleSimilarity:
                 copy.PeopleSimilarity = 0;
+                copy.PersonGenreAffinity = copy.PersonGenreAffinity.HasValue ? 0 : null;
                 break;
             case FeatureIndex.StudioMatch:
                 copy.StudioMatch = false;
+                copy.ProducerAffinity = null;
                 break;
             case FeatureIndex.FranchiseAffinity:
                 copy.FranchiseAffinity = 0;
@@ -799,6 +831,7 @@ public sealed class CandidateFeatures
                 copy.InheritedTagSimilarity = 0;
                 copy.SeriesCompletability = 0;
                 copy.WriterAffinity = 0;
+                copy.WriterGenreAffinity = copy.WriterGenreAffinity.HasValue ? 0 : null;
                 copy.BillingWeightedPeople = 0;
                 copy.GenreStudioIdfPrior = 0;
                 break;
@@ -845,7 +878,10 @@ public sealed class CandidateFeatures
 
         WriteExternalMissingFeatures(buffer, means);
         buffer[(int)FeatureIndex.GenreCollabInteraction] = GenreSimilarity * buffer[(int)FeatureIndex.CollaborativeScore];
-        buffer[(int)FeatureIndex.PeopleGenreInteraction] = GenreSimilarity * buffer[(int)FeatureIndex.PeopleSimilarity];
+        if (HasPersonGenreMetadata is null && PersonGenreAffinity is null)
+        {
+            buffer[(int)FeatureIndex.PeopleGenreInteraction] = GenreSimilarity * buffer[(int)FeatureIndex.PeopleSimilarity];
+        }
     }
 
     private void WriteExternalMissingFeatures(double[] buffer, IReadOnlyList<double>? means)

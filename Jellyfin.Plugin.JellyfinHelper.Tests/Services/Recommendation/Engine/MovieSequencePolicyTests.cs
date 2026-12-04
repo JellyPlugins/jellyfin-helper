@@ -147,7 +147,11 @@ public sealed class MovieSequencePolicyTests
         using var engine = harness.Engine;
         harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
         harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
-        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? boundary == "missing" ? [second, unrelated] : [first, second, unrelated] : []);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (!query.IncludeItemTypes.Contains(BaseItemKind.Movie)) return [];
+            return boundary == "missing" ? [second, unrelated] : [first, second, unrelated];
+        });
         var result = engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)!;
         Assert.Equal(unrelated.Id, Assert.Single(result.Recommendations).ItemId);
     }

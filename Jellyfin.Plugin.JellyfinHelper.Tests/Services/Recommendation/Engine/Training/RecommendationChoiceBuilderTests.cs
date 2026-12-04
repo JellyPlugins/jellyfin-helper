@@ -137,7 +137,7 @@ public sealed class RecommendationChoiceBuilderTests
         var unseen = new RecommendedItem { ItemId = unoffered, ItemType = "Series", Genres = ["Drama"], DateCreated = Prediction.AddDays(2), Credits = credits };
         var otherResult = Result(otherUser, unseen);
         var counts = new Dictionary<Guid, int> { [unoffered] = 5 };
-        var built = TrainingDataBuilder.BuildExamples([earlierObservedChoice, result, otherResult], [profile, new UserWatchProfile { UserId = otherUser }], null, counts, null, null, null, TestContext.Current.CancellationToken);
+        var built = TrainingDataBuilder.BuildExamples([earlierObservedChoice, result, otherResult], [profile, new UserWatchProfile { UserId = otherUser }], null, counts, null, (null, null), TestContext.Current.CancellationToken);
         Assert.Contains(built.Examples, row => row.UserId == user && row.IsObserved && row.ObservationId == TrainingExample.CreateLibraryObservationId(user, chosen));
         Assert.DoesNotContain(built.Examples, row => row.UserId == user && row.ObservationId == TrainingExample.CreateLibraryObservationId(user, unoffered));
         Assert.Equal(1, built.RandomNegativeCount);

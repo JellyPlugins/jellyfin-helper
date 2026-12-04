@@ -14,6 +14,9 @@ internal static class PlaylistPublicationChecksum
     internal static string Compute(string entries, RecommendationResult? selection)
         => Hash(entries, writer => WriteCanonical(writer, JsonSerializer.SerializeToElement(selection, JsonDefaults.Options)), indented: false, "\n");
 
+    internal static string ComputePrepared(string entries, PlaylistPredictionCodec.PreparedPrediction? selection)
+        => Hash(entries, writer => WriteCanonical(writer, selection?.CanonicalInput ?? JsonSerializer.SerializeToElement<RecommendationResult?>(null, JsonDefaults.Options)), indented: false, "\n");
+
     internal static bool MatchesLegacy(string entries, JsonElement storedSelection, string checksum)
     {
         var original = storedSelection.ValueKind == JsonValueKind.Object ? PlaylistPredictionCodec.OriginalJson(storedSelection) : storedSelection;

@@ -68,11 +68,7 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         _ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
 
         _pluginLog = new Mock<IPluginLogService>();
     }
@@ -104,17 +100,9 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
             _pluginLog.Object);
         _registries.Add(perUserRegistry);
         return new(
-            _httpFactory.Object,
-            _history.Object,
-            _arr.Object,
-            libraryManager.Object,
-            perUserRegistry,
-            cache,
-            _feedbackStore.Object,
-            _pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-            new Mock<ILogger<SeerrDiscoveryService>>().Object);
+            new(_httpFactory.Object, _history.Object, _arr.Object, libraryManager.Object),
+            new(perUserRegistry, cache, _feedbackStore.Object),
+            new(_pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
     }
 
     private DiscoveryCacheService NewFileCache(out string filePath)
@@ -292,11 +280,9 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
             _registries.Add(perUserRegistry);
 
             var svc = new SeerrDiscoveryService(
-                factory.Object, _history.Object, _arr.Object, libraryManager.Object, perUserRegistry, cache,
-                _feedbackStore.Object, _pluginLog.Object,
-                TestFixtures.TestMockFactory.CreateSecretProtector(),
-                TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-                new Mock<ILogger<SeerrDiscoveryService>>().Object);
+                new(factory.Object, _history.Object, _arr.Object, libraryManager.Object),
+                new(perUserRegistry, cache, _feedbackStore.Object),
+                new(_pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
 
             var services = await svc.GetServiceInfoAsync("radarr", CancellationToken.None);
 

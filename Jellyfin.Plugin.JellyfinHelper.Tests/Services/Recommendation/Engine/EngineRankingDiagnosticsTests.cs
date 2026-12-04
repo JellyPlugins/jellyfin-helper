@@ -47,7 +47,7 @@ public sealed class EngineRankingDiagnosticsTests
             Assert.Equal(entry.InitialScore, entry.PreContentScore);
             Assert.Null(entry.ContentFitSupport);
             Assert.Null(entry.AudienceMismatch);
-            var expected = entry.InitialRank <= 5 ? "NotSelectedInMmrPool" : entry.InitialRank <= 20 ? "NotSelectedInExplorationPool" : "BelowSelectionPools";
+            var expected = entry.InitialRank switch { <= 5 => "NotSelectedInMmrPool", <= 20 => "NotSelectedInExplorationPool", _ => "BelowSelectionPools" };
             Assert.Equal(result.Recommendations.Any(item => item.ItemId == entry.ItemId) ? "Selected" : expected, entry.SelectionStage);
         });
         movies[0].Name = "Changed metadata";

@@ -146,7 +146,8 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             WriteFeedback = (path, contents) => { if (fail) throw new IOException("offline"); Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents); }
         };
         var user = Guid.NewGuid();
-        var first = new DiscoveryRecommendation { TmdbId = 700, MediaType = "tv", Title = "original", KnownPeople = credits == "unknown" ? null : credits == "empty" ? [] : ["first actor", "first director"], ScoringFeatures = new CandidateFeatures { GenreSimilarity = .2 } };
+        List<string>? knownPeople = credits switch { "unknown" => null, "empty" => [], _ => ["first actor", "first director"] };
+        var first = new DiscoveryRecommendation { TmdbId = 700, MediaType = "tv", Title = "original", KnownPeople = knownPeople, ScoringFeatures = new CandidateFeatures { GenreSimilarity = .2 } };
         Assert.DoesNotContain("KnownPeople", System.Text.Json.JsonSerializer.Serialize(first), StringComparison.OrdinalIgnoreCase);
         var generated = firstAt.AddMinutes(-1);
         store.RecordGenerated(user, "viewer", [first], generated);

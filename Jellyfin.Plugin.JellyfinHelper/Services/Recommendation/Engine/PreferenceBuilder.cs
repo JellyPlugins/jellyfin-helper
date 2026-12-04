@@ -73,7 +73,7 @@ internal static class PreferenceBuilder
         }
 
         var watchedEpisodesPerSeries = BuildWatchedEpisodesPerSeries(profile, seriesEpisodeCounts);
-        var now = DateTime.UtcNow;
+        var now = profile.CreditMetadataCutoffUtc ?? DateTime.UtcNow;
         AccumulateWatchedGenreWeights(vector, profile, seriesEpisodeCounts, watchedEpisodesPerSeries, now);
 
         // Merge GenreDistribution as base weights for genres not in WatchedItems (backward compat; catches genres from items whose WatchedItemInfo has no Genres array, e.g.
@@ -85,7 +85,7 @@ internal static class PreferenceBuilder
         }
 
         // Expand first, normalize afterwards so proximity-derived weights participate in the same max-normalization pass as the base entries.
-        ExpandGenreProximity(vector, profile);
+        ExpandGenreProximity(vector, profile, seriesEpisodeCounts);
 
         var maxWeight = vector.Values.Max();
         if (maxWeight <= 0)
@@ -116,32 +116,77 @@ internal static class PreferenceBuilder
         Dictionary<Guid, int>? watchedEpisodesPerSeries,
         DateTime now)
     {
-        foreach (var item in profile.WatchedItems)
+        foreach (var title in TitleInterestEvidence.Create(profile, now, includePartialPlayback: true))
         {
-            // Interaction presence is distinct from completion and repeat-watch strength.
-            if (!IsEligibleForPreferenceWeighting(item))
+            var evidence = (Genre: 0.0, Credit: 0.0, Single: (string?)null, Genres: (HashSet<string>?)null);
+            foreach (var item in title.Rows)
+            {
+                AccumulateGenreRow(item, now, seriesEpisodeCounts, watchedEpisodesPerSeries, ref evidence);
+            }
+
+            if (evidence.Single is not { } single)
             {
                 continue;
             }
 
-            // F-04 phantom guard: skip rows whose series has been deleted from the library.
-            if (IsPhantomSeriesRow(item, seriesEpisodeCounts))
+            // Repeated episodes/copies are one title. Preserve completion/favorite
+            // strength without manufacturing independent genre evidence per row.
+            var weight = evidence.Genre + title.Weight - evidence.Credit;
+            if (evidence.Genres is null)
+            {
+                vector[single] = vector.GetValueOrDefault(single) + weight;
+            }
+            else
+            {
+                foreach (var genre in evidence.Genres)
+                {
+                    vector[genre] = vector.GetValueOrDefault(genre) + weight;
+                }
+            }
+        }
+    }
+
+    private static void AccumulateGenreRow(WatchedItemInfo item, DateTime now, IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts, Dictionary<Guid, int>? watchedEpisodesPerSeries, ref (double Genre, double Credit, string? Single, HashSet<string>? Genres) evidence)
+    {
+        if (item.Genres.Count == 0 || (IsPhantomSeriesRow(item, seriesEpisodeCounts) && item.SeriesTmdbId <= 0))
+        {
+            return;
+        }
+
+        evidence.Genre = Math.Max(evidence.Genre, ComputeGenreItemWeight(item, now, seriesEpisodeCounts, watchedEpisodesPerSeries));
+        evidence.Credit = Math.Max(evidence.Credit, ComputeCreditRowWeight(item, now));
+        foreach (var name in item.Genres)
+        {
+            var canonical = GenreNormalizer.Name(name);
+            if (canonical.Length == 0)
             {
                 continue;
             }
 
-            if (item.Genres is not { Count: > 0 })
+            if (GenreNormalizer.IsCompound(canonical))
             {
-                continue;
+                foreach (var component in GenreNormalizer.Set([canonical]))
+                {
+                    AccumulateCanonicalGenre(component, ref evidence);
+                }
             }
-
-            var weight = ComputeGenreItemWeight(item, now, seriesEpisodeCounts, watchedEpisodesPerSeries);
-
-            foreach (var genre in GenreNormalizer.Set(item.Genres))
+            else
             {
-                vector.TryGetValue(genre, out var current);
-                vector[genre] = current + weight;
+                AccumulateCanonicalGenre(canonical, ref evidence);
             }
+        }
+    }
+
+    private static void AccumulateCanonicalGenre(string canonical, ref (double Genre, double Credit, string? Single, HashSet<string>? Genres) evidence)
+    {
+        if (evidence.Single is null)
+        {
+            evidence.Single = canonical;
+        }
+        else if (!string.Equals(evidence.Single, canonical, StringComparison.OrdinalIgnoreCase))
+        {
+            evidence.Genres ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase) { evidence.Single };
+            evidence.Genres.Add(canonical);
         }
     }
 
@@ -154,6 +199,7 @@ internal static class PreferenceBuilder
     {
         if (profile.GenreDistribution.Count > 0)
         {
+            var detailed = GenreNormalizer.Set(profile.WatchedItems.SelectMany(row => row.Genres));
             var distribution = GenreNormalizer.Preferences(profile.GenreDistribution
                 .Where(entry => entry.Value > 0)
                 .ToDictionary(entry => entry.Key, entry => (double)entry.Value, StringComparer.OrdinalIgnoreCase));
@@ -162,7 +208,7 @@ internal static class PreferenceBuilder
             {
                 foreach (var (genre, count) in distribution)
                 {
-                    if (!vector.ContainsKey(genre))
+                    if (!vector.ContainsKey(genre) && !detailed.Contains(genre))
                     {
                         vector[genre] = count / maxCount;
                     }
@@ -225,14 +271,22 @@ internal static class PreferenceBuilder
     /// </summary>
     /// <param name="vector">The genre preference vector to expand (modified in-place).</param>
     /// <param name="profile">The user watch profile for co-occurrence data.</param>
-    private static void ExpandGenreProximity(Dictionary<string, double> vector, UserWatchProfile profile)
+    /// <param name="seriesEpisodeCounts">Current authoritative totals; unverified phantom rows remain excluded.</param>
+    private static void ExpandGenreProximity(Dictionary<string, double> vector, UserWatchProfile profile, IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts)
     {
-        if (profile.WatchedItems.Count < 10 || vector.Count < 2)
+        if (vector.Count < 2)
         {
             return;
         }
 
-        var cooccurrence = BuildGenreCooccurrence(profile);
+        var titles = TitleInterestEvidence.Create(profile, profile.CreditMetadataCutoffUtc ?? DateTime.UtcNow)
+            .Where(title => title.Rows.Any(row => !IsPhantomSeriesRow(row, seriesEpisodeCounts) || row.SeriesTmdbId > 0)).ToArray();
+        if (titles.Length < 10)
+        {
+            return;
+        }
+
+        var cooccurrence = BuildGenreCooccurrence(titles, seriesEpisodeCounts);
 
         // proximityFactor caps every derived boost at 15% of the source genre's own weight, so a co-occurrence link can never lift a neighbour above the source itself.
         const double proximityFactor = 0.15;
@@ -259,12 +313,14 @@ internal static class PreferenceBuilder
     ///     Builds the symmetric genre co-occurrence counts from eligible watched items. Extracted
     ///     verbatim from <see cref="ExpandGenreProximity"/>.
     /// </summary>
-    /// <param name="profile">The user watch profile.</param>
+    /// <param name="titles">Independent positive titles permitted for preference weighting.</param>
+    /// <param name="seriesEpisodeCounts">Known current series totals; unverified phantom rows cannot create proximity.</param>
     /// <returns>A map genre -> (neighbour genre -> co-occurrence count).</returns>
-    private static Dictionary<string, Dictionary<string, int>> BuildGenreCooccurrence(UserWatchProfile profile)
+    private static Dictionary<string, Dictionary<string, int>> BuildGenreCooccurrence(IReadOnlyList<TitleInterestEvidence.Title> titles, IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts)
     {
         var cooccurrence = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var distinctGenres in profile.WatchedItems.Select(GetEligibleDistinctGenres))
+        foreach (var distinctGenres in titles.Select(title => GenreNormalizer.Set(title.Rows
+            .Where(row => !IsPhantomSeriesRow(row, seriesEpisodeCounts) || row.SeriesTmdbId > 0).SelectMany(GetEligibleDistinctGenres)).ToArray()))
         {
             if (distinctGenres.Length < 2)
             {
@@ -288,7 +344,7 @@ internal static class PreferenceBuilder
     /// </summary>
     private static string[] GetEligibleDistinctGenres(WatchedItemInfo item)
     {
-        if (item is { Played: false, IsFavorite: false })
+        if (item is { Played: false, IsFavorite: false } && !(item.UserRating is > 5 && double.IsFinite(item.UserRating.Value)))
         {
             return [];
         }

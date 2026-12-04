@@ -131,7 +131,8 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         if (state == "unknown-no-prior") global.Reconfigure(0, 0, EnsembleScoringStrategy.DefaultGenrePenaltyFloor);
         using var registry = BuildRegistry(global, neural);
         var (diagnostics, personal) = registry.GetUserModelDiagnostics(id);
-        Assert.Equal(allowPrior ? "GlobalPrior" : state == "missing-journal" ? "Legacy" : "Heuristic", diagnostics.ValidationLevel);
+        var unavailableLevel = state == "missing-journal" ? "Legacy" : "Heuristic";
+        Assert.Equal(allowPrior ? "GlobalPrior" : unavailableLevel, diagnostics.ValidationLevel);
         Assert.Equal(allowPrior, diagnostics.NeuralShare > 0);
         Assert.Equal(!allowPrior, diagnostics.QualityGateFrozen);
         Assert.Equal(73, diagnostics.TrainingExampleCount);
@@ -243,7 +244,7 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         using var neural = new NeuralScoringStrategy();
         using var global = BuildGlobal(neural);
         TrainOperatingGlobal(global);
-        var path = storage == "memory" ? null : storage == "missing-directory" ? Path.Join(_dataPath, "absent") : _dataPath;
+        var path = storage switch { "memory" => null, "missing-directory" => Path.Join(_dataPath, "absent"), _ => _dataPath };
         using var registry = new PerUserEnsembleRegistry(global, neural, path, new EnsembleBlendBounds(.3, .75, .1), _pluginLog.Object);
         var liveId = Guid.NewGuid();
         var deletedId = Guid.NewGuid();
