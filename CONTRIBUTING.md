@@ -417,7 +417,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │       ├── DiscoveryFeedbackStoreConstructionTests.cs # NormalizeMediaType defaults, directory creation, graceful save degradation
 │   │       ├── DiscoveryFeedbackExampleBuilderLabelTests.cs # Label assignment, latest-interaction timestamp, people-similarity parity
 │   │       ├── DiscoveryFeedbackFeatureCompatibilityTests.cs # Current-capture fidelity, legacy evidence reconstruction, unchanged outcome age and model-owned imputation
-│   │       ├── SeerrDiscoveryServiceGenerationTests.cs   # GenerateDiscoveryRecommendationsAsync pipeline: guards, child/language routing, exclusions, credits, Arr exclusion
+│   │       ├── SeerrDiscoveryServiceGenerationTests.cs   # Generation guards, scoped routing/exclusions and shared warmup/scoring certification, cancellation and deferral
 │   │       ├── SeerrDiscoveryServicePersistenceFailureTests.cs # Feedback/cache persistence failures degrade gracefully
 │   │       ├── TmdbGenreMapReverseLookupTests.cs         # Reverse id→name lookup: known ids, unknown fallthrough
 │   │       ├── DiscoveryRecommendationTests.cs         # DTO setter guards: Score/TmdbRating/Popularity clamp, non-finite→0
@@ -476,7 +476,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │   ├── ContentAffinityResolverTests.cs         # ResolveSeriesStatus train/serve parity; non-fatal exception fallbacks
 │       │   ├── ContentScoringTests.cs
 │       │   ├── ContentScoringGenreEngagementTests.cs   # ComputeGenreEngagement: empty genres/history → neutral; familiarity/completion/abandon rate with matching genre history; per-genre confidence shrinkage (single sample damped, many samples trusted); cached GenreEngagementContext bit-identical to direct (engagement + genre rating); ComputeSeriesAffinity: non-series → 0
-│       │   ├── DiversityRerankerTests.cs
+│       │   ├── DiversityRerankerTests.cs                # Evidenced-interest exploration, minority lanes, suitable-score floors and scarce-match backfill
 │       │   ├── EngineDiscoveryWatchedStatusTests.cs     # TrainStrategy marks favorited movies/series watched with the correct media type
 │       │   ├── EngineIdfRarityTests.cs                  # Captured local/provider genres share exact rarity formulas across batch, live scoring and training
 │       │   ├── EngineLibraryMetadataTests.cs           # BuildLibraryItemMetadata (Movie/Series studios/tags, empty-skip) via TrainStrategy; GetEnsembleDiagnostics (ensemble non-null, non-ensemble null); featureMeans switch arms
@@ -490,7 +490,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │       │   ├── EngineExceedsMaxRatingTests.cs         # Parental-rating gate - null max = unrestricted, missing rating = REJECT, inclusive boundary
 │       │   ├── EngineHelperTests.cs                   # Pure-static internal helpers untestable end-to-end
 │       │   ├── EngineFeatureSnapshotTests.cs           # Selected-only snapshots preserve exact scoring-time inputs without rescoring all candidates
-│       │   ├── EngineContentFitTests.cs               # Full-pipeline thematic ranking and long unseen series without private fixtures
+│       │   ├── EngineContentFitTests.cs               # Full-pipeline thematic ranking, Shonen-only exploration and long unseen series without private fixtures
 │       │   ├── RecommendationPrecisionScenarioTests.cs # Original Anime, children, mixed-interest and personal format-mix acceptance cases
 │       │   ├── MediaTypeBalanceTests.cs               # Completed-runtime mix, title-balanced fallback, sparse evidence and resume/duplicate invariance
 │       │   ├── MovieSequencePolicyTests.cs            # Verified movie prerequisites, selected-slot substitution, permission/progress boundaries and standalone exemptions
@@ -784,7 +784,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   │   │   ├── DiscoveryFeedbackExampleBuilder.cs # Phase 4: training from discovery interactions
 │   │   │   │   └── LibraryItemMetadata.cs       # Live-library item→(studios/tags/BoxSet ids) map threaded into training for serve parity
 │   │   │   ├── PreferenceBuilder.cs # Genre/studio/tag/people preference extraction
-│   │   │   ├── DiversityReranker.cs # MMR-based diversity reranking
+│   │   │   ├── DiversityReranker.cs # MMR diversity and exploration within available evidenced interests
 │   │   │   ├── MediaTypeBalance.cs # Soft per-user movie/series selection targets from completed material, without altering model features or scores
 │   │   │   ├── MovieSequencePolicy.cs # Explicit provider-identified movie dependencies with eligible predecessor substitution and deduplicated backfill
 │   │   │   ├── GenreNormalizer.cs # i18n/provider genre identities and aliases, including broad semantic keyword classification

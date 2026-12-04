@@ -107,6 +107,59 @@ public class DiversityRerankerTests
         Assert.Contains(DiversityReranker.ApplyDiversityReranking(candidates, 20, 4, supported, lanes), item => item.Item.Id == unchosen.Id);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(42)]
+    public void ExplorationStaysInsideAvailableEvidencedInterestsRatherThanPickingUnrelatedAction(int? seed)
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var supported = candidates.Take(20).Select(candidate => candidate.Item.Id).ToHashSet();
+        var scores = candidates.ToDictionary(candidate => candidate.Item.Id, candidate => candidate.Score);
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed, supported);
+        Assert.Equal(20, selected.Count);
+        Assert.All(selected, candidate => Assert.Contains(candidate.Item.Id, supported));
+        Assert.All(selected, candidate => Assert.Equal(scores[candidate.Item.Id], candidate.Score));
+    }
+
+    [Fact]
+    public void SupportedExplorationStillPreservesAnActualOlderMinorityInterest()
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var supported = candidates.Take(20).Select(candidate => candidate.Item.Id).ToHashSet();
+        var retained = new HashSet<Guid> { candidates[60].Item.Id };
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, 42, supported, retainedInterests: retained);
+        Assert.Equal(20, selected.Count);
+        Assert.Single(selected, candidate => retained.Contains(candidate.Item.Id));
+        Assert.Equal(19, selected.Count(candidate => supported.Contains(candidate.Item.Id)));
+    }
+
+    [Theory]
+    [InlineData(null, 18)]
+    [InlineData(42, 18)]
+    [InlineData(null, 19)]
+    [InlineData(42, 19)]
+    public void ScarceSupportedTitlesAreUsedBeforeGenericBackfill(int? seed, int supportedCount)
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var supported = candidates.Take(supportedCount).Select(candidate => candidate.Item.Id).ToHashSet();
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed, supported);
+        Assert.Equal(20, selected.Count);
+        Assert.Equal(supportedCount, selected.Count(candidate => supported.Contains(candidate.Item.Id)));
+        Assert.Equal(20 - supportedCount, selected.Count(candidate => !supported.Contains(candidate.Item.Id)));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(42)]
+    public void SupportedExplorationStillRespectsTheCurrentModelsLowScores(int? seed)
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var lowScoring = candidates.TakeLast(2).Select(candidate => candidate.Item.Id).ToHashSet();
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed, lowScoring);
+        Assert.Equal(20, selected.Count);
+        Assert.DoesNotContain(selected, candidate => lowScoring.Contains(candidate.Item.Id));
+    }
+
     [Fact]
     public void ApplyDiversityReranking_EmptyList_ReturnsEmpty()
     {

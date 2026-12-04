@@ -197,7 +197,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private readonly Lock _metadataCacheLock = new();
     private readonly Dictionary<string, CachedMediaDetail> _metadataCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _detailBytes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Task<MetadataDetailResponse>> _detailFlights = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MetadataDetailFlight> _detailFlights = new(StringComparer.Ordinal);
     private readonly Channel<byte> _metadataSlots = CreateMetadataSlots();
     private readonly SeerrRequestCoordinator _requestCoordinator = new();
     private long _detailCacheBytes;
@@ -4604,7 +4604,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private async Task<MetadataDetailResponse> GetMetadataDetailAsync(MetadataDetailRequest request, CancellationToken cancellationToken)
     {
-        Task<MetadataDetailResponse> fetch;
+        MetadataDetailFlight flight;
         var flightKey = request.ForceRefresh ? request.CacheKey + ":fresh:" + Guid.NewGuid().ToString("N") : request.CacheKey;
         lock (_metadataCacheLock)
         {
@@ -4613,44 +4613,88 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 return new(cached.Detail, cached.ExpiresAtUtc.Subtract(SeerrUserCacheTtl));
             }
 
-            if (_detailFlights.TryGetValue(flightKey, out var current) && !current.IsCompleted)
+            if (_detailFlights.TryGetValue(flightKey, out var current) && !current.Fetch.IsCompleted)
             {
-                fetch = current;
+                flight = current;
             }
             else
             {
-                if (_detailFlights.Count >= MaximumMetadataFlights)
-                {
-                    throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Metadata flight capacity is full.");
-                }
+                flight = StartMetadataDetailFlight(request, flightKey);
+            }
 
-                if (!Resources.TryRequireCapacity())
-                {
-                    throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "New optional metadata acquisition deferred under runtime memory pressure.");
-                }
-
-                request.Context?.ClaimReservation();
-                fetch = FetchMetadataDetailAsync(request);
-                _detailFlights[flightKey] = fetch;
-                _ = fetch.ContinueWith(
-                    completed =>
-                    {
-                        _ = completed.Exception; // Observe a failed owner flight even after every caller cancelled its wait.
-                        lock (_metadataCacheLock)
-                        {
-                            if (_detailFlights.TryGetValue(flightKey, out var active) && ReferenceEquals(active, fetch))
-                            {
-                                _detailFlights.Remove(flightKey);
-                            }
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+            if (request.Context is null)
+            {
+                flight.ScoringWaiters.Add(cancellationToken);
             }
         }
 
-        return await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await flight.Fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (request.Context is null)
+            {
+                lock (_metadataCacheLock)
+                {
+                    flight.ScoringWaiters.Remove(cancellationToken);
+                }
+            }
+        }
+    }
+
+    private MetadataDetailFlight StartMetadataDetailFlight(MetadataDetailRequest request, string flightKey)
+    {
+        // The caller holds _metadataCacheLock through admission and waiter
+        // registration, so a queued owner cannot skip ahead of a joining scorer.
+        if (_detailFlights.Count >= MaximumMetadataFlights)
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Metadata flight capacity is full.");
+        }
+
+        if (!Resources.TryRequireCapacity())
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "New optional metadata acquisition deferred under runtime memory pressure.");
+        }
+
+        request.Context?.ClaimReservation();
+        var scoringWaiters = new List<CancellationToken>();
+        var fetch = FetchMetadataDetailAsync(request, flightKey, scoringWaiters);
+        var flight = new MetadataDetailFlight(fetch, scoringWaiters);
+        _detailFlights[flightKey] = flight;
+        _ = fetch.ContinueWith(
+            completed =>
+            {
+                _ = completed.Exception; // Observe a failed owner flight even after every caller cancelled its wait.
+                lock (_metadataCacheLock)
+                {
+                    if (_detailFlights.TryGetValue(flightKey, out var active) && ReferenceEquals(active.Fetch, fetch))
+                    {
+                        _detailFlights.Remove(flightKey);
+                    }
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return flight;
+    }
+
+    private bool CanSkipWarmupMetadataFlight(string flightKey, List<CancellationToken> scoringWaiters)
+    {
+        lock (_metadataCacheLock)
+        {
+            if (scoringWaiters.Any(token => !token.IsCancellationRequested))
+            {
+                return false;
+            }
+
+            // Retire the skipped flight atomically with the demand check. A later
+            // scoring caller must create its own detail flight, not join this null result.
+            _detailFlights.Remove(flightKey);
+            return true;
+        }
     }
 
     private static Channel<byte> CreateMetadataSlots()
@@ -4664,7 +4708,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         return slots;
     }
 
-    private async Task<MetadataDetailResponse> FetchMetadataDetailAsync(MetadataDetailRequest input)
+    private async Task<MetadataDetailResponse> FetchMetadataDetailAsync(MetadataDetailRequest input, string flightKey, List<CancellationToken> scoringWaiters)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
         var admitted = false;
@@ -4679,7 +4723,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
 
             dispatchChecked = true;
-            if (input.Context?.BeginRequest() == false)
+            if (input.Context?.BeginRequest() == false && CanSkipWarmupMetadataFlight(flightKey, scoringWaiters))
             {
                 return new(null, default);
             }
@@ -5364,6 +5408,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     internal sealed record MetadataCacheStatistics(int CachedDetails, long CachedBytes, int ActiveFlights, long FailedFetches, int CacheByteCapacity, int EntryByteCapacity);
 
     private sealed record MetadataDetailRequest(HttpClient Client, Uri BaseUri, string ApiKey, string MediaPath, string CacheKey, int ExpectedId, bool ForceRefresh, MetadataRequestContext? Context);
+
+    private sealed record MetadataDetailFlight(Task<MetadataDetailResponse> Fetch, List<CancellationToken> ScoringWaiters);
 
     private sealed record MetadataDetailResponse(SeerrMediaDetailResponse? Detail, DateTime AcquiredAtUtc);
 }
