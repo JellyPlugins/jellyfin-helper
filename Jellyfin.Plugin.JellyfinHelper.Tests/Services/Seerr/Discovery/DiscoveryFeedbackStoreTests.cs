@@ -303,6 +303,49 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task AReportedDeletionFailureAfterCompletionCannotStrandDurableFeedback(bool managed)
+    {
+        var retry = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider();
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-1) };
+        var generated = clock.Now.AddMinutes(-1);
+        var user = Guid.NewGuid();
+        var card = new DiscoveryRecommendation { TmdbId = 700, MediaType = "tv", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .3 } };
+        if (managed)
+        {
+            using var initial = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+            {
+                ReceiptTimeProvider = clock, RetryTimeProvider = retry, WriteFeedback = (_, _) => throw new IOException("offline")
+            };
+            Assert.Throws<IOException>(() => initial.RecordImpressions(user, [card], generated));
+        }
+
+        var deletions = 0;
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            ReceiptTimeProvider = clock, RetryTimeProvider = retry,
+            DeleteRecovery = path => { deletions++; File.Delete(path); throw new IOException("Completion happened before deletion failure was reported."); }
+        };
+        if (managed)
+        {
+            try { store.LoadAll(); } catch (IOException) { /* Recovery is managed by the admitted writer. */ }
+            Assert.True(await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        }
+        else
+        {
+            store.RecordImpressions(user, [card], generated);
+        }
+
+        var saved = Assert.Single(Assert.Single(store.LoadAll()).Entries);
+        Assert.Equal(.3, saved.ScoringFeatures!.GenreSimilarity);
+        Assert.Equal(generated, saved.ShownAtUtc);
+        Assert.Equal(clock.Now, saved.ImpressionAtUtc);
+        Assert.Equal(1, deletions);
+        Assert.Empty(Directory.GetFiles(Path.Join(_tempDir, "jellyfin-helper-feedback-recovery"), "*.json"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task RetainedWatchKeepsItsOriginalRequestWhenANewerCardArrives(bool superseded)
     {
         var user = Guid.NewGuid();
@@ -1909,6 +1952,285 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         Assert.NotNull(journal.Admit(JournalTicket(bytes), bytes));
         Assert.Equal(1, payloadWrites);
         Assert.Single(journal.Pending());
+    }
+
+    [Fact]
+    public void ARecoveryPayloadPublishedBeforeAnIoFailureKeepsItsOriginalAndBudgetReservation()
+    {
+        var directory = Path.Join(_tempDir, "published-admission-failure");
+        byte[] payload = [1];
+        var original = JournalTicket(payload);
+        var prototype = original with { AdmissionEpoch = Guid.NewGuid(), AdmissionOrder = 1 };
+        var budget = DiscoveryFeedbackRecoveryJournal.MetadataReservationBytes + System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { ticket = prototype, payload }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options).LongLength;
+        var fail = true;
+        var writes = 0;
+        var journal = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) =>
+        {
+            writes++;
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+            if (fail) throw new IOException("Original published before write failure was reported.");
+        }, byteBudget: budget);
+        Assert.Throws<IOException>(() => journal.Admit(original, payload));
+        var retained = Assert.Single(journal.Pending());
+        Assert.Equal(original.Id, retained.Id);
+        Assert.Equal(original.Acquired, retained.Acquired);
+        Assert.Equal(payload, journal.Read(retained));
+        fail = false;
+        Assert.Throws<IOException>(() => journal.Admit(JournalTicket(payload), payload));
+        Assert.Equal(1, writes);
+        Assert.Single(Directory.GetFiles(directory, "*.json"));
+        journal.Complete(retained.Id);
+        var next = journal.Admit(JournalTicket(payload), payload);
+        Assert.Equal(retained.AdmissionEpoch, next.AdmissionEpoch);
+        Assert.Equal(retained.AdmissionOrder + 1, next.AdmissionOrder);
+    }
+
+    [Fact]
+    public void AnUnreadableUncertainRecoveryPublicationRetainsCapacityUntilItsOriginalCanBeVerified()
+    {
+        var directory = Path.Join(_tempDir, "unreadable-admission-failure");
+        byte[] payload = [1];
+        var original = JournalTicket(payload);
+        var prototype = original with { AdmissionEpoch = Guid.NewGuid(), AdmissionOrder = 1 };
+        var budget = DiscoveryFeedbackRecoveryJournal.MetadataReservationBytes + System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { ticket = prototype, payload }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options).LongLength;
+        var unreadable = true;
+        var fail = true;
+        var writes = 0;
+        var journal = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) =>
+        {
+            writes++;
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+            if (fail) throw new IOException("Original publication is uncertain.");
+        }, byteBudget: budget)
+        {
+            OpenEnvelopeRead = path => unreadable ? throw new IOException("Readback is temporarily unavailable.") : File.OpenRead(path)
+        };
+        Assert.Throws<IOException>(() => journal.Admit(original, payload));
+        Assert.True(journal.HasPending);
+        Assert.Empty(journal.Pending());
+        var bytes = File.ReadAllBytes(Assert.Single(Directory.GetFiles(directory, "*.json")));
+        fail = false;
+        Assert.Throws<IOException>(() => journal.Admit(JournalTicket(payload), payload));
+        Assert.Equal(1, writes);
+        unreadable = false;
+        Assert.Throws<IOException>(() => journal.Admit(JournalTicket(payload), payload));
+        var retained = Assert.Single(journal.Pending());
+        Assert.Equal(original.Id, retained.Id);
+        Assert.Equal(payload, journal.Read(retained));
+        Assert.Equal(bytes, File.ReadAllBytes(Assert.Single(Directory.GetFiles(directory, "*.json"))));
+        Assert.Equal(1, writes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APublishedIntentStatusWhoseWriterReportedFailureRecoversWithoutOverwritingItsOriginal(bool readbackUnavailable)
+    {
+        var directory = Path.Join(_tempDir, "published-intent-status");
+        byte[] payload = [1];
+        var fail = false;
+        var unreadable = false;
+        var writes = 0;
+        var journal = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) =>
+        {
+            writes++;
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+            if (fail) { unreadable = readbackUnavailable; throw new IOException("Status committed before write failure was reported."); }
+        })
+        {
+            OpenEnvelopeRead = path => unreadable ? throw new IOException("Status readback is temporarily unavailable.") : File.OpenRead(path)
+        };
+        var original = journal.Admit(JournalTicket(payload) with { Kind = "RequestIntent" }, payload);
+        fail = true;
+        Assert.Throws<IOException>(() => journal.UpdateIntent(original.Id, accepted: true, uncertain: true));
+        var bytes = File.ReadAllBytes(Assert.Single(Directory.GetFiles(directory, "*.json")));
+        fail = false;
+        if (unreadable) Assert.Throws<IOException>(() => journal.UpdateIntent(original.Id, accepted: true, uncertain: true));
+        unreadable = false;
+        var recovered = journal.UpdateIntent(original.Id, accepted: true, uncertain: true);
+        Assert.Equal("Request", recovered.Kind);
+        Assert.Equal(original.Acquired, recovered.Acquired);
+        Assert.Equal(original.AdmissionEpoch, recovered.AdmissionEpoch);
+        Assert.Equal(original.AdmissionOrder, recovered.AdmissionOrder);
+        Assert.Equal(original.ReservedBytes, recovered.ReservedBytes);
+        Assert.Equal(payload, journal.Read(recovered));
+        Assert.Equal(2, writes);
+        Assert.Equal(bytes, File.ReadAllBytes(Assert.Single(Directory.GetFiles(directory, "*.json"))));
+    }
+
+    [Theory]
+    [InlineData("missing-file")]
+    [InlineData("missing-directory")]
+    [InlineData("unauthorized")]
+    [InlineData("conflicting-original")]
+    [InlineData("malformed")]
+    public void AnObservedButUnverifiablePublicationCannotBeExposedOverwrittenOrDeleted(string boundary)
+    {
+        var directory = Path.Join(_tempDir, "unverifiable-publication");
+        byte[] payload = [1];
+        var original = JournalTicket(payload);
+        var unavailable = true;
+        byte[] originalBytes = [];
+        var writes = 0;
+        var deletions = 0;
+        var journal = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) =>
+        {
+            writes++;
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+            originalBytes = File.ReadAllBytes(path);
+            using var document = System.Text.Json.JsonDocument.Parse(text);
+            var ticket = System.Text.Json.JsonSerializer.Deserialize<DiscoveryFeedbackRecoveryJournal.Ticket>(document.RootElement.GetProperty("ticket"), Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options)!;
+            if (boundary == "conflicting-original") File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new { ticket = ticket with { User = Guid.NewGuid() }, payload }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options));
+            if (boundary == "malformed") File.WriteAllText(path, "{");
+            throw new IOException("Write outcome is uncertain.");
+        }, path => { deletions++; File.Delete(path); })
+        {
+            OpenEnvelopeRead = path =>
+            {
+                if (!unavailable) return File.OpenRead(path);
+                return boundary switch
+                {
+                    "missing-file" => throw new FileNotFoundException("The observed original cannot currently be opened."),
+                    "missing-directory" => throw new DirectoryNotFoundException("The observed original cannot currently be opened."),
+                    "unauthorized" => throw new UnauthorizedAccessException("The observed original cannot currently be opened."),
+                    _ => File.OpenRead(path)
+                };
+            }
+        };
+        Assert.Throws<IOException>(() => journal.Admit(original, payload));
+        Assert.True(journal.HasPending);
+        Assert.Empty(journal.Pending());
+        Assert.Throws<IOException>(() => journal.Get(original.Id));
+        Assert.Throws<IOException>(() => journal.Find(original.Id));
+        Assert.Throws<IOException>(() => journal.Import(original, payload));
+        Assert.Throws<IOException>(() => journal.Admit(original, payload));
+        Assert.Throws<IOException>(() => journal.Complete(original.Id));
+        Assert.Throws<IOException>(() => journal.AbandonIntent(original.Id));
+        Assert.Equal(1, writes);
+        Assert.Equal(0, deletions);
+        unavailable = false;
+        File.WriteAllBytes(Assert.Single(Directory.GetFiles(directory, "*.json")), originalBytes);
+        var recovered = Assert.Single(journal.Pending());
+        Assert.Equal(original.Id, recovered.Id);
+        Assert.Equal(original.Acquired, recovered.Acquired);
+        Assert.Equal(payload, journal.Read(recovered));
+        journal.Complete(recovered.Id);
+        Assert.False(journal.HasPending);
+        Assert.Equal(1, deletions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFailedLegacyIntentStatusWriteRetainsOnlyItsVerifiedPublicationAndCapacity(bool published)
+    {
+        var directory = Path.Join(_tempDir, "legacy-status-publication");
+        byte[] payload = [1];
+        var seed = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text));
+        var legacy = seed.Admit(JournalTicket(payload) with { Kind = "RequestIntent" }, payload) with { IntentSchemaVersion = 0 };
+        var path = Path.Join(directory, legacy.Id.ToString("N") + ".json");
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new { ticket = legacy, payload }, CompactJsonOptions));
+        var originalBytes = File.ReadAllBytes(path);
+        var next = legacy with { Kind = "Request", SubmissionUncertain = true };
+        var budget = DiscoveryFeedbackRecoveryJournal.MetadataReservationBytes + System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { ticket = next, payload }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options).LongLength;
+        var fail = true;
+        var unreadable = false;
+        var writes = 0;
+        var journal = new DiscoveryFeedbackRecoveryJournal(directory, (target, text) =>
+        {
+            writes++;
+            if (fail && !published) throw new IOException("Status was not published.");
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+            if (fail) { unreadable = true; throw new IOException("Status was published before failure was reported."); }
+        }, byteBudget: budget)
+        {
+            OpenEnvelopeRead = target => unreadable ? throw new IOException("Status readback is temporarily unavailable.") : File.OpenRead(target)
+        };
+        Assert.Throws<IOException>(() => journal.UpdateIntent(legacy.Id, accepted: true, uncertain: true));
+        var afterFailure = File.ReadAllBytes(path);
+        if (published)
+        {
+            Assert.True(journal.HasPending);
+            Assert.Empty(journal.Pending());
+            Assert.Throws<IOException>(() => journal.Get(legacy.Id));
+        }
+        else
+        {
+            Assert.Equal(originalBytes, afterFailure);
+            Assert.Equal("RequestIntent", journal.Get(legacy.Id).Kind);
+            Assert.False(journal.HasPending);
+        }
+
+        fail = false;
+        unreadable = false;
+        var recovered = journal.UpdateIntent(legacy.Id, accepted: true, uncertain: true);
+        Assert.Equal("Request", recovered.Kind);
+        Assert.Equal(legacy.Acquired, recovered.Acquired);
+        Assert.Equal(legacy.AdmissionEpoch, recovered.AdmissionEpoch);
+        Assert.Equal(legacy.AdmissionOrder, recovered.AdmissionOrder);
+        Assert.Equal(payload, journal.Read(recovered));
+        Assert.Equal(published ? 1 : 2, writes);
+        if (published) Assert.Equal(afterFailure, File.ReadAllBytes(path));
+        Assert.Throws<IOException>(() => journal.Admit(JournalTicket(payload), payload));
+        journal.Complete(recovered.Id);
+        var admitted = journal.Admit(JournalTicket(payload) with { Kind = "Request", SubmissionUncertain = true, Acquired = legacy.Acquired }, payload);
+        Assert.Equal(recovered.AdmissionOrder + 1, admitted.AdmissionOrder);
+    }
+
+    [Fact]
+    public async Task ACompletedFailedAdmissionCannotReleaseTheIdOwnedByItsNewerRetry()
+    {
+        var directory = Path.Join(_tempDir, "failed-admission-id-lease");
+        byte[] payload = [1];
+        var original = JournalTicket(payload);
+        var failureReadBack = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseFailure = new ManualResetEventSlim();
+        using var releaseRetry = new ManualResetEventSlim();
+        var writes = 0;
+        var handoffs = 0;
+        var journal = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) =>
+        {
+            var attempt = Interlocked.Increment(ref writes);
+            if (attempt == 1) throw new IOException("First admission did not publish an original.");
+            if (attempt > 2) throw new IOException("An active original must not reach another writer.");
+            retryEntered.TrySetResult();
+            releaseRetry.Wait(TestContext.Current.CancellationToken);
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+        })
+        {
+            AfterFailedWriteReadback = () =>
+            {
+                if (Interlocked.Increment(ref handoffs) != 1) return;
+                failureReadBack.TrySetResult();
+                releaseFailure.Wait(TestContext.Current.CancellationToken);
+            }
+        };
+        var first = Task.Run(() => Record.Exception(() => journal.Admit(original, payload)), CancellationToken.None);
+        Task<DiscoveryFeedbackRecoveryJournal.Ticket>? retry = null;
+        try
+        {
+            await failureReadBack.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            retry = Task.Run(() => journal.Admit(original, payload), CancellationToken.None);
+            await retryEntered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            releaseFailure.Set();
+            Assert.IsType<IOException>(await first.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.Throws<IOException>(() => journal.Admit(original, payload));
+            Assert.Equal(2, writes);
+        }
+        finally
+        {
+            releaseFailure.Set();
+            releaseRetry.Set();
+            await first.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (retry is not null) await retry.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+
+        var retained = Assert.Single(journal.Pending());
+        Assert.Equal(original.Id, retained.Id);
+        Assert.Equal(original.Acquired, retained.Acquired);
+        Assert.Equal(payload, journal.Read(retained));
+        Assert.Equal(2, writes);
     }
 
     [Theory]

@@ -573,7 +573,7 @@ public sealed class RuntimeResourceSamplerTests
         var sampler = new RuntimeResourceSampler(() => new(4, 99, 100, 1, 100, 8), () => new(100, free), clock);
         clock.Advance(TimeSpan.FromMinutes(10));
         var resources = new ResourceBudget(sampler.Capture);
-        Assert.Throws<InvalidOperationException>(() => resources.RequireCapacity());
+        Assert.Throws<RuntimeMemoryPressureException>(() => resources.RequireCapacity());
         free = 99;
         resources.RequireCapacity();
         Assert.Equal("os-current", resources.Capture().MemoryEvidence);

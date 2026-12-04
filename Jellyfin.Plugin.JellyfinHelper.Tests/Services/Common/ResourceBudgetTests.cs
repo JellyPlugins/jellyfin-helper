@@ -25,10 +25,10 @@ public sealed class ResourceBudgetTests
         resources.RequireCapacityBeforeCatalogRead();
         Assert.Equal(1, systemProbes);
         Assert.Equal(0, resources.Deferrals);
-        Assert.Throws<InvalidOperationException>(() => resources.RequireCapacity());
+        Assert.Throws<RuntimeMemoryPressureException>(() => resources.RequireCapacity());
         Assert.Equal(2, systemProbes);
         Assert.Equal(1, resources.Deferrals);
-        Assert.Throws<InvalidOperationException>(() => resources.RequireCapacityBeforeCatalogRead());
+        Assert.Throws<RuntimeMemoryPressureException>(() => resources.RequireCapacityBeforeCatalogRead());
         Assert.Equal(2, systemProbes);
         Assert.Equal(2, resources.Deferrals);
         free = 900;
@@ -119,7 +119,7 @@ public sealed class ResourceBudgetTests
             Assert.Same(first, second);
             Assert.Equal(1, registry.ResidentModelCount);
             Assert.Same(first, registry.GetOrCreateTrainableEnsembleForUser(owner));
-            Assert.Throws<InvalidOperationException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
+            Assert.Throws<RuntimeMemoryPressureException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
             Assert.Equal(1, registry.ResidentModelCount);
         }
         finally
@@ -138,7 +138,7 @@ public sealed class ResourceBudgetTests
         using var global = new EnsembleScoringStrategy();
         using var registry = new PerUserEnsembleRegistry(global, null, null, new(.15, .65, .1), Mock.Of<IPluginLogService>()) { MaximumResidentModels = 1, Resources = resources };
         var first = Guid.NewGuid();
-        Assert.Throws<InvalidOperationException>(() => registry.GetOrCreateTrainableEnsembleForUser(first));
+        Assert.Throws<RuntimeMemoryPressureException>(() => registry.GetOrCreateTrainableEnsembleForUser(first));
         Assert.Equal(0, registry.ResidentModelCount);
         pressured = false;
         var recovered = registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
@@ -157,7 +157,7 @@ public sealed class ResourceBudgetTests
         var overridden = EngineTestFactory.Create(resources: pressure);
         using var pressuredEngine = overridden.Engine;
         Assert.Same(pressure, pressuredEngine.Resources);
-        Assert.Throws<InvalidOperationException>(() => pressuredEngine.GetAllRecommendations(20, TestContext.Current.CancellationToken));
+        Assert.Throws<RuntimeMemoryPressureException>(() => pressuredEngine.GetAllRecommendations(20, TestContext.Current.CancellationToken));
     }
     [Fact]
     public void PressureDefersAFullBatchBeforeInventoryReadsOrGenerationSeedWrites()
@@ -167,7 +167,7 @@ public sealed class ResourceBudgetTests
         using var engine = harness.Engine;
         var sequence = engine.GetType().GetField("_batchGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var before = sequence.GetValue(engine);
-        Assert.Throws<InvalidOperationException>(() => engine.GetAllRecommendations(20, TestContext.Current.CancellationToken));
+        Assert.Throws<RuntimeMemoryPressureException>(() => engine.GetAllRecommendations(20, TestContext.Current.CancellationToken));
         Assert.Equal(before, sequence.GetValue(engine));
         harness.LibraryManager.Verify(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>()), Times.Never);
         harness.WatchHistory.Verify(history => history.GetAllUserWatchProfiles(), Times.Never);
@@ -220,7 +220,9 @@ public sealed class ResourceBudgetTests
         var original = System.Text.Json.JsonSerializer.Serialize(global.LearnedStrategy.CapturePredictionSnapshot().ExportParameters());
         fileSystem.File.WriteAllText(model, original);
         pressured = true;
-        var error = Assert.Throws<InvalidOperationException>(() => registry.GetScoringStrategyForUser(rejected));
+        var error = unexpectedFailure
+            ? Assert.Throws<InvalidOperationException>(() => registry.GetScoringStrategyForUser(rejected))
+            : Assert.Throws<RuntimeMemoryPressureException>(() => registry.GetScoringStrategyForUser(rejected));
         if (unexpectedFailure) Assert.Same(cause, error);
         else Assert.Contains("runtime memory pressure", error.Message, StringComparison.Ordinal);
         Assert.Equal(1, registry.ResidentModelCount);

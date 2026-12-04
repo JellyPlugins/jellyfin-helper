@@ -55,7 +55,7 @@ public sealed class ResourceBudget
     {
         if (!TryAdmit(usage))
         {
-            throw new InvalidOperationException("New recommendation/provider work deferred under runtime memory pressure; existing results and evidence remain retained.");
+            throw new RuntimeMemoryPressureException();
         }
     }
 

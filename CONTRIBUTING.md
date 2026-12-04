@@ -754,6 +754,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── ExceptionExtensions.cs   # IsFatal() catch-filter: OOM + StackOverflow must never be swallowed
 │   │   ├── HttpResponseReader.cs    # Size-bounded provider bodies; ARR catalogs retain the 100-MiB compatibility allowance with streaming/full-population pressure admission
 │   │   ├── ResourceBudget.cs        # Runtime pressure admission without truncation, forced GC or historical-data deletion
+│   │   ├── RuntimeMemoryPressureException.cs # Typed confirmed-pressure deferral; unexpected admission errors retain their original cause
 │   │   ├── ResourceUsage.cs         # Runtime/container memory and processor measurements
 │   │   ├── RuntimeResourceSampler.cs # Fresh host/current-cgroup/ancestor pressure with independent heap allowance; bounded GC fallback without forced collections
 │   │   ├── ProviderRequestCoordinator.cs # Bounded shared provider/app cooldown, queue and response-lifetime admission
@@ -1641,7 +1642,7 @@ while the editor closes, including after Escape.
 - `TrainingObservationIdentityStore.cs` - Durable, checksummed user/title bindings and conservative alias-conflict quarantine
 - `TrainingMath.cs` - Shared eligibility filtering, independent weighted validation loss and affine input-layer rebasing
 
-The current input derivation (v3, still 41 V6 coordinates) keeps external inputs
+The current input derivation (v4, still 41 V6 coordinates) keeps external inputs
 independent of model means. Missing numeric fields use fitting-only model
 imputation; undated opinions never gain freshness from publication. Current
 fitting uses permanent alias bindings and cannot warm-start across changed input
