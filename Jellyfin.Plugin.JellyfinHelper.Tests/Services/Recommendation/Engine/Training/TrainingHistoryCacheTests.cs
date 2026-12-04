@@ -9,7 +9,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Training;
 
 /// <summary>Historical reuse stays bounded, cutoff-correct and isolated from every target exclusion.</summary>
-public sealed class TrainingHistoryCacheTests
+public sealed class TrainingHistoryCacheTests(ITestOutputHelper output)
 {
     private static readonly DateTime Prediction = new(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
 
@@ -271,6 +271,7 @@ public sealed class TrainingHistoryCacheTests
         var before = GC.GetAllocatedBytesForCurrentThread();
         var built = TrainingDataBuilder.BuildExamples(previous, profiles, CancellationToken.None);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        output.WriteLine($"Historical build allocated {allocated:N0} bytes for {built.Examples.Count:N0} examples.");
 
         Assert.Equal(2500, built.Examples.Count);
         Assert.DoesNotContain(built.Examples, example => example.IsContrastSample);
