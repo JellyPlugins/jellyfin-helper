@@ -65,6 +65,53 @@ public sealed class DiscoveryCacheServiceTests : IDisposable
     }
 
     [Fact]
+    public void OversizedRichGenerationCannotReplaceTheReadableWorkingCache()
+    {
+        var owner = Guid.NewGuid();
+        var working = new DiscoveryResult { UserId = owner, Recommendations = [new() { TmdbId = 700, Title = "Working pool" }] };
+        Assert.True(_sut.Save([working]));
+        var before = File.ReadAllBytes(_cacheFilePath);
+        var overview = new string('x', 500 * 1024);
+        var replacement = RichGeneration(overview);
+        Assert.False(_sut.Save(replacement));
+        Assert.Equal(before, File.ReadAllBytes(_cacheFilePath));
+        Assert.Equal(700, Assert.Single(Assert.Single(_sut.Load()).Recommendations).TmdbId);
+        using var restarted = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath);
+        Assert.Equal(700, Assert.Single(Assert.Single(restarted.Load()).Recommendations).TmdbId);
+        Assert.Equal(20, replacement[0].Recommendations.Count);
+        Assert.Equal(overview, replacement[0].Recommendations[0].TitleMetadata!.Overview);
+    }
+
+    [Fact]
+    public async Task OversizedAsyncRichGenerationCannotReplaceTheReadableWorkingCacheOrRunCompletion()
+    {
+        var working = new DiscoveryResult { UserId = Guid.NewGuid(), Recommendations = [new() { TmdbId = 700, Title = "Working pool" }] };
+        Assert.True(await _sut.SaveAsync([working], TestContext.Current.CancellationToken).ConfigureAwait(true));
+        var before = await File.ReadAllBytesAsync(_cacheFilePath, TestContext.Current.CancellationToken).ConfigureAwait(true);
+        var overview = new string('x', 500 * 1024);
+        var replacement = RichGeneration(overview);
+        var followUps = 0;
+        Assert.False(await _sut.SaveWithCompletionAsync(replacement, _ => { Interlocked.Increment(ref followUps); return Task.CompletedTask; }, TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(0, followUps);
+        Assert.Equal(before, await File.ReadAllBytesAsync(_cacheFilePath, TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(700, Assert.Single(Assert.Single(await _sut.LoadAsync(TestContext.Current.CancellationToken).ConfigureAwait(true)).Recommendations).TmdbId);
+        using var restarted = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath);
+        Assert.Equal(700, Assert.Single(Assert.Single(await restarted.LoadAsync(TestContext.Current.CancellationToken).ConfigureAwait(true)).Recommendations).TmdbId);
+        Assert.Equal(20, replacement[0].Recommendations.Count);
+        Assert.Equal(overview, replacement[0].Recommendations[0].TitleMetadata!.Overview);
+    }
+
+    private static DiscoveryResult[] RichGeneration(string overview)
+        => Enumerable.Range(0, 6).Select(user => new DiscoveryResult
+        {
+            UserId = Guid.NewGuid(), Recommendations = Enumerable.Range(0, 20).Select(title => new DiscoveryRecommendation
+            {
+                TmdbId = 1000 + (user * 20) + title, MediaType = "movie", Title = "Rich provider title",
+                TitleMetadata = new() { TmdbId = 1000 + (user * 20) + title, FetchedAtUtc = DateTime.UtcNow, Overview = overview }
+            }).ToList()
+        }).ToArray();
+
+    [Fact]
     public async Task DisposeClosesNewOperationsButAdmittedReadersAndWriterCanFinishWithoutSemaphoreRaces()
     {
         using var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath)

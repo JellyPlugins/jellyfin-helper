@@ -131,6 +131,7 @@ internal static class TrainingFeatureComputer
         var preparedContentFit = seriesMetadata?.ContentFit;
         var producerMetadata = seriesMetadata?.ProducerMetadata;
         var preparedCredits = seriesMetadata?.Credits;
+        var preparedProducers = seriesMetadata?.ProducerPreferences;
         var candidateCredits = seriesMetadata?.CandidateCredits;
         // Use latest episode for temporal signals.
         var mostRecent = episodes
@@ -185,9 +186,14 @@ internal static class TrainingFeatureComputer
         // scans the whole profile: an episode of this series that is absent from the passed-in list
         // (a filtered subset) would otherwise leak its own label back into the aggregate.
         var episodeIds = ContentScoring.BuildSeriesExcludeSet(seriesId, userProfile);
-        var languageProfile = preparedContentFit is null ? TrainingHistory.Before(userProfile, predictionTime, episodeIds) : userProfile;
+        var languageProfile = preparedContentFit is null || preparedCredits is null || preparedProducers is null
+            ? TrainingHistory.Before(userProfile, predictionTime, episodeIds)
+            : userProfile;
         var credits = preparedCredits ?? CreditPreferenceProfile.Create(languageProfile, referenceTimeUtc: predictionTime);
         candidateCredits = (candidateCredits ?? mostRecent?.SeriesCredits)?.At(predictionTime);
+        // Shared lookup tags may be today's library values. Only the captured
+        // own/parent tags can supply the candidate's historical context.
+        var capturedTags = mostRecent?.SeriesTags ?? mostRecent?.Tags;
 
         var (familiarity3, genreAvgCompletion3, genreAbandonRate3) = ContentScoring.ComputeGenreEngagement(genreList, userProfile, episodeIds);
         var userRatingScore3 = ContentScoring.ComputeGenreRatingScore(genreList, userProfile, episodeIds);
@@ -212,7 +218,7 @@ internal static class TrainingFeatureComputer
             IsAbandoned = genreAbandonRate3,
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
-            ProducerAffinity = (seriesMetadata?.ProducerPreferences ?? ProducerPreferenceProfile.Create(languageProfile, producerMetadata, predictionTime)).Affinity(producerSnapshot, predictionTime, genreList, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags),
+            ProducerAffinity = (preparedProducers ?? ProducerPreferenceProfile.Create(languageProfile, producerMetadata, predictionTime)).Affinity(producerSnapshot, predictionTime, genreList, capturedTags),
             SeriesAffinity = seriesAffinity,
             DayOfWeekAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: true, predictionTimeUtc: predictionTime),
             HourOfDayAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: false, predictionTimeUtc: predictionTime),
@@ -248,7 +254,7 @@ internal static class TrainingFeatureComputer
         features.GenreDominanceRatio = domRatio;
         features.GenreAffinityGap = affGap;
         features.HasProducerMetadata = features.ProducerAffinity.HasValue;
-        credits.Apply(features, candidateCredits, genreList, producerSnapshot, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags);
+        credits.Apply(features, candidateCredits, genreList, producerSnapshot, capturedTags);
         var neighbors = seriesMetadata?.Neighbors ?? BuildNeighborInputs(languageProfile, credits, producerMetadata, predictionTime);
         features.ContentNearestNeighborScore = ComputeContentNearestNeighborFromCache(
             genreList, credits.Keys(candidateCredits).ToArray(), producerKeys ?? [], neighbors.Genres, neighbors.People, neighbors.Studios);

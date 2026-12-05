@@ -907,6 +907,8 @@ internal static class TrainingDataBuilder
         var candidateProducer = lookups.ItemStudiosLookup.TryGetValue(rec.ItemId, out var producers) ? producers : rec.TitleMetadata;
         var candidateStudios = ProducerEvidence.Keys(candidateProducer, predictionTime) ?? [];
         var candidateTags = lookups.ItemTagsLookup.GetValueOrDefault(rec.ItemId) ?? rec.Tags;
+        // Context affinity must use the original prediction's tags. The shared
+        // library overlay has no acquisition time and cannot establish past themes.
         var candidateCollections = lookups.ItemBoxSetIdsLookup.GetValueOrDefault(rec.ItemId) ?? rec.BoxSetIds;
         var candidateCredits = CandidateCredits(rec.ItemId, rec.Credits, lookups, predictionTime);
         var studioMatch = candidateStudios.Count > 0 && candidateStudios.Any(preferredStudios.Contains);
@@ -928,7 +930,7 @@ internal static class TrainingDataBuilder
             IsAbandoned = isAbandoned,
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
-            ProducerAffinity = contentSets.ProducerPreferences.Affinity(candidateProducer, predictionTime, rec.Genres, candidateTags),
+            ProducerAffinity = contentSets.ProducerPreferences.Affinity(candidateProducer, predictionTime, rec.Genres, rec.Tags),
             SeriesAffinity = seriesAffinity,
             DayOfWeekAffinity = TrainingFeatureComputer.ComputeTrainingTemporalAffinity(
                 new WatchedItemInfo { ItemId = rec.ItemId, LastPlayedDate = prevResult.GeneratedAt },
@@ -973,7 +975,7 @@ internal static class TrainingDataBuilder
         features.GenreDominanceRatio = dominanceRatio;
         features.GenreAffinityGap = affinityGap;
         features.HasProducerMetadata = features.ProducerAffinity.HasValue;
-        contentSets.CreditPreferences.Apply(features, candidateCredits, rec.Genres, rec.TitleMetadata, candidateTags);
+        contentSets.CreditPreferences.Apply(features, candidateCredits, rec.Genres, rec.TitleMetadata, rec.Tags);
 
         contentSets.ContentFit.Apply(features, rec.Genres, candidateTags, rec.OfficialRating, genrePreferences, rec.TitleMetadata);
         features.CollectionContinuationSupport = contentSets.CollectionContinuation.TryGetValue(rec.ItemId, out var continuation) ? continuation : null;
@@ -1389,7 +1391,7 @@ internal static class TrainingDataBuilder
         var organicCredits = CandidateCredits(w.ItemId, w.Credits, lookups, predictionTime);
         history.Content.CreditPreferences.Apply(features, organicCredits, wGenres, w.TitleMetadata, w.Tags);
         features.ProducerAffinity = history.Content.ProducerPreferences.Affinity(
-            organicProducer, metadataTime, wGenres, organicTags ?? w.Tags);
+            organicProducer, metadataTime, wGenres, w.Tags);
         features.HasProducerMetadata = features.ProducerAffinity.HasValue;
         features.ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
             wGenres, history.Content.CreditPreferences.Keys(organicCredits).ToArray(), organicStudios ?? [], history.Content.WatchedGenreSets, history.Content.WatchedPeopleSets, history.Content.WatchedStudioSets);
@@ -1618,7 +1620,7 @@ internal static class TrainingDataBuilder
             IsAbandoned = genreAbandonRateNeg,
             PeopleSimilarity = negPeopleSimilarity,
             StudioMatch = negStudioMatch,
-            ProducerAffinity = contentSets.ProducerPreferences.Affinity(negativeProducer, predictionTime, negGenres, negTags),
+            ProducerAffinity = contentSets.ProducerPreferences.Affinity(negativeProducer, predictionTime, negGenres, neg.Tags),
             SeriesAffinity = scoringContexts.SeriesAffinity is not null
                 ? ContentScoring.ComputeSeriesAffinity(isSeries, neg.ItemId, negGenres, scoringContexts.SeriesAffinity, contentSets.TypedPeopleLookup)
                 : 0.0,
@@ -1656,7 +1658,7 @@ internal static class TrainingDataBuilder
         features.GenreAffinityGap = negAffGap;
         var negativeCredits = CandidateCredits(neg.ItemId, neg.Credits, lookups, predictionTime);
         features.HasProducerMetadata = features.ProducerAffinity.HasValue;
-        contentSets.CreditPreferences.Apply(features, negativeCredits, negGenres, neg.TitleMetadata, negTags);
+        contentSets.CreditPreferences.Apply(features, negativeCredits, negGenres, neg.TitleMetadata, neg.Tags);
         features.ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
             negGenres, contentSets.CreditPreferences.Keys(negativeCredits).ToArray(), negStudios, contentSets.WatchedGenreSets, contentSets.WatchedPeopleSets, contentSets.WatchedStudioSets);
 

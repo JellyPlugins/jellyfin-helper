@@ -252,9 +252,54 @@ public sealed class TitleInterestEvidenceTests
         Assert.Equal(.6, means[(int)FeatureIndex.StudioMatch]);
         Assert.Equal(.4, unknown.ToModelVector(means)[(int)FeatureIndex.WriterAffinity]);
         Assert.Equal(.9, unknown.WriterAffinity);
-        Assert.True(double.IsNaN(unknown.ProducerAffinity.Value));
+        var producerAffinity = Assert.IsType<double>(unknown.ProducerAffinity);
+        Assert.True(double.IsNaN(producerAffinity));
         Assert.Equal(.37, prior[(int)FeatureIndex.WriterAffinity]);
         Assert.Equal(1, heldOut.WriterGenreAffinity);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(8d)]
+    [InlineData(2d)]
+    public void EmptyProviderFieldsKeepGenreOnlyContentEvidenceAndActualRatingSemantics(double? rating)
+    {
+        var id = Guid.NewGuid();
+        var absent = new WatchedItemInfo { ItemId = id, ItemType = "Movie", TmdbId = 100, Played = true, LastPlayedDate = At.AddDays(-1), Genres = ["Documentary"], UserRating = rating };
+        var emptyMetadata = new TitleMetadataSnapshot { TmdbId = 100, FetchedAtUtc = At.AddDays(-1), SourceGenres = [], GenreIds = [], Keywords = [] };
+        var empty = new WatchedItemInfo
+        {
+            ItemId = id, ItemType = "Movie", TmdbId = 100, Played = true, LastPlayedDate = absent.LastPlayedDate, Genres = ["Documentary"], UserRating = rating,
+            TitleMetadata = emptyMetadata
+        };
+        var missingProfile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [absent] };
+        var emptyProfile = new UserWatchProfile { UserId = missingProfile.UserId, WatchedItems = [empty] };
+        for (var title = 101; title <= 102; title++)
+        {
+            var other = Guid.NewGuid();
+            missingProfile.WatchedItems.Add(new WatchedItemInfo { ItemId = other, ItemType = "Movie", TmdbId = title, Played = true, LastPlayedDate = absent.LastPlayedDate, Genres = ["Documentary"], UserRating = rating });
+            emptyProfile.WatchedItems.Add(new WatchedItemInfo
+            {
+                ItemId = other, ItemType = "Movie", TmdbId = title, Played = true, LastPlayedDate = absent.LastPlayedDate, Genres = ["Documentary"], UserRating = rating,
+                TitleMetadata = emptyMetadata with { TmdbId = title }
+            });
+        }
+
+        var original = System.Text.Json.JsonSerializer.Serialize(emptyProfile);
+        var genres = new Dictionary<string, double> { ["Documentary"] = 1 };
+        var missingFeatures = new CandidateFeatures { GenreSimilarity = .8 };
+        var emptyFeatures = new CandidateFeatures { GenreSimilarity = .8 };
+        ContentFitProfile.Create(missingProfile, metadataCutoff: At).Apply(missingFeatures, ["Documentary"], [], null, genres);
+        ContentFitProfile.Create(emptyProfile, metadataCutoff: At).Apply(emptyFeatures, ["Documentary"], [], null, genres);
+        Assert.Equal(missingFeatures.ToVector(), emptyFeatures.ToVector());
+        Assert.Equal(rating is <= 5 ? null : (double?)0, emptyFeatures.ContentFamilyMismatch);
+        ContentFitProfile.Create(missingProfile, metadataCutoff: At).Apply(missingFeatures, ["Reality"], [], null, genres);
+        ContentFitProfile.Create(emptyProfile, metadataCutoff: At).Apply(emptyFeatures, ["Reality"], [], null, genres);
+        Assert.Equal(missingFeatures.ToVector(), emptyFeatures.ToVector());
+        Assert.Equal(rating is <= 5 ? null : (double?)0.5, emptyFeatures.ContentFamilyMismatch);
+        Assert.Equal(original, System.Text.Json.JsonSerializer.Serialize(emptyProfile));
+        Assert.Equal(rating, empty.UserRating);
+        Assert.Equal(absent.LastPlayedDate, empty.LastPlayedDate);
     }
 
     [Fact]

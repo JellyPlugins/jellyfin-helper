@@ -501,7 +501,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         {
             current = _recoveryJournal ?? new DiscoveryFeedbackRecoveryJournal(Path.Join(Path.GetDirectoryName(_filePath)!, "jellyfin-helper-feedback-recovery"), WriteRecovery, DeleteRecovery, EnumerateRecoveryFiles)
             {
-                CounterPeers = () => PreparedRecoveryJournal().Pending().Concat(DeferredIntentJournal().Pending()).ToArray()
+                CounterPeers = () => PreparedRecoveryJournal().CaptureAdmissionOrders().Concat(DeferredIntentJournal().CaptureAdmissionOrders()).ToArray()
             };
             Volatile.Write(ref _recoveryJournal, current);
             return current;
@@ -516,7 +516,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 "jellyfin-helper-request-intents",
                 PreparedRecoveryByteBudget,
                 MaximumPreparedRecoveryBytes,
-                () => RecoveryJournal().Pending().Concat(DeferredIntentJournal().Pending()).ToArray());
+                () => RecoveryJournal().CaptureAdmissionOrders().Concat(DeferredIntentJournal().CaptureAdmissionOrders()).ToArray());
         }
     }
 
@@ -528,11 +528,11 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 "jellyfin-helper-deferred-request-intents",
                 DeferredRecoveryByteBudget,
                 MaximumDeferredRecoveryBytes,
-                () => RecoveryJournal().Pending().Concat(PreparedRecoveryJournal().Pending()).ToArray());
+                () => RecoveryJournal().CaptureAdmissionOrders().Concat(PreparedRecoveryJournal().CaptureAdmissionOrders()).ToArray());
         }
     }
 
-    private DiscoveryFeedbackRecoveryJournal CreateIntentJournal(string name, long budget, long maximum, Func<DiscoveryFeedbackRecoveryJournal.Ticket[]> peers)
+    private DiscoveryFeedbackRecoveryJournal CreateIntentJournal(string name, long budget, long maximum, Func<DiscoveryFeedbackRecoveryJournal.AdmissionOrder[]> peers)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(budget, DiscoveryFeedbackRecoveryJournal.MetadataReservationBytes);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(budget, maximum);

@@ -105,6 +105,17 @@ public sealed class TraktCacheService
         StoreBackoff(userId, delay);
     }
 
+    /// <summary>Defers locally unavailable work only for its stated delay; zero or negative delays never borrow provider-failure backoff.</summary>
+    /// <param name="userId">The affected Jellyfin user.</param>
+    /// <param name="retryAfter">The local capacity/cooldown deadline.</param>
+    internal void DeferPersonal(Guid userId, TimeSpan retryAfter)
+    {
+        if (retryAfter > TimeSpan.Zero)
+        {
+            StoreBackoff(userId, retryAfter);
+        }
+    }
+
     /// <summary>
     ///     Applies a short backoff after a legitimately empty personal result, long enough to absorb duplicate tab
     ///     loads but short enough that a genuine first result is not hidden for long.

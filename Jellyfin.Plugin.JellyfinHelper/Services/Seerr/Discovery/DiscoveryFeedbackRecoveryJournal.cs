@@ -28,7 +28,8 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
     private readonly Lock _gate = new();
     private readonly Lock _intentGate = new();
     private readonly Dictionary<Guid, Ticket> _tickets = [];
-    private readonly HashSet<Guid> _reservedIds = [];
+    private readonly Dictionary<Guid, UncertainPublication> _uncertainPublications = [];
+    private readonly Dictionary<Guid, object> _reservedIds = [];
     private readonly Action<string, string> _write;
     private readonly Action<string> _delete;
     private readonly Func<string, IEnumerable<string>> _enumerate;
@@ -56,8 +57,14 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
     /// <summary>Gets the original-envelope read boundary; unavailable evidence cannot become an empty journal.</summary>
     internal Func<string, Stream> OpenEnvelopeRead { get; init; } = path => File.OpenRead(path);
 
-    /// <summary>Gets the other bounded journals sharing the same durable admission counter.</summary>
-    internal Func<Ticket[]>? CounterPeers { get; init; }
+    /// <summary>Gets the race-test handoff after failed-write readback, before the original admission releases its ID lease.</summary>
+    internal Action? AfterFailedWriteReadback { get; init; }
+
+    /// <summary>Gets the race-test handoff after lookup reconciliation, before the final receipt snapshot.</summary>
+    internal Action? AfterFindReconciliation { get; init; }
+
+    /// <summary>Gets only retained epoch/order metadata from other journals sharing the durable counter, never replay receipts.</summary>
+    internal Func<AdmissionOrder[]>? CounterPeers { get; init; }
 
     internal bool HasPending
     {
@@ -65,16 +72,34 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         {
             lock (_gate)
             {
-                return _reserved > 0 || _tickets.Values.Any(ticket => ticket.Kind != IntentKind);
+                return _reserved > 0 || _uncertainPublications.Count > 0 || _tickets.Values.Any(ticket => ticket.Kind != IntentKind);
             }
         }
     }
 
     internal Ticket[] Pending()
     {
+        ReconcileUncertainPublications();
         lock (_gate)
         {
-            return _tickets.Values.OrderBy(ticket => ticket.Acquired).ThenBy(ticket => ticket.AdmissionOrder).ToArray();
+            return _tickets.Values.Where(ticket => !_uncertainPublications.ContainsKey(ticket.Id)).OrderBy(ticket => ticket.Acquired).ThenBy(ticket => ticket.AdmissionOrder).ToArray();
+        }
+    }
+
+    /// <summary>Captures immutable allocated order metadata without reading or authorizing uncertain payloads/statuses.</summary>
+    /// <returns>Retained and acknowledged admission orders, including unresolved publications and the live high watermark.</returns>
+    internal AdmissionOrder[] CaptureAdmissionOrders()
+    {
+        lock (_gate)
+        {
+            var orders = _tickets.Values.Concat(_uncertainPublications.Values.Select(publication => publication.Expected))
+                .Select(ticket => new AdmissionOrder(ticket.AdmissionEpoch, ticket.AdmissionOrder)).Where(order => order.Epoch != Guid.Empty);
+            if (_lastCounter is { } counter)
+            {
+                orders = orders.Append(new AdmissionOrder(counter.Epoch, counter.Order));
+            }
+
+            return orders.Distinct().ToArray();
         }
     }
 
@@ -130,9 +155,11 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
             throw new IOException("Original feedback recovery admission has invalid provenance.");
         }
 
+        ReconcileUncertainPublications();
+        var identityLease = new object();
         lock (_gate)
         {
-            if (_tickets.ContainsKey(ticket.Id) || !_reservedIds.Add(ticket.Id))
+            if (_tickets.ContainsKey(ticket.Id) || !_reservedIds.TryAdd(ticket.Id, identityLease))
             {
                 throw new IOException("The original feedback identity is already admitted or being persisted.");
             }
@@ -150,25 +177,29 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
             try
             {
                 _write(PathFor(ticket.Id), admission.Contents);
-                lock (_gate)
-                {
-                    _tickets.Add(ticket.Id, ticket);
-                    _reserved--;
-                }
-
-                return ticket;
             }
             catch
             {
-                ReleaseReservation(ticket.ReservedBytes);
+                RetainUncertainPublication(ticket, null, identityLease);
                 throw;
             }
+
+            lock (_gate)
+            {
+                _tickets.Add(ticket.Id, ticket);
+                _reserved--;
+            }
+
+            return ticket;
         }
         finally
         {
             lock (_gate)
             {
-                _reservedIds.Remove(ticket.Id);
+                if (!_uncertainPublications.ContainsKey(ticket.Id))
+                {
+                    ReleaseIdentityReservation(ticket.Id, identityLease);
+                }
             }
         }
     }
@@ -183,19 +214,19 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         var peers = CounterPeers?.Invoke() ?? [];
         lock (_gate)
         {
-            var existing = _tickets.Values.Concat(peers).Where(value => value.AdmissionEpoch != Guid.Empty).ToArray();
+            var existing = CaptureAdmissionOrders().Concat(peers).Where(value => value.Epoch != Guid.Empty).ToArray();
             if (counter is null)
             {
-                var epochs = existing.Select(value => value.AdmissionEpoch).Distinct().ToArray();
+                var epochs = existing.Select(value => value.Epoch).Distinct().ToArray();
                 if (epochs.Length > 1)
                 {
                     throw new IOException("The original feedback admission epochs are inconsistent.");
                 }
 
-                counter = _lastCounter ?? new CounterState(epochs.FirstOrDefault(Guid.NewGuid()), existing.Select(value => value.AdmissionOrder).DefaultIfEmpty(0).Max());
+                counter = _lastCounter ?? new CounterState(epochs.FirstOrDefault(Guid.NewGuid()), existing.Select(value => value.Order).DefaultIfEmpty(0).Max());
             }
 
-            if (existing.Any(value => value.AdmissionEpoch != counter.Epoch))
+            if (existing.Any(value => value.Epoch != counter.Epoch))
             {
                 throw new IOException("The original feedback admission counter is inconsistent.");
             }
@@ -205,7 +236,7 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
                 throw new IOException("The live feedback admission epoch changed unexpectedly.");
             }
 
-            var order = Math.Max(Math.Max(counter.Order, _lastCounter?.Order ?? 0), existing.Select(value => value.AdmissionOrder).DefaultIfEmpty(0).Max());
+            var order = Math.Max(Math.Max(counter.Order, _lastCounter?.Order ?? 0), existing.Select(value => value.Order).DefaultIfEmpty(0).Max());
             if (order == long.MaxValue)
             {
                 throw new IOException("The feedback admission order is exhausted.");
@@ -285,18 +316,36 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         }
     }
 
-    internal Ticket Get(Guid id)
+    private void ReleaseIdentityReservation(Guid id, object? identityLease)
     {
-        lock (_gate)
+        if (_reservedIds.TryGetValue(id, out var current) && ReferenceEquals(current, identityLease))
         {
-            return _tickets.GetValueOrDefault(id) ?? throw new IOException("The prepared original request is unavailable.");
+            _reservedIds.Remove(id);
         }
     }
+
+    internal Ticket Get(Guid id)
+        => Find(id) ?? throw new IOException("The prepared original request is unavailable.");
 
     internal Ticket? Find(Guid id)
     {
         lock (_gate)
         {
+            if (!_uncertainPublications.ContainsKey(id))
+            {
+                return _tickets.GetValueOrDefault(id);
+            }
+        }
+
+        RequireVerifiedPublication(id);
+        AfterFindReconciliation?.Invoke();
+        lock (_gate)
+        {
+            if (_uncertainPublications.ContainsKey(id))
+            {
+                throw new IOException("An uncertain feedback publication cannot be used or overwritten before its original is verified.");
+            }
+
             return _tickets.GetValueOrDefault(id);
         }
     }
@@ -404,22 +453,129 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         try
         {
             _write(PathFor(current.Id), contents);
-            lock (_gate)
-            {
-                _tickets[current.Id] = next with { FileBytes = length, ReservedBytes = reservation };
-                _bytes -= current.ReservedBytes + growth - reservation;
-                return _tickets[current.Id];
-            }
         }
         catch
         {
-            lock (_gate)
-            {
-                _bytes -= growth;
-            }
-
+            RetainUncertainPublication(next with { FileBytes = length, ReservedBytes = reservation }, current);
             throw;
         }
+
+        lock (_gate)
+        {
+            _tickets[current.Id] = next with { FileBytes = length, ReservedBytes = reservation };
+            _bytes -= current.ReservedBytes + growth - reservation;
+            return _tickets[current.Id];
+        }
+    }
+
+    private void RetainUncertainPublication(Ticket expected, Ticket? previous, object? identityLease = null)
+    {
+        lock (_intentGate)
+        {
+            lock (_gate)
+            {
+                _uncertainPublications.Add(expected.Id, new UncertainPublication(expected, previous, identityLease));
+            }
+
+            // The writer's exception still propagates. Only an independently
+            // verified original may be indexed or release its reserved capacity.
+            TryReconcileUncertainPublication(expected.Id);
+            AfterFailedWriteReadback?.Invoke();
+        }
+    }
+
+    private void ReconcileUncertainPublications()
+    {
+        Guid[] ids;
+        lock (_gate)
+        {
+            if (_uncertainPublications.Count == 0)
+            {
+                return;
+            }
+
+            ids = _uncertainPublications.Keys.ToArray();
+        }
+
+        foreach (var id in ids)
+        {
+            TryReconcileUncertainPublication(id);
+        }
+    }
+
+    private void RequireVerifiedPublication(Guid id)
+    {
+        if (!TryReconcileUncertainPublication(id))
+        {
+            throw new IOException("An uncertain feedback publication cannot be used or overwritten before its original is verified.");
+        }
+    }
+
+    private bool TryReconcileUncertainPublication(Guid id)
+    {
+        lock (_intentGate)
+        {
+            UncertainPublication? publication;
+            lock (_gate)
+            {
+                if (!_uncertainPublications.TryGetValue(id, out publication))
+                {
+                    return true;
+                }
+            }
+
+            Ticket? confirmed;
+            var observed = false;
+            try
+            {
+                var length = new FileInfo(PathFor(id)).Length;
+                observed = true;
+                var envelope = ReadEnvelope(PathFor(id));
+                var match = MatchReadback(envelope.Ticket, publication, length);
+                if (match is null)
+                {
+                    return false;
+                }
+
+                confirmed = match with { FileBytes = length };
+            }
+            catch (Exception exception) when (!observed && publication.Previous is null && (exception is FileNotFoundException or DirectoryNotFoundException))
+            {
+                confirmed = null;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+
+            lock (_gate)
+            {
+                _uncertainPublications.Remove(id);
+                if (publication.Previous is null)
+                {
+                    _reserved--;
+                    ReleaseIdentityReservation(id, publication.IdentityLease);
+                }
+
+                _bytes -= Math.Max(publication.Expected.ReservedBytes, publication.Previous?.ReservedBytes ?? 0) - (confirmed?.ReservedBytes ?? 0);
+                if (confirmed is not null)
+                {
+                    _tickets[id] = confirmed;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private static Ticket? MatchReadback(Ticket captured, UncertainPublication publication, long length)
+    {
+        if (SameReceipt(captured, publication.Expected) && length <= publication.Expected.ReservedBytes)
+        {
+            return publication.Expected;
+        }
+
+        return publication.Previous is { } previous && SameReceipt(captured, previous) && length <= previous.ReservedBytes ? previous : null;
     }
 
     private string CounterPath() => Path.Join(_counterDirectory, ".admission-order");
@@ -485,20 +641,21 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
 
     internal byte[] Read(Ticket ticket)
     {
+        RequireVerifiedPublication(ticket.Id);
         var envelope = ReadEnvelope(PathFor(ticket.Id));
-        if (envelope.Ticket.Id != ticket.Id || envelope.Ticket.User != ticket.User || envelope.Ticket.Tmdb != ticket.Tmdb
-            || envelope.Ticket.Type != ticket.Type || envelope.Ticket.Kind != ticket.Kind || envelope.Ticket.Acquired != ticket.Acquired
-            || envelope.Ticket.Hash != ticket.Hash || envelope.Ticket.AdmissionEpoch != ticket.AdmissionEpoch || envelope.Ticket.AdmissionOrder != ticket.AdmissionOrder
-            || envelope.Ticket.RequestSourceScope != ticket.RequestSourceScope || envelope.Ticket.SubmissionUncertain != ticket.SubmissionUncertain
-            || envelope.Ticket.LastSubmissionAtUtc != ticket.LastSubmissionAtUtc || envelope.Ticket.LastSubmissionAttempt != ticket.LastSubmissionAttempt
-            || envelope.Ticket.LastSubmissionDefinitelyUnaccepted != ticket.LastSubmissionDefinitelyUnaccepted
-            || envelope.Ticket.FirstNegativeAtUtc != ticket.FirstNegativeAtUtc || envelope.Ticket.IntentSchemaVersion != ticket.IntentSchemaVersion)
+        if (!SameReceipt(envelope.Ticket, ticket))
         {
             throw new IOException("Original feedback recovery provenance does not match its admitted receipt.");
         }
 
         return envelope.Payload;
     }
+
+    private static bool SameReceipt(Ticket left, Ticket right)
+        => SameOriginal(left, right) && left.Kind == right.Kind && left.SubmissionUncertain == right.SubmissionUncertain
+            && left.LastSubmissionAtUtc == right.LastSubmissionAtUtc && left.LastSubmissionAttempt == right.LastSubmissionAttempt
+            && left.LastSubmissionDefinitelyUnaccepted == right.LastSubmissionDefinitelyUnaccepted
+            && left.FirstNegativeAtUtc == right.FirstNegativeAtUtc && left.IntentSchemaVersion == right.IntentSchemaVersion;
 
     internal void Complete(Guid id)
     {
@@ -512,12 +669,7 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
     {
         lock (_intentGate)
         {
-            Ticket? ticket;
-            lock (_gate)
-            {
-                _tickets.TryGetValue(id, out ticket);
-            }
-
+            var ticket = Find(id);
             if (ticket?.Kind == IntentKind)
             {
                 CompleteCore(id);
@@ -527,24 +679,48 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
 
     private void CompleteCore(Guid id)
     {
-        Ticket? ticket;
-        lock (_gate)
-        {
-            _tickets.TryGetValue(id, out ticket);
-        }
-
+        var ticket = Find(id);
         if (ticket is null)
         {
             return;
         }
 
-        _delete(PathFor(id));
+        var path = PathFor(id);
+        try
+        {
+            _delete(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            if (!IsConfirmedAbsent(path))
+            {
+                throw;
+            }
+        }
+
         lock (_gate)
         {
             if (_tickets.Remove(id))
             {
                 _bytes -= ticket.ReservedBytes;
             }
+        }
+    }
+
+    private static bool IsConfirmedAbsent(string path)
+    {
+        try
+        {
+            File.GetAttributes(path);
+            return false;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -659,6 +835,11 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         return envelope;
     }
 
+    /// <summary>Immutable counter reconstruction metadata, with no user, payload, status or replay authority.</summary>
+    /// <param name="Epoch">The original allocated admission epoch.</param>
+    /// <param name="Order">The original allocated ordinal.</param>
+    internal readonly record struct AdmissionOrder(Guid Epoch, long Order);
+
     internal sealed record Ticket(Guid Id, Guid User, int Tmdb, string Type, string Kind, DateTime Acquired, string Hash)
     {
         public Guid AdmissionEpoch { get; init; }
@@ -686,6 +867,8 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
     }
 
     private sealed record CounterState(Guid Epoch, long Order);
+
+    private sealed record UncertainPublication(Ticket Expected, Ticket? Previous, object? IdentityLease);
 
     private sealed record Envelope(Ticket Ticket, byte[] Payload);
 }

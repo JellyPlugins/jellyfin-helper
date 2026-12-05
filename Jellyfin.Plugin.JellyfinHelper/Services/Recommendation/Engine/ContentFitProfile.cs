@@ -293,19 +293,23 @@ internal sealed class ContentFitProfile
     {
         if (rating is > 0 && double.IsFinite(rating.Value))
         {
-            title.Ratings.Add(Math.Clamp(rating.Value, 0, 10));
+            title.AddRating(Math.Clamp(rating.Value, 0, 10));
         }
     }
 
     private static void AddProviderEvidence(TitleKeywords title, Dictionary<string, string?> normalized)
     {
-        title.Genres.UnionWith(GenreNormalizer.Set(title.Metadata?.SourceGenres));
+        if (title.Metadata?.SourceGenres is { IsDefaultOrEmpty: false } sourceGenres)
+        {
+            title.Genres.UnionWith(GenreNormalizer.Set(sourceGenres));
+        }
+
         if (title.Metadata?.GenreIds is { } ids)
         {
             title.Genres.UnionWith(GenreNormalizer.Set(Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.TmdbGenreMap.ToJellyfinGenres(ids)));
         }
 
-        if (title.Metadata?.Keywords is { } keywords)
+        if (title.Metadata?.Keywords is { IsDefaultOrEmpty: false } keywords)
         {
             title.Terms.UnionWith(Keywords(keywords, normalized));
         }
@@ -736,6 +740,8 @@ internal sealed class ContentFitProfile
 
     private sealed class TitleKeywords
     {
+        private List<double>? _ratings;
+
         internal Guid Key { get; init; }
 
         internal HashSet<string> Genres { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -752,8 +758,12 @@ internal sealed class ContentFitProfile
 
         internal double InterestConfidence { get; set; }
 
-        internal List<double> Ratings { get; } = [];
+        // Historical playback profiles contain no untimestamped explicit ratings.
+        // Unrated title documents do not need their own empty mutable collection.
+        internal IReadOnlyList<double> Ratings => _ratings ?? (IReadOnlyList<double>)Array.Empty<double>();
 
         internal TitleMetadataSnapshot? Metadata { get; set; }
+
+        internal void AddRating(double rating) => (_ratings ??= []).Add(rating);
     }
 }

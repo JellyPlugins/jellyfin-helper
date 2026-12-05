@@ -241,6 +241,17 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
     }
 
+    private void DeferPersonalIfValid(Guid userId, CancellationTokenSource flightCts, TimeSpan retryAfter)
+    {
+        lock (_personalFlightLock)
+        {
+            if (!flightCts.IsCancellationRequested)
+            {
+                _cache.DeferPersonal(userId, retryAfter);
+            }
+        }
+    }
+
     private void MarkPersonalEmptyIfValid(Guid userId, CancellationTokenSource flightCts)
     {
         lock (_personalFlightLock)
@@ -257,6 +268,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // shared work, a hung Trakt socket cannot pin the slot past the timeout, and an invalidation cancels every
     // pending write. A non-fatal fault or the timeout degrades to null for every waiter (never a 500) and marks a
     // short failure backoff (unless the flight was cancelled, so a re-linked user is not suppressed).
+    // Explicit local deferrals are not failures and retain only their own retry deadline.
     private async Task<DiscoveryResult?> FetchAndScorePersonalAsync(Guid userId, PluginConfiguration config, CancellationTokenSource flightCts)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(flightCts.Token);
@@ -264,6 +276,12 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         try
         {
             return await FetchAndScorePersonalCoreAsync(userId, config, flightCts, linked.Token).ConfigureAwait(false);
+        }
+        catch (ProviderDeferredException exception)
+        {
+            DeferPersonalIfValid(userId, flightCts, exception.RetryAfter);
+            _pluginLog.LogDebug(LogSource, $"Personal discovery deferred for {DescribeUser(userId)}; local retry in {Math.Max(0, exception.RetryAfter.TotalSeconds):0.###}s.", _logger);
+            return null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
@@ -777,6 +795,13 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
         catch (ProviderDeferredException exception)
         {
+            if (userId.HasValue)
+            {
+                // Preserve the local deferral for the personal flight's guarded
+                // deadline handling instead of converting it into an HTTP failure.
+                throw;
+            }
+
             _pluginLog.LogDebug(LogSource, $"Trakt request deferred: {exception.Message}", _logger);
             return (default, exception.StatusCode ?? HttpStatusCode.ServiceUnavailable, exception.RetryAfter, default);
         }

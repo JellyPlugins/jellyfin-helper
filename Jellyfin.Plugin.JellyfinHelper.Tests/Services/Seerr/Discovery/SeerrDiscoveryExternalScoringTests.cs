@@ -52,6 +52,89 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         _lastPluginLog!.Verify(value => value.LogDebug(It.IsAny<string>(), It.Is<string>(message => message.Contains("configuration is unavailable", StringComparison.Ordinal)), It.IsAny<ILogger>()), Times.Once);
     }
 
+    [Fact]
+    public async Task InitialMemoryPressureUsesALocalDeferralBeforeProfileOrProviderWorkAndRecovers()
+    {
+        var owner = Guid.NewGuid();
+        SetupProfile(owner);
+        var pressured = true;
+        _resources = new ResourceBudget(() => new ResourceUsage(pressured ? 99 : 0, 100, 0, 2147483648, 8));
+        var service = CreateService();
+        var deferred = await Assert.ThrowsAsync<ProviderDeferredException>(() => service.ScoreExternalCandidatesAsync(owner, [Candidate(101)], TestContext.Current.CancellationToken)).ConfigureAwait(true);
+        Assert.Equal(TimeSpan.FromSeconds(30), deferred.RetryAfter);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, deferred.StatusCode);
+        _history.Verify(value => value.GetUserWatchProfile(owner), Times.Never);
+        Assert.Equal(0, _detailCalls);
+        Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
+        Assert.Equal(1, _resources.Deferrals);
+        pressured = false;
+        var recovered = Assert.IsType<DiscoveryResult>(await service.ScoreExternalCandidatesAsync(owner, [Candidate(101)], TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(101, Assert.Single(recovered.Recommendations).TmdbId);
+    }
+
+    [Fact]
+    public async Task UnexpectedExternalAdmissionErrorsAreNotRelabeledAsLocalDeferrals()
+    {
+        var cause = new InvalidOperationException("Unexpected resource sampler failure.");
+        _resources = new ResourceBudget(() => throw cause);
+        var service = CreateService();
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ScoreExternalCandidatesAsync(Guid.NewGuid(), [Candidate(101)], TestContext.Current.CancellationToken)).ConfigureAwait(true);
+        Assert.Same(cause, error);
+        _history.Verify(value => value.GetUserWatchProfile(It.IsAny<Guid>()), Times.Never);
+        Assert.Equal(0, _detailCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PersonalModelAdmissionAfterInitialHealthyCheckDefersOnlyActualPressure(bool unexpectedFailure)
+    {
+        var owner = Guid.NewGuid();
+        SetupProfile(owner);
+        var profile = _history.Object.GetUserWatchProfile(owner);
+        var pressured = false;
+        var pressureOnProfileRead = true;
+        var cause = new InvalidOperationException("Unexpected personal model admission sampler failure.");
+        _resources = new ResourceBudget(() =>
+        {
+            if (pressured && unexpectedFailure) throw cause;
+            return new ResourceUsage(pressured ? 99 : 0, 100, 0, 2147483648, 8);
+        });
+        _history.Setup(value => value.GetUserWatchProfile(owner)).Callback(() => { if (pressureOnProfileRead) pressured = true; }).Returns(profile);
+        using var global = new EnsembleScoringStrategy();
+        var files = new System.IO.Abstractions.TestingHelpers.MockFileSystem();
+        var root = Path.Join(Path.GetTempPath(), "opencode", "external-model-admission-" + Guid.NewGuid().ToString("N"));
+        files.Directory.CreateDirectory(root);
+        var model = Path.Join(root, $"ml_weights_{owner:N}.json");
+        var original = System.Text.Json.JsonSerializer.Serialize(global.LearnedStrategy.CapturePredictionSnapshot().ExportParameters());
+        await files.File.WriteAllTextAsync(model, original, TestContext.Current.CancellationToken).ConfigureAwait(true);
+        var registry = new PerUserEnsembleRegistry(global, null, root, new(.15, .65, .1), Mock.Of<IPluginLogService>(), fileSystem: files) { Resources = _resources };
+        _registryOverride = registry;
+        var service = CreateService();
+        if (unexpectedFailure)
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ScoreExternalCandidatesAsync(owner, [Candidate(101)], TestContext.Current.CancellationToken)).ConfigureAwait(true);
+            Assert.Same(cause, error);
+        }
+        else
+        {
+            var deferred = await Assert.ThrowsAsync<ProviderDeferredException>(() => service.ScoreExternalCandidatesAsync(owner, [Candidate(101)], TestContext.Current.CancellationToken)).ConfigureAwait(true);
+            Assert.Equal(TimeSpan.FromSeconds(30), deferred.RetryAfter);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, deferred.StatusCode);
+            Assert.IsType<RuntimeMemoryPressureException>(deferred.InnerException);
+        }
+
+        Assert.Equal(unexpectedFailure ? 0 : 1, _resources.Deferrals);
+        Assert.Equal(0, registry.ResidentModelCount);
+        Assert.Equal(0, _detailCalls);
+        Assert.Equal(original, await files.File.ReadAllTextAsync(model, TestContext.Current.CancellationToken).ConfigureAwait(true));
+        pressured = false;
+        pressureOnProfileRead = false;
+        var recovered = Assert.IsType<DiscoveryResult>(await service.ScoreExternalCandidatesAsync(owner, [Candidate(101)], TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(101, Assert.Single(recovered.Recommendations).TmdbId);
+        Assert.Equal(original, await files.File.ReadAllTextAsync(model, TestContext.Current.CancellationToken).ConfigureAwait(true));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -823,6 +906,8 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
 
     private ResourceBudget _resources = new(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
 
+    private PerUserEnsembleRegistry? _registryOverride;
+
     private SeerrDiscoveryService CreateService(Action<Mock<IDiscoveryFeedbackStore>>? configureFeedback = null, IServerConfigurationManager? serverConfiguration = null, Action<Mock<ILocalizationManager>>? configureLocalization = null, TitleMetadataCache? titleMetadataCache = null, IDiscoveryFeedbackStore? feedbackStoreOverride = null, TimeProvider? cacheWaitClock = null, Action<Mock<IArrIntegrationService>>? configureArr = null)
     {
         var factory = new Mock<System.Net.Http.IHttpClientFactory>();
@@ -866,7 +951,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         feedbackStore.Setup(f => f.GetDismissedItems(It.IsAny<Guid>())).Returns(new HashSet<(int, string)>());
         feedbackStore.Setup(f => f.GetRequestedItems(It.IsAny<Guid>())).Returns(new HashSet<(int, string)>());
         configureFeedback?.Invoke(feedbackStore);
-        var perUserRegistry = new PerUserEnsembleRegistry(
+        var perUserRegistry = _registryOverride ?? new PerUserEnsembleRegistry(
             ensemble, null, null,
             new EnsembleBlendBounds(
                 EnsembleScoringStrategy.DefaultAlphaMin,

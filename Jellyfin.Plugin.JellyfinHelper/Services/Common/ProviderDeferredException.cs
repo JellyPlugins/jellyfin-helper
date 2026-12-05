@@ -28,8 +28,8 @@ internal sealed class ProviderDeferredException : HttpRequestException
     {
     }
 
-    internal ProviderDeferredException(TimeSpan retryAfter, HttpStatusCode status, string message)
-        : base(message, null, status)
+    internal ProviderDeferredException(TimeSpan retryAfter, HttpStatusCode status, string message, Exception? innerException = null)
+        : base(message, innerException, status)
     {
         RetryAfter = retryAfter;
     }

@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -597,6 +598,10 @@ public sealed class DiscoveryCacheService : IDisposable
                 beforeCommit?.Invoke(results);
                 var snapshot = results.Select(r => r.Clone()).ToList();
                 var json = JsonSerializer.Serialize(snapshot, JsonOptions);
+                if (Encoding.UTF8.GetByteCount(json) > MaxFileSizeBytes)
+                {
+                    throw new IOException("The new Discovery snapshot exceeds the readable cache byte budget; the previous cache remains retained.");
+                }
 
                 // Use AtomicFile so a transient sharing violation on the final File.Move (typical when an AV scanner or the Search indexer briefly holds the file handle) gets a bounded retry with backoff.
                 AtomicFile.WriteAllText(_filePath, json);

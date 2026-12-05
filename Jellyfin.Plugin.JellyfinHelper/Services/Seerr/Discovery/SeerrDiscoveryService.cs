@@ -2489,7 +2489,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return null;
         }
 
-        Resources.RequireCapacity();
+        RequireExternalScoringCapacity();
 
         var profile = _watchHistoryService.GetUserWatchProfile(jellyfinUserId);
         if (profile is null)
@@ -3003,7 +3003,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             _pluginLog.LogDebug(LogCategory, $"External scoring uses a metadata-only cold-start prior for {context.Profile.UserName}.", _logger);
         }
 
-        var userStrategy = isPersonalized ? _perUserRegistry.GetEnsembleForUser(context.Profile.UserId) : null;
+        var userStrategy = isPersonalized ? ResolveUserScoringEnsemble(context.Profile.UserId) : null;
         var serving = userStrategy?.CaptureServingSnapshot();
         featureContext = featureContext with { FeatureMeans = serving?.FeatureMeans };
         var preScored = PreScoreCandidates(context, featureContext, serving?.Strategy);
@@ -3028,6 +3028,18 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var verified = await VerifySelectedTitlesAsync(context, recommendations, cancellationToken).ConfigureAwait(false);
         Coverage?.RecordDiscovery(verified.Select(item => item.ScoringFeatures).OfType<CandidateFeatures>());
         return verified;
+    }
+
+    private EnsembleScoringStrategy ResolveUserScoringEnsemble(Guid userId)
+    {
+        try
+        {
+            return _perUserRegistry.GetEnsembleForUser(userId);
+        }
+        catch (RuntimeMemoryPressureException exception)
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, exception.Message, exception);
+        }
     }
 
     private async Task<List<DiscoveryRecommendation>> VerifySelectedTitlesAsync(
@@ -4508,6 +4520,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         if (result.LocallyDeferred)
         {
             throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Required certification acquisition was locally deferred; the previous complete pool must be retained.");
+        }
+    }
+
+    private void RequireExternalScoringCapacity()
+    {
+        if (!Resources.TryRequireCapacity())
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "External scoring locally deferred under runtime memory pressure; existing pools and evidence remain retained.");
         }
     }
 
