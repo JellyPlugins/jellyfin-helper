@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 using Jellyfin.Plugin.JellyfinHelper.Services;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -22,12 +25,14 @@ public sealed class TrainingExample
     private double _label;
     private double _sampleWeight = 1.0;
     private DateTime _generatedAtUtc = DateTime.UtcNow;
+    private IReadOnlyList<Guid>? _observationAliases;
 
     /// <summary>Gets or sets the feature signals for this example.</summary>
     public required CandidateFeatures Features { get; set; }
 
     /// <summary>
-    ///     Gets or sets the label: 1.0 = user watched/liked this item, 0.0 = user skipped/ignored.
+    ///     Gets or sets target relevance: higher for observed watch/intent, lower for explicit rejection or a qualified fitting contrast.
+    ///     Mere publication or absence of playback is not an observed rejection.
     ///     Values are clamped to [0, 1].
     /// </summary>
     public double Label
@@ -54,11 +59,23 @@ public sealed class TrainingExample
         set => _generatedAtUtc = DateTimeNormalization.ToUtc(value);
     }
 
+    /// <summary>Gets or initializes current candidate acquisition for an undated opinion; never an outcome or decay timestamp.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? FeatureEvidenceAtUtc { get; init; }
+
     /// <summary>Gets or sets the owning user. Used to compute per-user ranking metrics.</summary>
     public Guid UserId { get; set; }
 
     /// <summary>Gets or initializes the observation identity; builders assign a stable user/title key.</summary>
     public Guid ObservationId { get; init; } = Guid.NewGuid();
+
+    /// <summary>Gets or initializes original title aliases; spent identities remain protected after provider resolution.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<Guid>? ObservationAliases { get => _observationAliases; init => _observationAliases = value?.ToArray(); }
+
+    /// <summary>Gets or initializes a value indicating whether conflicting previously used identities forbid fitting and evaluation.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IdentityQuarantined { get; init; }
 
     /// <summary>Gets or initializes a value indicating whether the identity remains stable across builds and restarts.</summary>
     public bool HasStableObservationId { get; init; }
@@ -68,6 +85,14 @@ public sealed class TrainingExample
 
     /// <summary>Gets or initializes a value indicating whether an unobserved title is intentionally sampled as an implicit contrast.</summary>
     public bool IsContrastSample { get; init; }
+
+    /// <summary>Gets or initializes a value indicating whether this is bounded non-engagement after confirmed visibility, never an observed dislike or choice comparison.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsPassiveSample { get; init; }
+
+    /// <summary>Gets or sets a detached relative choice, separate from absolute outcome labels and ML coordinates.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RecommendationChoiceEvidence? Choice { get; set; }
 
     /// <summary>Gets a value indicating whether this stable observation belongs to the permanent held-out partition.</summary>
     internal bool IsPermanentHoldout
@@ -121,6 +146,44 @@ public sealed class TrainingExample
     {
         return SampleWeight * ComputeTemporalWeight(referenceTimeUtc);
     }
+
+    /// <summary>Creates detached replay data without changing original labels, prediction inputs or acquisition time.</summary>
+    /// <returns>An independently mutable copy of the original observation and choice snapshots.</returns>
+    internal TrainingExample Copy()
+        => Copy(Choice);
+
+    /// <summary>Creates detached replay data while omitting the supplied choice snapshot.</summary>
+    /// <param name="choice">The choice to clone; null omits the choice without dereferencing its features.</param>
+    /// <returns>An independently mutable copy of the original observation without the supplied choice.</returns>
+    internal TrainingExample Copy(RecommendationChoiceEvidence? choice)
+        => Copy(choice, ObservationId, ObservationAliases, IdentityQuarantined);
+
+    private TrainingExample Copy(RecommendationChoiceEvidence? choice, Guid observation, IReadOnlyList<Guid>? aliases, bool quarantined)
+        => new()
+        {
+            UserId = UserId,
+            ObservationId = observation,
+            ObservationAliases = aliases,
+            IdentityQuarantined = quarantined,
+            HasStableObservationId = HasStableObservationId,
+            IsObserved = IsObserved,
+            IsContrastSample = IsContrastSample,
+            IsPassiveSample = IsPassiveSample,
+            Label = Label,
+            SampleWeight = SampleWeight,
+            GeneratedAtUtc = GeneratedAtUtc,
+            FeatureEvidenceAtUtc = FeatureEvidenceAtUtc,
+            Features = Features.Copy(),
+            Choice = choice?.Copy()
+        };
+
+    /// <summary>Reconciles detached title identities without relabeling or rewriting prediction inputs.</summary>
+    /// <param name="observation">The permanently bound root.</param>
+    /// <param name="aliases">All original same-title aliases.</param>
+    /// <param name="quarantined">Whether independent prior identities conflicted.</param>
+    /// <returns>A detached replay/fitting view with unchanged evidence.</returns>
+    internal TrainingExample WithObservationBinding(Guid observation, IReadOnlyList<Guid> aliases, bool quarantined)
+        => Copy(null, observation, aliases, quarantined);
 
     /// <summary>Creates a stable, name-free observation key for one user's interaction with a title.</summary>
     /// <param name="userId">The owning user.</param>

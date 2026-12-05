@@ -17,14 +17,15 @@ internal static class TrainingFeatureComputer
     /// </summary>
     /// <param name="userProfile">The user's watch profile.</param>
     /// <param name="itemStudiosLookup">Precomputed itemId ? studios mapping built once from all previous results.</param>
+    /// <param name="producerMetadata">Qualified producer snapshots; unqualified lookup labels are retained only for compatibility.</param>
+    /// <param name="producerAtUtc">The prediction-time producer acquisition cutoff.</param>
     /// <returns>Set of preferred studio names.</returns>
     internal static HashSet<string> BuildStudioPreferenceSetFromCache(
         UserWatchProfile userProfile,
-        Dictionary<Guid, IReadOnlyList<string>> itemStudiosLookup)
-        => PreferenceBuilder.BuildMetadataPreferenceSet(
-            userProfile,
-            itemStudiosLookup.GetValueOrDefault,
-            row => (row.Studios, row.OwnStudios, row.SeriesStudios));
+        Dictionary<Guid, IReadOnlyList<string>> itemStudiosLookup,
+        IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? producerMetadata = null,
+        DateTime? producerAtUtc = null)
+        => ProducerEvidence.Preferences(userProfile, producerMetadata, producerAtUtc);
 
     /// <summary>
     ///     Builds a set of preferred tag names for a user from a precomputed item-to-tags lookup.
@@ -47,12 +48,14 @@ internal static class TrainingFeatureComputer
     /// <param name="candidateGenres">The candidate item's genres.</param>
     /// <param name="userProfile">The user's watch profile.</param>
     /// <param name="isDay">True for day-of-week affinity, false for hour-of-day affinity.</param>
+    /// <param name="predictionTimeUtc">Optional exact prediction clock shared with the other reconstructed signals.</param>
     /// <returns>A temporal affinity score between 0 and 1, or 0.5 if no timestamp is available.</returns>
     internal static double ComputeTrainingTemporalAffinity(
         WatchedItemInfo? watchedItem,
         IReadOnlyList<string>? candidateGenres,
         UserWatchProfile userProfile,
-        bool isDay)
+        bool isDay,
+        DateTime? predictionTimeUtc = null)
     {
         if (watchedItem?.LastPlayedDate is null || candidateGenres is null || candidateGenres.Count == 0)
         {
@@ -60,7 +63,7 @@ internal static class TrainingFeatureComputer
         }
 
         var candidateGenreSet = GenreNormalizer.Set(candidateGenres);
-        return ComputeTrainingTemporalAffinity(watchedItem, candidateGenreSet, userProfile, isDay);
+        return ComputeTrainingTemporalAffinity(watchedItem, candidateGenreSet, userProfile, isDay, predictionTimeUtc);
     }
 
     /// <summary>
@@ -70,82 +73,23 @@ internal static class TrainingFeatureComputer
     /// <param name="candidateGenreSet">Genre set of the candidate.</param>
     /// <param name="userProfile">User profile to scan for bucket history.</param>
     /// <param name="isDay">True for day of week affinity, false for hour bucket.</param>
+    /// <param name="predictionTimeUtc">Optional exact prediction clock.</param>
     /// <returns>Temporal affinity between 0 and 1, or 0.5 when insufficient data exists.</returns>
     internal static double ComputeTrainingTemporalAffinity(
         WatchedItemInfo? watchedItem,
         HashSet<string> candidateGenreSet,
         UserWatchProfile userProfile,
-        bool isDay)
+        bool isDay,
+        DateTime? predictionTimeUtc = null)
     {
         if (watchedItem?.LastPlayedDate is null || candidateGenreSet.Count == 0 || userProfile.WatchedItems.Count < 10)
         {
             return 0.5;
         }
 
-        var watchDate = watchedItem.LastPlayedDate.Value;
-
-        candidateGenreSet = GenreNormalizer.CanonicalSet(candidateGenreSet);
-        var (matchCount, totalInBucket) = CountBucketMatches(watchedItem, candidateGenreSet, userProfile, watchDate, isDay);
-
-        if (totalInBucket < 3)
-        {
-            return 0.5;
-        }
-
-        return Math.Clamp((double)matchCount / totalInBucket, 0.0, 1.0);
-    }
-
-    /// <summary>
-    ///     Counts, among the user's watch history in the same temporal bucket as watchDate, how many items share a genre with the candidate.
-    /// </summary>
-    /// <param name="watchedItem">The target watched item (excluded to avoid label leakage).</param>
-    /// <param name="candidateGenreSet">The candidate's genre set.</param>
-    /// <param name="userProfile">The user's watch profile.</param>
-    /// <param name="watchDate">The reference watch timestamp defining the bucket.</param>
-    /// <param name="isDay">Whether to bucket by day-of-week (else by hour bucket).</param>
-    /// <returns>The genre-match count and the total items in the bucket.</returns>
-    private static (int MatchCount, int TotalInBucket) CountBucketMatches(
-        WatchedItemInfo watchedItem,
-        HashSet<string> candidateGenreSet,
-        UserWatchProfile userProfile,
-        DateTime watchDate,
-        bool isDay)
-    {
-        var matchCount = 0;
-        var totalInBucket = 0;
-
-        foreach (var w in userProfile.WatchedItems)
-        {
-            // Match live scoring check for playback activity.
-            if (!w.HasPlaybackActivity() || !w.LastPlayedDate.HasValue)
-            {
-                continue;
-            }
-
-            // Exclude the target itself or training would leak its own watch event.
-            if (w.ItemId == watchedItem.ItemId)
-            {
-                continue;
-            }
-
-            var inBucket = isDay
-                ? w.LastPlayedDate.Value.DayOfWeek == watchDate.DayOfWeek
-                : TemporalFeatures.GetTimeBucket(w.LastPlayedDate.Value.Hour)
-                  == TemporalFeatures.GetTimeBucket(watchDate.Hour);
-
-            if (!inBucket)
-            {
-                continue;
-            }
-
-            totalInBucket++;
-            if (w.Genres is not null && GenreNormalizer.Overlaps(candidateGenreSet, w.Genres))
-            {
-                matchCount++;
-            }
-        }
-
-        return (matchCount, totalInBucket);
+        var reference = DateTimeNormalization.ToUtc(predictionTimeUtc ?? watchedItem.LastPlayedDate.Value);
+        var excludedSeries = watchedItem.SeriesId ?? (string.Equals(watchedItem.ItemType, "Series", StringComparison.OrdinalIgnoreCase) ? watchedItem.ItemId : (Guid?)null);
+        return TemporalFeatures.ComputeTemporalAffinity(candidateGenreSet, userProfile, reference, isDay, watchedItem.ItemId, excludedSeries);
     }
 
     /// <summary>
@@ -155,61 +99,47 @@ internal static class TrainingFeatureComputer
     /// <param name="episodes">Episodes belonging to the series.</param>
     /// <param name="seriesId">Series identifier.</param>
     /// <param name="userProfile">Watch profile for the user being trained.</param>
-    /// <param name="genrePreferences">Precomputed genre preference weights.</param>
-    /// <param name="coOccurrence">Item co occurrence counts.</param>
-    /// <param name="collaborativeMax">Maximum co occurrence value for normalization.</param>
-    /// <param name="avgYear">Average production year for the user's library.</param>
-    /// <param name="genreExposure">Genre exposure analysis for the user.</param>
-    /// <param name="cachedPeopleLookup">Cached item to people lookup.</param>
-    /// <param name="preferredPeopleWeights">Weights for preferred people.</param>
-    /// <param name="itemStudiosLookup">Item to studios lookup.</param>
-    /// <param name="preferredStudios">Preferred studios for the user.</param>
-    /// <param name="itemTagsLookup">Item to tags lookup.</param>
-    /// <param name="preferredTags">Preferred tags for the user.</param>
-    /// <param name="preferredFranchises">Preferred franchises.</param>
-    /// <param name="preferredCountries">Preferred production countries.</param>
-    /// <param name="preferredInheritedTags">Preferred inherited tags.</param>
-    /// <param name="preferredWriterWeights">Weights for preferred writers.</param>
-    /// <param name="genreStudioIdf">Optional genre studio IDF weights.</param>
-    /// <param name="organicFallbackTimestamp">Fallback timestamp when no watch date exists.</param>
-    /// <param name="seriesAffinityContext">Optional series affinity context.</param>
-    /// <param name="parentSeriesRating">The current explicit parent-series outcome rating, never a historical feature.</param>
-    /// <param name="seriesTmdbId">The known provider identity of the aggregated title, or zero for a library fallback.</param>
-    /// <param name="collectionProgressionBoost">Confirmed parent-series membership scored against the historical, self-excluded sibling counts.</param>
-    /// <param name="preparedContentFit">Already self-excluded historical semantic evidence, or null for direct callers.</param>
+    /// <param name="inputs">Historical numerical, preference and metadata inputs from the same self-excluded boundary.</param>
     internal static void AddAggregatedSeriesExample(
         List<TrainingExample> examples,
         List<WatchedItemInfo> episodes,
         Guid seriesId,
         UserWatchProfile userProfile,
-        Dictionary<string, double> genrePreferences,
-        Dictionary<Guid, double> coOccurrence,
-        double collaborativeMax,
-        double avgYear,
-        PreferenceBuilder.GenreExposureAnalysis genreExposure,
-        Dictionary<Guid, HashSet<string>> cachedPeopleLookup,
-        IReadOnlyDictionary<string, double> preferredPeopleWeights,
-        Dictionary<Guid, IReadOnlyList<string>> itemStudiosLookup,
-        HashSet<string> preferredStudios,
-        Dictionary<Guid, IReadOnlyList<string>> itemTagsLookup,
-        HashSet<string> preferredTags,
-        IReadOnlyDictionary<string, double> preferredFranchises,
-        IReadOnlyDictionary<string, double> preferredCountries,
-        HashSet<string> preferredInheritedTags,
-        IReadOnlyDictionary<string, double> preferredWriterWeights,
-        IReadOnlyDictionary<string, double>? genreStudioIdf,
-        DateTime organicFallbackTimestamp,
-        ContentScoring.SeriesAffinityContext? seriesAffinityContext = null,
-        double? parentSeriesRating = null,
-        int seriesTmdbId = 0,
-        double collectionProgressionBoost = 0.0,
-        ContentFitProfile? preparedContentFit = null)
+        SeriesFeatureInputs inputs)
     {
+        var genrePreferences = inputs.GenrePreferences;
+        var coOccurrence = inputs.CoOccurrence;
+        var collaborativeMax = inputs.CollaborativeMax;
+        var avgYear = inputs.AvgYear;
+        var genreExposure = inputs.GenreExposure;
+        var cachedPeopleLookup = inputs.CachedPeopleLookup;
+        var preferredPeopleWeights = inputs.PreferredPeopleWeights;
+        var preferredStudios = inputs.PreferredStudios;
+        var itemTagsLookup = inputs.ItemTagsLookup;
+        var preferredTags = inputs.PreferredTags;
+        var preferredFranchises = inputs.PreferredFranchises;
+        var preferredCountries = inputs.PreferredCountries;
+        var preferredInheritedTags = inputs.PreferredInheritedTags;
+        var preferredWriterWeights = inputs.PreferredWriterWeights;
+        var genreStudioIdf = inputs.GenreStudioIdf;
+        var organicFallbackTimestamp = inputs.OrganicFallbackTimestamp;
+        var seriesAffinityContext = inputs.SeriesAffinityContext;
+        var parentSeriesRating = inputs.ParentSeriesRating;
+        var seriesTmdbId = inputs.SeriesTmdbId;
+        var collectionProgressionBoost = inputs.CollectionProgressionBoost;
+        var seriesMetadata = inputs.SeriesMetadata;
+        var preparedContentFit = seriesMetadata?.ContentFit;
+        var producerMetadata = seriesMetadata?.ProducerMetadata;
+        var preparedCredits = seriesMetadata?.Credits;
+        var preparedProducers = seriesMetadata?.ProducerPreferences;
+        var candidateCredits = seriesMetadata?.CandidateCredits;
         // Use latest episode for temporal signals.
         var mostRecent = episodes
             .OrderByDescending(e => e.LastPlayedDate)
             .FirstOrDefault();
         var predictionTime = DateTimeNormalization.ToUtc(mostRecent?.LastPlayedDate ?? organicFallbackTimestamp);
+        episodes = episodes.Select(episode => episode.AtMetadataCutoff(predictionTime)).ToList();
+        mostRecent = mostRecent?.AtMetadataCutoff(predictionTime);
 
         var playedEps = episodes.Count(e => e.Played);
         var completionRatio = episodes.Count > 0
@@ -220,7 +150,6 @@ internal static class TrainingFeatureComputer
             : 0.0;
 
         var collabScore = ContentScoring.ComputeCollaborativeScore(seriesId, coOccurrence, collaborativeMax);
-        var combinedCriticScore = ContentScoring.ComputeCombinedCriticScore(mostRecent?.CommunityRating, null);
 
         var peopleSimilarity = cachedPeopleLookup.TryGetValue(seriesId, out var seriesPeople)
             ? SimilarityComputer.ComputePeopleSimilarity(seriesPeople, preferredPeopleWeights)
@@ -230,7 +159,9 @@ internal static class TrainingFeatureComputer
         var studioMatch = false;
         var tagSimilarity = 0.0;
 
-        if (itemStudiosLookup.TryGetValue(seriesId, out var seriesStudios) && seriesStudios.Count > 0)
+        var producerSnapshot = producerMetadata is not null && producerMetadata.TryGetValue(seriesId, out var capturedProducer) ? capturedProducer : mostRecent?.TitleMetadata;
+        var producerKeys = ProducerEvidence.Keys(producerSnapshot, predictionTime);
+        if (producerKeys is { Count: > 0 } seriesStudios)
         {
             studioMatch = seriesStudios.Any(preferredStudios.Contains);
         }
@@ -240,7 +171,7 @@ internal static class TrainingFeatureComputer
             tagSimilarity = ComputeTagSimilarityFromCache(seriesTags, preferredTags);
         }
 
-        var allGenres = AggregateSeriesGenres(episodes, out var representativeYear);
+        var allGenres = AggregateSeriesGenres(episodes, out _);
 
         var genreList = allGenres.ToList();
         AggregateSeriesContentFields(
@@ -255,7 +186,14 @@ internal static class TrainingFeatureComputer
         // scans the whole profile: an episode of this series that is absent from the passed-in list
         // (a filtered subset) would otherwise leak its own label back into the aggregate.
         var episodeIds = ContentScoring.BuildSeriesExcludeSet(seriesId, userProfile);
-        var languageProfile = preparedContentFit is null ? TrainingHistory.Before(userProfile, predictionTime, episodeIds) : userProfile;
+        var languageProfile = preparedContentFit is null || preparedCredits is null || preparedProducers is null
+            ? TrainingHistory.Before(userProfile, predictionTime, episodeIds)
+            : userProfile;
+        var credits = preparedCredits ?? CreditPreferenceProfile.Create(languageProfile, referenceTimeUtc: predictionTime);
+        candidateCredits = (candidateCredits ?? mostRecent?.SeriesCredits)?.At(predictionTime);
+        // Shared lookup tags may be today's library values. Only the captured
+        // own/parent tags can supply the candidate's historical context.
+        var capturedTags = mostRecent?.SeriesTags ?? mostRecent?.Tags;
 
         var (familiarity3, genreAvgCompletion3, genreAbandonRate3) = ContentScoring.ComputeGenreEngagement(genreList, userProfile, episodeIds);
         var userRatingScore3 = ContentScoring.ComputeGenreRatingScore(genreList, userProfile, episodeIds);
@@ -268,14 +206,10 @@ internal static class TrainingFeatureComputer
 
         var features = new CandidateFeatures
         {
+            FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion,
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(genreList, genrePreferences),
             HasGenreEvidence = genreList.Count > 0 && genrePreferences.Count > 0,
             CollaborativeScore = collabScore,
-            CombinedCriticScore = combinedCriticScore,
-            RecencyScore = representativeYear is { } recY and >= 1 and <= 9999
-                ? ContentScoring.ComputeRecencyScore(new DateTime(recY, 7, 1, 0, 0, 0, DateTimeKind.Utc), predictionTime)
-                : 0.5,
-            YearProximityScore = ContentScoring.ComputeYearProximity(representativeYear, avgYear),
             GenreCount = genreList.Count,
             IsSeries = true,
             UserRatingScore = userRatingScore3,
@@ -284,25 +218,21 @@ internal static class TrainingFeatureComputer
             IsAbandoned = genreAbandonRate3,
             PeopleSimilarity = peopleSimilarity,
             StudioMatch = studioMatch,
+            ProducerAffinity = (preparedProducers ?? ProducerPreferenceProfile.Create(languageProfile, producerMetadata, predictionTime)).Affinity(producerSnapshot, predictionTime, genreList, capturedTags),
             SeriesAffinity = seriesAffinity,
-            PopularityScore = ContentScoring.ComputePopularityScore(collabScore, combinedCriticScore),
-            DayOfWeekAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: true),
-            HourOfDayAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: false),
+            DayOfWeekAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: true, predictionTimeUtc: predictionTime),
+            HourOfDayAffinity = ComputeTrainingTemporalAffinity(mostRecent, allGenres, userProfile, isDay: false, predictionTimeUtc: predictionTime),
             IsWeekend = TemporalFeatures.ResolveIsWeekend(userProfile, mostRecent?.LastPlayedDate ?? organicFallbackTimestamp),
             TagSimilarity = tagSimilarity,
-            LibraryAddedRecency =
-                episodes.Select(e => e.DateCreated).Where(d => d.HasValue).Min() is { } minDate
-                    ? ContentScoring.ComputeRecencyScore(minDate, predictionTime)
-                    : 0.5,
             LanguageAffinity = ComputeLanguageAffinityFromCache(mostRecent?.AudioLanguages ?? [], languageProfile),
-            HasAudioLanguageEvidence = HasLanguageEvidence(mostRecent?.AudioLanguages, languageProfile.LanguageProfile.Count, mostRecent?.HasAudioLanguageMetadata),
+            HasAudioLanguageEvidence = HasLanguageEvidence(mostRecent?.AudioLanguages, languageProfile.LanguageProfile, mostRecent?.HasAudioLanguageMetadata),
             SubtitleLanguageAffinity = ComputeSubtitleLanguageAffinityFromCache(mostRecent?.SubtitleLanguages ?? [], languageProfile),
-            HasSubtitleLanguageEvidence = HasLanguageEvidence(mostRecent?.SubtitleLanguages, languageProfile.SubtitleLanguageProfile.Count, mostRecent?.HasSubtitleLanguageMetadata),
+            HasSubtitleLanguageEvidence = HasLanguageEvidence(mostRecent?.SubtitleLanguages, languageProfile.SubtitleLanguageProfile, mostRecent?.HasSubtitleLanguageMetadata),
             CollectionProgressionBoost = collectionProgressionBoost,
             FranchiseAffinity = SimilarityComputer.ComputeFranchiseAffinity(episodes.Select(episode => episode.TmdbCollectionId).FirstOrDefault(id => id > 0), seriesFranchise, preferredFranchises),
             ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity([.. seriesCountries], preferredCountries),
             InheritedTagSimilarity = SimilarityComputer.ComputeInheritedTagSimilarity([.. seriesInheritedTags], preferredInheritedTags),
-            SeriesCompletability = EngineConstants.ComputeSeriesCompletability(true, mostRecent?.SeriesStatus, mostRecent?.EndDate.HasValue ?? false),
+            SeriesCompletability = ComputeSeriesCompletability(mostRecent, predictionTime),
             WriterAffinity = SimilarityComputer.ComputeWriterAffinity([.. seriesWriters], preferredWriterWeights),
             // Use the representative episode's billed cast for the series, mirroring how the other training
             // paths and inference derive BillingWeightedPeople from the candidate's own billing. Leaving it
@@ -312,8 +242,10 @@ internal static class TrainingFeatureComputer
                     mostRecent?.PeopleNames ?? [],
                     mostRecent?.PeopleWeights ?? []),
                 preferredPeopleWeights),
-            GenreStudioIdfPrior = SimilarityComputer.ComputeGenreStudioIdfPrior(genreList, null, genreStudioIdf)
+            GenreStudioIdfPrior = SimilarityComputer.ComputeGenreStudioIdfPrior(genreList, producerKeys, genreStudioIdf)
         };
+
+        ApplyNumericMetadata(features, mostRecent?.ScoringMetadata, predictionTime, avgYear);
 
         // Genre exposure features
         var (underexp, domRatio, affGap) =
@@ -321,9 +253,15 @@ internal static class TrainingFeatureComputer
         features.GenreUnderexposure = underexp;
         features.GenreDominanceRatio = domRatio;
         features.GenreAffinityGap = affGap;
+        features.HasProducerMetadata = features.ProducerAffinity.HasValue;
+        credits.Apply(features, candidateCredits, genreList, producerSnapshot, capturedTags);
+        var neighbors = seriesMetadata?.Neighbors ?? BuildNeighborInputs(languageProfile, credits, producerMetadata, predictionTime);
+        features.ContentNearestNeighborScore = ComputeContentNearestNeighborFromCache(
+            genreList, credits.Keys(candidateCredits).ToArray(), producerKeys ?? [], neighbors.Genres, neighbors.People, neighbors.Studios);
 
-        var contentFit = preparedContentFit ?? ContentFitProfile.Create(userProfile, itemTagsLookup.GetValueOrDefault, episodeIds);
-        contentFit.Apply(features, genreList, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags ?? [], mostRecent?.OfficialRating, genrePreferences);
+        var contentFit = preparedContentFit ?? ContentFitProfile.Create(languageProfile, itemTagsLookup.GetValueOrDefault, episodeIds, metadataCutoff: predictionTime);
+        var metadataAtPrediction = mostRecent?.TitleMetadata is { } metadata && metadata.FetchedAtUtc <= predictionTime ? metadata : null;
+        contentFit.Apply(features, genreList, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags ?? [], mostRecent?.OfficialRating, genrePreferences, metadataAtPrediction);
 
         // Label from aggregated completion.
         var (label, isObserved) = ComputeAggregatedSeriesOutcome(episodes, parentSeriesRating, playedEps, completionRatio);
@@ -337,6 +275,7 @@ internal static class TrainingFeatureComputer
                 SampleWeight = 0.7,
                 UserId = userProfile.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, seriesId, seriesTmdbId, isSeries: true),
+                ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, seriesId)],
                 HasStableObservationId = true,
                 IsObserved = isObserved
             });
@@ -431,10 +370,7 @@ internal static class TrainingFeatureComputer
                 seriesFranchise = ep.TmdbCollectionName;
             }
 
-            foreach (var c in ep.ProductionCountries.Where(static c => !string.IsNullOrWhiteSpace(c)))
-            {
-                seriesCountries.Add(c);
-            }
+            seriesCountries.UnionWith(CountryIdentity.Set(ep.ProductionCountries));
 
             foreach (var t in ep.InheritedTags.Where(static t => !string.IsNullOrWhiteSpace(t)))
             {
@@ -541,6 +477,83 @@ internal static class TrainingFeatureComputer
             watchedStudioSets);
     }
 
+    /// <summary>Reconstructs numeric inputs only from the original recommendation's captured metadata.</summary>
+    /// <param name="features">New current-contract features, never an existing prediction snapshot.</param>
+    /// <param name="recommendation">The original captured recommendation.</param>
+    /// <param name="predictionTime">Its original prediction boundary.</param>
+    /// <param name="averageYear">Historical user-year preference.</param>
+    internal static void ApplyRecommendationNumericMetadata(CandidateFeatures features, RecommendedItem recommendation, DateTime predictionTime, double averageYear)
+    {
+        var hasCommunityRating = recommendation.CommunityRating is { } community && float.IsFinite(community) && community >= 0;
+        var hasCriticRating = recommendation.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
+        var added = TitleScoringMetadataSnapshot.ValidAddedDate(recommendation.DateCreated);
+        var release = TitleScoringMetadataSnapshot.ValidDate(recommendation.PremiereDate) ?? added;
+        var hasYear = recommendation.Year is >= 1 and <= 9999;
+        features.HasRatingMetadata = hasCommunityRating || hasCriticRating;
+        features.CombinedCriticScore = ContentScoring.ComputeCombinedCriticScore(recommendation.CommunityRating, recommendation.CriticRating);
+        features.HasRecencyMetadata = release.HasValue;
+        features.RecencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, predictionTime) : .5;
+        features.HasLibraryAddedMetadata = added.HasValue;
+        features.LibraryAddedRecency = added.HasValue ? ContentScoring.ComputeRecencyScore(added.Value, predictionTime) : .5;
+        features.HasYearMetadata = hasYear;
+        features.YearProximityScore = hasYear ? ContentScoring.ComputeYearProximity(recommendation.Year, averageYear) : .5;
+        features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
+    }
+
+    /// <summary>Uses dated title observations, never a guessed release date or later provider rating.</summary>
+    /// <param name="features">New current-contract features.</param>
+    /// <param name="metadata">The owning title's captured numeric observation.</param>
+    /// <param name="predictionTime">The original prediction boundary.</param>
+    /// <param name="averageYear">Historical user-year preference.</param>
+    /// <param name="knownAddedAt">Optional original library-creation event, not a release-date guess.</param>
+    internal static void ApplyNumericMetadata(CandidateFeatures features, TitleScoringMetadataSnapshot? metadata, DateTime predictionTime, double averageYear, DateTime? knownAddedAt = null)
+    {
+        var available = metadata?.At(predictionTime);
+        var rating = available?.ObservedCommunityRating(predictionTime);
+        var year = available?.ObservedYear(predictionTime);
+        var hasRating = rating is { } community && float.IsFinite(community) && community >= 0;
+        hasRating |= available?.CriticRating is { } critic && float.IsFinite(critic) && critic >= 0;
+        features.HasRatingMetadata = hasRating;
+        features.CombinedCriticScore = hasRating ? ContentScoring.ComputeCombinedCriticScore(rating, available?.CriticRating) : .5;
+        var release = TitleScoringMetadataSnapshot.ValidDate(available?.ObservedPremiere(predictionTime)) ?? TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated);
+        features.HasRecencyMetadata = release.HasValue;
+        features.RecencyScore = release.HasValue ? ContentScoring.ComputeRecencyScore(release.Value, predictionTime) : .5;
+        var added = TitleScoringMetadataSnapshot.ValidAddedDate(available?.DateCreated) ?? (knownAddedAt is { } date && date > DateTime.UnixEpoch && date <= predictionTime ? date : null);
+        features.HasLibraryAddedMetadata = added.HasValue;
+        features.LibraryAddedRecency = added.HasValue ? ContentScoring.ComputeRecencyScore(added.Value, predictionTime) : .5;
+        features.HasYearMetadata = year is >= 1 and <= 9999;
+        features.YearProximityScore = features.HasYearMetadata == true ? ContentScoring.ComputeYearProximity(year, averageYear) : .5;
+        features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
+    }
+
+    internal static double ComputeSeriesCompletability(WatchedItemInfo? row, DateTime cutoff)
+    {
+        if (row is null)
+        {
+            return EngineConstants.SeriesCompletabilityNeutral;
+        }
+
+        var series = row.SeriesId.GetValueOrDefault() != Guid.Empty || string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase);
+        var available = row.ScoringMetadata?.At(cutoff);
+        var identity = available?.TitleIdentity() ?? new TitleMetadataSnapshot
+        {
+            TmdbId = row.SeriesId.GetValueOrDefault() != Guid.Empty ? row.SeriesTmdbId : row.TmdbId, MediaType = series ? "tv" : "movie"
+        };
+        var native = row.ScoringMetadata is null ? row.SeriesStatus : available?.SeriesStatus;
+        var end = row.ScoringMetadata is null ? row.EndDate : available?.EndDate;
+        return EngineConstants.ComputeSeriesCompletability(series, ContentAffinityResolver.ResolveSeriesStatus(native, row.TitleMetadata, identity, cutoff), end.HasValue);
+    }
+
+    internal static double ComputeSeriesCompletability(RecommendedItem row, DateTime cutoff)
+    {
+        var series = string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase);
+        var available = row.ScoringMetadata?.SourceItemId == row.ItemId && row.ScoringMetadata.IsSeries == series ? row.ScoringMetadata.At(cutoff) : null;
+        var identity = available?.TitleIdentity() ?? new TitleMetadataSnapshot { TmdbId = row.TmdbId, MediaType = series ? "tv" : "movie" };
+        var native = row.ScoringMetadata is null ? row.SeriesStatus : available?.SeriesStatus;
+        var end = row.ScoringMetadata is null ? row.EndDate : available?.EndDate;
+        return EngineConstants.ComputeSeriesCompletability(series, ContentAffinityResolver.ResolveSeriesStatus(native, row.TitleMetadata, identity, cutoff), end.HasValue);
+    }
+
     /// <summary>
     ///     Computes subtitle language affinity from cached data.
     /// </summary>
@@ -589,18 +602,18 @@ internal static class TrainingFeatureComputer
 
     /// <summary>Checks language-input availability without calling a sparse, unlabelled track list a genuine mismatch.</summary>
     /// <param name="languages">Captured normalized available languages, or null when unknown.</param>
-    /// <param name="personalLanguageCount">The number of evidenced personal language preferences.</param>
+    /// <param name="languageProfile">Actual choices and forced exposure, kept distinct.</param>
     /// <param name="hasMetadata">Whether every track's language was identified; null preserves legacy list provenance.</param>
     /// <returns>Whether the affinity is suitable as an observed ML coordinate.</returns>
-    internal static bool HasLanguageEvidence(IReadOnlyList<string>? languages, int personalLanguageCount, bool? hasMetadata = null)
-        => hasMetadata != false && personalLanguageCount > 0 && languages is { Count: > 0 }
+    internal static bool HasLanguageEvidence(IReadOnlyList<string>? languages, IDictionary<string, LanguageProfileEntry> languageProfile, bool? hasMetadata = null)
+        => hasMetadata != false && languageProfile.Values.Any(entry => entry is { ChosenCount: > 0 }) && languages is { Count: > 0 }
             && languages.All(language => LanguageIdentity.GetIso6391Code(language) is not null);
 
     /// <summary>
     ///     Core language affinity logic.
     /// </summary>
     /// <param name="candidateLanguages">Candidate languages.</param>
-    /// <param name="primaryLang">Primary language.</param>
+    /// <param name="primaryLang">Descriptive primary usage, used only to break equal active-choice counts.</param>
     /// <param name="preferredLangs">Preferred languages.</param>
     /// <param name="toleratedLangs">Tolerated languages.</param>
     /// <param name="languageProfile">Full language profile.</param>
@@ -612,17 +625,24 @@ internal static class TrainingFeatureComputer
         IReadOnlySet<string> toleratedLangs,
         IDictionary<string, LanguageProfileEntry> languageProfile)
     {
+        if (!languageProfile.Values.Any(entry => entry is { ChosenCount: > 0 }))
+        {
+            // Forced exposure cannot establish a mismatch for an untried language.
+            return 0.5;
+        }
+
         var bestAffinity = 0.1;
+        var chosenPrimary = PrimaryChosenLanguage(languageProfile, primaryLang);
 
         foreach (var lang in candidateLanguages)
         {
             double affinity;
 
-            if (string.Equals(lang, primaryLang, StringComparison.OrdinalIgnoreCase))
+            if (chosenPrimary is not null && string.Equals(lang, chosenPrimary, StringComparison.OrdinalIgnoreCase))
             {
                 affinity = 1.0;
             }
-            else if (preferredLangs.Contains(lang))
+            else if (preferredLangs.Contains(lang) && languageProfile.TryGetValue(lang, out var preferred) && preferred is { ChosenCount: > 0 })
             {
                 affinity = 0.85;
             }
@@ -652,4 +672,62 @@ internal static class TrainingFeatureComputer
 
         return bestAffinity;
     }
+
+    private static string? PrimaryChosenLanguage(IDictionary<string, LanguageProfileEntry> profile, string? usagePrimary)
+    {
+        var maximumChoices = profile.Values.Where(entry => entry is { ChosenCount: > 0 })
+            .Select(entry => entry.ChosenCount).DefaultIfEmpty(0).Max();
+        if (maximumChoices == 0)
+        {
+            return null;
+        }
+
+        if (usagePrimary is not null && profile.TryGetValue(usagePrimary, out var primary) && primary is not null && primary.ChosenCount == maximumChoices)
+        {
+            return usagePrimary;
+        }
+
+        return profile.Where(entry => entry.Value is not null && entry.Value.ChosenCount == maximumChoices)
+            .Select(entry => entry.Key).OrderBy(language => language, StringComparer.OrdinalIgnoreCase).First();
+    }
+
+    private static NeighborInputs BuildNeighborInputs(UserWatchProfile profile, CreditPreferenceProfile credits, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? producers, DateTime predictionTime)
+    {
+        var rows = profile.WatchedItems.Where(row => row.HasMeaningfulInteraction()).ToArray();
+        return new NeighborInputs(
+            rows.Select(row => GenreNormalizer.Set(row.Genres)).ToList(),
+            rows.Select(row => credits.Keys(CreditPreferenceProfile.Resolve(row))).ToList(),
+            rows.Select(row => new HashSet<string>(ProducerEvidence.ForWatch(row, producers, predictionTime) ?? [], StringComparer.Ordinal)).ToList());
+    }
+
+    /// <summary>One metadata boundary for aggregated historical series features; never an outcome label.</summary>
+    internal sealed record SeriesFeatureInputs
+    {
+        public required Dictionary<string, double> GenrePreferences { get; init; }
+        public Dictionary<Guid, double> CoOccurrence { get; init; } = [];
+        public double CollaborativeMax { get; init; }
+        public double AvgYear { get; init; }
+        public required PreferenceBuilder.GenreExposureAnalysis GenreExposure { get; init; }
+        public Dictionary<Guid, HashSet<string>> CachedPeopleLookup { get; init; } = [];
+        public IReadOnlyDictionary<string, double> PreferredPeopleWeights { get; init; } = new Dictionary<string, double>();
+        public HashSet<string> PreferredStudios { get; init; } = [];
+        public Dictionary<Guid, IReadOnlyList<string>> ItemTagsLookup { get; init; } = [];
+        public HashSet<string> PreferredTags { get; init; } = [];
+        public IReadOnlyDictionary<string, double> PreferredFranchises { get; init; } = new Dictionary<string, double>();
+        public IReadOnlyDictionary<string, double> PreferredCountries { get; init; } = new Dictionary<string, double>();
+        public HashSet<string> PreferredInheritedTags { get; init; } = [];
+        public IReadOnlyDictionary<string, double> PreferredWriterWeights { get; init; } = new Dictionary<string, double>();
+        public IReadOnlyDictionary<string, double>? GenreStudioIdf { get; init; }
+        public DateTime OrganicFallbackTimestamp { get; init; } = DateTime.UnixEpoch;
+        public ContentScoring.SeriesAffinityContext? SeriesAffinityContext { get; init; }
+        public double? ParentSeriesRating { get; init; }
+        public int SeriesTmdbId { get; init; }
+        public double CollectionProgressionBoost { get; init; }
+        public SeriesMetadata? SeriesMetadata { get; init; }
+    }
+
+    internal sealed record SeriesMetadata(ContentFitProfile? ContentFit = null, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? ProducerMetadata = null, CreditPreferenceProfile? Credits = null, CreditMetadataSnapshot? CandidateCredits = null, NeighborInputs? Neighbors = null, ProducerPreferenceProfile? ProducerPreferences = null);
+
+    /// <summary>Aligned, already scoped historical neighbor facets; metadata is not reacquired per aggregate.</summary>
+    internal sealed record NeighborInputs(List<HashSet<string>> Genres, List<HashSet<string>> People, List<HashSet<string>> Studios);
 }

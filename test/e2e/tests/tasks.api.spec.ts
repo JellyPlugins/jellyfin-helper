@@ -1,6 +1,8 @@
 /** * Scheduled task behaviour across all modes. * * Architecture reminder (from the source map): there is ONE Jellyfin scheduled * task - `HelperCleanup` - that orchestrates 8 stages. */
 import { test, expect, request as pwRequest, type APIRequestContext } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 import { apiContext, loadAuth, p, runCleanupTask, assertPluginActive } from '../setup/api-client.ts';
+import { ensureCanariesPlanted, regenFixtures, hasDocker, containerExists, containerFileExists, verifyCanaries } from '../setup/fs-assert.ts';
 
 // The mock Seerr is reachable from the host on localhost; inside compose it's
 // mock-seerr. Tests run on the host, so use the published port.
@@ -68,6 +70,15 @@ test.describe.serial('HelperCleanup across modes', () => {
   });
 
   test('cleanup stages Activate (permanent delete) → completes, counters rise', async () => {
+    // Earlier destructive specs and a prior attempt may already have consumed
+    // these orphans. Every invocation needs its own observable deletion work.
+    expect(hasDocker(), 'permanent-delete proof requires the isolated E2E container').toBe(true);
+    const canaries = ensureCanariesPlanted();
+    regenFixtures();
+    const trickplay = '/media/Movies/Ghost Movie (2010)/Ghost Movie (2010).trickplay';
+    const subtitle = '/media/Movies/Mixed Bag (2018)/Ghost Subtitle (2001).en.srt';
+    expect(containerExists(trickplay), 'fresh orphaned trickplay must exist before Activate').toBe(true);
+    expect(containerFileExists(subtitle), 'fresh orphaned subtitle must exist before Activate').toBe(true);
     const before = await cleanupStats();
 
     await putConfig({
@@ -75,6 +86,9 @@ test.describe.serial('HelperCleanup across modes', () => {
       EmptyMediaFolderTaskMode: 'Activate',
       OrphanedSubtitleTaskMode: 'Activate',
       LinkRepairTaskMode: 'Activate',
+      SeerrCleanupTaskMode: 'Deactivate',
+      RecommendationsTaskMode: 'Deactivate',
+      ExcludedLibraries: '',
       OrphanMinAgeDays: 0, // don't let age gating skip our fresh fixtures
       UseTrash: false,
     });
@@ -86,6 +100,9 @@ test.describe.serial('HelperCleanup across modes', () => {
     // so the cumulative counter must have increased.
     const after = await cleanupStats();
     expect(after.TotalItemsDeleted).toBeGreaterThan(before.TotalItemsDeleted);
+    expect(containerExists(trickplay), 'Activate must remove the seeded trickplay orphan').toBe(false);
+    expect(containerFileExists(subtitle), 'Activate must remove the seeded subtitle orphan').toBe(false);
+    expect(verifyCanaries(canaries), 'cleanup must not touch files outside the fixture libraries').toEqual([]);
     await assertPluginActive(ctx);
   });
 
@@ -143,7 +160,15 @@ test.describe.serial('HelperCleanup across modes', () => {
       // 2023-dated mock requests expired.
       await putConfig({
         SeerrUrl: 'http://mock-seerr:5055',
-        SeerrApiKey: 'e2e-seerr-key',
+        // Resetting mock rows cannot clear the plugin's provider cooldown from
+        // earlier failure probes. Give this healthy case its own provider scope.
+        SeerrApiKey: `e2e-tasks-${randomUUID()}`,
+        TrickplayTaskMode: 'Deactivate',
+        EmptyMediaFolderTaskMode: 'Deactivate',
+        OrphanedSubtitleTaskMode: 'Deactivate',
+        LinkRepairTaskMode: 'Deactivate',
+        RecommendationsTaskMode: 'Deactivate',
+        UseTrash: false,
         SeerrCleanupTaskMode: 'Activate',
         SeerrCleanupAgeDays: 30,
       });
@@ -156,8 +181,15 @@ test.describe.serial('HelperCleanup across modes', () => {
       expect(afterRes.ok(), `mock Seerr /count failed: ${afterRes.status()}`).toBeTruthy();
       const after = (await afterRes.json()) as { count: number; ids: number[] };
       expect(after.count, 'expired requests should have been deleted').toBeLessThan(before.count);
+      expect(after.count, 'exactly the three expired, deletable requests must be removed').toBe(before.count - 3);
+      for (const id of [101, 102, 108]) {
+        expect(after.ids, `expired request ${id} must be gone`).not.toContain(id);
+      }
       expect(after.ids, 'protected available request must survive').toContain(103);
       expect(after.ids, 'recent request must survive').toContain(104);
+      expect(after.ids, 'partially available request must survive').toContain(105);
+      expect(after.ids, 'approved request must survive').toContain(106);
+      expect(after.ids, '29-day boundary request must survive').toContain(107);
     } finally {
       await mock.dispose().catch(() => undefined);
     }

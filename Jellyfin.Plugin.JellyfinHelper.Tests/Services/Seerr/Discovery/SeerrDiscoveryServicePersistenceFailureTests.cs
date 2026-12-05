@@ -45,7 +45,7 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
         Plugin.Instance!.Configuration.SeerrApiKey = "test-api-key";
         Plugin.Instance!.Configuration.RecommendationsTaskMode = TaskMode.Activate;
 
-        _handler = new ScriptedHttpHandler();
+        _handler = new ScriptedHttpHandler { EmptyStandardDiscoveryRoutes = true };
 
         _httpFactory = new Mock<IHttpClientFactory>();
         _httpFactory
@@ -53,6 +53,7 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
             .Returns(() => new HttpClient(_handler, disposeHandler: false));
 
         _history = new Mock<IWatchHistoryService>();
+        _history.Setup(history => history.GetAllUserIds()).Returns(() => _history.Object.GetAllUserWatchProfiles().Select(profile => profile.UserId).ToArray());
         _history.Setup(h => h.GetSeriesEpisodeCounts()).Returns(new Dictionary<Guid, int>());
 
         _arr = new Mock<IArrIntegrationService>();
@@ -67,11 +68,7 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         _ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
 
         _pluginLog = new Mock<IPluginLogService>();
     }
@@ -103,17 +100,9 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
             _pluginLog.Object);
         _registries.Add(perUserRegistry);
         return new(
-            _httpFactory.Object,
-            _history.Object,
-            _arr.Object,
-            libraryManager.Object,
-            perUserRegistry,
-            cache,
-            _feedbackStore.Object,
-            _pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-            new Mock<ILogger<SeerrDiscoveryService>>().Object);
+            new(_httpFactory.Object, _history.Object, _arr.Object, libraryManager.Object),
+            new(perUserRegistry, cache, _feedbackStore.Object),
+            new(_pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
     }
 
     private DiscoveryCacheService NewFileCache(out string filePath)
@@ -180,8 +169,8 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
 
             var recorded = new List<Guid>();
             _feedbackStore
-                .Setup(f => f.RecordShown(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>()))
-                .Callback<Guid, string, IReadOnlyList<DiscoveryRecommendation>>((id, _, _) => recorded.Add(id));
+                .Setup(f => f.RecordGeneratedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()))
+                .Callback<Guid, string, IReadOnlyList<DiscoveryRecommendation>, DateTime?, CancellationToken>((id, _, _, _, _) => recorded.Add(id)).ReturnsAsync(true);
 
             await CreateSut(cache).GenerateDiscoveryRecommendationsAsync(CancellationToken.None);
 
@@ -216,7 +205,7 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
             await CreateSut(cache).GenerateDiscoveryRecommendationsAsync(CancellationToken.None);
 
             _feedbackStore.Verify(
-                f => f.RecordShown(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>()),
+                f => f.RecordGeneratedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()),
                 Times.Never);
         }
         finally
@@ -226,9 +215,9 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
     }
 
     [Fact]
-    public async Task GenerateDiscovery_RecordShownThrows_DoesNotFailTheRun()
+    public async Task GenerateDiscovery_RecordGeneratedAsyncThrows_DoesNotFailTheRun()
     {
-        // Save succeeds, but the feedback store's RecordShown throws a non-fatal exception.
+        // Save succeeds, but the asynchronous feedback store throws a non-fatal exception.
         // The best-effort feedback catch must swallow it so the whole task still completes.
         var cache = NewFileCache(out var filePath);
         try
@@ -239,13 +228,14 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
             RegisterMovieGenre(28, (2801, 8.0));
 
             _feedbackStore
-                .Setup(f => f.RecordShown(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>()))
-                .Throws(new InvalidOperationException("feedback write failed"));
+                .Setup(f => f.RecordGeneratedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new InvalidOperationException("feedback write failed"));
 
-            // Must not throw despite the failing RecordShown.
+            // Must actually invoke the failing writer without failing the whole run.
             await CreateSut(cache).GenerateDiscoveryRecommendationsAsync(CancellationToken.None);
 
             Assert.True(File.Exists(filePath));
+            _feedbackStore.Verify(store => store.RecordGeneratedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()), Times.Once);
         }
         finally
         {
@@ -290,11 +280,9 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
             _registries.Add(perUserRegistry);
 
             var svc = new SeerrDiscoveryService(
-                factory.Object, _history.Object, _arr.Object, libraryManager.Object, perUserRegistry, cache,
-                _feedbackStore.Object, _pluginLog.Object,
-                TestFixtures.TestMockFactory.CreateSecretProtector(),
-                TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-                new Mock<ILogger<SeerrDiscoveryService>>().Object);
+                new(factory.Object, _history.Object, _arr.Object, libraryManager.Object),
+                new(perUserRegistry, cache, _feedbackStore.Object),
+                new(_pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
 
             var services = await svc.GetServiceInfoAsync("radarr", CancellationToken.None);
 
@@ -454,8 +442,8 @@ public sealed class SeerrDiscoveryServicePersistenceFailureTests : IDisposable
 
             var recorded = new List<Guid>();
             _feedbackStore
-                .Setup(f => f.RecordShown(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>()))
-                .Callback<Guid, string, IReadOnlyList<DiscoveryRecommendation>>((id, _, _) => recorded.Add(id));
+                .Setup(f => f.RecordGeneratedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<DiscoveryRecommendation>>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()))
+                .Callback<Guid, string, IReadOnlyList<DiscoveryRecommendation>, DateTime?, CancellationToken>((id, _, _, _, _) => recorded.Add(id)).ReturnsAsync(true);
 
             await CreateSut(cache).GenerateDiscoveryRecommendationsAsync(CancellationToken.None);
 

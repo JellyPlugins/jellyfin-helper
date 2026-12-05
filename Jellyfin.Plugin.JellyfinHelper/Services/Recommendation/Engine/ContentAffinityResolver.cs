@@ -29,16 +29,29 @@ internal static class ContentAffinityResolver
             && int.TryParse(item.ProviderIds.GetValueOrDefault("TmdbCollection"), out var collection) && collection > 0
             && int.TryParse(item.ProviderIds.GetValueOrDefault("Tmdb"), out var title) && collection == title;
 
+    /// <summary>Requires authoritative membership for missing IDs as well as ambiguous copied-title IDs.</summary>
+    /// <param name="item">The library item whose collection identity is captured.</param>
+    /// <returns>Whether optional BoxSet evidence can resolve this movie's collection identity.</returns>
+    internal static bool NeedsCollectionEvidence(BaseItem item)
+        => item is Movie && (NeedsCollectionCorroboration(item)
+            || !int.TryParse(item.ProviderIds.GetValueOrDefault("TmdbCollection"), out var id) || id <= 0);
+
     /// <summary>Resolves a collection ID without turning suspicious migration metadata into a verified franchise.</summary>
     /// <param name="item">The library movie; BoxSet libraries are optional.</param>
     /// <param name="collections">Optional corroboration for ambiguous self-valued IDs.</param>
     /// <param name="memberships">An optional pre-resolved authoritative item-to-BoxSet lookup.</param>
+    /// <param name="membershipsComplete">Whether every authoritative membership read completed; partial reads cannot establish an inferred identity.</param>
     /// <returns>The typed collection ID, or zero while evidence is insufficient.</returns>
-    internal static int ResolveTmdbCollectionId(BaseItem item, IEnumerable<BoxSet>? collections = null, IReadOnlyDictionary<Guid, List<Guid>>? memberships = null)
+    internal static int ResolveTmdbCollectionId(BaseItem item, IEnumerable<BoxSet>? collections = null, IReadOnlyDictionary<Guid, List<Guid>>? memberships = null, bool membershipsComplete = true)
     {
-        if (item is not Movie || !int.TryParse(item.ProviderIds.GetValueOrDefault("TmdbCollection"), out var id) || id <= 0)
+        if (item is not Movie)
         {
             return 0;
+        }
+
+        if (!int.TryParse(item.ProviderIds.GetValueOrDefault("TmdbCollection"), out var id) || id <= 0)
+        {
+            return membershipsComplete ? ResolveLinkedCollectionId(item, collections, memberships) : 0;
         }
 
         if (!NeedsCollectionCorroboration(item))
@@ -46,11 +59,33 @@ internal static class ContentAffinityResolver
             return id;
         }
 
+        if (!membershipsComplete)
+        {
+            return 0;
+        }
+
         var supported = collections?.Any(boxset => int.TryParse(boxset.ProviderIds.GetValueOrDefault("Tmdb"), out var boxsetId) && boxsetId == id
             && (memberships is not null
                 ? memberships.TryGetValue(item.Id, out var parents) && parents.Contains(boxset.Id)
                 : boxset.LinkedChildren.Any(child => child.Type == LinkedChildType.Manual && child.ItemId == item.Id))) == true;
         return supported ? id : 0;
+    }
+
+    private static int ResolveLinkedCollectionId(BaseItem item, IEnumerable<BoxSet>? collections, IReadOnlyDictionary<Guid, List<Guid>>? memberships)
+    {
+        if (memberships is not null && !memberships.ContainsKey(item.Id))
+        {
+            return 0;
+        }
+
+        // Only authoritative membership in one provider-backed BoxSet can
+        // supply a missing collection identity; names and ordering cannot.
+        var linked = (collections ?? []).Where(boxset => memberships is not null
+                ? memberships.TryGetValue(item.Id, out var parents) && parents.Contains(boxset.Id)
+                : boxset.LinkedChildren.Any(child => child.Type == LinkedChildType.Manual && child.ItemId == item.Id))
+            .Select(boxset => int.TryParse(boxset.ProviderIds.GetValueOrDefault("Tmdb"), out var collection) ? collection : 0)
+            .Where(collection => collection > 0).Distinct().Take(2).ToArray();
+        return linked.Length == 1 ? linked[0] : 0;
     }
 
     /// <summary>
@@ -114,13 +149,26 @@ internal static class ContentAffinityResolver
         }
     }
 
+    /// <summary>Maps explicit provider lifecycle states into the existing scoring units, never inferring an end date.</summary>
+    /// <param name="status">A production lifecycle, not the provider's narrative type.</param>
+    /// <returns>A known scoring state, or null for unsupported/absent values.</returns>
+    internal static string? NormalizeSeriesLifecycle(string? status)
+        => status?.Trim().ToUpperInvariant() switch
+        {
+            "ENDED" or "CANCELED" or "CANCELLED" => "Ended",
+            "CONTINUING" or "RETURNING SERIES" => "Continuing",
+            "UNRELEASED" or "PLANNED" => "Unreleased",
+            _ => null
+        };
+
     /// <summary>
     ///     Resolves the series lifecycle status string (e.g. "Continuing", "Ended", "Unreleased").
     ///     Non-series or items without a status return null.
     /// </summary>
     /// <param name="item">The item.</param>
+    /// <param name="metadata">Optional already scoped same-title provider lifecycle, used only when the native state is absent.</param>
     /// <returns>The series status name, or null.</returns>
-    internal static string? ResolveSeriesStatus(BaseItem item)
+    internal static string? ResolveSeriesStatus(BaseItem item, TitleMetadataSnapshot? metadata = null)
     {
         try
         {
@@ -129,12 +177,50 @@ internal static class ContentAffinityResolver
                 return series.Status.Value.ToString();
             }
 
-            return null;
+            if (item is not Series || metadata?.MediaType != "tv")
+            {
+                return null;
+            }
+
+            var identity = new TitleMetadataSnapshot
+            {
+                TmdbId = int.TryParse(item.ProviderIds.GetValueOrDefault("Tmdb"), out var id) ? id : 0,
+                TvdbId = TitleProviderIdentity.Tvdb(item), ImdbId = TitleProviderIdentity.Imdb(item), MediaType = "tv"
+            };
+            return ResolveSeriesStatus(null, metadata, identity, DateTime.UtcNow);
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
             return null;
         }
+    }
+
+    /// <summary>Uses the same lifecycle evidence in live and historical scoring, with a bounded field-age window.</summary>
+    /// <param name="nativeStatus">Already captured native lifecycle, authoritative when known.</param>
+    /// <param name="metadata">The scoped provider observation, retaining its original field times.</param>
+    /// <param name="identity">Independently observed title identity, not the provider's own claimed link.</param>
+    /// <param name="cutoff">Actual scoring boundary, never today's clock for an earlier prediction.</param>
+    /// <returns>Confirmed native or same-title lifecycle, otherwise unknown.</returns>
+    internal static string? ResolveSeriesStatus(string? nativeStatus, TitleMetadataSnapshot? metadata, TitleMetadataSnapshot identity, DateTime cutoff)
+    {
+        if (identity.MediaType != "tv")
+        {
+            return null;
+        }
+
+        if (NormalizeSeriesLifecycle(nativeStatus) is { } native)
+        {
+            return native;
+        }
+
+        if (!string.IsNullOrWhiteSpace(nativeStatus))
+        {
+            return nativeStatus; // An explicit unsupported native state is not an absent state.
+        }
+
+        return metadata?.MediaType == "tv" && TitleProviderIdentity.Compatible(identity, metadata) && TitleProviderIdentity.SharesIdentity(identity, metadata)
+            ? NormalizeSeriesLifecycle(metadata.At(cutoff, cutoff.AddDays(-30))?.SeriesLifecycle)
+            : null;
     }
 
     /// <summary>

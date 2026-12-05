@@ -1,5 +1,6 @@
 /** * Per-stage TaskMode BEHAVIOUR proof: does each mode value actually DO what it * promises, at STAGE granularity? * * Deactivate -> stage is skipped entirely (no work, no dry-run log); orphan survives. */
 import { test, expect, request as pwRequest, type APIRequestContext } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 import { apiContext, loadAuth, p, runCleanupTask, assertPluginActive } from '../setup/api-client.ts';
 import {
   ensureCanariesPlanted,
@@ -195,14 +196,18 @@ test.describe.serial('TaskMode drives the real on-disk outcome, per stage', () =
 
 // --------------------------------------------------------------------------- Seerr stage mode wording - the "it only logged, it didn't touch anything" contract an operator reads to trust a dry run.
 test.describe.serial('Seerr cleanup mode wording matches its behaviour', () => {
+  let fixtureApiKey: string;
   test.beforeEach(async () => {
     await resetSeerrMock();
+    // /reset restores mock data, not the plugin's provider cooldown. Isolate
+    // each healthy mode probe from earlier failure tests and prior retries.
+    fixtureApiKey = `e2e-task-modes-${randomUUID()}`;
   });
 
   test('DryRun logs "no requests will be deleted" / "Would delete" and deletes nothing', async () => {
     const before = await seerrCount();
     await allStages({
-      SeerrUrl: 'http://mock-seerr:5055', SeerrApiKey: 'e2e-seerr-key',
+      SeerrUrl: 'http://mock-seerr:5055', SeerrApiKey: fixtureApiKey,
       SeerrCleanupTaskMode: 'DryRun', SeerrCleanupAgeDays: 30,
     });
     await clearLogs();
@@ -220,7 +225,7 @@ test.describe.serial('Seerr cleanup mode wording matches its behaviour', () => {
   test('Activate logs a real "Deleted:" summary and the mock count drops', async () => {
     const before = await seerrCount();
     await allStages({
-      SeerrUrl: 'http://mock-seerr:5055', SeerrApiKey: 'e2e-seerr-key',
+      SeerrUrl: 'http://mock-seerr:5055', SeerrApiKey: fixtureApiKey,
       SeerrCleanupTaskMode: 'Activate', SeerrCleanupAgeDays: 30,
     });
     await clearLogs();
@@ -228,9 +233,9 @@ test.describe.serial('Seerr cleanup mode wording matches its behaviour', () => {
     expect(result.LastExecutionResult?.Status).toBe('Completed');
 
     const log = (await seerrLog()).join('\n');
-    expect(log, 'active run reports a real Deleted count').toContain('Deleted:');
+    expect(log, 'active run reports the three expired deletable requests').toContain('Deleted: 3');
     expect(log).not.toContain('No requests will be deleted');
-    expect(await seerrCount(), 'Activate must actually delete expired requests').toBeLessThan(before);
+    expect(await seerrCount(), 'Activate must delete exactly the three expired deletable requests').toBe(before - 3);
     await assertPluginActive(ctx);
   });
 });

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
@@ -24,6 +25,86 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
     private readonly SeerrDiscoveryService _sut;
     private readonly DiscoveryCacheService _cache;
     private readonly PerUserEnsembleRegistry _perUserRegistry;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationOrSourceWithdrawalAfterOriginalAdmissionRetiresOnlyTheProvenUnsubmittedAttempt(bool sourceChanges)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "unsent-original-" + Guid.NewGuid().ToString("N"));
+        var scope = SeerrDiscoveryService.RequestSourceScope(Plugin.Instance!.Configuration)!;
+        var owner = Guid.NewGuid();
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var prepared = store.PrepareRequestedCard(owner, new DiscoveryRecommendation { TmdbId = 1234, MediaType = "movie", ScoringFeatures = new CandidateFeatures() }, DateTime.UtcNow.AddMinutes(-1), scope);
+        var sends = 0;
+        var submission = new SeerrDiscoveryService.CapturedSubmission(1234, "movie", null, null, null, null, scope)
+        {
+            BeforeSend = () =>
+            {
+                store.MarkPreparedSubmission(prepared);
+                if (sourceChanges) Plugin.Instance.Configuration.SeerrUrl = "https://other.example.test";
+                else cancellation.Cancel();
+            },
+            SendStarted = () => sends++
+        };
+        try
+        {
+            if (sourceChanges)
+            {
+                Assert.False((await _sut.SubmitCapturedRequestAsync(submission, cancellation.Token)).Success);
+            }
+            else
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _sut.SubmitCapturedRequestAsync(submission, cancellation.Token));
+            }
+            Assert.Equal(0, sends);
+            Assert.DoesNotContain(_handler.Requests, request => request.Method == HttpMethod.Post);
+            Assert.Contains((1234, "movie"), store.GetPreparedRequestItems(owner, scope));
+            store.FinishPreparedAttempt(prepared, submissionUncertain: false, definitelyUnaccepted: true);
+            Assert.Empty(store.GetPreparedRequestItems(owner, scope));
+            Assert.Empty(store.GetPendingRequestedItems(owner));
+            Assert.Empty(store.LoadAll().SelectMany(result => result.Entries));
+        }
+        finally
+        {
+            store.Dispose();
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ASourceSwitchAtReceiptAcquisitionCannotAdmitAnIdentityRequestForTheOldServer()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "scoped-admission-" + Guid.NewGuid().ToString("N"));
+        var owner = Guid.NewGuid();
+        var source = SeerrDiscoveryService.RequestSourceScope(Plugin.Instance!.Configuration)!;
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
+        {
+            ReceiptTimeProvider = new AdmissionClock(() => Plugin.Instance.Configuration.SeerrUrl = "https://other.example.test")
+        };
+        try
+        {
+            Assert.False(await store.RecordRequestedForSourceAsync(owner, 1234, "movie", source, TestContext.Current.CancellationToken));
+            Assert.Empty(store.GetRequestedItems(owner));
+            Assert.Empty(store.GetPendingRequestedItems(owner));
+            Assert.Empty(store.LoadAll());
+        }
+        finally
+        {
+            store.Dispose();
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private sealed class AdmissionClock(Action action) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow()
+        {
+            action();
+            return DateTimeOffset.UtcNow;
+        }
+    }
 
     public SeerrDiscoveryServiceHttpTests()
     {
@@ -49,11 +130,7 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
         var neural = new NeuralScoringStrategy(null, new Mock<ILogger<NeuralScoringStrategy>>().Object);
         var ensemble = new EnsembleScoringStrategy(
-            learned, heuristic, neural, null,
-            EnsembleScoringStrategy.DefaultAlphaMin,
-            EnsembleScoringStrategy.DefaultAlphaMax,
-            EnsembleScoringStrategy.DefaultGenrePenaltyFloor,
-            new Mock<ILogger<EnsembleScoringStrategy>>().Object);
+            learned, heuristic, neural, logger: new Mock<ILogger<EnsembleScoringStrategy>>().Object);
         var pluginLog = new Mock<IPluginLogService>();
         _cache = new DiscoveryCacheService(pluginLog.Object, new Mock<ILogger<DiscoveryCacheService>>().Object);
         var feedbackStore = new Mock<IDiscoveryFeedbackStore>();
@@ -70,17 +147,9 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         _perUserRegistry = perUserRegistry;
 
         _sut = new SeerrDiscoveryService(
-            _httpFactoryMock.Object,
-            history.Object,
-            arr.Object,
-            libraryManager.Object,
-            perUserRegistry,
-            _cache,
-            feedbackStore.Object,
-            pluginLog.Object,
-            TestFixtures.TestMockFactory.CreateSecretProtector(),
-            TestFixtures.TestMockFactory.CreateVirtualItemDetector(),
-            new Mock<ILogger<SeerrDiscoveryService>>().Object);
+            new(_httpFactoryMock.Object, history.Object, arr.Object, libraryManager.Object),
+            new(perUserRegistry, _cache, feedbackStore.Object),
+            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
     }
 
     public void Dispose()
@@ -94,6 +163,288 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
     // SubmitRequestAsync
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnUncertainPostNeverAcknowledgesSuccessOrLosesTheUncertaintySignal(bool timeout)
+    {
+        Exception failure = timeout ? new TaskCanceledException("provider timeout") : new HttpRequestException("connection lost after POST");
+        _handler.ResponseOverride = (request, _) =>
+        {
+            if (request.Method == HttpMethod.Post) return Task.FromException<HttpResponseMessage>(failure);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"id":1234,"mediaInfo":null}""") });
+        };
+        var result = await _sut.SubmitRequestAsync(1234, "movie", 42, null, null, null, TestContext.Current.CancellationToken);
+        Assert.False(result.Success);
+        Assert.True(result.SubmissionUncertain);
+        Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Fact]
+    public async Task AQueuedSubmissionCannotReuseTheOldSourceAfterWaitingForAnEarlierAcceptedPost()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _handler.ResponseOverride = async (request, token) =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+                return new HttpResponseMessage(HttpStatusCode.Created) { Content = new StringContent("{}") };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"id":1234,"mediaInfo":null}""") };
+        };
+        var first = _sut.SubmitRequestAsync(1234, "movie", 42, null, null, null, TestContext.Current.CancellationToken);
+        Task<SeerrRequestResult>? queued = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            queued = _sut.SubmitRequestAsync(1234, "movie", 43, null, null, null, TestContext.Current.CancellationToken);
+            Assert.False(queued.IsCompleted);
+            Plugin.Instance!.Configuration.SeerrApiKey = "replacement-key";
+        }
+        finally
+        {
+            release.TrySetResult();
+            await first.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (queued is not null) await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+
+        Assert.True((await first).Success);
+        Assert.False((await queued).Success);
+        Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
+        Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Get);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task NativeReconciliationRestoresThePreparedOriginalWithoutACachedDeliveryAfterRestart(bool completedIdentity, bool failConfirmation, bool sourceChanges)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jfh-native-prepared-" + Guid.NewGuid().ToString("N"));
+        var user = Guid.NewGuid();
+        var generated = DateTime.UtcNow.AddMinutes(-20);
+        var scope = SeerrDiscoveryService.RequestSourceScope(Plugin.Instance!.Configuration)!;
+        DateTime? requested = null;
+        DateTime? watched = null;
+        using (var original = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory))
+        {
+            var prepared = original.PrepareRequestedCard(user, new DiscoveryRecommendation { TmdbId = 700, MediaType = "movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .2 } }, generated, scope);
+            original.MarkPreparedSubmission(prepared);
+            if (completedIdentity)
+            {
+                original.RecordRequested(user, 700, "movie");
+                original.MarkWatched(user, new HashSet<(int, string)> { (700, "movie") });
+                var entry = Assert.Single(original.LoadForUser(user)!.Entries);
+                requested = entry.RequestedAtUtc;
+                watched = entry.WatchedAtUtc;
+                Assert.True(entry.WasWatched);
+                Assert.Null(entry.CardRequestedAtUtc);
+            }
+        }
+
+        var retry = new ControlledWaitTimeProvider();
+        var offline = failConfirmation;
+        var writes = 0;
+        using var restored = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
+        {
+            RetryTimeProvider = retry,
+            WriteFeedback = (path, contents) =>
+            {
+                if (offline) throw new IOException("accepted original confirmation unavailable");
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
+                Interlocked.Increment(ref writes);
+                if (sourceChanges) Plugin.Instance.Configuration.SeerrApiKey = "changed-after-confirmation";
+            }
+        };
+        try
+        {
+            Assert.True(await _cache.SaveAsync([], TestContext.Current.CancellationToken));
+            Assert.Empty(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+            _handler.RegisterResponse(HttpMethod.Get, "/api/v1/user", HttpStatusCode.OK, $$"""{"pageInfo":{"pages":1,"results":1},"results":[{"id":42,"jellyfinUserId":"{{user:N}}"}]}""");
+            _handler.RegisterResponse(HttpMethod.Get, "requestedBy=42", HttpStatusCode.OK, """{"pageInfo":{"pages":1,"results":1},"results":[{"id":70,"status":2,"media":{"tmdbId":700,"mediaType":"movie","status":3}}]}""");
+            var library = TestMockFactory.CreateLibraryManager();
+            library.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([]);
+            var service = new SeerrDiscoveryService(
+                new(_httpFactoryMock.Object, Mock.Of<IWatchHistoryService>(), Mock.Of<IArrIntegrationService>(), library.Object),
+                new(_perUserRegistry, _cache, restored),
+                new(Mock.Of<IPluginLogService>(), TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
+            Assert.Equal(failConfirmation || sourceChanges ? 0 : 1, await service.ReconcileRequestedItemsAsync(user, TestContext.Current.CancellationToken));
+            if (sourceChanges) Assert.Equal(1, writes);
+            if (failConfirmation)
+            {
+                Assert.Throws<IOException>(() => restored.LoadAll());
+                Assert.Contains((700, "movie"), restored.GetPendingRequestedItems(user));
+                Assert.Empty(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+                offline = false;
+                await retry.WaitForDeadlineAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+                retry.ExpireDeadlines();
+                var writer = (Task<bool>)typeof(DiscoveryFeedbackStore).GetField("_pendingGeneration", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(restored)!;
+                await writer.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            }
+
+            var recovered = Assert.Single(Assert.Single(restored.LoadAll()).Entries);
+            Assert.Equal(.2, recovered.ScoringFeatures!.GenreSimilarity);
+            Assert.Equal(generated, recovered.ShownAtUtc);
+            if (completedIdentity)
+            {
+                Assert.Equal(requested, recovered.RequestedAtUtc);
+                Assert.Equal(watched, recovered.WatchedAtUtc);
+                Assert.True(recovered.WasWatched);
+            }
+
+            Assert.Empty(restored.GetPreparedRequestItems(user, scope));
+            Assert.Empty(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+            Assert.All(_handler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+        }
+        finally
+        {
+            restored.Dispose();
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task FailedNegativeObservationAndDormantCopyRetainTheOriginalUntilACompleteRequestGetConfirmsIt()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jfh-negative-snapshot-" + Guid.NewGuid().ToString("N"));
+        var user = Guid.NewGuid();
+        var clock = new RequestReceiptClock { Now = DateTime.UtcNow.AddMinutes(-40) };
+        var generated = clock.Now.AddMinutes(-1);
+        var scope = SeerrDiscoveryService.RequestSourceScope(Plugin.Instance!.Configuration)!;
+        var failObservation = false;
+        var failArchive = false;
+        var archiveDirectory = Path.Join(directory, "jellyfin-helper-deferred-request-intents");
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
+        {
+            ReceiptTimeProvider = clock,
+            WriteRecovery = (path, contents) =>
+            {
+                if (failObservation || (failArchive && Path.GetDirectoryName(path) == archiveDirectory))
+                {
+                    throw new IOException("unresolved intent transition unavailable");
+                }
+
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
+            }
+        };
+        try
+        {
+            var prepared = store.PrepareRequestedCard(user, new DiscoveryRecommendation
+            {
+                TmdbId = 700, MediaType = "movie", Title = "unresolved original", KnownPeople = ["original person"],
+                ScoringFeatures = new CandidateFeatures { GenreSimilarity = .2 }
+            }, generated, scope);
+            store.MarkPreparedSubmission(prepared);
+            store.FinishPreparedAttempt(prepared, submissionUncertain: true);
+            var preparedDirectory = Path.Join(directory, "jellyfin-helper-request-intents");
+            var originalPath = Assert.Single(Directory.GetFiles(preparedDirectory, "*.json"));
+            var originalContents = await File.ReadAllTextAsync(originalPath, TestContext.Current.CancellationToken);
+            _handler.RegisterResponse(HttpMethod.Get, "/api/v1/user", HttpStatusCode.OK, $$"""{"pageInfo":{"pages":1,"results":1},"results":[{"id":42,"jellyfinUserId":"{{user:N}}"}]}""");
+            _handler.RegisterResponse(HttpMethod.Get, "requestedBy=42", HttpStatusCode.OK, """{"pageInfo":{"pages":1,"results":0},"results":[]}""");
+            var library = TestMockFactory.CreateLibraryManager();
+            library.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([]);
+            var log = new Mock<IPluginLogService>();
+            var service = new SeerrDiscoveryService(
+                new(_httpFactoryMock.Object, Mock.Of<IWatchHistoryService>(), Mock.Of<IArrIntegrationService>(), library.Object),
+                new(_perUserRegistry, _cache, store),
+                new(log.Object, TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), Mock.Of<ILogger<SeerrDiscoveryService>>()));
+
+            clock.Now = clock.Now.AddMinutes(20);
+            failObservation = true;
+            Assert.Equal(0, await service.ReconcileRequestedItemsAsync(user, TestContext.Current.CancellationToken));
+            Assert.Equal(originalContents, await File.ReadAllTextAsync(originalPath, TestContext.Current.CancellationToken));
+            Assert.Null(new DiscoveryFeedbackRecoveryJournal(preparedDirectory, (_, _) => { }).Get(prepared.Id).FirstNegativeAtUtc);
+            Assert.Empty(store.LoadAll());
+
+            failObservation = false;
+            clock.Now = clock.Now.AddMinutes(5);
+            Assert.Equal(0, await service.ReconcileRequestedItemsAsync(user, TestContext.Current.CancellationToken));
+            var observed = await File.ReadAllTextAsync(originalPath, TestContext.Current.CancellationToken);
+            Assert.NotNull(new DiscoveryFeedbackRecoveryJournal(preparedDirectory, (_, _) => { }).Get(prepared.Id).FirstNegativeAtUtc);
+            failArchive = true;
+            clock.Now = clock.Now.AddMinutes(5);
+            Assert.Equal(0, await service.ReconcileRequestedItemsAsync(user, TestContext.Current.CancellationToken));
+            Assert.Equal(observed, await File.ReadAllTextAsync(originalPath, TestContext.Current.CancellationToken));
+            Assert.Contains((700, "movie"), store.GetPreparedRequestItems(user, scope));
+            Assert.Empty(store.GetRequestedItems(user));
+            Assert.Empty(store.LoadAll());
+            log.Verify(value => value.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains("bounded dormancy transition", StringComparison.Ordinal)), It.IsAny<Exception?>(), It.IsAny<ILogger?>()), Times.Exactly(2));
+
+            failArchive = false;
+            clock.Now = clock.Now.AddMinutes(5);
+            Assert.Equal(0, await service.ReconcileRequestedItemsAsync(user, TestContext.Current.CancellationToken));
+            Assert.False(File.Exists(originalPath));
+            Assert.Single(Directory.GetFiles(archiveDirectory, "*.json"));
+            Assert.Empty(store.LoadAll());
+
+            _handler.RegisterResponse(HttpMethod.Get, "requestedBy=42", HttpStatusCode.OK, """{"pageInfo":{"pages":1,"results":1},"results":[{"id":70,"status":2,"media":{"tmdbId":700,"mediaType":"movie","status":3}}]}""");
+            Assert.Equal(1, await service.ReconcileRequestedItemsAsync(user, TestContext.Current.CancellationToken));
+            var recovered = Assert.Single(Assert.Single(store.LoadAll()).Entries);
+            Assert.Equal("unresolved original", recovered.Title);
+            Assert.Equal(.2, recovered.ScoringFeatures!.GenreSimilarity);
+            Assert.Equal(generated, recovered.ShownAtUtc);
+            Assert.Equal(new[] { "original person" }, recovered.KnownPeople);
+            Assert.Empty(store.GetPreparedRequestItems(user, scope));
+            Assert.Empty(Directory.GetFiles(archiveDirectory, "*.json"));
+            Assert.All(_handler.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+            Assert.Equal(5, _handler.Requests.Count(request => request.Path.Contains("requestedBy=42", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            store.Dispose();
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private sealed class RequestReceiptClock : TimeProvider
+    {
+        internal DateTime Now { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => new(Now, TimeSpan.Zero);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CapturedSubmissionCannotUseAWithdrawnSourceBeforeOrAfterItsBlockingStatusCheck(bool afterStatus)
+    {
+        var scope = SeerrDiscoveryService.RequestSourceScope(Plugin.Instance!.Configuration);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _handler.ResponseOverride = async (request, token) =>
+        {
+            if (request.Method != HttpMethod.Get) throw new InvalidOperationException("Withdrawn submissions must not POST.");
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"id":1234,"mediaInfo":null}""") };
+        };
+        if (!afterStatus) Plugin.Instance.Configuration.SeerrApiKey = "changed-key";
+        var submission = _sut.SubmitCapturedRequestAsync(new SeerrDiscoveryService.CapturedSubmission(1234, "movie", 42, null, null, null, scope), TestContext.Current.CancellationToken);
+        try
+        {
+            if (afterStatus)
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+                Plugin.Instance.Configuration.SeerrApiKey = "changed-key";
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        var result = await submission.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Assert.False(result.Success);
+        Assert.False(result.SubmissionUncertain);
+        Assert.DoesNotContain(_handler.Requests, request => request.Method == HttpMethod.Post);
+        Assert.Equal(afterStatus ? 1 : 0, _handler.Requests.Count);
+    }
+
+    [Theory]
     [InlineData(2)]
     [InlineData(3)]
     public async Task SubmitRequestAsync_ConfirmedExistingRequest_IsSuccessfulWithoutPosting(int status)
@@ -102,6 +453,17 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         var result = await _sut.SubmitRequestAsync(1234, "movie", 42, null, null, null, TestContext.Current.CancellationToken);
         Assert.True(result.Success);
         Assert.True(result.AlreadyRequested);
+        Assert.DoesNotContain(_handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Fact]
+    public async Task OversizedStatusBodyCannotAuthorizeARequestAndDoesNotEscapeAsAnUnhandledFailure()
+    {
+        var bytes = Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes;
+        var body = "{\"id\":1234,\"mediaInfo\":null,\"overview\":\"" + new string('x', bytes) + "\"}";
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/movie/1234", HttpStatusCode.OK, body);
+        var result = await _sut.SubmitRequestAsync(1234, "movie", 42, null, null, null, TestContext.Current.CancellationToken);
+        Assert.False(result.Success);
         Assert.DoesNotContain(_handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
@@ -148,6 +510,124 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
         Assert.True(result.AlreadyRequested);
         Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
         Assert.Equal(2, _handler.Requests.Count(request => request.Method == HttpMethod.Get));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Accepted)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task SingleResponseBudgetDoesNotBlockTheIndependentDuplicateRequestConfirmation(HttpStatusCode responseCode)
+    {
+        using var coordinator = new ProviderRequestCoordinator(new ResourceBudget(() => new ResourceUsage(0, 100, 0, 512 * 1024 * 1024, 4)));
+        Assert.Equal(1, coordinator.ConcurrentResponseLimit);
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = _handler });
+        _httpFactoryMock.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(client);
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/tv/999", HttpStatusCode.OK, """{"id":999,"mediaInfo":{"status":2}}""");
+        _handler.RegisterResponse(HttpMethod.Post, "/api/v1/request", responseCode, "No seasons available to request");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var result = await _sut.SubmitRequestAsync(999, "tv", 42, null, null, null, deadline.Token);
+        Assert.True(result.Success);
+        Assert.True(result.AlreadyRequested);
+        Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
+        Assert.Equal(2, _handler.Requests.Count(request => request.Method == HttpMethod.Get));
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Accepted, true)]
+    [InlineData(HttpStatusCode.Conflict, true)]
+    [InlineData(HttpStatusCode.Accepted, false)]
+    [InlineData(HttpStatusCode.Conflict, false)]
+    public async Task DuplicateConfirmationDoesNotReadOrBufferThePostDiagnosticBody(HttpStatusCode responseCode, bool confirmed)
+    {
+        var posted = false;
+        CountedResponse? postResponse = null;
+        using var diagnostic = new UnreadableDiagnosticContent();
+        _handler.ResponseOverride = (request, _) =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                posted = true;
+                postResponse = new CountedResponse(responseCode) { Content = diagnostic };
+                return Task.FromResult<HttpResponseMessage>(postResponse);
+            }
+
+            if (posted)
+            {
+                Assert.True(diagnostic.WasDisposed);
+                Assert.Equal(1, postResponse!.Disposals);
+            }
+            return Task.FromResult(Response(HttpStatusCode.OK, $$"""{"id":1234,"mediaInfo":{"status":{{(posted && confirmed ? 2 : 1)}} } }"""));
+        };
+        var result = await _sut.SubmitRequestAsync(1234, "movie", 42, null, null, null, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(confirmed, result.Success);
+        Assert.Equal(confirmed, result.AlreadyRequested);
+        Assert.Equal(0, diagnostic.BodyReads);
+        Assert.Equal(2, _handler.Requests.Count(request => request.Method == HttpMethod.Get));
+        Assert.Single(_handler.Requests, request => request.Method == HttpMethod.Post);
+        Assert.Equal(1, postResponse!.Disposals);
+    }
+
+    private sealed class CountedResponse(HttpStatusCode status) : HttpResponseMessage(status)
+    {
+        internal int Disposals { get; private set; }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Disposals++;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class UnreadableDiagnosticContent : HttpContent
+    {
+        internal int BodyReads { get; private set; }
+        internal bool WasDisposed { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            BodyReads++;
+            return Task.FromException(new IOException("The diagnostic body must not gate duplicate confirmation."));
+        }
+
+        protected override bool TryComputeLength(out long length) { length = HttpResponseReader.MetadataMaxBytes + 1L; return true; }
+        protected override void Dispose(bool disposing) { WasDisposed = true; base.Dispose(disposing); }
+    }
+
+    [Fact]
+    public async Task SingleResponseBudgetAllowsServiceDetailsAfterTheListBodyHasBeenConsumed()
+    {
+        using var coordinator = new ProviderRequestCoordinator(new ResourceBudget(() => new ResourceUsage(0, 100, 0, 512 * 1024 * 1024, 4)));
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = _handler });
+        _httpFactoryMock.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(client);
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/service/radarr", HttpStatusCode.OK, """[{"id":5,"name":"Radarr"}]""");
+        _handler.RegisterResponse(HttpMethod.Get, "/api/v1/service/radarr/5", HttpStatusCode.OK, """{"id":5,"profiles":[{"id":100,"name":"1080p"}],"rootFolders":[{"path":"/movies"}]}""");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var server = Assert.Single(await _sut.GetServiceInfoAsync("radarr", deadline.Token));
+        Assert.Single(server.Profiles);
+        Assert.Single(server.RootFolders);
+        Assert.Equal(2, _handler.Requests.Count);
+        Assert.Equal(0, coordinator.CaptureStatistics().ActiveRequests);
+    }
+
+    [Fact]
+    public async Task ServiceListResponseIsDisposedExactlyOnceBeforeEnrichmentStarts()
+    {
+        CountedResponse? listResponse = null;
+        _handler.ResponseOverride = (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/service/radarr")
+            {
+                listResponse = new CountedResponse(HttpStatusCode.OK) { Content = new StringContent("[{\"id\":5,\"name\":\"Radarr\"}]") };
+                return Task.FromResult<HttpResponseMessage>(listResponse);
+            }
+
+            Assert.Equal(1, listResponse!.Disposals);
+            return Task.FromResult(Response(HttpStatusCode.OK, "{\"id\":5,\"profiles\":[{\"id\":100,\"name\":\"1080p\"}]}"));
+        };
+        var server = Assert.Single(await _sut.GetServiceInfoAsync("radarr", TestContext.Current.CancellationToken));
+        Assert.Single(server.Profiles);
+        Assert.Equal(1, listResponse!.Disposals);
     }
 
     [Fact]
@@ -1202,16 +1682,21 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
 /// </summary>
 internal sealed class ScriptedHttpHandler : HttpMessageHandler
 {
+    private readonly List<HttpResponseMessage> _ownedResponses = [];
     private readonly Dictionary<(HttpMethod Method, string PathSuffix), (HttpStatusCode Status, string Body)> _routes =
         new();
     private readonly object _delayLock = new();
     private readonly Dictionary<(HttpMethod Method, string PathSuffix), Exception> _failures = new();
+    private bool _disposed;
 
     public string? LastRequestBody { get; private set; }
 
     public List<(HttpMethod Method, string Path)> Requests { get; } = [];
 
     public Exception? ThrowNext { get; set; }
+
+    /// <summary>Gets or sets explicit successful-empty defaults for supported genre/language fixtures; overrides and unknown routes remain authoritative.</summary>
+    internal bool EmptyStandardDiscoveryRoutes { get; set; }
 
     /// <summary>Gets or sets an asynchronous response script for deterministic races and changing status.</summary>
     public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? ResponseOverride { get; set; }
@@ -1253,6 +1738,36 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
     public void RegisterFailure(HttpMethod method, string pathSuffix, Exception failure)
         => _failures[(method, pathSuffix)] = failure;
 
+    /// <summary>Owns a scripted response as a fixture fallback; the production caller still disposes its returned response.</summary>
+    /// <param name="status">The scripted provider status.</param>
+    /// <param name="body">The scripted response body.</param>
+    /// <returns>A response whose lifetime cannot escape fixture cleanup.</returns>
+    internal HttpResponseMessage CreateResponse(HttpStatusCode status, string body)
+    {
+        lock (_delayLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var response = new HttpResponseMessage(status) { Content = new StringContent(body) };
+            _ownedResponses.Add(response);
+            return response;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            lock (_delayLock)
+            {
+                _disposed = true;
+                foreach (var response in _ownedResponses) response.Dispose();
+                _ownedResponses.Clear();
+            }
+        }
+
+        base.Dispose(disposing);
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken)
@@ -1264,26 +1779,7 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
             Requests.Add((request.Method, request.RequestUri?.PathAndQuery ?? string.Empty));
         }
 
-        if (DetailResponseDelay > TimeSpan.Zero && request.RequestUri?.AbsolutePath.StartsWith("/api/v1/movie/", StringComparison.Ordinal) == true)
-        {
-            lock (_delayLock)
-            {
-                _activeDelayedDetails++;
-                MaxConcurrentDelayedDetails = Math.Max(MaxConcurrentDelayedDetails, _activeDelayedDetails);
-            }
-
-            try
-            {
-                await Task.Delay(DetailResponseDelay, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                lock (_delayLock)
-                {
-                    _activeDelayedDetails--;
-                }
-            }
-        }
+        await DelayMovieDetailsAsync(request, cancellationToken).ConfigureAwait(false);
 
         if (ThrowNext is not null)
         {
@@ -1320,7 +1816,31 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
 
         var url = request.RequestUri?.AbsolutePath ?? string.Empty;
         var fullUrl = request.RequestUri?.PathAndQuery ?? string.Empty;
-        var scriptedFailure = _failures.FirstOrDefault(pair => pair.Key.Method == request.Method && fullUrl.EndsWith(pair.Key.PathSuffix, StringComparison.Ordinal)).Value;
+        return ResolveScriptedResponse(request.Method, url, fullUrl);
+    }
+
+    private async Task DelayMovieDetailsAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (DetailResponseDelay <= TimeSpan.Zero || request.RequestUri?.AbsolutePath.StartsWith("/api/v1/movie/", StringComparison.Ordinal) != true) return;
+        lock (_delayLock)
+        {
+            _activeDelayedDetails++;
+            MaxConcurrentDelayedDetails = Math.Max(MaxConcurrentDelayedDetails, _activeDelayedDetails);
+        }
+
+        try
+        {
+            await Task.Delay(DetailResponseDelay, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_delayLock) _activeDelayedDetails--;
+        }
+    }
+
+    private HttpResponseMessage ResolveScriptedResponse(HttpMethod method, string url, string fullUrl)
+    {
+        var scriptedFailure = _failures.FirstOrDefault(pair => pair.Key.Method == method && fullUrl.EndsWith(pair.Key.PathSuffix, StringComparison.Ordinal)).Value;
         if (scriptedFailure is not null)
         {
             throw scriptedFailure;
@@ -1328,21 +1848,22 @@ internal sealed class ScriptedHttpHandler : HttpMessageHandler
 
         foreach (var kvp in _routes)
         {
-            if (kvp.Key.Method == request.Method &&
+            if (kvp.Key.Method == method &&
                 (url.EndsWith(kvp.Key.PathSuffix, StringComparison.Ordinal) ||
                  fullUrl.EndsWith(kvp.Key.PathSuffix, StringComparison.Ordinal)))
             {
-                return new HttpResponseMessage(kvp.Value.Status)
-                {
-                    Content = new StringContent(kvp.Value.Body)
-                };
+                return CreateResponse(kvp.Value.Status, kvp.Value.Body);
             }
         }
 
-        // No registered route -> 404 so unregistered calls surface as failed assertions.
-        return new HttpResponseMessage(HttpStatusCode.NotFound)
+        if (EmptyStandardDiscoveryRoutes && method == HttpMethod.Get
+            && (url.StartsWith("/api/v1/discover/movies/", StringComparison.Ordinal) || url.StartsWith("/api/v1/discover/tv/", StringComparison.Ordinal))
+            && (url.Contains("/genre/", StringComparison.Ordinal) || url.Contains("/language/", StringComparison.Ordinal)))
         {
-            Content = new StringContent($"No route registered for {request.Method} {url}")
-        };
+            return CreateResponse(HttpStatusCode.OK, "{\"results\":[]}");
+        }
+
+        // No registered route -> 404 so unregistered calls surface as failed assertions.
+        return CreateResponse(HttpStatusCode.NotFound, $"No route registered for {method} {url}");
     }
 }

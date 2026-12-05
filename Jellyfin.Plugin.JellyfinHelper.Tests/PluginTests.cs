@@ -1,8 +1,17 @@
 using System.Text.RegularExpressions;
 using Jellyfin.Plugin.JellyfinHelper.Api;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
+using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
+using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
+using MediaBrowser.Common;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Model.Serialization;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -30,6 +39,7 @@ public sealed class PluginTests : IDisposable
 
     public void Dispose()
     {
+        ControllerTestFactory.TeardownPluginInstance();
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -43,11 +53,12 @@ public sealed class PluginTests : IDisposable
         }
     }
 
-    private Plugin CreatePlugin()
+    private Plugin CreatePlugin(string? pluginsPath = null)
     {
         // TestMockFactory sets DataPath, PluginConfigurationsPath, PluginsPath, LogDirectoryPath and ConfigurationDirectoryPath.
         var appPathsMock = TestMockFactory.CreateAppPaths(dataPath: _dataPath, configPath: _dataPath);
         appPathsMock.Setup(p => p.WebPath).Returns(_webPath);
+        if (pluginsPath is not null) appPathsMock.Setup(p => p.PluginsPath).Returns(pluginsPath);
 
         var xmlSerializerMock = new Mock<IXmlSerializer>();
         var loggerMock = new Mock<ILogger<Plugin>>();
@@ -106,6 +117,32 @@ public sealed class PluginTests : IDisposable
 
         Assert.Equal(html, File.ReadAllText(indexPath));
         Assert.Equal("web file", File.ReadAllText(temporaryFile));
+    }
+
+    [Fact]
+    public void UninstallCannotCleanArtifactsWhenAnExistingWriterDoesNotDrainWithinItsBoundedWait()
+    {
+        var plugin = CreatePlugin();
+        var cache = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        Directory.CreateDirectory(plugin.DataFolderPath);
+        File.WriteAllText(cache, "original data still owned by a writer");
+        File.WriteAllText(plugin.ConfigurationFilePath, "original configuration");
+        using var writer = Assert.IsType<IDisposable>(plugin.EnterDataMutation(cache), exactMatch: false);
+
+        plugin.OnUninstalling();
+
+        Assert.Equal("original data still owned by a writer", File.ReadAllText(cache));
+        Assert.Equal("original configuration", File.ReadAllText(plugin.ConfigurationFilePath));
+        using (var nested = plugin.EnterDataMutation(cache))
+        {
+            Assert.NotNull(nested);
+            AtomicFile.WriteAllText(cache, "admitted writer completed its nested write");
+        }
+
+        Assert.Equal("admitted writer completed its nested write", File.ReadAllText(cache));
+        Assert.False(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
+        writer.Dispose();
+        Assert.True(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
     }
 
     [Fact]
@@ -351,7 +388,7 @@ public sealed class PluginTests : IDisposable
     }
 
     [Fact]
-    public void OnUninstalling_DeletesRecommendationPlaylistFolders()
+    public void OnUninstalling_PreservesNameOnlyPlaylistFoldersWithoutNativeOwnershipProof()
     {
         var playlistsRoot = Path.Join(_dataPath, "playlists");
         Directory.CreateDirectory(playlistsRoot);
@@ -365,8 +402,402 @@ public sealed class PluginTests : IDisposable
         var plugin = CreatePlugin();
         plugin.OnUninstalling();
 
-        Assert.False(Directory.Exists(managed));
+        Assert.True(Directory.Exists(managed));
         Assert.True(Directory.Exists(userOwned));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnUninstalling_CleansCurrentFallbackAndLegacyArtifactsButPreservesForeignDataAndHistoryDuringNormalOperation(bool separatePluginsRoot)
+    {
+        var plugin = CreatePlugin(separatePluginsRoot ? Path.Join(_tempRoot, "plugin-installation") : null);
+        var roots = new[] { _dataPath, plugin.DataFolderPath, Path.Join(_dataPath, "plugins", PluginDataManifest.PluginDirectoryName) }.Distinct().ToArray();
+        var files = new List<string>();
+        var foreign = new List<string>();
+        foreach (var root in roots)
+        {
+            SeedUninstallArtifacts(root, files, foreign);
+        }
+
+        var official = Path.Join(_dataPath, "Trakt.xml");
+        File.WriteAllText(official, "foreign tokens");
+        Assert.All(files, file => Assert.True(File.Exists(file))); // No normal-operation retention was introduced.
+        plugin.OnUninstalling();
+        Assert.All(files, file => Assert.False(File.Exists(file), file));
+        Assert.All(foreign, file => Assert.True(File.Exists(file), file));
+        Assert.Equal("foreign tokens", File.ReadAllText(official));
+    }
+
+    private void SeedUninstallArtifacts(string root, List<string> owned, List<string> foreign)
+    {
+        Directory.CreateDirectory(root);
+        foreach (var name in new[]
+        {
+            "title-metadata-v1.json", "recommendation-choice-history-v1.json", "training-observation-identities.json", "training-observation-identities.json.required",
+            "jellyfin-helper-growth-timeline.json", "jellyfin-helper-growth-baseline.json", "jellyfin-helper-discovery-feedback.json",
+            "ensemble_state.json.accepted-model.json", "ensemble_state.json.accepted-model.json.history.0.json",
+            "ensemble_state.json.assessment.json", "ensemble_state.json.acceptance-ledger.txt",
+            $"ensemble_state_{Guid.NewGuid():N}.json.accepted-model.json.history.1.json", $"title-metadata-v1.json.{Guid.NewGuid():N}.tmp"
+        })
+        {
+            var path = Path.Join(root, name);
+            File.WriteAllText(path, "owned historical data");
+            owned.Add(path);
+        }
+
+        foreach (var directory in PluginDataManifest.Directories) SeedRecoveryDirectory(root, directory, owned, foreign);
+        foreach (var name in new[] { "jellyfin-helper-user-export.json", "jellyfin-helper-cleanup-tracking.json" })
+        {
+            var path = Path.Join(root, name);
+            File.WriteAllText(path, "preserve");
+            foreign.Add(path);
+        }
+    }
+
+    private void SeedRecoveryDirectory(string root, string directory, List<string> owned, List<string> foreign)
+    {
+        var path = Path.Join(root, directory);
+        Directory.CreateDirectory(path);
+        var name = directory == "keys" ? $"key-{Guid.NewGuid():D}.xml" : $"{Guid.NewGuid():N}.json";
+        var data = Path.Join(path, name);
+        File.WriteAllText(data, "owned recovery/key data");
+        var temporary = Path.Join(path, directory == "keys" ? $"{Guid.NewGuid():D}.tmp" : $"{Guid.NewGuid():N}.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(temporary, "owned atomic remainder");
+        var retained = PluginDataManifest.IsPlaylistEvidenceDirectory(directory) || (root == _dataPath && directory == "keys");
+        var destinations = retained ? foreign : owned;
+        destinations.Add(data);
+        destinations.Add(temporary);
+        var manual = Path.Join(path, "manual-note.txt");
+        File.WriteAllText(manual, "preserve");
+        foreign.Add(manual);
+    }
+
+    [Theory]
+    [InlineData("training-observation-identities.json.required")]
+    [InlineData("jellyfin-helper-feedback-recovery/.admission-order")]
+    [InlineData("jellyfin-helper-request-intents/00000000000000000000000000000001.json")]
+    public async Task UninstallClosesLegacyJournalAndRequiredMarkerWritesBeforeTheyCreateDirectories(string relativePath)
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(_dataPath, relativePath);
+        using (var mutation = Assert.IsType<IDisposable>(plugin.EnterDataMutation(path), exactMatch: false))
+        {
+            Assert.False(plugin.DataLifecycle.CloseAndDrainAsync().IsCompleted);
+        }
+
+        await plugin.DataLifecycle.CloseAndDrainAsync().WaitAsync(TestContext.Current.CancellationToken);
+        Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late original"));
+        Assert.False(File.Exists(path));
+        Assert.False(Directory.Exists(Path.Join(_dataPath, "jellyfin-helper-feedback-recovery")));
+    }
+
+    [Fact]
+    public void UninstallClosesNativeConfigurationSerializationAndPreservesOtherPluginTokens()
+    {
+        var paths = TestMockFactory.CreateAppPaths(_dataPath, _dataPath);
+        var serializer = new Mock<IXmlSerializer>();
+        var config = new global::Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration();
+        serializer.Setup(value => value.DeserializeFromFile(It.IsAny<Type>(), It.IsAny<string>())).Returns(config);
+        serializer.Setup(value => value.SerializeToFile(It.IsAny<object>(), It.IsAny<string>())).Callback<object, string>((_, path) => File.WriteAllText(path, "owned configuration"));
+        var plugin = new Plugin(paths.Object, serializer.Object, Mock.Of<ILogger<Plugin>>());
+        var official = Path.Join(_dataPath, "Trakt.xml");
+        File.WriteAllText(official, "official tokens");
+        plugin.SaveConfiguration(config);
+        Assert.True(File.Exists(plugin.ConfigurationFilePath));
+        plugin.OnUninstalling();
+        Assert.False(File.Exists(plugin.ConfigurationFilePath));
+        Assert.Throws<IOException>(() => plugin.SaveConfiguration(config));
+        Assert.Throws<IOException>(() => plugin.UpdateConfiguration(config));
+        serializer.Verify(value => value.SerializeToFile(It.IsAny<object>(), It.IsAny<string>()), Times.Once);
+        Assert.Equal("official tokens", File.ReadAllText(official));
+    }
+
+    [Theory]
+    [InlineData("learned")]
+    [InlineData("neural")]
+    [InlineData("ensemble")]
+    [InlineData("discovery")]
+    public void LateModelAndDiscoveryPersistenceCannotResurrectUninstalledPluginDirectories(string writer)
+    {
+        var plugin = CreatePlugin();
+        var root = plugin.DataFolderPath;
+        var learned = new LearnedScoringStrategy(Path.Join(root, "ml_weights.json"));
+        using var neural = new NeuralScoringStrategy(Path.Join(root, "neural_weights.json"));
+        var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(genrePenaltyFloor: 1.0), neural, Path.Join(root, "ensemble_state.json"));
+        using var discovery = new DiscoveryCacheService(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryCacheService>>(), Path.Join(root, "jellyfin-helper-discovery-results.json"));
+        plugin.OnUninstalling();
+        if (writer == "discovery")
+        {
+            Assert.False(discovery.Save([]));
+        }
+        else
+        {
+            object strategy = writer switch { "learned" => learned, "neural" => neural, _ => ensemble };
+            var method = strategy.GetType().GetMethod(writer == "ensemble" ? "TrySaveState" : "TrySaveWeights", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(method);
+            Assert.Null(Record.Exception(() => method.Invoke(strategy, null)));
+        }
+
+        Assert.False(Directory.Exists(root));
+    }
+
+    [Fact]
+    public void NativeHostConstructorResolvesPlaylistInventoryAfterWriteDrainAndBeforeArtifactCleanup()
+    {
+        var path = Path.Join(_dataPath, "title-metadata-v1.json");
+        File.WriteAllText(path, "owned metadata");
+        bool? inventorySawMetadata = null;
+        Exception? lateWriteError = null;
+        var library = new Mock<ILibraryManager>();
+        library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Callback(() =>
+        {
+            inventorySawMetadata = File.Exists(path);
+            lateWriteError = Record.Exception(() => AtomicFile.WriteAllText(path, "late metadata"));
+        }).Returns([]);
+        var native = new RecommendationPlaylistService(Mock.Of<IPlaylistManager>(), Mock.Of<IUserManager>(), library.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationPlaylistService>>());
+        var host = new Mock<IApplicationHost>();
+        host.Setup(value => value.Resolve<IRecommendationPlaylistService>()).Returns(native);
+        var services = new ServiceCollection();
+        services.AddSingleton(host.Object);
+        services.AddSingleton(TestMockFactory.CreateAppPaths(_dataPath, _dataPath).Object);
+        services.AddSingleton(Mock.Of<IXmlSerializer>());
+        services.AddSingleton(Mock.Of<ILogger<Plugin>>());
+        using var provider = services.BuildServiceProvider();
+        var plugin = ActivatorUtilities.CreateInstance<Plugin>(provider);
+        plugin.OnUninstalling();
+        Assert.True(inventorySawMetadata);
+        Assert.IsType<IOException>(lateWriteError);
+        host.Verify(value => value.Resolve<IRecommendationPlaylistService>(), Times.Once);
+        library.Verify(value => value.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Once);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public void UninstallNeverDeletesASeparateDataProtectionRingInTheSharedDataRoot()
+    {
+        var plugin = CreatePlugin();
+        var shared = Path.Join(_dataPath, "keys");
+        var own = Path.Join(plugin.DataFolderPath, "keys");
+        Directory.CreateDirectory(shared);
+        Directory.CreateDirectory(own);
+        var foreign = Path.Join(shared, $"key-{Guid.NewGuid():D}.xml");
+        var foreignTemp = Path.Join(shared, $"{Guid.NewGuid():D}.tmp");
+        var owned = Path.Join(own, $"key-{Guid.NewGuid():D}.xml");
+        File.WriteAllText(foreign, "another application's key");
+        File.WriteAllText(foreignTemp, "another application's pending key");
+        File.WriteAllText(owned, "this plugin's key");
+        plugin.OnUninstalling();
+        Assert.Equal("another application's key", File.ReadAllText(foreign));
+        Assert.Equal("another application's pending key", File.ReadAllText(foreignTemp));
+        Assert.False(File.Exists(owned));
+    }
+
+    [Fact]
+    public void UninstallDirectoryEnumerationFailureDoesNotStopIndependentLaterDirectories()
+    {
+        var plugin = CreatePlugin();
+        var keys = Path.Join(plugin.DataFolderPath, "keys");
+        var dismissals = Path.Join(plugin.DataFolderPath, "jellyfin-helper-discovery-dismissals");
+        Directory.CreateDirectory(keys);
+        Directory.CreateDirectory(dismissals);
+        var locked = Path.Join(keys, $"key-{Guid.NewGuid():D}.xml");
+        var readable = Path.Join(dismissals, $"{Guid.NewGuid():N}.json");
+        File.WriteAllText(locked, "unreadable ring");
+        File.WriteAllText(readable, "owned dismissal identity");
+        var cleaner = new PluginDataCleaner(Mock.Of<ILogger>())
+        {
+            EnumerateFiles = path => path == keys ? throw new UnauthorizedAccessException("key directory cannot be enumerated") : Directory.EnumerateFiles(path)
+        };
+        cleaner.Clean(_dataPath, plugin.DataFolderPath, plugin.ConfigurationFilePath, Path.Join(_dataPath, "plugins"), new HashSet<Guid>());
+        Assert.True(File.Exists(locked));
+        Assert.False(File.Exists(readable));
+    }
+
+    [Fact]
+    public void UninstallFailedArtifactDeletionKeepsThatFileButRemovesOtherOwnedFiles()
+    {
+        var plugin = CreatePlugin();
+        Directory.CreateDirectory(plugin.DataFolderPath);
+        var locked = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        var readable = Path.Join(plugin.DataFolderPath, "ml_weights.json");
+        File.WriteAllText(locked, "locked metadata");
+        File.WriteAllText(readable, "owned weights");
+        var cleaner = new PluginDataCleaner(Mock.Of<ILogger>())
+        {
+            DeleteArtifact = path => { if (path == locked) throw new IOException("file remains locked"); File.Delete(path); }
+        };
+        cleaner.Clean(_dataPath, plugin.DataFolderPath, plugin.ConfigurationFilePath, Path.Join(_dataPath, "plugins"), new HashSet<Guid>());
+        Assert.True(File.Exists(locked));
+        Assert.False(File.Exists(readable));
+    }
+
+    [Fact]
+    public void UninstallInventoryFailureRetainsOriginalPlaylistEvidenceButCleansIndependentArtifacts()
+    {
+        var paths = TestMockFactory.CreateAppPaths(_dataPath, _dataPath);
+        var library = new Mock<ILibraryManager>();
+        library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Throws(new IOException("native inventory unavailable"));
+        var host = new Mock<IApplicationHost>();
+        var native = new RecommendationPlaylistService(Mock.Of<IPlaylistManager>(), Mock.Of<IUserManager>(), library.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationPlaylistService>>());
+        host.Setup(value => value.Resolve<IRecommendationPlaylistService>()).Returns(native);
+        var plugin = new Plugin(paths.Object, Mock.Of<IXmlSerializer>(), Mock.Of<ILogger<Plugin>>(), host.Object);
+        var owner = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var journalPath = Path.Join(plugin.DataFolderPath, "jellyfin-helper-playlist-recovery");
+        var historyPath = Path.Join(plugin.DataFolderPath, "playlist-exposures-v1");
+        var journal = new PlaylistCreationJournal(journalPath);
+        var attempt = journal.Begin(owner, new HashSet<Guid>());
+        var history = new PlaylistExposureHistory(historyPath);
+        history.RecordPublished(owner, Guid.NewGuid(), [new(item, 77, false)]);
+        var cache = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        var keys = Path.Join(plugin.DataFolderPath, "keys");
+        Directory.CreateDirectory(keys);
+        var key = Path.Join(keys, $"key-{Guid.NewGuid():D}.xml");
+        File.WriteAllText(key, "own key");
+        File.WriteAllText(cache, "own cache");
+        File.WriteAllText(plugin.ConfigurationFilePath, "own configuration");
+        Assert.Null(Record.Exception(() => plugin.OnUninstalling()));
+        Assert.Equal(attempt.Id, new PlaylistCreationJournal(journalPath).Get(owner)!.Id);
+        Assert.True(new PlaylistExposureHistory(historyPath).CapturePenalties(owner, [new(item, 77, false)])[item] > 0);
+        Assert.False(File.Exists(cache));
+        Assert.False(File.Exists(key));
+        Assert.False(File.Exists(plugin.ConfigurationFilePath));
+    }
+
+    [Fact]
+    public void UninstallRetainedPlaylistKeepsItsValidJournalReceiptForReinstallation()
+    {
+        var paths = TestMockFactory.CreateAppPaths(_dataPath, _dataPath);
+        var library = new Mock<ILibraryManager>();
+        var host = new Mock<IApplicationHost>();
+        var native = new RecommendationPlaylistService(Mock.Of<IPlaylistManager>(), Mock.Of<IUserManager>(), library.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationPlaylistService>>());
+        host.Setup(value => value.Resolve<IRecommendationPlaylistService>()).Returns(native);
+        var plugin = new Plugin(paths.Object, Mock.Of<IXmlSerializer>(), Mock.Of<ILogger<Plugin>>(), host.Object);
+        var owner = Guid.NewGuid();
+        var movie = Guid.NewGuid();
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner };
+        var journalPath = Path.Join(plugin.DataFolderPath, "jellyfin-helper-playlist-recovery");
+        var journal = new PlaylistCreationJournal(journalPath);
+        var attempt = journal.Begin(owner, new HashSet<Guid>(), requireExposure: true);
+        journal.RecordReturned(owner, attempt.Id, playlist.Id);
+        journal.RecordMarked(owner, attempt.Id);
+        var prediction = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult
+        {
+            UserId = owner, GeneratedAt = DateTime.UtcNow, Recommendations = [new()
+            {
+                ItemId = movie, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion }
+            }]
+        };
+        journal.RecordExposure(owner, attempt.Id, new PlaylistExposureHistory.Publication(playlist.Id, prediction.GeneratedAt, [new(movie, 77, false)], [movie], prediction));
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = attempt.Id.ToString("N");
+        playlist.ProviderIds[PlaylistPublicationProof.ProviderKey] = "corrupt proof";
+        library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([playlist]);
+        library.Setup(value => value.GetItemById(playlist.Id)).Returns(playlist);
+        plugin.OnUninstalling();
+        library.Verify(value => value.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+        var recovered = new PlaylistCreationJournal(journalPath).Get(owner);
+        Assert.NotNull(recovered);
+        Assert.Equal(attempt.Id, recovered.Id);
+        Assert.Equal(movie, Assert.Single(recovered.Exposure!.Titles).LibraryId);
+        Assert.Equal(movie, Assert.Single(recovered.Exposure.PublishedItems!));
+    }
+
+    [Fact]
+    public void UninstallRejectsRedirectedForeignPluginRootsAndOwnKeyringRecreation()
+    {
+        var plugin = CreatePlugin();
+        var foreignRoot = Path.Join(_dataPath, "plugins", "AnotherPlugin");
+        Directory.CreateDirectory(foreignRoot);
+        var foreign = Path.Join(foreignRoot, "title-metadata-v1.json");
+        File.WriteAllText(foreign, "foreign plugin data");
+        var ownedRoot = plugin.DataFolderPath;
+        Assert.NotNull(PluginServiceRegistrator.ResolveKeyRingDirectory(ownedRoot));
+        plugin.SetAttributes(plugin.AssemblyFilePath, foreignRoot, plugin.Version);
+        plugin.OnUninstalling();
+        Assert.Equal("foreign plugin data", File.ReadAllText(foreign));
+        Assert.Null(PluginServiceRegistrator.ResolveKeyRingDirectory(foreignRoot));
+        Assert.False(Directory.Exists(Path.Join(foreignRoot, "keys")));
+    }
+
+    [Fact]
+    public async Task UninstallClosesNewOwnedWritesAndDrainsExistingWritersBeforeCleanup()
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        Directory.CreateDirectory(plugin.DataFolderPath);
+        await File.WriteAllTextAsync(path, "original", TestContext.Current.CancellationToken);
+        var lease = Assert.IsType<IDisposable>(plugin.EnterDataMutation(path), exactMatch: false);
+        var drain = plugin.DataLifecycle.CloseAndDrainAsync();
+        Assert.False(drain.IsCompleted);
+        Task newFlow;
+        using (ExecutionContext.SuppressFlow())
+        {
+            newFlow = Task.Run(() => Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "late writer")), TestContext.Current.CancellationToken);
+        }
+
+        await newFlow.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await AtomicFile.WriteAllTextAsync(path, "admitted nested write", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal("admitted nested write", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+        lease.Dispose();
+        await drain.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        plugin.OnUninstalling();
+        Assert.False(File.Exists(path));
+        Assert.Throws<IOException>(() => AtomicFile.WriteAllText(path, "resurrected"));
+        Assert.False(Directory.Exists(plugin.DataFolderPath));
+    }
+
+    [Fact]
+    public async Task AChildExecutionContextCannotRetainWriteAdmissionAfterItsCapturedLeaseAndDrainFinish()
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        var admitted = plugin.EnterDataMutation(path)!;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var child = Task.Run(async () =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(TestContext.Current.CancellationToken);
+            await AtomicFile.WriteAllTextAsync(path, "must not be resurrected", cancellationToken: TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken);
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            var drain = plugin.DataLifecycle.CloseAndDrainAsync();
+            Assert.False(drain.IsCompleted);
+            admitted.Dispose();
+            await drain.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            release.TrySetResult();
+            await Assert.ThrowsAsync<IOException>(() => child.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            admitted.Dispose();
+            release.TrySetResult();
+            var error = await Record.ExceptionAsync(() => child.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            if (error is not null) Assert.IsType<IOException>(error);
+        }
+    }
+
+    [Fact]
+    public async Task AClosedLifecycleStillDrainsAnAdmittedNestedLeaseAfterItsParentIsDisposed()
+    {
+        var plugin = CreatePlugin();
+        var path = Path.Join(plugin.DataFolderPath, "title-metadata-v1.json");
+        using var parent = plugin.EnterDataMutation(path)!;
+        var drain = plugin.DataLifecycle.CloseAndDrainAsync();
+        using var nested = plugin.EnterDataMutation(path)!;
+        parent.Dispose();
+        Assert.False(drain.IsCompleted);
+        await AtomicFile.WriteAllTextAsync(path, "nested owner completed", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.False(drain.IsCompleted);
+        nested.Dispose();
+        await drain.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal("nested owner completed", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+        Assert.Throws<IOException>(() => plugin.EnterDataMutation(path));
     }
 
     [Fact]
@@ -455,7 +886,7 @@ public sealed class PluginTests : IDisposable
 
                 Assert.Null(ex);
                 Assert.True(Directory.Exists(lockedManaged), "the locked managed folder must survive - the per-folder catch skips it");
-                Assert.False(Directory.Exists(freeManaged), "the unlocked managed folder must still be deleted after the locked one is skipped");
+                Assert.True(Directory.Exists(freeManaged), "an unlocked name-only folder is not proof of plugin ownership");
             }
         }
         else
@@ -463,8 +894,8 @@ public sealed class PluginTests : IDisposable
             var ex = Record.Exception(() => plugin.OnUninstalling());
 
             Assert.Null(ex);
-            Assert.False(Directory.Exists(lockedManaged), "every managed playlist folder must be purged on uninstall");
-            Assert.False(Directory.Exists(freeManaged), "every managed playlist folder must be purged on uninstall");
+            Assert.True(Directory.Exists(lockedManaged), "name-only folders are not plugin ownership proof");
+            Assert.True(Directory.Exists(freeManaged), "name-only folders are not plugin ownership proof");
         }
     }
 

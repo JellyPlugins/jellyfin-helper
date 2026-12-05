@@ -12,12 +12,130 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt;
 /// </summary>
 public sealed class TraktCacheServiceTests
 {
+    [Fact]
+    public void InvalidatedTrendingRevisionCannotBeRepublishedByAnOlderFetch()
+    {
+        var cache = new TraktCacheService();
+        var revision = cache.CaptureTrendingRevision();
+        var old = new[] { new Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.ExternalDiscoveryCandidate { TmdbId = 77 } };
+        cache.InvalidateTrendingPool();
+        Assert.False(cache.TrySetTrendingPool(old, revision));
+        Assert.Null(cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        var current = cache.CaptureTrendingRevision();
+        Assert.True(cache.TrySetTrendingPool(old, current));
+        Assert.Same(old, cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        cache.RequestTrendingRefresh();
+        Assert.False(cache.TrySetTrendingPool(old, current));
+        Assert.Same(old, cache.GetLastGoodTrendingPool(TimeSpan.FromHours(12)));
+    }
+
     private readonly TimeSpan _ttl = TimeSpan.FromHours(1);
     private DateTime _now = new(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     private TraktCacheService Create() => new(() => _now);
 
     private static DiscoveryResult Result(Guid userId) => new() { UserId = userId };
+
+    [Fact]
+    public void LateScoringCannotRenewOrOutliveTheSourcePoolsOwnTtl()
+    {
+        var cache = Create();
+        var pool = Pool();
+        var owner = Guid.NewGuid();
+        var result = Result(owner);
+        cache.SetTrendingPool(pool);
+        _now = _now.Add(_ttl).AddSeconds(-1);
+        Assert.True(cache.TrySetTrending(owner, result, pool, _ttl));
+        Assert.Same(result, cache.GetTrending(owner, _ttl));
+        _now = _now.AddSeconds(2);
+        Assert.Null(cache.GetTrending(owner, _ttl));
+        Assert.Null(cache.GetLastGoodTrending(owner, _ttl, pool));
+        Assert.False(cache.TrySetTrending(owner, Result(owner), pool, _ttl));
+        Assert.Null(cache.GetTrendingPool(_ttl));
+    }
+
+    [Fact]
+    public void ADeletedSourcePoolCannotBeRepublishedByItsLateUserScore()
+    {
+        var cache = Create();
+        var pool = Pool();
+        var owner = Guid.NewGuid();
+        cache.SetTrendingPool(pool);
+        cache.InvalidateTrendingPool();
+        Assert.False(cache.TrySetTrending(owner, Result(owner), pool, _ttl));
+        Assert.Null(cache.GetTrending(owner, _ttl));
+        Assert.Equal(0, cache.CaptureStatistics().TrendingEntries);
+    }
+
+    [Fact]
+    public void PersonalInvalidationCannotRemoveAnEvictionCandidateDuringAnAdmittedResultTransaction()
+    {
+        var cache = new TraktCacheService(() => _now) { MaximumUserEntries = 1 };
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        cache.SetPersonal(owner, Result(owner));
+        using var started = new System.Threading.ManualResetEventSlim();
+        Exception? error = null;
+        var worker = new System.Threading.Thread(() =>
+        {
+            started.Set();
+            error = Record.Exception(() => cache.InvalidatePersonal(owner));
+        }) { IsBackground = true };
+        var gate = Assert.IsType<System.Threading.Lock>(typeof(TraktCacheService).GetField("_resultGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(cache));
+        try
+        {
+            using (gate.EnterScope())
+            {
+                worker.Start();
+                Assert.True(started.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+                Assert.True(System.Threading.SpinWait.SpinUntil(() => (worker.ThreadState & (System.Threading.ThreadState.WaitSleepJoin | System.Threading.ThreadState.Stopped)) != 0, TimeSpan.FromSeconds(5)));
+                Assert.False(worker.Join(0));
+                Assert.NotNull(cache.GetPersonal(owner, _ttl));
+            }
+
+            Assert.True(worker.Join(TimeSpan.FromSeconds(5)));
+            Assert.Null(error);
+            cache.SetPersonal(other, Result(other));
+            Assert.Null(cache.GetPersonal(owner, _ttl));
+            Assert.NotNull(cache.GetPersonal(other, _ttl));
+            Assert.Equal(1, cache.CaptureStatistics().PersonalEntries);
+        }
+        finally
+        {
+            if (worker.IsAlive) worker.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public void AFullBackoffRegistryKeepsAdmittedUsersAndAllowsTheirOwnDeadlineToBeExtended()
+    {
+        var cache = new TraktCacheService(() => _now) { MaximumUserEntries = 1 };
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(30));
+        cache.MarkPersonalFailed(other, TimeSpan.FromSeconds(30));
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        Assert.False(cache.IsPersonalBackoffActive(other));
+        Assert.Equal(1, cache.CaptureStatistics().CapacityDeferrals);
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(90));
+        _now = _now.AddSeconds(31);
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        Assert.Null(cache.ReservePersonal(other));
+        Assert.Equal(1, cache.CaptureStatistics().BackoffEntries);
+    }
+
+    [Fact]
+    public void ABackoffBeyondTheRepresentableUtcRangeSaturatesInsteadOfOverflowingOrDiscardingTheOwner()
+    {
+        _now = DateTime.SpecifyKind(DateTime.MaxValue.AddSeconds(-10), DateTimeKind.Utc);
+        var cache = Create();
+        var owner = Guid.NewGuid();
+        cache.MarkPersonalFailed(owner, TimeSpan.FromSeconds(90));
+        Assert.True(cache.IsPersonalBackoffActive(owner));
+        _now = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
+        Assert.False(cache.IsPersonalBackoffActive(owner));
+        Assert.Equal(0, cache.CaptureStatistics().BackoffEntries);
+    }
 
     private static IReadOnlyList<ExternalDiscoveryCandidate> Pool() =>
     [

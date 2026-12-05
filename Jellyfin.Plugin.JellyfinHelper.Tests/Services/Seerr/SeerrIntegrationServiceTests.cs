@@ -2,6 +2,7 @@
 using System.Security.Authentication;
 using System.Text;
 using System.Text.Json;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
@@ -25,6 +26,78 @@ public partial class SeerrIntegrationServiceTests : IDisposable
 
     private readonly List<HttpResponseMessage> _trackedResponses = [];
     private readonly List<HttpClient> _trackedClients = [];
+
+    [Fact]
+    public async Task ResettingAMockRequestListDoesNotResetProviderCooldownButANewScopeCanCleanTheHealthyFixture()
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var failedPage = true;
+        var ids = Enumerable.Range(101, 8).ToHashSet();
+        var requests = new List<string>();
+        var terminal = new Mock<HttpMessageHandler>();
+        terminal.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((request, _) =>
+            {
+                var uri = request.RequestUri!;
+                requests.Add(request.Method.Method + " " + uri.PathAndQuery);
+                if (request.Method == HttpMethod.Delete)
+                {
+                    ids.Remove(int.Parse(uri.Segments[^1], System.Globalization.CultureInfo.InvariantCulture));
+                    return Task.FromResult(CreateResponse(HttpStatusCode.OK, "{}"));
+                }
+
+                if (uri.AbsolutePath == "/api/v1/request")
+                {
+                    if (failedPage && uri.Query.Contains("skip=50", StringComparison.Ordinal)) return Task.FromResult(CreateResponse(HttpStatusCode.InternalServerError, "{}"));
+                    return Task.FromResult(CreateResponse(HttpStatusCode.OK, CleanupMockPage(ids, failedPage)));
+                }
+
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, "{\"title\":\"Fixture title\"}"));
+            });
+        using var coordinator = new ProviderRequestCoordinator(new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2147483648, 4)), () => now, 4, 8, 8);
+        using var resilience = new ProviderResilienceHandler(coordinator, "seerr") { InnerHandler = terminal.Object };
+        var service = CreateService(resilience, out _, out _);
+        var incomplete = await service.CleanupExpiredRequestsAsync(BaseUrl, ApiKey, 30, false, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(1, incomplete.Failed);
+        Assert.Equal(0, incomplete.Deleted);
+        Assert.Contains(requests, request => request.Contains("skip=50", StringComparison.Ordinal));
+
+        failedPage = false; // Same healthy mock reset used by the later E2E case.
+        var before = requests.Count;
+        var stillDeferred = await service.CleanupExpiredRequestsAsync(BaseUrl, ApiKey, 30, false, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(1, stillDeferred.Failed);
+        Assert.Equal(0, stillDeferred.Deleted);
+        Assert.Equal(before, requests.Count);
+        Assert.Equal(8, ids.Count);
+
+        var isolatedDryRun = await service.CleanupExpiredRequestsAsync(BaseUrl, "independent-dry-run-fixture", 30, true, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(0, isolatedDryRun.Failed);
+        Assert.Equal(3, isolatedDryRun.ExpiredFound);
+        Assert.True(isolatedDryRun.DryRun);
+        Assert.Equal(0, isolatedDryRun.Deleted);
+        Assert.Equal(8, ids.Count);
+
+        var isolated = await service.CleanupExpiredRequestsAsync(BaseUrl, "independent-success-fixture", 30, false, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(0, isolated.Failed);
+        Assert.Equal(3, isolated.Deleted);
+        Assert.Equal(new[] { 103, 104, 105, 106, 107 }, ids.Order());
+    }
+
+    private static string CleanupMockPage(HashSet<int> ids, bool incomplete)
+        => JsonSerializer.Serialize(new
+        {
+            pageInfo = new { results = incomplete ? 51 : ids.Count, pages = incomplete ? 2 : 1 },
+            results = ids.Select(CleanupMockRequest)
+        });
+
+    private static object CleanupMockRequest(int id)
+        => new
+        {
+            id,
+            createdAt = id switch { 104 => DateTimeOffset.UtcNow, 107 => DateTimeOffset.UtcNow.AddDays(-29), 108 => DateTimeOffset.UtcNow.AddDays(-31), _ => new DateTimeOffset(2023, 1, 1, 0, 0, 0, TimeSpan.Zero) },
+            status = id switch { 102 => 3, 103 => 4, 105 => 5, 106 => 2, _ => 1 },
+            media = new { mediaType = "movie", tmdbId = id, status = 3 }
+        };
 
     private SeerrIntegrationService CreateService(
         HttpMessageHandler handler,
@@ -255,14 +328,14 @@ public partial class SeerrIntegrationServiceTests : IDisposable
     [Fact]
     public async Task TestConnection_OversizedResponse_ReturnsFalseWithTooLargeMessage()
     {
-        // A 200 OK whose declared Content-Length exceeds the 100 MiB cap must be rejected by the
+        // A 200 OK whose declared Content-Length exceeds the metadata cap must be rejected by the
         // bounded reader (fast-reject via header) and surfaced as a failed connection, not thrown.
         var response = new HttpResponseMessage
         {
             StatusCode = HttpStatusCode.OK,
             Content = new StringContent("{}", Encoding.UTF8, "application/json")
         };
-        response.Content.Headers.ContentLength = 101L * 1024 * 1024; // > 100 MiB cap
+        response.Content.Headers.ContentLength = Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes + 1L;
         _trackedResponses.Add(response);
 
         var mock = new Mock<HttpMessageHandler>();

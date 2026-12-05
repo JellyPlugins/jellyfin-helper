@@ -13,6 +13,11 @@ internal static class ModelInputFeatures
 
     internal static string Name(int index) => ScoringHelper.GetFeatureName((FeatureIndex)index);
 
+    /// <summary>Creates detached shared priors for unavailable coordinates, never raw zero defaults for a missing rating.</summary>
+    /// <returns>Exact v6 preprocessing defaults, independent of labels or observed outcomes.</returns>
+    internal static double[] CreateImputationDefaults()
+        => new CandidateFeatures { IsExternalCandidate = true, HasPeopleMetadata = false, HasRatingMetadata = false, HasPopularityMetadata = false }.ToModelVector(null);
+
     internal static void Write(CandidateFeatures features, double[] buffer, IReadOnlyList<double>? means, int count)
     {
         if (count != FeatureCount)
@@ -38,12 +43,52 @@ internal static class ModelInputFeatures
         return vector;
     }
 
+    /// <summary>Imputes explicitly unknown numeric fields in model-owned vectors, never raw snapshots.</summary>
+    /// <param name="features">Original prediction inputs.</param>
+    /// <param name="buffer">The model-owned vector.</param>
+    /// <param name="means">This predictor's fixed fitting coordinates.</param>
+    internal static void WriteNumeric(CandidateFeatures features, double[] buffer, IReadOnlyList<double>? means)
+    {
+        if (features.FeatureDerivationVersion < 3 && !features.IsExternalCandidate)
+        {
+            return;
+        }
+
+        void Missing(bool? available, FeatureIndex coordinate)
+        {
+            if (available == false)
+            {
+                var index = (int)coordinate;
+                buffer[index] = means?.Count == FeatureCount && double.IsFinite(means[index]) ? Math.Clamp(means[index], 0, 1) : .5;
+            }
+        }
+
+        Missing(features.HasRatingMetadata, FeatureIndex.CombinedCriticScore);
+        Missing(features.HasRecencyMetadata, FeatureIndex.RecencyScore);
+        Missing(features.HasLibraryAddedMetadata, FeatureIndex.LibraryAddedRecency);
+        Missing(features.HasYearMetadata, FeatureIndex.YearProximityScore);
+        buffer[(int)FeatureIndex.GenreCriticInteraction] = features.GenreSimilarity * buffer[(int)FeatureIndex.CombinedCriticScore];
+        buffer[(int)FeatureIndex.RecencyCriticInteraction] = buffer[(int)FeatureIndex.RecencyScore] * buffer[(int)FeatureIndex.CombinedCriticScore];
+    }
+
     internal static double[] FitImputation(IReadOnlyList<TrainingExample> examples, IReadOnlyList<int> fitting, double[]? prior)
     {
         var language = LanguageFeatureImputation.Fit(examples, fitting, prior) ?? prior;
+        var credits = CreditFeatureImputation.Fit(examples, fitting, language) ?? language;
         var means = new double[FeatureCount];
-        var defaults = new CandidateFeatures { IsExternalCandidate = true, HasPeopleMetadata = false }.ToModelVector(null);
-        Array.Copy(language ?? defaults, means, CandidateFeatures.FeatureCount);
+        var defaults = CreateImputationDefaults();
+        Array.Copy(credits ?? defaults, means, CandidateFeatures.FeatureCount);
+
+        if (fitting.Any(index => examples[index].Features.FeatureDerivationVersion >= 3))
+        {
+            foreach (var coordinate in new[] { FeatureIndex.CombinedCriticScore, FeatureIndex.RecencyScore, FeatureIndex.LibraryAddedRecency, FeatureIndex.YearProximityScore })
+            {
+                var values = fitting.Order().Select(index => examples[index].Features).Where(features => NumericAvailable(features, coordinate) == true)
+                    .Select(features => NumericValue(features, coordinate)).ToArray();
+                means[(int)coordinate] = values.Length > 0 ? values.Average() : .5;
+            }
+        }
+
         foreach (var index in Enumerable.Range((int)FeatureIndex.ContentFitAffinity, 3))
         {
             var values = fitting.Order().Select(row => Value(examples[row].Features, index)).Where(value => value.HasValue).Select(value => value!.Value).ToArray();
@@ -56,10 +101,11 @@ internal static class ModelInputFeatures
 
     internal static void ApplyMissing(IReadOnlyList<TrainingExample> examples, double[][] vectors, double[] means)
     {
-        LanguageFeatureImputation.Apply(examples, vectors, means);
         for (var index = 0; index < examples.Count; index++)
         {
-            WriteContext(examples[index].Features, vectors[index], means);
+            // Fold-owned raw vectors must use all of inference's missing-field
+            // replacements and derived interactions before standardization.
+            Write(examples[index].Features, vectors[index], means, FeatureCount);
         }
     }
 
@@ -69,5 +115,21 @@ internal static class ModelInputFeatures
         39 => features.HasContentMetadata == true ? features.ContentFitSupport ?? 0 : features.ContentFitSupport,
         40 => features.HasContentMetadata == true ? features.AudienceMismatch ?? 0 : features.AudienceMismatch,
         _ => throw new ArgumentOutOfRangeException(nameof(index))
+    };
+
+    private static bool? NumericAvailable(CandidateFeatures features, FeatureIndex coordinate) => coordinate switch
+    {
+        FeatureIndex.CombinedCriticScore => features.HasRatingMetadata,
+        FeatureIndex.RecencyScore => features.HasRecencyMetadata,
+        FeatureIndex.LibraryAddedRecency => features.HasLibraryAddedMetadata,
+        _ => features.HasYearMetadata
+    };
+
+    private static double NumericValue(CandidateFeatures features, FeatureIndex coordinate) => coordinate switch
+    {
+        FeatureIndex.CombinedCriticScore => features.CombinedCriticScore,
+        FeatureIndex.RecencyScore => features.RecencyScore,
+        FeatureIndex.LibraryAddedRecency => features.LibraryAddedRecency,
+        _ => features.YearProximityScore
     };
 }

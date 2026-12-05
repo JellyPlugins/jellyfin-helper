@@ -1,4 +1,5 @@
 using System.IO.Abstractions;
+using System.Xml.Linq;
 using Jellyfin.Plugin.JellyfinHelper.Api;
 using Jellyfin.Plugin.JellyfinHelper.Services.Activity;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
@@ -9,6 +10,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.FolderBrowser;
 using Jellyfin.Plugin.JellyfinHelper.Services.Link;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
@@ -17,14 +19,19 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Seerr;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using Jellyfin.Plugin.JellyfinHelper.Services.Statistics;
 using Jellyfin.Plugin.JellyfinHelper.Services.Timeline;
+using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Plugins;
+using Microsoft.AspNetCore.DataProtection.Repositories;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -58,6 +65,39 @@ public class PluginServiceRegistratorTests : IDisposable
         return sc;
     }
 
+    [Fact]
+    public void RegisteredExposureRecoveryUsesTheVerifiedOwnerInventoryAndOriginalPublicationReceipt()
+    {
+        ControllerTestFactory.TeardownPluginInstance();
+        var root = Path.Join(Path.GetTempPath(), "opencode", "registered-exposure-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var owner = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var attempt = Guid.NewGuid();
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner };
+        var publication = new PlaylistExposureHistory.Publication(playlist.Id, DateTime.UtcNow.AddMinutes(-1), [new(item, 77, false)], [item]);
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = attempt.ToString("N");
+        playlist.ProviderIds[PlaylistPublicationProof.ProviderKey] = PlaylistPublicationProof.Capture(owner, attempt, publication);
+        var library = TestMockFactory.CreateLibraryManager();
+        library.Setup(value => value.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([playlist]);
+        var services = Register();
+        services.AddSingleton(TestMockFactory.CreateAppPaths(dataPath: root).Object);
+        services.AddSingleton(new HostedPlaylistInventory(library.Object, current => current == owner ? [playlist.Id] : []));
+        try
+        {
+            using var provider = services.BuildServiceProvider();
+            var history = provider.GetRequiredService<PlaylistExposureHistory>();
+            Assert.True(history.CapturePenalties(owner, [new(item, 77, false)])[item] > 0);
+            library.Verify(value => value.GetItemList(It.Is<MediaBrowser.Controller.Entities.InternalItemsQuery>(query => query.ItemIds.Contains(playlist.Id))), Times.Once);
+            Assert.Equal(publication.PublishedAtUtc, PlaylistPublicationProof.Read(playlist, owner)!.PublishedAtUtc);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     // Contract: RegisterServices does not throw regardless of Plugin.Instance state
 
     [Fact]
@@ -76,6 +116,35 @@ public class PluginServiceRegistratorTests : IDisposable
     {
         var sc = Register();
         Assert.Contains(sc, d => d.ServiceType == typeof(System.Net.Http.IHttpClientFactory));
+    }
+
+    [Fact]
+    public void RegisteredMetadataFactoriesResolveWithoutProvidersAndUseLiveLanguageAndTraktAvailability()
+    {
+        ControllerTestFactory.TeardownPluginInstance();
+        var sc = Register();
+        var serverConfiguration = new ServerConfiguration { PreferredMetadataLanguage = "de" };
+        var server = new Mock<IServerConfigurationManager>();
+        server.SetupGet(value => value.Configuration).Returns(serverConfiguration);
+        var available = true;
+        var sources = new Mock<ITraktPersonalSourceService>();
+        sources.Setup(value => value.IsAvailable(It.IsAny<Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration>())).Returns(() => available);
+        sc.AddSingleton(server.Object);
+        sc.AddSingleton(sources.Object);
+        sc.AddSingleton<IArrIntegrationService>(new Mock<IArrIntegrationService>().Object);
+        sc.AddSingleton<ISecretProtector>(TestMockFactory.CreateSecretProtector());
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        using var provider = sc.BuildServiceProvider();
+        var cache = provider.GetRequiredService<TitleMetadataCache>();
+        var collector = provider.GetRequiredService<SupplementaryTitleMetadataService>();
+        var config = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { TraktSourcingEnabled = true };
+        Assert.Equal("de", cache.MetadataLanguage);
+        Assert.Equal("de", collector.MetadataLanguage());
+        Assert.True(cache.TraktMetadataAvailable(config));
+        available = false;
+        serverConfiguration.PreferredMetadataLanguage = "en";
+        Assert.False(cache.TraktMetadataAvailable(config));
+        Assert.Equal("en", collector.MetadataLanguage());
     }
 
     // Every interface the controllers depend on must be registered as Singleton.
@@ -134,6 +203,7 @@ public class PluginServiceRegistratorTests : IDisposable
     [InlineData(typeof(NeuralScoringStrategy))]
     [InlineData(typeof(EnsembleScoringStrategy))]
     [InlineData(typeof(DiscoveryCacheService))]
+    [InlineData(typeof(MediaStatisticsUserDataSource))]
     public void RegisterServices_RegistersConcreteStrategy(Type concreteType)
     {
         var sc = Register();
@@ -184,6 +254,9 @@ public class PluginServiceRegistratorTests : IDisposable
         sc.AddSingleton(new Mock<IPlaylistManager>().Object);
         sc.AddSingleton(new Mock<IUserManager>().Object);
         sc.AddSingleton(new Mock<ILibraryManager>().Object);
+        sc.AddSingleton(new Mock<IUserDataManager>().Object);
+        sc.AddSingleton(new Mock<Microsoft.EntityFrameworkCore.IDbContextFactory<Jellyfin.Database.Implementations.JellyfinDbContext>>().Object);
+        sc.AddSingleton(TestMockFactory.CreateAppPaths(Path.GetFullPath(Path.Join(Path.GetTempPath(), "registered-playlist-data"))).Object);
 
         var provider = sc.BuildServiceProvider(validateScopes: true);
 
@@ -192,23 +265,108 @@ public class PluginServiceRegistratorTests : IDisposable
         Assert.IsType<RecommendationPlaylistService>(service);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RegisteredStatisticsUsesTheLocalUserDataSourceWithoutMakingUserServicesOrProvidersMandatory(bool usersAvailable)
+    {
+        var sc = Register();
+        sc.AddLogging();
+        var library = TestMockFactory.CreateLibraryManager();
+        library.Setup(value => value.GetVirtualFolders()).Returns([]);
+        library.Setup(value => value.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([]);
+        var users = new Mock<IUserManager>();
+        users.Setup(value => value.GetUsers()).Returns(Array.Empty<Jellyfin.Database.Implementations.Entities.User>().AsQueryable());
+        sc.AddSingleton(library.Object);
+        sc.AddSingleton(TestMockFactory.CreateFileSystem().Object);
+        sc.AddSingleton(TestMockFactory.CreateCleanupConfigHelper().Object);
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        var ownership = new Mock<IArrOrphanProtectionService>(MockBehavior.Strict);
+        sc.AddSingleton(ownership.Object);
+        if (usersAvailable)
+        {
+            sc.AddSingleton(users.Object);
+            sc.AddSingleton(new Mock<IUserDataManager>().Object);
+        }
+
+        using var provider = sc.BuildServiceProvider(validateScopes: true);
+        var statistics = Assert.IsType<MediaStatisticsService>(provider.GetRequiredService<IMediaStatisticsService>());
+        var userData = provider.GetRequiredService<MediaStatisticsUserDataSource>();
+        Assert.Same(userData, provider.GetRequiredService<MediaStatisticsUserDataSource>());
+        Assert.Same(statistics, provider.GetRequiredService<IMediaStatisticsService>());
+        Assert.Equal(usersAvailable, userData.IsAvailable);
+        Assert.All(typeof(MediaStatisticsService).GetConstructors(), constructor => Assert.InRange(constructor.GetParameters().Length, 1, 7));
+        Assert.Empty(statistics.CalculateStatistics().Libraries);
+        users.Verify(value => value.GetUsers(), usersAvailable ? Times.Once() : Times.Never());
+        ownership.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RegisteredWatchHistoryUsesTheSameSingletonMetadataCache(bool pluginAvailable)
+    {
+        ControllerTestFactory.TeardownPluginInstance();
+        if (pluginAvailable) ControllerTestFactory.InitializePluginInstance();
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton(new Mock<ILibraryManager>().Object);
+        sc.AddSingleton(new Mock<IUserManager>().Object);
+        sc.AddSingleton(new Mock<IUserDataManager>().Object);
+        sc.AddSingleton(new Mock<ILinkedChildrenService>().Object);
+        sc.AddSingleton(TestMockFactory.CreateAppPaths(Path.GetFullPath(Path.Join(Path.GetTempPath(), "registered-watch-history-data"))).Object);
+        sc.AddSingleton(new Mock<IDiscoveryFeedbackStore>().Object);
+        sc.AddSingleton<IFileSystem>(new System.IO.Abstractions.TestingHelpers.MockFileSystem());
+        using var provider = sc.BuildServiceProvider(validateScopes: true);
+        var cache = provider.GetRequiredService<TitleMetadataCache>();
+        var history = Assert.IsType<WatchHistoryService>(provider.GetRequiredService<IWatchHistoryService>());
+        Assert.Same(cache, history.TitleMetadataCache);
+        Assert.Same(history, provider.GetRequiredService<IWatchHistoryService>());
+        var detector = provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.VirtualItemDetector>();
+        Assert.Same(detector, history.VirtualItems);
+        Assert.True(history.UseUserAccessQueries);
+        var engine = Assert.IsType<Engine>(provider.GetRequiredService<IRecommendationEngine>());
+        Assert.Same(detector, engine.VirtualItems);
+        Assert.Equal(pluginAvailable, cache.Save());
+    }
+
     [Fact]
     public void RegisterServices_HttpClientFactory_ProducesConfiguredClients()
     {
-        // The three named HttpClient registrations set specific timeouts. If someone accidentally removes a name, the factory silently returns a default client with a 100-second timeout - dangerous for calls to Radarr/Sonarr/Seerr.
+        // One owned deadline spans headers and body. HttpClient's separate timer is
+        // disabled so transport timeout cannot masquerade as caller cancellation.
         var sc = Register();
         sc.AddLogging();
         var provider = sc.BuildServiceProvider();
         var factory = provider.GetRequiredService<System.Net.Http.IHttpClientFactory>();
 
         var arr = factory.CreateClient("ArrIntegration");
-        Assert.Equal(TimeSpan.FromSeconds(15), arr.Timeout);
+        Assert.Equal(Timeout.InfiniteTimeSpan, arr.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(Jellyfin.Plugin.JellyfinHelper.Services.Arr.ArrIntegrationService.CatalogTimeoutSeconds), FindProviderHandler(provider, "ArrIntegration").RequestTimeout);
+        Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes, arr.MaxResponseContentBufferSize);
 
         var seerr = factory.CreateClient("SeerrIntegration");
-        Assert.Equal(TimeSpan.FromSeconds(30), seerr.Timeout);
+        Assert.Equal(Timeout.InfiniteTimeSpan, seerr.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(30), FindProviderHandler(provider, "SeerrIntegration").RequestTimeout);
+        Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes, seerr.MaxResponseContentBufferSize);
 
         var seerrDiscovery = factory.CreateClient("SeerrDiscovery");
-        Assert.Equal(TimeSpan.FromSeconds(30), seerrDiscovery.Timeout);
+        Assert.Equal(Timeout.InfiniteTimeSpan, seerrDiscovery.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(30), FindProviderHandler(provider, "SeerrDiscovery").RequestTimeout);
+        Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Common.HttpResponseReader.MetadataMaxBytes, seerrDiscovery.MaxResponseContentBufferSize);
+    }
+
+    private static Jellyfin.Plugin.JellyfinHelper.Services.Common.ProviderResilienceHandler FindProviderHandler(IServiceProvider provider, string name)
+    {
+        for (HttpMessageHandler? handler = provider.GetRequiredService<IHttpMessageHandlerFactory>().CreateHandler(name); handler is not null; handler = (handler as DelegatingHandler)?.InnerHandler)
+        {
+            if (handler is Jellyfin.Plugin.JellyfinHelper.Services.Common.ProviderResilienceHandler resilience)
+            {
+                return resilience;
+            }
+        }
+
+        throw new InvalidOperationException("The named client has no provider-owned deadline handler.");
     }
 
     [Fact]
@@ -405,6 +563,27 @@ public class PluginServiceRegistratorTests : IDisposable
         const string secret = "s3cret";
         Assert.Equal(secret, protector.Unprotect(protector.Protect(secret)));
         Assert.True(Directory.Exists(Path.Join(dataPath, "keys")));
+    }
+
+    [Fact]
+    public async Task KeyRepositoryClosesReadsWritesAndDeletesForUninstallWithoutChangingTheirNormalBehavior()
+    {
+        var lifecycle = new Jellyfin.Plugin.JellyfinHelper.Services.Common.PluginDataLifecycle();
+        var inner = new Mock<IDeletableXmlRepository>();
+        var key = new XElement("key");
+        inner.Setup(value => value.GetAllElements()).Returns([key]);
+        inner.Setup(value => value.DeleteElements(It.IsAny<Action<IReadOnlyCollection<IDeletableElement>>>())).Returns(true);
+        var repository = new PluginServiceRegistrator.LifecycleKeyRepository(inner.Object, lifecycle);
+        Assert.Same(key, Assert.Single(repository.GetAllElements()));
+        repository.StoreElement(key, "key-original");
+        Assert.True(repository.DeleteElements(_ => { }));
+        await lifecycle.CloseAndDrainAsync().WaitAsync(TestContext.Current.CancellationToken);
+        Assert.Throws<IOException>(() => repository.GetAllElements());
+        Assert.Throws<IOException>(() => repository.StoreElement(key, "key-late"));
+        Assert.Throws<IOException>(() => repository.DeleteElements(_ => { }));
+        inner.Verify(value => value.GetAllElements(), Times.Once);
+        inner.Verify(value => value.StoreElement(It.IsAny<XElement>(), It.IsAny<string>()), Times.Once);
+        inner.Verify(value => value.DeleteElements(It.IsAny<Action<IReadOnlyCollection<IDeletableElement>>>()), Times.Once);
     }
 
     [Fact]

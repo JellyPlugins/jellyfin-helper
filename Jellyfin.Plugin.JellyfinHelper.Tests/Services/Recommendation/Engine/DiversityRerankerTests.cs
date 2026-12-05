@@ -11,6 +11,155 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public class DiversityRerankerTests
 {
+    [Theory]
+    [InlineData(null)]
+    [InlineData(42)]
+    public void ReservedExplorationPrefersAnUnexposedTitleWithoutChangingItsPrediction(int? seed)
+    {
+        var winner = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var repeated = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var fresh = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (winner, .99, "winner", "genre", null), (repeated, .85, "repeat", "genre", null), (fresh, .80, "fresh", "genre", null)
+        };
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(candidates, 2, new DiversityReranker.SelectionMetadata(
+            Seed: seed, ExposurePenalties: new Dictionary<Guid, double> { [repeated.Id] = .30 }));
+        Assert.Equal(new[] { winner.Id, fresh.Id }, selected.Select(entry => entry.Item.Id));
+        Assert.Equal(.99, selected[0].Score);
+        Assert.Equal(.80, selected[1].Score);
+        Assert.Equal(new[] { .99, .85, .80 }, candidates.Select(entry => entry.Score));
+    }
+
+    [Fact]
+    public void PublicationPenaltyRotatesComparableMatchesAndAllowsAMildReturnWithoutChangingModelScores()
+    {
+        var previous = new Movie { Id = Guid.NewGuid(), Genres = ["Action"] };
+        var fresh = new Movie { Id = Guid.NewGuid(), Genres = ["Action"] };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (previous, .90, "unchanged prediction", "genre", null), (fresh, .84, "unchanged prediction", "genre", null)
+        };
+        var supported = new HashSet<Guid> { previous.Id, fresh.Id };
+        var recent = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, new DiversityReranker.SelectionMetadata(Seed: 1, ContentSupported: supported,
+            ExposurePenalties: new Dictionary<Guid, double> { [previous.Id] = .30 }));
+        Assert.Equal(fresh.Id, Assert.Single(recent).Item.Id);
+        var returning = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, new DiversityReranker.SelectionMetadata(Seed: 1, ContentSupported: supported,
+            ExposurePenalties: new Dictionary<Guid, double> { [previous.Id] = .05 }));
+        Assert.Equal(previous.Id, Assert.Single(returning).Item.Id);
+        Assert.Equal(.90, returning[0].Score);
+        Assert.Equal(.90, candidates[0].Score);
+        Assert.Equal(.84, candidates[1].Score);
+    }
+
+    [Fact]
+    public void RepeatUtilityCannotForceAnUnsupportedReplacementOrEmptyASmallSuitableLibrary()
+    {
+        var supported = new Movie { Id = Guid.NewGuid(), Genres = ["Action"] };
+        var unsupported = new Movie { Id = Guid.NewGuid(), Genres = ["Family"] };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (supported, .9, string.Empty, string.Empty, null), (unsupported, 1, string.Empty, string.Empty, null)
+        };
+        var metadata = new DiversityReranker.SelectionMetadata(ContentSupported: new HashSet<Guid> { supported.Id }, ExposurePenalties: new Dictionary<Guid, double> { [supported.Id] = .30 });
+        Assert.Equal(supported.Id, Assert.Single(DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, metadata)).Item.Id);
+        Assert.Equal(2, DiversityReranker.ApplyDiversityWithMetadata(candidates, 3, metadata).Count);
+    }
+
+    [Theory]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(-1)]
+    public void InvalidExposureUtilityCannotCorruptAValidPrediction(double invalid)
+    {
+        var stronger = new Movie { Id = Guid.NewGuid() };
+        var weaker = new Movie { Id = Guid.NewGuid() };
+        var item = invalid < 0 ? weaker : stronger;
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
+        {
+            (stronger, .9, string.Empty, string.Empty, null), (weaker, .8, string.Empty, string.Empty, null)
+        };
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, new DiversityReranker.SelectionMetadata(ExposurePenalties: new Dictionary<Guid, double> { [item.Id] = invalid }));
+        Assert.Equal(stronger.Id, Assert.Single(selected).Item.Id);
+        Assert.Equal(.9, Assert.Single(selected).Score);
+    }
+
+    [Theory]
+    [InlineData(19, true)]
+    [InlineData(20, false)]
+    [InlineData(600, false)]
+    public void LowCurrentScoresCannotBeForcedByInterestLanesOrExplorationUnlessSuitableAlternativesAreInsufficient(int suitableCount, bool offered)
+    {
+        var unchosen = new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] };
+        var candidates = Enumerable.Range(0, suitableCount).Select(index => ((BaseItem)new Movie { Id = Guid.NewGuid(), Genres = ["Drama"] }, .9, string.Empty, string.Empty, (string?)null)).ToList();
+        candidates.Add((unchosen, .01, "unchanged prediction", "unchanged key", null));
+        var supported = new HashSet<Guid> { unchosen.Id };
+        var lanes = new Dictionary<Guid, Guid> { [unchosen.Id] = Guid.NewGuid() };
+        foreach (var seed in Enumerable.Range(1, 3))
+        {
+            var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed, supported, lanes, retainedInterests: supported);
+            Assert.Equal(20, selected.Count);
+            Assert.Equal(offered, selected.Any(item => item.Item.Id == unchosen.Id));
+        }
+
+        Assert.Equal(.01, candidates[^1].Item2);
+        candidates[^1] = (unchosen, .95, "new model assessment", "unchanged key", null);
+        Assert.Contains(DiversityReranker.ApplyDiversityReranking(candidates, 20, 4, supported, lanes), item => item.Item.Id == unchosen.Id);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(42)]
+    public void ExplorationStaysInsideAvailableEvidencedInterestsRatherThanPickingUnrelatedAction(int? seed)
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var supported = candidates.Take(20).Select(candidate => candidate.Item.Id).ToHashSet();
+        var scores = candidates.ToDictionary(candidate => candidate.Item.Id, candidate => candidate.Score);
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed, supported);
+        Assert.Equal(20, selected.Count);
+        Assert.All(selected, candidate => Assert.Contains(candidate.Item.Id, supported));
+        Assert.All(selected, candidate => Assert.Equal(scores[candidate.Item.Id], candidate.Score));
+    }
+
+    [Fact]
+    public void SupportedExplorationStillPreservesAnActualOlderMinorityInterest()
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var supported = candidates.Take(20).Select(candidate => candidate.Item.Id).ToHashSet();
+        var retained = new HashSet<Guid> { candidates[60].Item.Id };
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, 42, supported, retainedInterests: retained);
+        Assert.Equal(20, selected.Count);
+        Assert.Single(selected, candidate => retained.Contains(candidate.Item.Id));
+        Assert.Equal(19, selected.Count(candidate => supported.Contains(candidate.Item.Id)));
+    }
+
+    [Theory]
+    [InlineData(null, 18)]
+    [InlineData(42, 18)]
+    [InlineData(null, 19)]
+    [InlineData(42, 19)]
+    public void ScarceSupportedTitlesAreUsedBeforeGenericBackfill(int? seed, int supportedCount)
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var supported = candidates.Take(supportedCount).Select(candidate => candidate.Item.Id).ToHashSet();
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed, supported);
+        Assert.Equal(20, selected.Count);
+        Assert.Equal(supportedCount, selected.Count(candidate => supported.Contains(candidate.Item.Id)));
+        Assert.Equal(20 - supportedCount, selected.Count(candidate => !supported.Contains(candidate.Item.Id)));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(42)]
+    public void SupportedExplorationStillRespectsTheCurrentModelsLowScores(int? seed)
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var lowScoring = candidates.TakeLast(2).Select(candidate => candidate.Item.Id).ToHashSet();
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed, lowScoring);
+        Assert.Equal(20, selected.Count);
+        Assert.DoesNotContain(selected, candidate => lowScoring.Contains(candidate.Item.Id));
+    }
+
     [Fact]
     public void ApplyDiversityReranking_EmptyList_ReturnsEmpty()
     {
@@ -32,6 +181,91 @@ public class DiversityRerankerTests
         var result = DiversityReranker.ApplyDiversityReranking(candidates, 0);
 
         Assert.Empty(result);
+    }
+
+    [Fact]
+    public void CoherentInterestOutsideTheGenericMmrWindowCannotBeBuriedByPopularity()
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(353);
+        var target = candidates[147];
+        var supported = new HashSet<Guid> { target.Item.Id };
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed: 42, contentSupported: supported);
+        Assert.Contains(selected, candidate => candidate.Item.Id == target.Item.Id);
+        Assert.Equal(target.Score, selected.Single(candidate => candidate.Item.Id == target.Item.Id).Score);
+    }
+
+    [Fact]
+    public void RepeatedCandidatesForOneTasteCannotSuppressASmallerEvidencedInterest()
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        // The minority lane must remain represented when the current model still
+        // finds it suitable, not by forcing an almost-zero prediction into the list.
+        candidates[^1] = (candidates[^1].Item, EngineConstants.MinimumPersonalSelectionScore, candidates[^1].Reason, candidates[^1].ReasonKey, candidates[^1].RelatedItem);
+        var firstInterest = Guid.NewGuid();
+        var secondInterest = Guid.NewGuid();
+        var lanes = candidates.ToDictionary(candidate => candidate.Item.Id, _ => firstInterest);
+        lanes[candidates[^1].Item.Id] = secondInterest;
+        var supported = candidates.Select(candidate => candidate.Item.Id).ToHashSet();
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 10, seed: 42, contentSupported: supported, tasteLanes: lanes);
+        Assert.Equal(secondInterest, lanes[selected[1].Item.Id]);
+        Assert.Equal(10, selected.Count);
+        Assert.Equal(candidates[^1].Score, selected[1].Score);
+    }
+
+    [Fact]
+    public void WideSupportedPoolAndExplorationBandCannotDuplicateSelectedOrRemainingTitles()
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        var supported = candidates.Skip(100).Take(40).Select(candidate => candidate.Item.Id).ToHashSet();
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed: 42, contentSupported: supported);
+        Assert.Equal(20, selected.Count);
+        Assert.Equal(20, selected.Select(candidate => candidate.Item.Id).Distinct().Count());
+        Assert.All(selected, candidate => Assert.Equal(candidates.Single(original => original.Item.Id == candidate.Item.Id).Score, candidate.Score));
+    }
+
+    [Theory]
+    [InlineData(2, 3, true)]
+    [InlineData(200, 20, true)]
+    [InlineData(200, 20, false)]
+    public void DuplicateSupportedIdsCannotConsumeAnotherMmrOrSmallListSlot(int pool, int count, bool supported)
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(pool);
+        var original = candidates[0];
+        candidates[1].Item.Id = original.Item.Id;
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, count, seed: 42,
+            contentSupported: supported ? new HashSet<Guid> { original.Item.Id } : null);
+        Assert.Equal(Math.Min(pool - 1, count), selected.Count);
+        Assert.Equal(selected.Count, selected.Select(candidate => candidate.Item.Id).Distinct().Count());
+        Assert.Equal(original.Score, Assert.Single(selected, candidate => candidate.Item.Id == original.Item.Id).Score);
+    }
+
+    [Fact]
+    public void ExplorationNeverReplacesTheBestEntryOfAnIdWithItsLowerRankedDuplicate()
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(40);
+        var best = candidates[1];
+        // Force the sole exploration identity to have both a best MMR-pool row
+        // and lower-ranked wide-band duplicates. No probabilistic seed search can
+        // pass without actually exercising the duplicate's selection.
+        for (var index = 2; index < candidates.Count; index++)
+        {
+            candidates[index].Item.Id = best.Item.Id;
+        }
+
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 2, 42, new HashSet<Guid> { candidates[0].Item.Id });
+        Assert.Equal(best.Score, Assert.Single(selected, candidate => candidate.Item.Id == best.Item.Id).Score);
+    }
+
+    [Fact]
+    public void ExplorationDoesNotRepeatASelectedLibraryIdFromEitherLeftoverPool()
+    {
+        var candidates = BuildLinearlyDecreasingCandidates(200);
+        candidates[99].Item.Id = candidates[0].Item.Id;
+        candidates[199].Item.Id = candidates[0].Item.Id;
+        var selected = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed: 42);
+        Assert.Equal(20, selected.Count);
+        Assert.Single(selected, candidate => candidate.Item.Id == candidates[0].Item.Id);
+        Assert.Equal(20, selected.Select(candidate => candidate.Item.Id).Distinct().Count());
     }
 
     [Fact]
@@ -449,8 +683,10 @@ public class DiversityRerankerTests
         Assert.Empty(secondGenres.Intersect(firstGenres));
     }
 
-    [Fact]
-    public void FindBestMmrIndex_EmptySelection_DoesNotAllocatePerCandidate()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(.2)]
+    public void FindBestMmrIndex_EmptySelection_DoesNotAllocatePerCandidate(double? targetSeriesShare)
     {
         var method = typeof(DiversityReranker).GetMethod(
             "FindBestMmrIndex", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
@@ -459,8 +695,8 @@ public class DiversityRerankerTests
         Assert.NotNull(cacheType);
         var cache = Activator.CreateInstance(cacheType!, nonPublic: true);
         var selected = BuildLinearlyDecreasingCandidates(0);
-        var small = new object?[] { BuildLinearlyDecreasingCandidates(20), selected, cache };
-        var large = new object?[] { BuildLinearlyDecreasingCandidates(500), selected, cache };
+        var small = new object?[] { BuildLinearlyDecreasingCandidates(20), selected, cache, targetSeriesShare };
+        var large = new object?[] { BuildLinearlyDecreasingCandidates(500), selected, cache, targetSeriesShare };
 
         // Warm reflection/JIT outside the measurement; only candidate-count-dependent allocation matters.
         for (var i = 0; i < 20; i++)
@@ -516,7 +752,7 @@ public class DiversityRerankerTests
             score -= 0.01;
         }
 
-        var result = DiversityReranker.ApplyDiversityReranking(candidates, 20, seed: 42);
+        var result = DiversityReranker.ApplyDiversityWithMetadata(candidates, 20, new DiversityReranker.SelectionMetadata(Seed: 42, ProducerMetadata: item => Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.TestMockFactory.CreateProducerMetadata(item.Studios[0] == "StudioA" ? 1 : 2, item.Studios[0])));
 
         // Only assert on the MMR head (first mmrSlotCount picks) so exploration randomness cannot
         // influence the result. mmrSlotCount = count - explorationSlots.

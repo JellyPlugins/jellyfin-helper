@@ -73,7 +73,7 @@ internal static class ExternalCandidateFeatureBuilder
             preferredPeople = new HashSet<string>(preferredPeople, StringComparer.OrdinalIgnoreCase);
         }
 
-        var genres = GenreNormalizer.Set(TmdbGenreMap.ToJellyfinGenres(candidate.GenreIds)).ToList();
+        var genres = ResolveGenres(candidate);
 
         // Genre-engagement package, computed on the same basis as discovery training so the model
         // scores the signal it was trained on. External candidates are never in the watch set, so no
@@ -87,21 +87,26 @@ internal static class ExternalCandidateFeatureBuilder
 
         var features = new CandidateFeatures
         {
+            FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion,
+            HasPersonGenreMetadata = false,
+            HasWriterGenreMetadata = false,
             IsExternalCandidate = true,
             HasGenreEvidence = genres.Count > 0 && genrePreferences.Count > 0,
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(genres, genrePreferences),
-            CombinedCriticScore = Math.Clamp(candidate.VoteAverage / 10.0, 0.0, 1.0),
-            RecencyScore =
-                candidate.EffectiveReleaseDate is { } releaseDate
-                && releaseDate.Year is >= 1 and <= 9999
-                    ? ContentScoring.ComputeRecencyScore(
-                        new DateTime(releaseDate.Year, 7, 1, 0, 0, 0, DateTimeKind.Utc))
-                    : 0.5,
+            CombinedCriticScore = candidate.HasRatingMetadata ? Math.Clamp(candidate.VoteAverage / 10.0, 0.0, 1.0) : 0.5,
+            HasRatingMetadata = candidate.HasRatingMetadata,
+            RecencyScore = !candidate.ReleaseDateFromYear && candidate.EffectiveReleaseDate is { } releaseDate && releaseDate != default
+                ? ContentScoring.ComputeRecencyScore(releaseDate)
+                : .5,
+            HasRecencyMetadata = !candidate.ReleaseDateFromYear && candidate.EffectiveReleaseDate is { } date && date != default,
+            HasYearMetadata = (candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear) is >= 1 and <= 9999,
+            HasLibraryAddedMetadata = false,
             YearProximityScore = ContentScoring.ComputeYearProximity(
-                candidate.EffectiveReleaseDate?.Year, context.AverageYear),
+                candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear, context.AverageYear),
             GenreCount = genres.Count,
             IsSeries = string.Equals(candidate.MediaType, "tv", StringComparison.OrdinalIgnoreCase),
             PopularityScore = NormalizePopularity(candidate.Popularity),
+            HasPopularityMetadata = candidate.HasPopularityMetadata,
             PeopleSimilarity = ComputePeopleSimilarity(candidate, preferredPeople),
             HasPeopleMetadata = candidate.KnownPeople is not null,
             CollaborativeScore = 0.5,
@@ -136,10 +141,39 @@ internal static class ExternalCandidateFeatureBuilder
         features.GenreAffinityGap = affinityGap;
 
         ApplyAvailableMetadata(features, candidate, userContext, context.WatchedCollections);
-        userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences);
-        ApplyMeanImputation(features, context.FeatureMeans);
-
+        ApplyCreditMetadata(features, candidate, userContext, preferredPeople, genres);
+        userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences, candidate.TitleMetadata);
         return features;
+    }
+
+    private static void ApplyCreditMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlySet<string> preferredPeople, IReadOnlyList<string> genres)
+    {
+        if (candidate.Credits is { } credits)
+        {
+            var profile = userContext.CreditProfile;
+            var preferences = profile is not null && profile.WatchedItems.Any(row => row.Credits is not null || row.SeriesCredits is not null)
+                ? CreditPreferenceProfile.Create(profile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits })
+                : CreditPreferenceProfile.Legacy(preferredPeople, credits);
+            preferences.Apply(features, credits, genres, candidate.TitleMetadata, candidate.KnownKeywords);
+        }
+
+        // The normalized score is nonnegative: only the absence of a positive
+        // typed person/director match permits observed-empty names to establish zero.
+        if (candidate.KnownPeople is { Count: 0 } && features.PeopleSimilarity <= 0)
+        {
+            features.PersonGenreAffinity = 0;
+            features.HasPersonGenreMetadata = true;
+            features.MarkExternalFeatureKnown(FeatureIndex.PeopleGenreInteraction);
+        }
+    }
+
+    /// <summary>Uses mapped provider IDs first, with the same source-label fallback for scoring, display and reasons.</summary>
+    /// <param name="candidate">Actual candidate genre evidence.</param>
+    /// <returns>Canonical candidate genres; unknown remains empty.</returns>
+    internal static List<string> ResolveGenres(TmdbDiscoverItem candidate)
+    {
+        var mapped = GenreNormalizer.Set(TmdbGenreMap.ToJellyfinGenres(candidate.GenreIds)).ToList();
+        return mapped.Count > 0 ? mapped : GenreNormalizer.Set(candidate.SourceGenres).ToList();
     }
 
     /// <summary>
@@ -161,9 +195,23 @@ internal static class ExternalCandidateFeatureBuilder
     {
         ArgumentNullException.ThrowIfNull(features);
 
-        if (featureMeans is null || featureMeans.Count != CandidateFeatures.FeatureCount)
+        // Earlier callers may explicitly reconstruct legacy scalar placeholders.
+        // Current inputs retain raw evidence; each predictor owns its imputation.
+        if (features.FeatureDerivationVersion >= 3 || featureMeans is null || featureMeans.Count != CandidateFeatures.FeatureCount)
         {
             return;
+        }
+
+        if (features.HasRatingMetadata == false)
+        {
+            var mean = featureMeans[(int)FeatureIndex.CombinedCriticScore];
+            features.CombinedCriticScore = double.IsFinite(mean) ? Math.Clamp(mean, 0, 1) : 0.5;
+        }
+
+        if (features.HasPopularityMetadata == false)
+        {
+            var mean = featureMeans[(int)FeatureIndex.PopularityScore];
+            features.PopularityScore = double.IsFinite(mean) ? Math.Clamp(mean, 0, 1) : 0.0;
         }
 
         features.CollaborativeScore = featureMeans[(int)FeatureIndex.CollaborativeScore];
@@ -197,8 +245,16 @@ internal static class ExternalCandidateFeatureBuilder
         features.ProductionLocationAffinity = featureMeans[(int)FeatureIndex.ProductionLocationAffinity];
         features.InheritedTagSimilarity = featureMeans[(int)FeatureIndex.InheritedTagSimilarity];
         features.SeriesCompletability = featureMeans[(int)FeatureIndex.SeriesCompletability];
-        features.WriterAffinity = featureMeans[(int)FeatureIndex.WriterAffinity];
-        features.BillingWeightedPeople = featureMeans[(int)FeatureIndex.BillingWeightedPeople];
+        if (!features.IsExternalFeatureKnown(FeatureIndex.WriterAffinity))
+        {
+            features.WriterAffinity = featureMeans[(int)FeatureIndex.WriterAffinity];
+        }
+
+        if (!features.IsExternalFeatureKnown(FeatureIndex.BillingWeightedPeople))
+        {
+            features.BillingWeightedPeople = featureMeans[(int)FeatureIndex.BillingWeightedPeople];
+        }
+
         features.GenreStudioIdfPrior = featureMeans[(int)FeatureIndex.GenreStudioIdfPrior];
     }
 
@@ -207,18 +263,34 @@ internal static class ExternalCandidateFeatureBuilder
     /// <returns>Detached lookup sets and cached engagement measurements.</returns>
     internal static UserContext PrepareUserContext(UserWatchProfile? profile)
     {
+        var credits = profile is null ? null : CreditPreferenceProfile.Create(profile);
         return new UserContext(
             profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildFranchisePreferenceVector(profile),
             profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : PreferenceBuilder.BuildTagPreferenceSet(profile, []),
             profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : PreferenceBuilder.BuildStudioPreferenceSet(profile, []),
             profile is null ? null : ContentScoring.BuildGenreEngagementContext(profile))
         {
-            ContentFit = ContentFitProfile.Create(profile)
+            ContentFit = ContentFitProfile.Create(profile),
+            CreditProfile = profile,
+            HasPeoplePreferences = credits?.HasPeoplePreferences == true,
+            HasWriterPreferences = credits?.HasWriterPreferences == true,
+            Countries = profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildProductionCountryPreferenceVector(profile),
+            ProducerPreferences = profile is null ? ProducerPreferenceProfile.Empty : ProducerPreferenceProfile.Create(profile, null, profile.CreditMetadataCutoffUtc ?? DateTime.UtcNow)
         };
     }
 
     private static void ApplyAvailableMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlyDictionary<int, int>? watchedCollections)
     {
+        if (candidate.HasRatingMetadata)
+        {
+            features.MarkExternalFeatureKnown(FeatureIndex.CombinedCriticScore);
+        }
+
+        if (candidate.HasPopularityMetadata)
+        {
+            features.MarkExternalFeatureKnown(FeatureIndex.PopularityScore);
+        }
+
         if (candidate.KnownPeople is not null)
         {
             features.MarkExternalFeatureKnown(FeatureIndex.PeopleSimilarity);
@@ -242,11 +314,54 @@ internal static class ExternalCandidateFeatureBuilder
             features.MarkExternalFeatureKnown(FeatureIndex.TagSimilarity);
         }
 
-        if (candidate.KnownStudios is not null)
+        var producerMetadata = CurrentMetadata(candidate, DateTime.UtcNow);
+        features.HasProducerMetadata = false;
+        if (ProducerEvidence.Keys(producerMetadata) is { } producers)
         {
-            features.StudioMatch = candidate.KnownStudios.Any(userContext.Studios.Contains);
-            features.MarkExternalFeatureKnown(FeatureIndex.StudioMatch);
+            features.StudioMatch = producers.Any(userContext.Studios.Contains);
+            features.ProducerAffinity = userContext.ProducerPreferences.Affinity(producerMetadata, DateTime.UtcNow, ResolveGenres(candidate), candidate.KnownKeywords);
+            features.HasProducerMetadata = features.ProducerAffinity.HasValue;
+            if (features.HasProducerMetadata == true)
+            {
+                features.MarkExternalFeatureKnown(FeatureIndex.StudioMatch);
+            }
         }
+
+        ApplySeriesLifecycle(features, candidate);
+
+        if (ProductionCountries(candidate) is { } countries)
+        {
+            features.ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity(countries, userContext.Countries);
+            features.MarkExternalFeatureKnown(FeatureIndex.ProductionLocationAffinity);
+        }
+    }
+
+    private static void ApplySeriesLifecycle(CandidateFeatures features, TmdbDiscoverItem candidate)
+    {
+        if (features.IsSeries && ContentAffinityResolver.NormalizeSeriesLifecycle(CurrentMetadata(candidate, DateTime.UtcNow)?.SeriesLifecycle) is { } status)
+        {
+            features.SeriesCompletability = EngineConstants.ComputeSeriesCompletability(true, status, hasEndDate: false);
+            features.MarkExternalFeatureKnown(FeatureIndex.SeriesCompletability);
+        }
+    }
+
+    private static TitleMetadataSnapshot? CurrentMetadata(TmdbDiscoverItem candidate, DateTime now)
+        => candidate.TitleMetadata is { } supplied && supplied.TmdbId == candidate.Id && supplied.MediaType == candidate.MediaType
+            ? supplied.At(now, now.AddDays(-30))
+            : null;
+
+    private static string[]? ProductionCountries(TmdbDiscoverItem candidate)
+    {
+        var now = DateTime.UtcNow;
+        var metadata = CurrentMetadata(candidate, now);
+        var credits = candidate.Credits is { } captured && captured.TmdbId == candidate.Id && captured.MediaType == candidate.MediaType
+            ? captured.At(now, now.AddDays(-30))
+            : null;
+        var values = metadata?.ProductionCountries ?? credits?.ProductionCountries;
+        // Malformed/non-country tokens cannot establish a confirmed nonmatch.
+        return values is { IsDefault: false } countries && countries.All(country => CountryIdentity.Canonical(country) is not null)
+            ? CountryIdentity.Set(countries).ToArray()
+            : null;
     }
 
     /// <summary>
@@ -310,6 +425,21 @@ internal static class ExternalCandidateFeatureBuilder
     {
         /// <summary>Gets detached, title-balanced semantic evidence without guessing absent provider keywords.</summary>
         public ContentFitProfile ContentFit { get; init; } = ContentFitProfile.Empty;
+
+        /// <summary>Gets current detached personal credits for identity-safe external affinity.</summary>
+        public UserWatchProfile? CreditProfile { get; init; }
+
+        /// <summary>Gets production-company evidence from this user's independent titles.</summary>
+        public ProducerPreferenceProfile ProducerPreferences { get; init; } = ProducerPreferenceProfile.Empty;
+
+        /// <summary>Gets or initializes a value indicating whether typed current history establishes actor/director preferences.</summary>
+        public bool HasPeoplePreferences { get; init; }
+
+        /// <summary>Gets or initializes a value indicating whether typed current history establishes writer preferences.</summary>
+        public bool HasWriterPreferences { get; init; }
+
+        /// <summary>Gets canonical production-country preferences, never language/origin guesses.</summary>
+        public Dictionary<string, double> Countries { get; init; } = [];
     }
 
     /// <summary>Inputs shared between pre-scoring and final scoring; only genre-derived values change after alias updates.</summary>

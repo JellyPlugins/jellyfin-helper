@@ -5,6 +5,7 @@ using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using MediaBrowser.Controller.Entities;
@@ -20,6 +21,30 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.WatchHist
 
 public sealed class WatchHistoryServiceTests
 {
+    [Fact]
+    public void WatchedMoviesUseScopedProviderCreditsWithoutTreatingMetadataAcquisitionAsPlayback()
+    {
+        var user = CreateTestUser("provider credits");
+        var movie = new Movie { Id = Guid.NewGuid(), ProviderIds = new() { ["Tmdb"] = "77" }, Path = "/media/scoped.mkv", Genres = ["Drama"] };
+        var acquired = DateTime.UtcNow.AddHours(-1);
+        var played = acquired.AddDays(-2);
+        var metadata = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataCache();
+        metadata.Store(_mockConfigService.Object.GetConfiguration(), Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataSnapshot.FromDetail(new Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.SeerrMediaDetailResponse
+        {
+            Id = 77, Credits = new Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.SeerrCredits
+            {
+                Cast = [], Crew = [new Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.SeerrCrewMember { Id = 1, Name = "Writer", Job = "Writer" }]
+            }
+        }, "movie", acquired));
+        using var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object, _mockPluginLog.Object, _mockLogger.Object) { TitleMetadataCache = metadata };
+        _mockLibraryManager.Setup(manager => manager.GetPeople(movie)).Throws(new IOException("native lookup unavailable"));
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, movie)).Returns(new UserItemData { Key = "played", Played = true, LastPlayedDate = played });
+        var row = Assert.Single(service.BuildProfile(user, [movie], [], collectionIds: []).WatchedItems);
+        Assert.Equal("Writer", Assert.Single(row.WriterNames));
+        Assert.Equal(acquired, row.Credits!.Crew!.AcquiredAtUtc);
+        Assert.Equal(played, row.LastPlayedDate);
+        Assert.Null(row.AtMetadataCutoff(played).Credits!.Crew);
+    }
     private static readonly string[] ParentSeriesGenres = ["Sci-Fi", "Drama"];
     private static readonly string[] OwnEpisodeGenres = ["Comedy"];
 
@@ -58,6 +83,235 @@ public sealed class WatchHistoryServiceTests
     }
 
     [Fact]
+    public void ASeriesFavoriteRetainsItsKnownWriterWithoutFabricatingPlayback()
+    {
+        var user = CreateTestUser("favorite credits");
+        var series = new Series { Id = Guid.NewGuid(), Path = "/synthetic/favorite", Name = "Favorite", Genres = ["Drama"] };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, series)).Returns(new UserItemData { Key = "favorite", IsFavorite = true });
+        _mockLibraryManager.Setup(manager => manager.GetPeople(series)).Returns([new PersonInfo { Name = "Writer A", Type = PersonKind.Writer }]);
+        var profile = _service.BuildProfile(user, [], [series], collectionIds: []);
+        var favorite = Assert.Single(profile.WatchedItems);
+        Assert.Equal(new[] { "Writer A" }, favorite.WriterNames);
+        Assert.NotNull(favorite.Credits!.Crew);
+        Assert.True(favorite.IsFavorite);
+        Assert.False(favorite.Played);
+        Assert.Null(favorite.LastPlayedDate);
+        Assert.Equal(0, favorite.PlayCount);
+    }
+
+    [Fact]
+    public void AnUnplayedSeriesFavoriteCapturesDatedNumericMetadataWithoutInventingAnOutcomeTime()
+    {
+        var user = CreateTestUser("favorite numeric");
+        var series = new Series
+        {
+            Id = Guid.NewGuid(), Path = "/media/favorite", Genres = ["Drama"], CommunityRating = 8,
+            CriticRating = 20, ProductionYear = 2020, PremiereDate = DateTime.UtcNow.AddYears(-6), DateCreated = DateTime.UtcNow.AddDays(-4)
+        };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, series)).Returns(new UserItemData { Key = "favorite", IsFavorite = true });
+        var before = DateTime.UtcNow;
+        var profile = _service.BuildProfile(user, [], [series], collectionIds: []);
+        var after = DateTime.UtcNow;
+        var favorite = Assert.Single(profile.WatchedItems);
+        var captured = Assert.IsType<TitleScoringMetadataSnapshot>(favorite.ScoringMetadata);
+        Assert.InRange(captured.AcquiredAtUtc, before, after);
+        Assert.Equal(series.Id, captured.SourceItemId);
+        Assert.True(captured.IsSeries);
+        Assert.Equal(8, captured.CommunityRating);
+        Assert.Equal(20, captured.CriticRating);
+        Assert.Equal(2020, captured.Year);
+        Assert.Equal(series.PremiereDate, captured.PremiereDate);
+        Assert.Null(favorite.LastPlayedDate);
+        Assert.False(favorite.HasPlaybackActivity());
+        var original = Assert.Single(TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples);
+        Assert.Equal(DateTime.UnixEpoch, original.GeneratedAtUtc);
+        Assert.Equal(captured.AcquiredAtUtc, original.FeatureEvidenceAtUtc);
+        Assert.True(original.Features.HasRatingMetadata);
+        Assert.True(original.Features.HasYearMetadata);
+        Assert.True(original.Features.HasRecencyMetadata);
+        Assert.Equal(.53, original.Features.CombinedCriticScore, 12);
+        Assert.Equal(captured.AcquiredAtUtc, original.Copy().FeatureEvidenceAtUtc);
+        var features = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures { FeatureDerivationVersion = 3 };
+        TrainingFeatureComputer.ApplyNumericMetadata(features, captured, after, 2020);
+        Assert.True(features.HasRatingMetadata);
+        Assert.True(features.HasYearMetadata);
+        Assert.True(features.HasRecencyMetadata);
+        Assert.Equal(.53, features.CombinedCriticScore, 12);
+        Assert.Equal(1, features.YearProximityScore);
+        Assert.Null(favorite.AtMetadataCutoff(before.AddTicks(-1)).ScoringMetadata);
+    }
+
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(9, false)]
+    [InlineData(2, true)]
+    [InlineData(9, true)]
+    public void AnExplicitRatingWithoutPlaybackIsAnObservedOpinionNotACompletedWatch(double rating, bool series)
+    {
+        var user = CreateTestUser("rated only");
+        BaseItem title = series ? new Series() : new Movie();
+        title.Id = Guid.NewGuid();
+        title.Path = "/media/rated";
+        title.Genres = ["Drama"];
+        title.Tags = ["courtroom", "justice"];
+        title.RunTimeTicks = 1000;
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, title)).Returns(new UserItemData { Key = "rating", Rating = rating });
+        var profile = _service.BuildProfile(user, series ? [] : [title], series ? [title] : [], collectionIds: []);
+        var row = Assert.Single(profile.WatchedItems);
+        Assert.True(row.HasMeaningfulInteraction());
+        Assert.False(row.HasPlaybackActivity());
+        Assert.Equal(0, profile.WatchedMovieCount);
+        Assert.Equal(0, profile.WatchedSeriesCount);
+        Assert.Equal(0, ContentScoring.ComputeCompletionRatio(row));
+        var example = Assert.Single(TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples);
+        Assert.True(example.IsObserved);
+        Assert.Equal(rating / 10, example.Label);
+        Assert.Null(row.LastPlayedDate);
+        Assert.Equal(rating > 5 ? 1 : 0, ContentFitProfile.Create(profile).ScoreTags(["courtroom", "justice"]), 12);
+        Assert.Equal(rating > 5, PreferenceBuilder.BuildGenrePreferenceVector(profile).ContainsKey("Drama"));
+    }
+
+    [Fact]
+    public void CachedProviderMetadataIsCapturedForMoviesAndParentSeriesWithoutModifyingLocalTags()
+    {
+        var cache = new TitleMetadataCache();
+        var config = _mockConfigService.Object.GetConfiguration();
+        var snapshot = new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", Keywords = ["anime"], FetchedAtUtc = DateTime.UtcNow };
+        cache.Store(config, snapshot);
+        var published = cache.Get(config, 123, "tv")!;
+        Assert.Equal(snapshot.TmdbId, published.TmdbId);
+        Assert.Equal(snapshot.Keywords, published.Keywords);
+        Assert.Equal(snapshot.FetchedAtUtc, published.FetchedAtUtc);
+        Assert.Equal(snapshot.FetchedAtUtc, published.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Keywords)]);
+        Assert.Null(snapshot.FieldFetchedAtUtc);
+        Assert.NotNull(published.ObservationScope);
+        Assert.Null(snapshot.ObservationScope);
+        var user = CreateTestUser("cached metadata");
+        var parent = new Series { Id = Guid.NewGuid(), Name = "Parent", Genres = ["Animation"], ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "123" } };
+        var episode = new Episode { Id = Guid.NewGuid(), SeriesId = parent.Id, Name = "Episode", Tags = ["own episode tag"] };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, episode)).Returns(new UserItemData { Key = "episode", Played = true, PlayCount = 1 });
+        var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+            _mockPluginLog.Object, _mockLogger.Object) { TitleMetadataCache = cache };
+        var profile = service.BuildProfile(user, [episode], [parent], collectionIds: []);
+        var row = Assert.Single(profile.WatchedItems);
+        Assert.Same(published, row.TitleMetadata);
+        Assert.Equal(["own episode tag"], row.OwnTags);
+        Assert.DoesNotContain("anime", episode.Tags);
+        Assert.Same(published, row.CopyPlaybackHistory().TitleMetadata);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void EpisodeYearsHaveTheSameParentOwnerInLiveAndAcceptedHistoricalProfiles(bool parentLinked, bool parentAvailable)
+    {
+        var user = CreateTestUser("year owner");
+        var parent = new Series { Id = Guid.NewGuid(), Path = "/media/parent", ProductionYear = 2010 };
+        var episode = new Episode { Id = Guid.NewGuid(), SeriesId = parentLinked ? parent.Id : Guid.Empty, Path = "/media/parent/episode.mkv", ProductionYear = 2026 };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, episode)).Returns(new UserItemData { Key = "episode", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        var profile = _service.BuildProfile(user, [episode], parentAvailable ? [parent] : [], collectionIds: []);
+        var live = Assert.Single(profile.WatchedItems);
+        var historical = live.AtMetadataCutoff(DateTime.UtcNow.AddMinutes(1));
+        Assert.Equal(parentAvailable ? 2010 : (int?)null, live.Year);
+        Assert.Equal(live.Year, historical.Year);
+        var historicalProfile = new UserWatchProfile { WatchedItems = [historical] };
+        Assert.Equal(ContentScoring.ComputeAverageYear(profile), ContentScoring.ComputeAverageYear(historicalProfile));
+        Assert.Equal(2026, episode.ProductionYear);
+        Assert.Equal(2010, parent.ProductionYear);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CachedProviderGenresFillMissingHistoryGenresWithoutChangingLibraryMetadata(bool local)
+    {
+        var cache = new TitleMetadataCache();
+        cache.Store(_mockConfigService.Object.GetConfiguration(), new TitleMetadataSnapshot { TmdbId = 123, GenreIds = [16], Keywords = ["anime"], FetchedAtUtc = DateTime.UtcNow });
+        var user = CreateTestUser("missing genres");
+        var movie = new Movie { Id = Guid.NewGuid(), Name = "Watched", Genres = local ? ["Drama"] : [], ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "123" } };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, movie)).Returns(new UserItemData { Key = "movie", Played = true, PlayCount = 1 });
+        var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+            _mockPluginLog.Object, _mockLogger.Object) { TitleMetadataCache = cache };
+        var profile = service.BuildProfile(user, [movie], [], collectionIds: []);
+        var row = Assert.Single(profile.WatchedItems);
+        Assert.Equal(local ? new[] { "Drama" } : ["Animation"], row.Genres);
+        Assert.Equal(local ? new[] { "Drama" } : [], row.LocalGenres);
+        Assert.Equal(row.LocalGenres, row.CopyPlaybackHistory().LocalGenres);
+        if (local) Assert.NotSame(row.LocalGenres, row.CopyPlaybackHistory().LocalGenres);
+        Assert.Equal(1, profile.GenreDistribution[local ? "Drama" : "Animation"]);
+        Assert.Equal(local ? new[] { "Drama" } : [], movie.Genres);
+        Assert.Empty(movie.Tags);
+    }
+
+    [Fact]
+    public void ArrSourceGenresFillAnOtherwiseEmptyHistoryWithoutSeerrOrInventedLocalTags()
+    {
+        var config = new PluginConfiguration { RadarrInstances = [new ArrInstanceConfig { Url = "https://radarr.example.test", ApiKey = "test" }] };
+        _mockConfigService.Setup(value => value.GetConfiguration()).Returns(config);
+        var cache = new TitleMetadataCache();
+        cache.StoreSupplemental(config, new TitleMetadataSnapshot { TmdbId = 123, SourceGenres = ["Animation", "Children"], FetchedAtUtc = DateTime.UtcNow }, new("radarr", "https://radarr.example.test", "test"), null);
+        var user = CreateTestUser("source genres");
+        var movie = new Movie { Id = Guid.NewGuid(), ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "123" } };
+        _mockUserDataManager.Setup(value => value.GetUserData(user, movie)).Returns(new UserItemData { Key = "movie", Played = true, PlayCount = 1 });
+        var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object, _mockPluginLog.Object, _mockLogger.Object) { TitleMetadataCache = cache };
+        var row = Assert.Single(service.BuildProfile(user, [movie], [], collectionIds: []).WatchedItems);
+        Assert.Contains("Animation", row.Genres);
+        Assert.Contains("Kids", row.Genres);
+        Assert.Empty(Assert.IsType<IReadOnlyList<string>>(row.LocalGenres, exactMatch: false));
+        Assert.Empty(movie.Genres);
+        Assert.Empty(movie.Tags);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASeriesFavoriteUsesTypedProviderMetadataAndFallbackGenresWithoutPlayback(bool missingLocalMetadata)
+    {
+        var cache = new TitleMetadataCache();
+        cache.Store(_mockConfigService.Object.GetConfiguration(), new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", GenreIds = [16], Keywords = ["anime"], FetchedAtUtc = DateTime.UtcNow });
+        var user = CreateTestUser("favorite metadata");
+        var series = new Series { Id = Guid.NewGuid(), Name = "Favorite series", ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "123" } };
+        if (missingLocalMetadata)
+        {
+            series.Name = null!;
+            series.Genres = null!;
+            series.Studios = null!;
+            series.Tags = null!;
+        }
+
+        var originalGenres = series.Genres;
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, series)).Returns(new UserItemData { Key = "favorite", IsFavorite = true });
+        var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+            _mockPluginLog.Object, _mockLogger.Object) { TitleMetadataCache = cache };
+        var profile = service.BuildProfile(user, [], [series], collectionIds: []);
+        var row = Assert.Single(profile.WatchedItems);
+        Assert.True(row.IsFavorite);
+        Assert.False(row.Played);
+        Assert.Equal("tv", row.TitleMetadata!.MediaType);
+        Assert.Contains("Animation", row.Genres);
+        Assert.Equal(1, profile.GenreDistribution["Animation"]);
+        Assert.Empty(Assert.IsType<IReadOnlyList<string>>(row.LocalGenres, exactMatch: false));
+        Assert.Equal(originalGenres, series.Genres);
+        Assert.Equal(missingLocalMetadata ? string.Empty : "Favorite series", row.Name);
+    }
+
+    [Fact]
+    public void OrphanEpisodeCannotUseAMovieSnapshotWithTheSameNumericProviderId()
+    {
+        var cache = new TitleMetadataCache();
+        cache.Store(_mockConfigService.Object.GetConfiguration(), new TitleMetadataSnapshot { TmdbId = 123, GenreIds = [16], FetchedAtUtc = DateTime.UtcNow });
+        var user = CreateTestUser("orphan metadata");
+        var episode = new Episode { Id = Guid.NewGuid(), Name = "Orphan", ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "123" } };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, episode)).Returns(new UserItemData { Key = "orphan", Played = true });
+        var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+            _mockPluginLog.Object, _mockLogger.Object) { TitleMetadataCache = cache };
+        var row = Assert.Single(service.BuildProfile(user, [episode], [], collectionIds: []).WatchedItems);
+        Assert.Null(row.TitleMetadata);
+        Assert.Empty(row.Genres);
+    }
+
+    [Fact]
     public void SessionActivityIsKeptSeparateFromWatchedOutcomes()
     {
         var user = CreateTestUser("active-without-watches");
@@ -82,6 +336,47 @@ public sealed class WatchHistoryServiceTests
         _mockLibraryManager.Verify(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Never);
     }
 
+    [Fact]
+    public void CurrentAccessReadsAuthoritativeUserQueriesWithoutRebuildingPlaybackHistory()
+    {
+        var user = CreateTestUser("current access");
+        var episode = Guid.NewGuid();
+        var series = Guid.NewGuid();
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        _mockLibraryManager.Setup(manager => manager.GetItemIds(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IsFolder == true ? [series] : [episode]);
+
+        var allowed = Assert.IsType<IReadOnlySet<Guid>>(_service.GetCurrentAccessibleItemIds(user.Id), exactMatch: false);
+
+        Assert.Equal(2, allowed.Count);
+        Assert.Contains(episode, allowed);
+        Assert.Contains(series, allowed);
+        _mockLibraryManager.Verify(manager => manager.ConfigureUserAccess(It.Is<InternalItemsQuery>(query => query.User == user && !query.GroupByPresentationUniqueKey), user), Times.Exactly(2));
+        _mockLibraryManager.Verify(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Never);
+        _mockUserDataManager.Verify(manager => manager.GetUserData(It.IsAny<User>(), It.IsAny<BaseItem>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MissingOrDisabledAccountsCannotAuthorizeEpisodeSamples(bool disabled)
+    {
+        var user = CreateTestUser("unavailable access");
+        user.SetPermission(Jellyfin.Database.Implementations.Enums.PermissionKind.IsDisabled, true);
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(disabled ? user : null);
+        Assert.Null(_service.GetCurrentAccessibleItemIds(user.Id));
+        _mockLibraryManager.Verify(manager => manager.GetItemIds(It.IsAny<InternalItemsQuery>()), Times.Never);
+    }
+
+    [Fact]
+    public void InterfaceDefaultAccessKeepsAnUnavailableScopeUnknown()
+    {
+        IWatchHistoryService unavailable = new LegacyHistoryProvider(new UserWatchProfile());
+        Assert.Null(unavailable.GetCurrentAccessibleItemIds(Guid.NewGuid()));
+        var allowed = new HashSet<Guid> { Guid.NewGuid() };
+        IWatchHistoryService observed = new LegacyHistoryProvider(new UserWatchProfile { AccessibleItemIds = allowed });
+        Assert.Same(allowed, observed.GetCurrentAccessibleItemIds(Guid.NewGuid()));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -102,6 +397,7 @@ public sealed class WatchHistoryServiceTests
     {
         IWatchHistoryService legacy = new LegacyHistoryProvider(available ? new UserWatchProfile { MaxParentalRating = maximum } : null);
         Assert.Equal((available, available ? maximum : null), legacy.GetUserParentalPolicy(Guid.NewGuid()));
+        Assert.Null(legacy.GetCurrentMediaTarget(Guid.NewGuid()));
     }
 
     private sealed class LegacyHistoryProvider(UserWatchProfile? profile) : IWatchHistoryService
@@ -148,6 +444,151 @@ public sealed class WatchHistoryServiceTests
     }
 
     [Fact]
+    public void PlayedRatedSeriesContainersDoNotDuplicateMovieOrEpisodePlaybackRuntime()
+    {
+        var user = CreateTestUser("runtime");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var series = new Series { Id = Guid.NewGuid(), Path = "/media/show", RunTimeTicks = TimeSpan.FromMinutes(45).Ticks };
+        var episode = new Episode { Id = Guid.NewGuid(), SeriesId = series.Id, Path = "/media/show/1.mkv", RunTimeTicks = TimeSpan.FromMinutes(45).Ticks };
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/movie.mkv", RunTimeTicks = TimeSpan.FromMinutes(90).Ticks };
+        _mockLibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [series] : [episode, movie]);
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, It.IsAny<BaseItem>())).Returns((Jellyfin.Database.Implementations.Entities.User _, BaseItem item) => new UserItemData { Key = item.Id.ToString(), Played = true, Rating = item.Id == series.Id ? 8 : 0 });
+        var profile = _service.GetUserWatchProfile(user.Id)!;
+        Assert.Equal(TimeSpan.FromMinutes(135).Ticks, profile.TotalWatchTimeTicks);
+        Assert.Equal(1, profile.WatchedEpisodeCount);
+        Assert.Equal(1, profile.WatchedMovieCount);
+    }
+
+    [Theory]
+    [InlineData("playback")]
+    [InlineData("access")]
+    [InlineData("library")]
+    [InlineData("config")]
+    public void CurrentMediaAggregateIsReadWithoutProfileQueriesAndInvalidatedByCurrentEvidenceChanges(string change)
+    {
+        var user = CreateTestUser("aggregate");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var series = new Series { Id = Guid.NewGuid(), Path = "/media/show" };
+        var episode = new Episode { Id = Guid.NewGuid(), SeriesId = series.Id, Path = "/media/show/1.mkv", RunTimeTicks = TimeSpan.FromMinutes(45).Ticks };
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/movie.mkv", RunTimeTicks = TimeSpan.FromMinutes(90).Ticks };
+        _mockLibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [series] : [episode, movie]);
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, It.IsAny<BaseItem>())).Returns(new UserItemData { Key = "played", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        var profile = _service.GetUserWatchProfile(user.Id)!;
+        var expected = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.MediaTypeBalance.TargetSeriesShare(profile);
+        Assert.NotNull(expected);
+        _mockLibraryManager.Invocations.Clear();
+        _mockUserDataManager.Invocations.Clear();
+        Assert.Equal(expected!.Value, _service.GetCurrentMediaTarget(user.Id)!.Value, precision: 10);
+        _mockLibraryManager.VerifyNoOtherCalls();
+        _mockUserDataManager.VerifyNoOtherCalls();
+        switch (change)
+        {
+            case "playback":
+                _mockUserDataManager.Raise(manager => manager.UserDataSaved += null, new UserDataSaveEventArgs { UserId = user.Id, Item = episode });
+                break;
+            case "access":
+                _mockUserManager.Raise(manager => manager.OnUserUpdated += null, new Jellyfin.Data.Events.GenericEventArgs<Jellyfin.Database.Implementations.Entities.User>(user));
+                break;
+            case "library":
+                _mockLibraryManager.Raise(manager => manager.ItemUpdated += null, _mockLibraryManager.Object, new ItemChangeEventArgs { Item = movie });
+                break;
+            case "config":
+                _mockConfigService.Object.GetConfiguration().ExcludedLibraries = "changed library";
+                break;
+        }
+
+        Assert.Null(_service.GetCurrentMediaTarget(user.Id));
+        _mockLibraryManager.VerifyNoOtherCalls();
+        _mockUserDataManager.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LibraryDataLoadedBeforeAnInvalidationCannotBePublishedUnderTheNewAggregateEpoch(bool configChange)
+    {
+        var user = CreateTestUser("batch aggregate");
+        _mockUserManager.Setup(manager => manager.GetUsers()).Returns([user]);
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/movie.mkv", RunTimeTicks = TimeSpan.FromMinutes(90).Ticks };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, movie)).Returns(new UserItemData { Key = "played", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        var changed = false;
+        _mockLibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (!changed)
+            {
+                changed = true;
+                if (configChange) _mockConfigService.Object.GetConfiguration().ExcludedLibraries = "new exclusion";
+                else _mockLibraryManager.Raise(manager => manager.ItemRemoved += null, _mockLibraryManager.Object, new ItemChangeEventArgs { Item = movie });
+            }
+
+            return query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [] : [movie];
+        });
+        Assert.NotEmpty(Assert.Single(_service.GetAllUserWatchProfiles()).WatchedItems);
+        Assert.Null(_service.GetCurrentMediaTarget(user.Id));
+        _mockConfigService.Object.GetConfiguration().ExcludedLibraries = "";
+        Assert.NotNull(_service.GetUserWatchProfile(user.Id));
+        Assert.NotNull(_service.GetCurrentMediaTarget(user.Id));
+        _service.Dispose();
+        Assert.Null(_service.GetCurrentMediaTarget(user.Id));
+        _mockUserDataManager.VerifyRemove(manager => manager.UserDataSaved -= It.IsAny<EventHandler<UserDataSaveEventArgs>>(), Times.Once);
+        _mockLibraryManager.VerifyRemove(manager => manager.ItemAdded -= It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once);
+        _mockLibraryManager.VerifyRemove(manager => manager.ItemUpdated -= It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once);
+        _mockLibraryManager.VerifyRemove(manager => manager.ItemRemoved -= It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once);
+        _mockUserManager.VerifyRemove(manager => manager.OnUserUpdated -= It.IsAny<EventHandler<Jellyfin.Data.Events.GenericEventArgs<Jellyfin.Database.Implementations.Entities.User>>>(), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AccessInvalidatedDuringAccountLookupCannotCertifyANewMediaAggregate(bool batch)
+    {
+        var user = CreateTestUser("account snapshot");
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/movie.mkv" };
+        _mockLibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [] : [movie]);
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, movie)).Returns(new UserItemData { Key = "played", Played = true });
+        var invalidated = false;
+        void Invalidate()
+        {
+            if (invalidated) return;
+            invalidated = true;
+            _mockUserManager.Raise(manager => manager.OnUserUpdated += null, new Jellyfin.Data.Events.GenericEventArgs<Jellyfin.Database.Implementations.Entities.User>(user));
+        }
+        _mockUserManager.Setup(manager => manager.GetUsers()).Returns(() => { Invalidate(); return [user]; });
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(() => { Invalidate(); return user; });
+        if (batch) Assert.NotEmpty(Assert.Single(_service.GetAllUserWatchProfiles()).WatchedItems);
+        else Assert.NotEmpty(_service.GetUserWatchProfile(user.Id)!.WatchedItems);
+        Assert.True(invalidated);
+        Assert.Null(_service.GetCurrentMediaTarget(user.Id));
+    }
+
+    [Theory]
+    [InlineData("deleted")]
+    [InlineData("disabled")]
+    [InlineData("rating")]
+    [InlineData("playlist")]
+    public void ACurrentPolicyMismatchWithholdsTheAggregateButPlaylistMetadataDoesNotInvalidatePlaybackEvidence(string change)
+    {
+        var user = CreateTestUser("aggregate policy");
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/movie.mkv" };
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        _mockLibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [] : [movie]);
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, movie)).Returns(new UserItemData { Key = "played", Played = true });
+        _service.GetUserWatchProfile(user.Id);
+        var before = _service.GetCurrentMediaTarget(user.Id);
+        Assert.NotNull(before);
+        _mockLibraryManager.Invocations.Clear();
+        _mockUserDataManager.Invocations.Clear();
+        if (change == "deleted") _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns((User?)null);
+        if (change == "disabled") user.SetPermission(Jellyfin.Database.Implementations.Enums.PermissionKind.IsDisabled, true);
+        if (change == "rating") user.MaxParentalRatingScore = 6;
+        if (change == "playlist") _mockLibraryManager.Raise(manager => manager.ItemUpdated += null, _mockLibraryManager.Object, new ItemChangeEventArgs { Item = new MediaBrowser.Controller.Playlists.Playlist() });
+        Assert.Equal(change == "playlist" ? before : null, _service.GetCurrentMediaTarget(user.Id));
+        _mockLibraryManager.VerifyNoOtherCalls();
+        _mockUserDataManager.VerifyNoOtherCalls();
+    }
+
+    [Fact]
     public void GetAllUserIds_ReturnsEveryLiveUser_EvenWhenProfileBuildWouldFail()
     {
         // GetAllUserIds must reflect the live user roster directly, not the profiles, so a user whose profile
@@ -164,6 +605,53 @@ public sealed class WatchHistoryServiceTests
         Assert.Contains(alice.Id, ids);
         Assert.Contains(bobThrows.Id, ids);
         Assert.Contains(charlie.Id, ids);
+    }
+
+    [Fact]
+    public void RatingOnlyHistoryRemainsExplicitFeedbackWithoutChangingTheWatchedCommunityAverage()
+    {
+        var user = CreateTestUser("rating evidence");
+        var watched = new Movie { Id = Guid.NewGuid(), Path = "/media/watched.mkv", CommunityRating = 8 };
+        var rated = new Movie { Id = Guid.NewGuid(), Path = "/media/rated.mkv", CommunityRating = 4 };
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, watched)).Returns(new UserItemData { Key = "played", Played = true });
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, rated)).Returns(new UserItemData { Key = "rated", Rating = 2 });
+        var profile = _service.BuildProfile(user, [watched, rated], [], collectionIds: []);
+        Assert.Equal(8, profile.AverageCommunityRating);
+        Assert.Equal(2, Assert.Single(profile.WatchedItems, row => row.ItemId == rated.Id).UserRating);
+        Assert.False(Assert.Single(profile.WatchedItems, row => row.ItemId == rated.Id).HasPlaybackActivity());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RealLoadersKeepTheLastSeriesMetadataWithoutDuplicatingWatchStatistics(bool latestVirtual)
+    {
+        var user = CreateTestUser("last metadata");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        _mockUserManager.Setup(manager => manager.GetUsers()).Returns([user]);
+        var series = Guid.NewGuid();
+        var first = new Series { Id = series, Path = "/media/show", Genres = ["Drama"], Tags = ["old"], OfficialRating = "FSK 6" };
+        var latest = new Series { Id = series, Path = "/media/show", Genres = ["Action"], Tags = ["new"], OfficialRating = "FSK 16", IsVirtualItem = latestVirtual };
+        _mockLibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [first, latest] : []);
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, It.IsAny<BaseItem>())).Returns(new UserItemData { Key = "favorite", IsFavorite = true });
+        var single = _service.GetUserWatchProfile(user.Id)!;
+        var batch = Assert.Single(_service.GetAllUserWatchProfiles());
+        foreach (var profile in new[] { single, batch })
+        {
+            if (latestVirtual)
+            {
+                Assert.Empty(profile.WatchedItems);
+                Assert.Empty(profile.FavoriteSeriesIds);
+            }
+            else
+            {
+                var favorite = Assert.Single(profile.WatchedItems);
+                Assert.Equal(new[] { "new" }, favorite.Tags);
+                Assert.Equal(new[] { "Action" }, favorite.Genres);
+                Assert.Equal("FSK 16", favorite.OfficialRating);
+                Assert.Equal(1, profile.FavoriteCount);
+            }
+        }
     }
 
     [Fact]
@@ -319,7 +807,11 @@ public sealed class WatchHistoryServiceTests
         Assert.Equal(endDate, watched.EndDate);
         Assert.Equal("FSK-16", watched.OfficialRating);
         var examples = TrainingDataBuilder.BuildExamples([], new Collection<UserWatchProfile> { profile }, TestContext.Current.CancellationToken).Examples;
-        Assert.Equal(1, Assert.Single(examples).Features.SeriesCompletability);
+        Assert.Equal(.5, Assert.Single(examples).Features.SeriesCompletability);
+        Assert.True(watched.ScoringMetadata!.AcquiredAtUtc > watched.LastPlayedDate);
+        Assert.Null(watched.AtMetadataCutoff(watched.LastPlayedDate!.Value).SeriesStatus);
+        watched.LastPlayedDate = watched.ScoringMetadata.AcquiredAtUtc.AddTicks(1);
+        Assert.Equal(1, Assert.Single(TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples).Features.SeriesCompletability);
     }
 
     [Fact]
@@ -525,6 +1017,26 @@ public sealed class WatchHistoryServiceTests
         var watched = Assert.Single(_service.GetUserWatchProfile(user.Id)!.WatchedItems);
         Assert.Equal(0, watched.TmdbCollectionId);
         Assert.True(watched.Played);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CanonicalCollectionCaptureInfersMissingIdsWithoutDependingOnAnUnrelatedSelfValuedMovie(bool unrelatedSelfId)
+    {
+        var user = CreateTestUser("collection inference");
+        var movie = new Movie { Id = Guid.NewGuid(), ProviderIds = new() { ["Tmdb"] = "701" } };
+        var other = new Movie { Id = Guid.NewGuid(), ProviderIds = new() { ["Tmdb"] = "702" } };
+        if (unrelatedSelfId) other.ProviderIds["TmdbCollection"] = "702";
+        var box = new BoxSet { Id = Guid.NewGuid(), ProviderIds = new() { ["Tmdb"] = "991" }, LinkedChildren = [LinkedChild.Create(movie)] };
+        _mockLibraryManager.Setup(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.IncludeItemTypes.Contains(BaseItemKind.BoxSet)))).Returns([box]);
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, movie)).Returns(new UserItemData { Key = "watched", Played = true, LastPlayedDate = new DateTime(2026, 11, 20, 0, 0, 0, DateTimeKind.Utc) });
+        var row = Assert.Single(_service.BuildProfile(user, [movie, other], []).WatchedItems);
+        Assert.Equal(991, row.TmdbCollectionId);
+        Assert.Equal(701, row.TmdbId);
+        Assert.Null(row.TmdbCollectionName);
+        Assert.Equal(new DateTime(2026, 11, 20, 0, 0, 0, DateTimeKind.Utc), row.LastPlayedDate);
+        _mockLibraryManager.Verify(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.IncludeItemTypes.Contains(BaseItemKind.BoxSet))), Times.Once);
     }
 
     [Theory]
@@ -873,15 +1385,15 @@ public sealed class WatchHistoryServiceTests
     }
 
     [Fact]
-    public void BuildProfile_DuplicateItemId_DeduplicatesPeople()
+    public void BuildProfile_DuplicateItemId_DeduplicatesWatchEvidenceAndPeople()
     {
         // The same item id twice (overlapping movie/series queries) must not
-        // double-count people. Only the people profile deduplicates by id.
+        // create a second watch, genre vote, runtime contribution or people signal.
         var user = CreateTestUser("dupe");
         _mockUserManager.Setup(m => m.GetUserById(user.Id)).Returns(user);
         var sharedId = Guid.NewGuid();
-        var movieA = new Movie { Id = sharedId, Name = "A", RunTimeTicks = 1 };
-        var movieB = new Movie { Id = sharedId, Name = "B", RunTimeTicks = 1 };
+        var movieA = new Movie { Id = sharedId, Name = "A", Path = "/media/movie.mkv", RunTimeTicks = 1, Genres = ["Drama"] };
+        var movieB = new Movie { Id = sharedId, Name = "B", Path = "/media/movie.mkv", RunTimeTicks = 1, Genres = ["Drama"] };
         _mockLibraryManager.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>()))
             .Returns(new List<BaseItem> { movieA, movieB });
         _mockUserDataManager.Setup(m => m.GetUserData(user, It.IsAny<BaseItem>()))
@@ -895,6 +1407,10 @@ public sealed class WatchHistoryServiceTests
 
         Assert.NotNull(profile);
         Assert.Equal(1, profile!.PeopleProfile["Jane Smith"]);
+        Assert.Single(profile.WatchedItems);
+        Assert.Equal(1, profile.WatchedMovieCount);
+        Assert.Equal(1, profile.TotalWatchTimeTicks);
+        Assert.Equal(1, profile.GenreDistribution["Drama"]);
     }
 
     [Fact]
@@ -1355,24 +1871,22 @@ public sealed class WatchHistoryServiceTests
     }
 
     [Fact]
-    public void GetAllUserWatchProfiles_GetUsersReturnsNull_ReturnsEmptyCollection()
+    public void GetAllUserWatchProfiles_UnavailableRosterCannotEraseCachedRecommendations()
     {
-        // A null user roster must degrade to an empty result instead of throwing.
+        // A confirmed empty roster and an unavailable roster must remain distinct.
         _mockUserManager.Setup(m => m.GetUsers()).Returns((IEnumerable<Jellyfin.Database.Implementations.Entities.User>)null!);
         _mockLibraryManager.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>())).Returns(new List<BaseItem>());
 
-        var result = _service.GetAllUserWatchProfiles();
-
-        Assert.NotNull(result);
-        Assert.Empty(result);
+        Assert.Throws<InvalidOperationException>(() => _service.GetAllUserWatchProfiles());
+        _mockLibraryManager.Verify(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Never);
     }
 
     [Fact]
-    public void GetAllUserIds_GetUsersReturnsNull_ReturnsEmpty()
+    public void GetAllUserIds_UnavailableRosterCannotPretendThatEveryAccountWasDeleted()
     {
-        // A null user roster must degrade to an empty result instead of throwing.
+        // An unavailable roster must not authorize pruning every per-user model.
         _mockUserManager.Setup(m => m.GetUsers()).Returns((IEnumerable<Jellyfin.Database.Implementations.Entities.User>)null!);
 
-        Assert.Empty(_service.GetAllUserIds());
+        Assert.Throws<InvalidOperationException>(() => _service.GetAllUserIds());
     }
 }

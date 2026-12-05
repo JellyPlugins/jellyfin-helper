@@ -33,7 +33,7 @@ public class GenreExposureRampTests
         var profile = new UserWatchProfile { UserId = Guid.NewGuid() };
         for (var i = 0; i < count; i++)
         {
-            var genre = (i % 10) < 6 ? Action : (i % 10) < 9 ? Comedy : Horror;
+            var genre = (i % 10) switch { < 6 => Action, < 9 => Comedy, _ => Horror };
             profile.WatchedItems.Add(new WatchedItemInfo
             {
                 ItemId = Guid.NewGuid(),

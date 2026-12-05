@@ -1,3 +1,4 @@
+using System.Reflection;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
@@ -61,6 +62,230 @@ public sealed class DiscoveryCacheServiceTests : IDisposable
         var results = _sut.Load();
         Assert.NotNull(results);
         Assert.Empty(results);
+    }
+
+    [Fact]
+    public void OversizedRichGenerationCannotReplaceTheReadableWorkingCache()
+    {
+        var owner = Guid.NewGuid();
+        var working = new DiscoveryResult { UserId = owner, Recommendations = [new() { TmdbId = 700, Title = "Working pool" }] };
+        Assert.True(_sut.Save([working]));
+        var before = File.ReadAllBytes(_cacheFilePath);
+        var overview = new string('x', 500 * 1024);
+        var replacement = RichGeneration(overview);
+        Assert.False(_sut.Save(replacement));
+        Assert.Equal(before, File.ReadAllBytes(_cacheFilePath));
+        Assert.Equal(700, Assert.Single(Assert.Single(_sut.Load()).Recommendations).TmdbId);
+        using var restarted = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath);
+        Assert.Equal(700, Assert.Single(Assert.Single(restarted.Load()).Recommendations).TmdbId);
+        Assert.Equal(20, replacement[0].Recommendations.Count);
+        Assert.Equal(overview, replacement[0].Recommendations[0].TitleMetadata!.Overview);
+    }
+
+    [Fact]
+    public async Task OversizedAsyncRichGenerationCannotReplaceTheReadableWorkingCacheOrRunCompletion()
+    {
+        var working = new DiscoveryResult { UserId = Guid.NewGuid(), Recommendations = [new() { TmdbId = 700, Title = "Working pool" }] };
+        Assert.True(await _sut.SaveAsync([working], TestContext.Current.CancellationToken).ConfigureAwait(true));
+        var before = await File.ReadAllBytesAsync(_cacheFilePath, TestContext.Current.CancellationToken).ConfigureAwait(true);
+        var overview = new string('x', 500 * 1024);
+        var replacement = RichGeneration(overview);
+        var followUps = 0;
+        Assert.False(await _sut.SaveWithCompletionAsync(replacement, _ => { Interlocked.Increment(ref followUps); return Task.CompletedTask; }, TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(0, followUps);
+        Assert.Equal(before, await File.ReadAllBytesAsync(_cacheFilePath, TestContext.Current.CancellationToken).ConfigureAwait(true));
+        Assert.Equal(700, Assert.Single(Assert.Single(await _sut.LoadAsync(TestContext.Current.CancellationToken).ConfigureAwait(true)).Recommendations).TmdbId);
+        using var restarted = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath);
+        Assert.Equal(700, Assert.Single(Assert.Single(await restarted.LoadAsync(TestContext.Current.CancellationToken).ConfigureAwait(true)).Recommendations).TmdbId);
+        Assert.Equal(20, replacement[0].Recommendations.Count);
+        Assert.Equal(overview, replacement[0].Recommendations[0].TitleMetadata!.Overview);
+    }
+
+    private static DiscoveryResult[] RichGeneration(string overview)
+        => Enumerable.Range(0, 6).Select(user => new DiscoveryResult
+        {
+            UserId = Guid.NewGuid(), Recommendations = Enumerable.Range(0, 20).Select(title => new DiscoveryRecommendation
+            {
+                TmdbId = 1000 + (user * 20) + title, MediaType = "movie", Title = "Rich provider title",
+                TitleMetadata = new() { TmdbId = 1000 + (user * 20) + title, FetchedAtUtc = DateTime.UtcNow, Overview = overview }
+            }).ToList()
+        }).ToArray();
+
+    [Fact]
+    public async Task DisposeClosesNewOperationsButAdmittedReadersAndWriterCanFinishWithoutSemaphoreRaces()
+    {
+        using var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath)
+        {
+            WaitTimeProvider = new ControlledWaitTimeProvider()
+        };
+        var gate = (SemaphoreSlim)typeof(DiscoveryCacheService).GetField("_fileLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        await gate.WaitAsync(TestContext.Current.CancellationToken);
+        var user = Guid.NewGuid();
+        var save = cache.SaveAsync([new DiscoveryResult { UserId = user }], TestContext.Current.CancellationToken);
+        var read = cache.LoadAsync(TestContext.Current.CancellationToken);
+        var removal = cache.RemoveItemAsync(700, "movie", user, TestContext.Current.CancellationToken);
+        var released = false;
+        try
+        {
+            cache.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => cache.Load());
+            Assert.Throws<ObjectDisposedException>(() => cache.Save([]));
+            Assert.Throws<ObjectDisposedException>(() => cache.RemoveItem(700, "movie", user));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => cache.LoadAsync(TestContext.Current.CancellationToken));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => cache.MarkAsRequestedAsync(700, "movie", TestContext.Current.CancellationToken));
+            gate.Release();
+            released = true;
+            Assert.True(await save.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            await read.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await removal.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            if (!released) gate.Release();
+            await Task.WhenAll(save, read, removal).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AsyncSaveBoundsTheWaitAndKeepsOneDetachedWriterWithoutReportingAnotherSnapshotsSuccess(bool cancel)
+    {
+        using var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath)
+        {
+            WaitTimeProvider = cancel ? new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider() : TimeProvider.System
+        };
+        var gate = (SemaphoreSlim)typeof(DiscoveryCacheService).GetField("_fileLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        await gate.WaitAsync(TestContext.Current.CancellationToken);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var original = new DiscoveryResult { UserId = Guid.NewGuid(), UserName = "original" };
+        var save = cache.SaveAsync([original], cancellation.Token);
+        var writer = (Task<bool>)typeof(DiscoveryCacheService).GetField("_pendingSave", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        try
+        {
+            original.UserName = "mutated after dispatch";
+            if (cancel)
+            {
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => save.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            }
+            else
+            {
+                Assert.False(await save.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            }
+
+            Assert.False(await cache.SaveAsync([new DiscoveryResult { UserName = "later" }], TestContext.Current.CancellationToken));
+            Assert.Same(writer, typeof(DiscoveryCacheService).GetField("_pendingSave", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache));
+            Assert.False(writer.IsCompleted);
+            Assert.False(File.Exists(_cacheFilePath));
+        }
+        finally
+        {
+            gate.Release();
+            Assert.True(await writer.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        }
+
+        Assert.Equal("original", Assert.Single(cache.Load()).UserName);
+        Assert.True(await cache.SaveAsync([new DiscoveryResult { UserName = "later" }], TestContext.Current.CancellationToken));
+        Assert.Equal("later", Assert.Single(cache.Load()).UserName);
+    }
+
+    [Fact]
+    public async Task DisposalDoesNotBreakAnAbandonedWriterOrWaitForIt()
+    {
+        using var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath)
+        {
+            WaitTimeProvider = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider()
+        };
+        var gate = (SemaphoreSlim)typeof(DiscoveryCacheService).GetField("_fileLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        await gate.WaitAsync(TestContext.Current.CancellationToken);
+        using var cancellation = new CancellationTokenSource();
+        var save = cache.SaveAsync([], cancellation.Token);
+        var writer = (Task<bool>)typeof(DiscoveryCacheService).GetField("_pendingSave", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        try
+        {
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => save.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            cache.Dispose();
+            cache.Dispose();
+            Assert.False(writer.IsCompleted);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => cache.SaveAsync([], TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            gate.Release();
+            Assert.True(await writer.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        }
+    }
+
+    [Fact]
+    public async Task AsyncSaveValidatesInputAndReportsWriteFailuresWithoutInventingPersistedResults()
+    {
+        await Assert.ThrowsAsync<ArgumentNullException>(() => _sut.SaveAsync(null!, TestContext.Current.CancellationToken));
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _sut.SaveAsync([], cancellation.Token));
+        File.WriteAllText(_cacheFilePath, "file instead of directory");
+        using var blocked = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, Path.Join(_cacheFilePath, "results.json"));
+        Assert.False(await blocked.SaveAsync([], TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task ExpiredCallerDeadlineKeepsOneDetachedPostCommitFollowupAndRejectsAnotherSnapshotsFollowup()
+    {
+        var clock = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider();
+        using var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath) { WaitTimeProvider = clock };
+        var gate = (SemaphoreSlim)typeof(DiscoveryCacheService).GetField("_fileLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        await gate.WaitAsync(TestContext.Current.CancellationToken);
+        var calls = 0;
+        var original = new DiscoveryResult { UserId = Guid.NewGuid(), UserName = "original" };
+        var saving = cache.SaveWithCompletionAsync([original], committed =>
+        {
+            Assert.Equal("original", Assert.Single(committed).UserName);
+            using var published = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, _cacheFilePath);
+            Assert.Equal(original.UserId, Assert.Single(published.Load()).UserId);
+            Interlocked.Increment(ref calls);
+            return Task.CompletedTask;
+        }, TestContext.Current.CancellationToken);
+        var writer = (Task<bool>)typeof(DiscoveryCacheService).GetField("_pendingSave", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        try
+        {
+            original.UserName = "changed after admission";
+            clock.ExpireDeadlines();
+            Assert.False(await saving.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            Assert.Equal(0, calls);
+            Assert.False(await cache.SaveWithCompletionAsync([new DiscoveryResult { UserName = "rejected" }], _ =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.CompletedTask;
+            }, TestContext.Current.CancellationToken));
+            Assert.False(writer.IsCompleted);
+        }
+        finally
+        {
+            gate.Release();
+            Assert.True(await writer.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        }
+
+        Assert.Equal(1, calls);
+        Assert.Equal("original", Assert.Single(cache.Load()).UserName);
+    }
+
+    [Fact]
+    public async Task FailedCacheCommitNeverAttemptsItsFollowup()
+    {
+        File.WriteAllText(_cacheFilePath, "not a directory");
+        using var cache = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, Path.Join(_cacheFilePath, "results.json"));
+        var calls = 0;
+        Assert.False(await cache.SaveWithCompletionAsync([new DiscoveryResult()], _ =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.CompletedTask;
+        }, TestContext.Current.CancellationToken));
+        var writer = (Task<bool>)typeof(DiscoveryCacheService).GetField("_pendingSave", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cache)!;
+        Assert.False(await writer.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        Assert.Equal(0, calls);
+        Assert.False(File.Exists(Path.Join(_cacheFilePath, "results.json")));
     }
 
     [Fact]

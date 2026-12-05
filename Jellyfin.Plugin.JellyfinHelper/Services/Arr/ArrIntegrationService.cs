@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Security.Authentication;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
@@ -19,6 +20,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Arr;
 public sealed class ArrIntegrationService : IArrIntegrationService
 {
     private const string LogSource = "ArrIntegration";
+    internal const int CatalogTimeoutSeconds = 20;
 
     // Named client without TLS certificate validation, for Arr instances behind a reverse proxy
     // with a private CA, self-signed, or IP certificate. Registered in PluginServiceRegistrator;
@@ -31,6 +33,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ArrIntegrationService> _logger;
     private readonly IPluginLogService _pluginLog;
+    private readonly ResourceBudget _resources;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="ArrIntegrationService" /> class.
@@ -38,14 +41,17 @@ public sealed class ArrIntegrationService : IArrIntegrationService
     /// <param name="httpClientFactory">The HTTP client factory for creating named HTTP clients.</param>
     /// <param name="pluginLog">The plugin log service.</param>
     /// <param name="logger">The logger.</param>
+    /// <param name="resources">Current resource admission for complete streamed catalogs.</param>
     public ArrIntegrationService(
         IHttpClientFactory httpClientFactory,
         IPluginLogService pluginLog,
-        ILogger<ArrIntegrationService> logger)
+        ILogger<ArrIntegrationService> logger,
+        ResourceBudget? resources = null)
     {
         _httpClientFactory = httpClientFactory;
         _pluginLog = pluginLog;
         _logger = logger;
+        _resources = resources ?? new ResourceBudget();
     }
 
     /// <summary>
@@ -174,18 +180,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
 
         try
         {
-            var json = await FetchJsonAsync(baseUrl, apiKey, "api/v3/movie", skipCertificateValidation, cancellationToken).ConfigureAwait(false);
-            var movies = JsonSerializer.Deserialize<List<RadarrMovieDto>>(json, JsonOptions) ?? [];
-
-            return movies.Select(m => new ArrMovie
-            {
-                Title = m.Title ?? string.Empty,
-                Year = m.Year,
-                ImdbId = m.ImdbId ?? string.Empty,
-                TmdbId = m.TmdbId,
-                HasFile = m.HasFile,
-                Path = m.Path ?? string.Empty
-            }).ToList();
+            return await FetchCatalogAsync<RadarrMovieDto, ArrMovie>(baseUrl, apiKey, "api/v3/movie", skipCertificateValidation, MapMovie, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -232,20 +227,7 @@ public sealed class ArrIntegrationService : IArrIntegrationService
 
         try
         {
-            var json = await FetchJsonAsync(baseUrl, apiKey, "api/v3/series", skipCertificateValidation, cancellationToken).ConfigureAwait(false);
-            var series = JsonSerializer.Deserialize<List<SonarrSeriesDto>>(json, JsonOptions) ?? [];
-
-            return series.Select(s => new ArrSeries
-            {
-                Title = s.Title ?? string.Empty,
-                Year = s.Year,
-                ImdbId = s.ImdbId ?? string.Empty,
-                TvdbId = s.TvdbId,
-                TmdbId = s.TmdbId,
-                Path = s.Path ?? string.Empty,
-                EpisodeFileCount = s.Statistics?.EpisodeFileCount ?? 0,
-                TotalEpisodeCount = s.Statistics?.TotalEpisodeCount ?? 0
-            }).ToList();
+            return await FetchCatalogAsync<SonarrSeriesDto, ArrSeries>(baseUrl, apiKey, "api/v3/series", skipCertificateValidation, MapSeries, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -513,39 +495,116 @@ public sealed class ArrIntegrationService : IArrIntegrationService
         bool skipCertificateValidation,
         CancellationToken cancellationToken)
     {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(CatalogTimeoutSeconds));
+        using var response = await FetchResponseAsync(baseUrl, apiKey, relPath, skipCertificateValidation, cancellationToken, deadline.Token).ConfigureAwait(false);
+        return await HttpResponseReader.ReadLimitedAsync(response.Content, deadline.Token, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
+    }
+
+    private async Task<List<TOut>> FetchCatalogAsync<TIn, TOut>(string baseUrl, string apiKey, string relPath, bool skipCertificateValidation, Func<TIn, TOut> project, CancellationToken cancellationToken)
+        where TIn : class
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(CatalogTimeoutSeconds));
+        using var response = await FetchResponseAsync(baseUrl, apiKey, relPath, skipCertificateValidation, cancellationToken, deadline.Token).ConfigureAwait(false);
+        return await HttpResponseReader.ReadJsonArrayAsync(response.Content, JsonOptions, project, _resources, deadline.Token).ConfigureAwait(false);
+    }
+
+    private async Task<HttpResponseMessage> FetchResponseAsync(string baseUrl, string apiKey, string relPath, bool skipCertificateValidation, CancellationToken callerCancellation, CancellationToken cancellationToken)
+    {
         ValidateArrUrl(baseUrl);
-        var url = new Uri(new Uri(baseUrl.TrimEnd('/', '\\') + '/'), relPath);
+        var url = new Uri(ProviderUri.AsDirectory(new Uri(baseUrl)), relPath);
         // Do NOT dispose: IHttpClientFactory manages the underlying handler lifetime. The insecure
         // client is a separate named registration with identical hardening except validation.
         var httpClient = _httpClientFactory.CreateClient(skipCertificateValidation ? InsecureClientName : LogSource);
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("X-Api-Key", apiKey);
+        request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, callerCancellation);
 
         // ResponseHeadersRead: return as soon as headers arrive so HttpResponseReader's LimitedStream enforces the size cap while streaming the body, instead of HttpClient first buffering the whole body (up to MaxResponseContentBufferSize) and then reading it a second time.
-        using var response = await httpClient.SendAsync(
+        var response = await httpClient.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken).ConfigureAwait(false);
 
-        // We never auto-follow redirects (SSRF/MITM hardening), so a 3xx here means the configured URL is
-        // not the one the server serves the API from (commonly http->https or a canonical host). Turn it
-        // into an actionable error carrying the resolved target instead of a cryptic generic failure.
-        if ((int)response.StatusCode is >= 300 and <= 399)
+        try
         {
-            var location = response.Headers.Location;
-            var hint = string.Empty;
-            if (location is not null)
+            // We never auto-follow redirects (SSRF/MITM hardening), so a 3xx here means the configured URL is
+            // not the one the server serves the API from (commonly http->https or a canonical host). Turn it
+            // into an actionable error carrying the resolved target instead of a cryptic generic failure.
+            if ((int)response.StatusCode is >= 300 and <= 399)
             {
-                var absolute = location.IsAbsoluteUri ? location.AbsoluteUri : new Uri(url, location).AbsoluteUri;
-                hint = $" Suggested URL: {SsrfGuard.SafeEndpointLabel(absolute)}.";
+                var location = response.Headers.Location;
+                var hint = string.Empty;
+                if (location is not null)
+                {
+                    var absolute = location.IsAbsoluteUri ? location.AbsoluteUri : new Uri(url, location).AbsoluteUri;
+                    hint = $" Suggested URL: {SsrfGuard.SafeEndpointLabel(absolute)}.";
+                }
+
+                throw new HttpRequestException($"The server redirected the request (HTTP {(int)response.StatusCode}). Check the URL, e.g. use https:// or the exact host the server expects.{hint}", null, response.StatusCode);
             }
 
-            throw new HttpRequestException($"The server redirected the request (HTTP {(int)response.StatusCode}). Check the URL, e.g. use https:// or the exact host the server expects.{hint}", null, response.StatusCode);
+            response.EnsureSuccessStatusCode();
+            return response;
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+
+    private static ArrMovie MapMovie(RadarrMovieDto movie) => new()
+    {
+        Title = movie.Title ?? string.Empty, Year = movie.Year, ImdbId = movie.ImdbId ?? string.Empty,
+        TmdbId = movie.TmdbId, HasFile = movie.HasFile, Path = movie.Path ?? string.Empty,
+        Genres = CaptureGenres(movie.Genres), Overview = OptionalText(movie.Overview),
+        CommunityRating = CaptureRating(movie.Ratings, movie: true), PremiereDate = CapturePremiere(movie.InCinemas)
+    };
+
+    private static ArrSeries MapSeries(SonarrSeriesDto series) => new()
+    {
+        Title = series.Title ?? string.Empty, Year = series.Year, ImdbId = series.ImdbId ?? string.Empty,
+        TvdbId = series.TvdbId, TmdbId = series.TmdbId, Path = series.Path ?? string.Empty,
+        EpisodeFileCount = series.Statistics?.EpisodeFileCount ?? 0, TotalEpisodeCount = series.Statistics?.TotalEpisodeCount ?? 0,
+        Genres = CaptureGenres(series.Genres), Overview = OptionalText(series.Overview), SeriesType = OptionalText(series.SeriesType),
+        CommunityRating = CaptureRating(series.Ratings, movie: false), PremiereDate = CapturePremiere(series.FirstAired), Status = OptionalText(series.Status)
+    };
+
+    private static float? CaptureRating(JsonElement ratings, bool movie)
+    {
+        if (ratings.ValueKind != JsonValueKind.Object || (movie && !ratings.TryGetProperty("tmdb", out ratings)))
+        {
+            return null;
         }
 
-        response.EnsureSuccessStatusCode();
+        return ratings.ValueKind == JsonValueKind.Object && ratings.TryGetProperty("value", out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var rating)
+            ? Recommendation.Engine.TitleMetadataSnapshot.ProviderRating(rating)
+            : null;
+    }
 
-        return await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken).ConfigureAwait(false);
+    private static string? OptionalText(JsonElement value) => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static string[]? CaptureGenres(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.EnumerateArray().Any(genre => genre.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(genre.GetString())))
+        {
+            return null;
+        }
+
+        return value.EnumerateArray().Select(genre => genre.GetString()!).ToArray();
+    }
+
+    private static DateTime? CapturePremiere(JsonElement raw)
+    {
+        var value = OptionalText(raw);
+        if (value is null || value.Length < 10 || !DateTime.TryParseExact(value.AsSpan(0, 10), "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out _))
+        {
+            return null;
+        }
+
+        return DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var date) ? date : null;
     }
 
     private static void ValidateArrUrl(string baseUrl)
@@ -580,7 +639,20 @@ public sealed class ArrIntegrationService : IArrIntegrationService
         string? ImdbId,
         int TmdbId,
         bool HasFile,
-        string? Path);
+        string? Path)
+    {
+        [JsonInclude]
+        public JsonElement Genres { get; init; }
+
+        [JsonInclude]
+        public JsonElement Overview { get; init; }
+
+        [JsonInclude]
+        public JsonElement Ratings { get; init; }
+
+        [JsonInclude]
+        public JsonElement InCinemas { get; init; }
+    }
 
     private sealed record SonarrSeriesDto(
         string? Title,
@@ -590,7 +662,26 @@ public sealed class ArrIntegrationService : IArrIntegrationService
         // TMDb ID provided by Sonarr v4+ API (added in v4.0.12.2823, June 2024).
         int TmdbId,
         string? Path,
-        SonarrStatisticsDto? Statistics);
+        SonarrStatisticsDto? Statistics)
+    {
+        [JsonInclude]
+        public JsonElement Genres { get; init; }
+
+        [JsonInclude]
+        public JsonElement Overview { get; init; }
+
+        [JsonInclude]
+        public JsonElement SeriesType { get; init; }
+
+        [JsonInclude]
+        public JsonElement Ratings { get; init; }
+
+        [JsonInclude]
+        public JsonElement FirstAired { get; init; }
+
+        [JsonInclude]
+        public JsonElement Status { get; init; }
+    }
 
     private sealed record SonarrStatisticsDto(int EpisodeFileCount, int TotalEpisodeCount);
 

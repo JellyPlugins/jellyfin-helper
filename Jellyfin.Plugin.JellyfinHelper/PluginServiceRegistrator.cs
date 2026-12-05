@@ -1,19 +1,24 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Abstractions;
 using System.Net.Http;
+using System.Xml.Linq;
+using Jellyfin.Database.Implementations;
 using Jellyfin.Plugin.JellyfinHelper.Api;
 using Jellyfin.Plugin.JellyfinHelper.Services;
 using Jellyfin.Plugin.JellyfinHelper.Services.Activity;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
 using Jellyfin.Plugin.JellyfinHelper.Services.Backup;
 using Jellyfin.Plugin.JellyfinHelper.Services.Cleanup;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.FolderBrowser;
 using Jellyfin.Plugin.JellyfinHelper.Services.Link;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
@@ -24,9 +29,14 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Statistics;
 using Jellyfin.Plugin.JellyfinHelper.Services.Timeline;
 using Jellyfin.Plugin.JellyfinHelper.Services.WebInjection;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.Repositories;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -37,13 +47,20 @@ namespace Jellyfin.Plugin.JellyfinHelper;
 /// </summary>
 public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
+    private const string PluginApplicationName = "Jellyfin.Plugin.JellyfinHelper";
+
     /// <inheritdoc />
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         _ = applicationHost; // Required by interface but unused
 
-        // Hardening for all outbound named clients (Arr / Seerr): MaxResponseContentBufferSize caps how much a response body can buffer, so a compromised or MITM'd upstream cannot stream a multi-GB body into a single string and OOM the Jellyfin process. Seerr reads were previously unbounded.
-        const long maxResponseBytes = 100L * 1024 * 1024; // 100 MB, matching ArrIntegration's LimitedStream cap
+        // Normal responses have the small metadata buffer budget. Bulk ARR catalogs
+        // bypass buffering with ResponseHeadersRead and enforce their own streamed cap.
+        const long maxResponseBytes = HttpResponseReader.MetadataMaxBytes;
+
+        serviceCollection.AddSingleton<ResourceBudget>();
+        serviceCollection.AddSingleton<ProviderRequestCoordinator>();
+        serviceCollection.AddSingleton<MetadataCoverage>();
 
         static HttpMessageHandler NoRedirectHandler() =>
             new SocketsHttpHandler { AllowAutoRedirect = false };
@@ -64,69 +81,52 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         void AddHardenedClient(string name, TimeSpan timeout) =>
             serviceCollection.AddHttpClient(name, client =>
             {
-                client.Timeout = timeout;
+                client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
                 client.MaxResponseContentBufferSize = maxResponseBytes;
-            }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler);
+            }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
+                .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), name.StartsWith("Arr", StringComparison.Ordinal) ? "arr" : "seerr", () => timeout));
 
-        AddHardenedClient("ArrIntegration", TimeSpan.FromSeconds(15));
+        AddHardenedClient("ArrIntegration", TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds));
         serviceCollection.AddHttpClient("ArrIntegrationInsecure", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(15);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "arr", () => TimeSpan.FromSeconds(ArrIntegrationService.CatalogTimeoutSeconds)));
         AddHardenedClient("SeerrIntegration", TimeSpan.FromSeconds(30));
         AddHardenedClient("SeerrDiscovery", TimeSpan.FromSeconds(30));
         serviceCollection.AddHttpClient("SeerrIntegrationInsecure", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr", () => TimeSpan.FromSeconds(30)));
         serviceCollection.AddHttpClient("SeerrDiscoveryInsecure", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectInsecureHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "seerr", () => TimeSpan.FromSeconds(30)));
 
         // Trakt timeout is admin-configurable (already clamped by the config setter). The delegate runs on
-        // every CreateClient, so a saved change applies to the next request without a restart; falls back to
+        // every request, so a saved change applies without a restart; falls back to
         // the default when the plugin instance is not yet available during early DI construction.
         serviceCollection.AddHttpClient("Trakt", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(Plugin.Instance?.Configuration?.TraktTimeoutSeconds ?? 30);
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
             client.MaxResponseContentBufferSize = maxResponseBytes;
             // Trakt sits behind Cloudflare, which 403s requests that carry no User-Agent. HttpClient sends none
             // by default, so every Trakt call failed with 403 regardless of a valid token/client id. Send an
             // explicit identifying UA so Cloudflare lets the request through.
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
                 $"JellyfinHelper/{Plugin.Instance?.Version?.ToString() ?? "3.0"} (+https://github.com/JellyPlugins/jellyfin-helper)");
-        }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler);
+        }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
+            .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "trakt", () => TimeSpan.FromSeconds(Plugin.Instance?.Configuration?.TraktTimeoutSeconds ?? 30)));
 
         // The provider stays private to this plugin so keyrings can neither affect nor be affected by
         // Jellyfin's or other plugins' providers. Ring files are unencrypted at rest on Linux, locked
         // down to the service account (0700) - same trust boundary as Jellyfin's own config and database.
-        serviceCollection.AddSingleton<ISecretProtector>(sp =>
-        {
-            // Resolved lazily: Jellyfin 12 runs RegisterServices before plugin instances exist, so
-            // Plugin.Instance is null during eager DI construction and would force the ephemeral provider
-            // (secrets unreadable after restart). The factory runs on first resolution, by which point the
-            // data path is available.
-            var keyRingDirectory = ResolveKeyRingDirectory(Plugin.Instance?.DataFolderPath);
-            var logger = sp.GetRequiredService<ILogger<SecretProtector>>();
-            if (keyRingDirectory is null)
-            {
-                // No persisted ring means secrets die with the restart. Startup itself must still succeed.
-                logger.LogWarning(
-                    "[DataProtection] No usable keyring directory under the plugin data path - encrypted secrets will not survive restarts until this is fixed.");
-            }
-
-            IDataProtectionProvider provider = keyRingDirectory is null
-                ? new EphemeralDataProtectionProvider()
-                : DataProtectionProvider.Create(
-                    keyRingDirectory,
-                    builder => builder.SetApplicationName("Jellyfin.Plugin.JellyfinHelper"));
-
-            return new SecretProtector(provider, logger);
-        });
+        serviceCollection.AddSingleton<ISecretProtector>(CreateSecretProtector);
 
         serviceCollection.AddSingleton<Services.Trakt.External.IOfficialTraktPluginReader>(CreateOfficialTraktPluginReader);
 
@@ -134,12 +134,23 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<Services.Trakt.ITraktPersonalSourceService>(sp =>
             new Services.Trakt.TraktPersonalSourceService(
                 sp.GetRequiredService<Services.Trakt.External.IOfficialTraktPluginReader>()));
-        serviceCollection.AddSingleton<Services.Trakt.ITraktDiscoveryService, Services.Trakt.TraktDiscoveryService>();
+        serviceCollection.AddSingleton<Services.Trakt.ITraktDiscoveryService>(sp => new Services.Trakt.TraktDiscoveryService(
+            sp.GetRequiredService<System.Net.Http.IHttpClientFactory>(),
+            sp.GetRequiredService<Services.Trakt.ITraktPersonalSourceService>(),
+            sp.GetRequiredService<ISeerrDiscoveryService>(),
+            sp.GetRequiredService<Services.Trakt.TraktCacheService>(),
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<IUserManager>(),
+            sp.GetRequiredService<ILogger<Services.Trakt.TraktDiscoveryService>>())
+        {
+            MetadataCache = sp.GetRequiredService<TitleMetadataCache>()
+        });
         serviceCollection.AddSingleton<ICleanupConfigHelper, CleanupConfigHelper>();
         serviceCollection.AddSingleton<ICleanupTrackingService, CleanupTrackingService>();
         serviceCollection.AddSingleton<ITrashService, TrashService>();
         serviceCollection.AddSingleton<IPluginConfigurationService, PluginConfigurationService>();
         serviceCollection.AddSingleton<IPluginLogService, PluginLogService>();
+        serviceCollection.AddSingleton<MediaStatisticsUserDataSource>();
         serviceCollection.AddSingleton<IMediaStatisticsService, MediaStatisticsService>();
         serviceCollection.AddSingleton<IArrOrphanProtectionService, ArrOrphanProtectionService>();
         serviceCollection.AddSingleton<IStatisticsCacheService, StatisticsCacheService>();
@@ -154,7 +165,26 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IArrIntegrationService, ArrIntegrationService>();
         serviceCollection.AddSingleton<ISeerrIntegrationService, SeerrIntegrationService>();
         serviceCollection.AddSingleton<IFolderBrowserService, FolderBrowserService>();
-        serviceCollection.AddSingleton<IWatchHistoryService, WatchHistoryService>();
+        serviceCollection.AddSingleton<IWatchHistoryService>(sp => new WatchHistoryService(
+            sp.GetRequiredService<ILibraryManager>(),
+            sp.GetRequiredService<IPluginConfigurationService>(),
+            sp.GetRequiredService<IUserManager>(),
+            sp.GetRequiredService<IUserDataManager>(),
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILogger<WatchHistoryService>>(),
+            sp.GetService<ILinkedChildrenService>())
+        {
+            TitleMetadataCache = sp.GetRequiredService<TitleMetadataCache>(),
+            VirtualItems = sp.GetRequiredService<VirtualItemDetector>(),
+            UseUserAccessQueries = true
+        });
+        serviceCollection.AddSingleton(sp => new TitleMetadataCache(
+            sp.GetService<MediaBrowser.Controller.Configuration.IServerConfigurationManager>(),
+            sp.GetRequiredService<IFileSystem>(),
+            string.IsNullOrEmpty(Plugin.Instance?.DataFolderPath) ? null : Path.Join(Plugin.Instance.DataFolderPath, "title-metadata-v1.json"))
+        {
+            TraktMetadataAvailable = config => sp.GetRequiredService<Services.Trakt.ITraktPersonalSourceService>().IsAvailable(config)
+        });
         serviceCollection.AddSingleton(sp =>
         {
             var dataPath = Plugin.Instance?.DataFolderPath;
@@ -203,7 +233,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             var neural = sp.GetRequiredService<NeuralScoringStrategy>();
             var logger = sp.GetRequiredService<ILogger<EnsembleScoringStrategy>>();
 
-            return new EnsembleScoringStrategy(learned, heuristic, neural, statePath, alphaMin, alphaMax, genrePenaltyFloor, logger);
+            return new EnsembleScoringStrategy(learned, heuristic, neural, statePath, new(alphaMin, alphaMax, genrePenaltyFloor), logger);
         });
         // Always use Ensemble strategy - no user-selectable strategy choice.
         // Ensemble combines all methods (Heuristic + Learned + Neural) for best results.
@@ -231,23 +261,143 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
                 blendBounds,
                 pluginLog,
                 logger,
-                fileSystem);
+                fileSystem)
+            {
+                Resources = sp.GetRequiredService<ResourceBudget>()
+            };
         });
-        serviceCollection.AddSingleton<IRecommendationEngine, Engine>();
+        serviceCollection.AddSingleton<RecommendationChoiceHistory>(CreateRecommendationChoiceHistory);
+        serviceCollection.AddSingleton(sp => new TrainingObservationIdentityStore(
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "training-observation-identities.json"),
+            sp.GetRequiredService<IFileSystem>()));
+        serviceCollection.AddSingleton<IRecommendationEngine>(sp => new Engine(
+            sp.GetRequiredService<IWatchHistoryService>(),
+            sp.GetRequiredService<ILibraryManager>(),
+            sp.GetRequiredService<IPluginConfigurationService>(),
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILogger<Engine>>(),
+            sp.GetRequiredService<IScoringStrategy>(),
+            sp.GetRequiredService<IStrategySelector>(),
+            sp.GetRequiredService<IPerUserEnsembleRegistry>(),
+            sp.GetRequiredService<IDiscoveryFeedbackStore>(),
+            sp.GetService<ILinkedChildrenService>(),
+            sp.GetRequiredService<TitleMetadataCache>())
+        {
+            ChoiceHistory = sp.GetRequiredService<RecommendationChoiceHistory>(),
+            ObservationIdentities = sp.GetRequiredService<TrainingObservationIdentityStore>(),
+            PublicationHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
+            VirtualItems = sp.GetRequiredService<VirtualItemDetector>(),
+            Resources = sp.GetRequiredService<ResourceBudget>(),
+            Coverage = sp.GetRequiredService<MetadataCoverage>()
+        });
         serviceCollection.AddSingleton<IRecommendationCacheService, RecommendationCacheService>();
         serviceCollection.AddSingleton<IUserActivityInsightsService, UserActivityInsightsService>();
         serviceCollection.AddSingleton<IUserActivityCacheService, UserActivityCacheService>();
+        serviceCollection.AddSingleton(sp => new HostedPlaylistInventory(sp.GetRequiredService<ILibraryManager>(), sp.GetRequiredService<IDbContextFactory<JellyfinDbContext>>()));
+        serviceCollection.AddSingleton(sp => new PlaylistExposureHistory(
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "playlist-exposures-v1"),
+            sp.GetRequiredService<IFileSystem>())
+        {
+            RecoverPublished = owner => RecommendationPlaylistService.RecoverExposures(owner, sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned(owner))
+        });
+        serviceCollection.AddSingleton(sp => new PlaylistLibraryServices(sp.GetRequiredService<IPluginConfigurationService>(), sp.GetRequiredService<VirtualItemDetector>())
+        {
+            LinkedChildren = sp.GetService<ILinkedChildrenService>(),
+            ExposureHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
+            OwnedPlaylists = sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned,
+            RecoveryDirectory = Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "jellyfin-helper-playlist-recovery")
+        });
         serviceCollection.AddSingleton<IRecommendationPlaylistService, RecommendationPlaylistService>();
         serviceCollection.AddSingleton<DiscoveryCacheService>();
         serviceCollection.AddSingleton<IDiscoveryFeedbackStore, DiscoveryFeedbackStore>();
         serviceCollection.AddSingleton<VirtualItemDetector>();
-        serviceCollection.AddSingleton<ISeerrDiscoveryService, SeerrDiscoveryService>();
+        serviceCollection.AddSingleton(sp => new SupplementaryTitleMetadataService(
+            sp.GetRequiredService<IArrIntegrationService>(),
+            sp.GetRequiredService<TitleMetadataCache>(),
+            sp.GetRequiredService<Services.Security.ISecretProtector>(),
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILogger<SupplementaryTitleMetadataService>>())
+        {
+            MetadataLanguage = () => sp.GetService<MediaBrowser.Controller.Configuration.IServerConfigurationManager>()?.Configuration?.PreferredMetadataLanguage
+        });
+        serviceCollection.AddSingleton<ISeerrDiscoveryService>(sp => new SeerrDiscoveryService(
+            new(sp.GetRequiredService<System.Net.Http.IHttpClientFactory>(), sp.GetRequiredService<IWatchHistoryService>(), sp.GetRequiredService<IArrIntegrationService>(), sp.GetRequiredService<ILibraryManager>()),
+            new(sp.GetRequiredService<IPerUserEnsembleRegistry>(), sp.GetRequiredService<DiscoveryCacheService>(), sp.GetRequiredService<IDiscoveryFeedbackStore>()),
+            new(sp.GetRequiredService<IPluginLogService>(), sp.GetRequiredService<Services.Security.ISecretProtector>(), sp.GetRequiredService<VirtualItemDetector>(), sp.GetRequiredService<ILogger<SeerrDiscoveryService>>()),
+            new(Localization: sp.GetService<MediaBrowser.Model.Globalization.ILocalizationManager>(), ServerConfiguration: sp.GetService<MediaBrowser.Controller.Configuration.IServerConfigurationManager>(), LinkedChildren: sp.GetService<ILinkedChildrenService>(), TitleMetadataCache: sp.GetRequiredService<TitleMetadataCache>()))
+        {
+            SupplementalMetadata = sp.GetRequiredService<SupplementaryTitleMetadataService>(),
+            Resources = sp.GetRequiredService<ResourceBudget>(),
+            Coverage = sp.GetRequiredService<MetadataCoverage>()
+        });
+
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupHostServices(
+            sp.GetRequiredService<ILibraryManager>(),
+            sp.GetRequiredService<MediaBrowser.Model.IO.IFileSystem>(),
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILoggerFactory>(),
+            sp.GetRequiredService<IMediaStatisticsService>(),
+            sp.GetRequiredService<IStatisticsCacheService>(),
+            sp.GetRequiredService<IGrowthTimelineService>()));
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupExecutionServices(
+            sp.GetRequiredService<ICleanupConfigHelper>(),
+            sp.GetRequiredService<ICleanupTrackingService>(),
+            sp.GetRequiredService<ITrashService>(),
+            sp.GetRequiredService<ILinkRepairService>(),
+            sp.GetRequiredService<ISeerrIntegrationService>(),
+            sp.GetRequiredService<Services.Security.ISecretProtector>()));
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupActivityServices(sp.GetRequiredService<IUserActivityInsightsService>(), sp.GetRequiredService<IUserActivityCacheService>()));
+        serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupRecommendationServices(
+            sp.GetRequiredService<IRecommendationEngine>(),
+            sp.GetRequiredService<IRecommendationCacheService>(),
+            sp.GetRequiredService<IRecommendationPlaylistService>(),
+            sp.GetRequiredService<ISeerrDiscoveryService>(),
+            sp.GetRequiredService<Services.Trakt.ITraktDiscoveryService>()));
 
         // Action filter for surfacing model-binding failures into the plugin log before [ApiController]'s auto-400 short-circuits the request.
         serviceCollection.AddScoped<ModelBindingLogFilter>();
 
         // Rewrites the served index.html so the Discovery script loads without touching the web directory.
         serviceCollection.AddSingleton<IStartupFilter, ScriptInjectionStartupFilter>();
+    }
+
+    private static ISecretProtector CreateSecretProtector(IServiceProvider serviceProvider)
+    {
+        // Registration precedes plugin creation in Jellyfin 12; the persisted path
+        // must be resolved lazily rather than accidentally selecting ephemeral keys.
+        var plugin = Plugin.Instance;
+        using var mutation = plugin?.DataLifecycle.Enter();
+        var keyRingDirectory = ResolveKeyRingDirectory(plugin?.DataFolderPath);
+        var logger = serviceProvider.GetRequiredService<ILogger<SecretProtector>>();
+        if (keyRingDirectory is null)
+        {
+            logger.LogWarning(
+                "[DataProtection] No usable keyring directory under the plugin data path - encrypted secrets will not survive restarts until this is fixed.");
+        }
+
+        IDataProtectionProvider provider = keyRingDirectory is null
+            ? new EphemeralDataProtectionProvider()
+            : DataProtectionProvider.Create(
+                keyRingDirectory,
+                builder =>
+                {
+                    builder.SetApplicationName(PluginApplicationName);
+                    builder.Services.Configure<KeyManagementOptions>(options => options.XmlRepository = new LifecycleKeyRepository(
+                        new FileSystemXmlRepository(keyRingDirectory, serviceProvider.GetRequiredService<ILoggerFactory>()), plugin?.DataLifecycle));
+                });
+
+        return new SecretProtector(provider, logger);
+    }
+
+    /// <summary>Creates bounded observed-choice replay without depending on external providers.</summary>
+    /// <param name="serviceProvider">The plugin's service provider.</param>
+    /// <returns>The scheduled training replay store.</returns>
+    private static RecommendationChoiceHistory CreateRecommendationChoiceHistory(IServiceProvider serviceProvider)
+    {
+        var dataPath = Plugin.Instance?.DataFolderPath;
+        return new RecommendationChoiceHistory(
+            serviceProvider.GetRequiredService<IFileSystem>(),
+            string.IsNullOrEmpty(dataPath) ? null : Path.Join(dataPath, "recommendation-choice-history-v1.json"));
     }
 
     /// <summary>
@@ -304,6 +454,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         DirectoryInfo directory;
         try
         {
+            using var mutation = Plugin.Instance?.EnterDataMutation(Path.Join(dataFolderPath, keyRingSubdirectory, ".key-operation"));
             directory = new DirectoryInfo(Path.Join(dataFolderPath, keyRingSubdirectory));
             directory.Create();
         }
@@ -341,5 +492,30 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         }
 
         return directory;
+    }
+
+    internal sealed class LifecycleKeyRepository(IDeletableXmlRepository inner, PluginDataLifecycle? lifecycle) : IDeletableXmlRepository
+    {
+        /// <inheritdoc />
+        public IReadOnlyCollection<XElement> GetAllElements()
+        {
+            // FileSystemXmlRepository also creates its directory during a read.
+            using var mutation = lifecycle?.Enter();
+            return inner.GetAllElements();
+        }
+
+        /// <inheritdoc />
+        public void StoreElement(XElement element, string friendlyName)
+        {
+            using var mutation = lifecycle?.Enter();
+            inner.StoreElement(element, friendlyName);
+        }
+
+        /// <inheritdoc />
+        public bool DeleteElements(Action<IReadOnlyCollection<IDeletableElement>> chooseElements)
+        {
+            using var mutation = lifecycle?.Enter();
+            return inner.DeleteElements(chooseElements);
+        }
     }
 }

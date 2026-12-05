@@ -1,17 +1,22 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
+using Jellyfin.Plugin.JellyfinHelper.Services.Cleanup;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
@@ -20,6 +25,8 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Services.Security;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Model.Globalization;
@@ -57,7 +64,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <summary>
     ///     Maximum optional detail requests per user. Own-source pre-scores and personal/type/genre lanes share this limit; Trakt retains source order.
     /// </summary>
-    private const int CreditsEnrichmentBudget = 20;
+    internal const int CreditsEnrichmentBudget = 20;
 
     /// <summary>
     ///     Maximum number of cast members to extract per candidate during credits enrichment.
@@ -75,7 +82,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     ///     Per-request timeout for credits enrichment calls, in milliseconds.
     ///     A single slow Seerr response must not stall the entire enrichment pass.
     /// </summary>
-    private const int CreditsEnrichmentTimeoutMs = 8_000;
+    private const int CreditsEnrichmentTimeoutMs = 12_000;
 
     /// <summary>
     ///     Maximum degree of parallelism for metadata enrichment fetches.
@@ -86,13 +93,18 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <summary>
     ///     Per-request timeout for metadata enrichment calls, in milliseconds.
     /// </summary>
-    private const int MetadataEnrichmentTimeoutMs = 8_000;
+    internal const int MetadataEnrichmentTimeoutMs = 12_000;
 
     /// <summary>One shared optional deadline per user for up to twenty details at three-way parallelism.</summary>
-    private const int OptionalMetadataBudgetMs = 15_000;
+    internal const int OptionalMetadataBudgetMs = 25_000;
 
     /// <summary>One separate deadline for mandatory certification metadata; partial results stay fail-closed.</summary>
-    private const int RequiredMetadataBudgetMs = 30_000;
+    internal const int RequiredMetadataBudgetMs = 40_000;
+    internal const int TitleWarmupMaximum = 200;
+    internal const int TitleWarmupBudgetSeconds = 60;
+    private const int MaximumDetailCacheBytes = 8 * 1024 * 1024;
+    private const int MaximumDetailEntryBytes = 256 * 1024;
+    private const int MaximumMetadataFlights = 64;
 
     /// <summary>
     ///     Maximum Jellyfin parental rating value that triggers the child-account discovery path.
@@ -138,8 +150,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private const string PluginInstanceUnavailableMessage = "Plugin instance is not available; skipping.";
 
     private const string MediaTypeMovie = "movie";
+    private const string SeerrMetadataSource = "seerr";
+    private const string RadarrServiceType = "radarr";
+    private const string SonarrServiceType = "sonarr";
 
     private static readonly JsonSerializerOptions JsonOptions = JsonDefaults.Options;
+    private static readonly JsonSerializerOptions DetailCacheOptions = new(JsonDefaults.Options) { WriteIndented = false };
 
     /// <summary>
     ///     Delay between TMDb discovery queries via Seerr to respect rate limits.
@@ -167,10 +183,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private readonly IDiscoveryFeedbackStore _feedbackStore;
     private readonly IPluginLogService _pluginLog;
     private readonly ISecretProtector _secretProtector;
-    private readonly ILogger<SeerrDiscoveryService> _logger;
+    private readonly ILogger _logger;
     private readonly ILocalizationManager? _localization;
     private readonly IServerConfigurationManager? _serverConfiguration;
     private readonly ILinkedChildrenService? _linkedChildren;
+    private readonly TitleMetadataCache? _titleMetadataCache;
 
     /// <summary>
     ///     Cached Seerr user list to avoid re-fetching the full paginated roster on every ResolveSeerrUserIdAsync call (e.g., every frontend request).
@@ -179,9 +196,16 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private readonly Lock _exclusionCacheLock = new();
     private readonly Lock _metadataCacheLock = new();
     private readonly Dictionary<string, CachedMediaDetail> _metadataCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _detailBytes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MetadataDetailFlight> _detailFlights = new(StringComparer.Ordinal);
+    private readonly Channel<byte> _metadataSlots = CreateMetadataSlots();
     private readonly SeerrRequestCoordinator _requestCoordinator = new();
+    private long _detailCacheBytes;
+    private long _detailFetchFailures;
     private IReadOnlyList<SeerrUser>? _cachedSeerrUsers;
     private DateTime _cachedSeerrUsersExpiry = DateTime.MinValue;
+    private string? _cachedSeerrUsersScope;
+    private string? _inflightUserScope;
 
     // Holds the in-flight roster fetch so concurrent callers coalesce onto a single Seerr request
     // instead of each launching their own. Cleared when the fetch completes so the next miss refreshes.
@@ -189,6 +213,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private HashSet<(int TmdbId, string MediaType)>? _cachedExclusions;
     private DateTime _exclusionsExpiry = DateTime.MinValue;
+    private string? _cachedExclusionsScope;
+    private string? _inflightExclusionScope;
 
     // Holds the in-flight exclusion build so concurrent cache misses coalesce onto a single library
     // scan plus Arr roster download instead of each launching their own. Cleared when the build
@@ -198,36 +224,34 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <summary>
     ///     Initializes a new instance of the <see cref="SeerrDiscoveryService"/> class.
     /// </summary>
-    /// <param name="httpClientFactory">The HTTP client factory.</param>
-    /// <param name="watchHistoryService">The watch history service.</param>
-    /// <param name="arrIntegration">The Arr integration service.</param>
-    /// <param name="libraryManager">The Jellyfin library manager, used to exclude titles already in the library.</param>
-    /// <param name="perUserRegistry">The per-user ensemble registry, so discovery scores each user's candidates with that user's own blend, matching how recommendations are scored.</param>
-    /// <param name="cache">The discovery cache service.</param>
-    /// <param name="feedbackStore">The discovery feedback store for training data collection.</param>
-    /// <param name="pluginLog">The plugin log service.</param>
-    /// <param name="secretProtector">Decrypts the stored Seerr API key before it is used for outbound calls.</param>
-    /// <param name="virtualItemDetector">Excludes virtual stub library entries from ownership checks.</param>
-    /// <param name="logger">The logger instance.</param>
-    /// <param name="localization">Jellyfin's rating mapper; missing certification data fails closed for restricted accounts.</param>
-    /// <param name="serverConfiguration">Supplies the same metadata country Jellyfin uses for parental ratings.</param>
-    /// <param name="linkedChildren">Supplies actual BoxSet memberships rather than inferring them from collection names.</param>
+    /// <param name="core">Captured transport, watch and library services.</param>
+    /// <param name="models">User-scoped model and feedback persistence.</param>
+    /// <param name="runtime">Logging, secret protection and virtual-item admission.</param>
+    /// <param name="options">Optional rating, server, membership and metadata services.</param>
     public SeerrDiscoveryService(
-        IHttpClientFactory httpClientFactory,
-        IWatchHistoryService watchHistoryService,
-        IArrIntegrationService arrIntegration,
-        ILibraryManager libraryManager,
-        IPerUserEnsembleRegistry perUserRegistry,
-        DiscoveryCacheService cache,
-        IDiscoveryFeedbackStore feedbackStore,
-        IPluginLogService pluginLog,
-        ISecretProtector secretProtector,
-        VirtualItemDetector virtualItemDetector,
-        ILogger<SeerrDiscoveryService> logger,
-        ILocalizationManager? localization = null,
-        IServerConfigurationManager? serverConfiguration = null,
-        ILinkedChildrenService? linkedChildren = null)
+        SeerrDiscoveryCoreServices core,
+        SeerrDiscoveryModelServices models,
+        SeerrDiscoveryRuntimeServices runtime,
+        SeerrDiscoveryOptionalServices? options = null)
     {
+        ArgumentNullException.ThrowIfNull(core);
+        ArgumentNullException.ThrowIfNull(models);
+        ArgumentNullException.ThrowIfNull(runtime);
+        var httpClientFactory = core.HttpClientFactory;
+        var watchHistoryService = core.WatchHistoryService;
+        var arrIntegration = core.ArrIntegration;
+        var libraryManager = core.LibraryManager;
+        var perUserRegistry = models.PerUserRegistry;
+        var cache = models.Cache;
+        var feedbackStore = models.FeedbackStore;
+        var pluginLog = runtime.PluginLog;
+        var secretProtector = runtime.SecretProtector;
+        var virtualItemDetector = runtime.VirtualItems;
+        var logger = runtime.Logger;
+        var localization = options?.Localization;
+        var serverConfiguration = options?.ServerConfiguration;
+        var linkedChildren = options?.LinkedChildren;
+        var titleMetadataCache = options?.TitleMetadataCache;
         ArgumentNullException.ThrowIfNull(httpClientFactory);
         ArgumentNullException.ThrowIfNull(watchHistoryService);
         ArgumentNullException.ThrowIfNull(arrIntegration);
@@ -254,6 +278,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         _localization = localization;
         _serverConfiguration = serverConfiguration;
         _linkedChildren = linkedChildren;
+        _titleMetadataCache = titleMetadataCache;
     }
 
     /// <summary>
@@ -282,6 +307,219 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <inheritdoc />
     int ISeerrDiscoveryService.MaxVisiblePerUser => MaxVisiblePerUser;
 
+    /// <summary>Gets the optional configured-provider background metadata collector.</summary>
+    internal SupplementaryTitleMetadataService? SupplementalMetadata { get; init; }
+
+    /// <summary>Gets admission for new metadata/scoring work without deleting historical data.</summary>
+    internal ResourceBudget Resources { get; init; } = new();
+
+    /// <summary>Gets optional process-local selection-input diagnostics, separate from historical feedback.</summary>
+    internal MetadataCoverage? Coverage { get; init; }
+
+    /// <summary>Gets the test handoff hook between source capture and coherent roster-cache selection.</summary>
+    internal Action? BeforeRosterCacheSelection { get; init; }
+
+    /// <summary>Gets the internal race-test handoff after a caller joins an existing metadata flight.</summary>
+    internal Action? AfterMetadataFlightJoin { get; init; }
+
+    /// <inheritdoc />
+    public async Task WarmTitleMetadataAsync(CancellationToken cancellationToken)
+    {
+        var current = Plugin.Instance?.Configuration;
+        if (_titleMetadataCache is null || current is null || current.RecommendationsTaskMode == TaskMode.Deactivate)
+        {
+            return;
+        }
+
+        var hasSeerr = !string.IsNullOrWhiteSpace(current.SeerrUrl) && !string.IsNullOrWhiteSpace(current.SeerrApiKey);
+        var hasArr = SupplementalMetadata is not null && (current.GetEffectiveRadarrInstances().Count > 0 || current.GetEffectiveSonarrInstances().Count > 0);
+        if (!hasSeerr && !hasArr)
+        {
+            return;
+        }
+
+        Resources.RequireCapacity();
+
+        var config = new PluginConfiguration
+        {
+            SeerrUrl = current.SeerrUrl,
+            SeerrApiKey = current.SeerrApiKey,
+            SeerrSkipCertificateValidation = current.SeerrSkipCertificateValidation,
+            RecommendationsTaskMode = current.RecommendationsTaskMode,
+            ExcludedLibraries = current.ExcludedLibraries,
+            RadarrInstances = CaptureInstances(current.GetEffectiveRadarrInstances()),
+            SonarrInstances = CaptureInstances(current.GetEffectiveSonarrInstances()),
+            TraktSourcingEnabled = current.TraktSourcingEnabled
+        };
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(TitleWarmupBudgetSeconds));
+        try
+        {
+            var supplemental = hasArr ? WarmSupplementalMetadataAsync(config, budget.Token) : Task.CompletedTask;
+            var seerr = hasSeerr ? WarmSeerrTitleMetadataAsync(config, budget.Token) : Task.CompletedTask;
+            await Task.WhenAll(supplemental, seerr).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            _pluginLog.LogDebug(LogCategory, "Optional title metadata refresh incomplete; using local or cached metadata.", _logger);
+        }
+
+        if (config.RecommendationsTaskMode == TaskMode.Activate && !await _titleMetadataCache.SaveAsync(cancellationToken).ConfigureAwait(false))
+        {
+            _pluginLog.LogDebug(LogCategory, "Title metadata stays in memory; optional persistence was unavailable.", _logger);
+        }
+    }
+
+    private static List<ArrInstanceConfig> CaptureInstances(IReadOnlyList<ArrInstanceConfig> instances)
+        => instances.Select(instance => new ArrInstanceConfig { Url = instance.Url, ApiKey = instance.ApiKey, SkipCertificateValidation = instance.SkipCertificateValidation }).ToList();
+
+    private async Task WarmSupplementalMetadataAsync(PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        var eligible = CaptureMetadataEligibility(config, cancellationToken);
+        await SupplementalMetadata!.WarmAsync(config, eligible, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Func<TitleMetadataSnapshot, bool> CaptureMetadataEligibility(PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        var excluded = CleanupConfigHelper.ParseCommaSeparated(config.ExcludedLibraries);
+        var scope = excluded.Count == 0 ? null : LibraryPathResolver.GetLibraryRootScope(_libraryManager, excluded);
+        var index = new Dictionary<string, List<(TitleMetadataSnapshot Identity, bool Allowed)>>(StringComparer.Ordinal);
+        foreach (var item in (_libraryManager.GetItemList(new InternalItemsQuery { IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series], Recursive = true }) ?? [])
+            .Where(item => item is Movie or Series))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var allowed = !_virtualItemDetector.IsVirtual(item) && (scope is null || LibraryPathResolver.IsAllowed(item.Path, scope));
+            var identity = new TitleMetadataSnapshot
+            {
+                TmdbId = TmdbLibraryMapper.TryGetTmdbId(item, out var id) ? id : 0,
+                MediaType = item is Series ? "tv" : MediaTypeMovie, TvdbId = TitleProviderIdentity.Tvdb(item), ImdbId = TitleProviderIdentity.Imdb(item)
+            };
+            IndexMetadataIdentity(index, identity, allowed);
+        }
+
+        return snapshot =>
+        {
+            var matches = MetadataIdentityKeys(snapshot).Where(index.ContainsKey).SelectMany(key => index[key])
+                .Where(entry => IsLocalMetadataIdentity(entry.Identity, snapshot)).ToArray();
+            // Non-local ARR titles still belong to the optional provider catalog. Only
+            // excluded-only local identities are blocked; a permitted copy wins.
+            return matches.Length == 0 || matches.Any(entry => entry.Allowed);
+        };
+    }
+
+    private static IEnumerable<string> MetadataIdentityKeys(TitleMetadataSnapshot snapshot)
+    {
+        if (snapshot.TmdbId > 0)
+        {
+            yield return string.Create(CultureInfo.InvariantCulture, $"{snapshot.MediaType}:tmdb:{snapshot.TmdbId}");
+        }
+
+        if (snapshot.MediaType == "tv" && snapshot.TvdbId > 0)
+        {
+            yield return string.Create(CultureInfo.InvariantCulture, $"tv:tvdb:{snapshot.TvdbId}");
+        }
+
+        if (TitleProviderIdentity.NormalizeImdb(snapshot.ImdbId) is { } imdb)
+        {
+            yield return $"{snapshot.MediaType}:imdb:{imdb}";
+        }
+    }
+
+    private static void IndexMetadataIdentity(Dictionary<string, List<(TitleMetadataSnapshot Identity, bool Allowed)>> index, TitleMetadataSnapshot identity, bool allowed)
+    {
+        foreach (var key in MetadataIdentityKeys(identity))
+        {
+            if (!index.TryGetValue(key, out var entries))
+            {
+                entries = [];
+                index[key] = entries;
+            }
+
+            entries.Add((identity, allowed));
+        }
+    }
+
+    private static bool IsLocalMetadataIdentity(TitleMetadataSnapshot local, TitleMetadataSnapshot incoming)
+        => (local.MediaType == incoming.MediaType && local.TmdbId > 0 && local.TmdbId == incoming.TmdbId)
+            || (TitleProviderIdentity.Compatible(local, incoming) && TitleProviderIdentity.SharesIdentity(local, incoming));
+
+    private async Task WarmSeerrTitleMetadataAsync(PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        var (baseUri, apiKey) = ValidateSeerrConfig(config.SeerrUrl, _secretProtector.Unprotect(config.SeerrApiKey));
+        var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
+        var language = _titleMetadataCache!.MetadataLanguage;
+        var history = MetadataHistoryKeys(_watchHistoryService.GetAllUserWatchProfiles());
+        var excludedLibraries = CleanupConfigHelper.ParseCommaSeparated(config.ExcludedLibraries);
+        var scope = excludedLibraries.Count == 0 ? null : LibraryPathResolver.GetLibraryRootScope(_libraryManager, excludedLibraries);
+        var libraryItems = (_libraryManager.GetItemList(new InternalItemsQuery
+        {
+            IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series], Recursive = true
+        }) ?? []).Where(item => item is Movie or Series && !_virtualItemDetector.IsVirtual(item)
+                && (scope is null || LibraryPathResolver.IsAllowed(item.Path, scope))).ToArray();
+        var library = TitleProviderIdentity.ResolveTmdbKeys(libraryItems, _titleMetadataCache, config, cancellationToken);
+        var pending = _titleMetadataCache.ReserveRefreshes(config, history.Concat(library), TitleWarmupMaximum, language);
+        var unclaimed = new ConcurrentDictionary<(int TmdbId, string MediaType), byte>(pending.Select(key => new KeyValuePair<(int, string), byte>(key, 0)));
+        var options = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = MetadataEnrichmentParallelism, CancellationToken = cancellationToken
+        };
+        try
+        {
+            await Parallel.ForEachAsync(pending, options, async (key, token) =>
+            {
+                var candidate = new TmdbDiscoverItem { Id = key.TmdbId, MediaType = key.MediaType };
+                var attemptedAt = default(DateTime);
+                var request = new MetadataRequestContext(
+                    language,
+                    () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language, out attemptedAt),
+                    () => _titleMetadataCache.ReleaseDeferredAttempt(config, key.TmdbId, key.MediaType, language, attemptedAt),
+                    () => unclaimed.TryRemove(key, out _),
+                    () => _titleMetadataCache.ReleaseRefreshes(config, [key], language),
+                    () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language, out attemptedAt, requireScoringRefresh: false));
+                await EnrichMetadataRequestAsync(client, baseUri, apiKey, candidate, token, false, request).ConfigureAwait(false);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Once an owner flight claims a reservation, caller cancellation may
+            // release only its wait. A joined scoring caller still needs dispatch.
+            _titleMetadataCache.ReleaseRefreshes(config, unclaimed.Keys, language);
+        }
+    }
+
+    private static (int TmdbId, string MediaType) HistoryTitleKey(WatchedItemInfo row)
+    {
+        if (row.SeriesId is { } parent && parent != Guid.Empty)
+        {
+            return (row.SeriesTmdbId, "tv");
+        }
+
+        if (string.Equals(row.ItemType, "Episode", StringComparison.OrdinalIgnoreCase))
+        {
+            return (0, "tv");
+        }
+
+        return (row.TmdbId, string.Equals(row.ItemType, "Series", StringComparison.OrdinalIgnoreCase) ? "tv" : "movie");
+    }
+
+    private static IEnumerable<(int TmdbId, string MediaType)> MetadataHistoryKeys(IEnumerable<UserWatchProfile> profiles)
+    {
+        var lanes = profiles.Select(profile => profile.WatchedItems.Where(PreferenceBuilder.IsEligibleForPreferenceWeighting)
+            .OrderByDescending(row => row.LastPlayedDate).Select(HistoryTitleKey).Where(key => key.TmdbId > 0).Distinct().ToArray()).ToArray();
+        var maximum = lanes.Select(lane => lane.Length).DefaultIfEmpty(0).Max();
+        for (var rank = 0; rank < maximum; rank++)
+        {
+            foreach (var lane in lanes.Where(lane => lane.Length > rank))
+            {
+                yield return lane[rank];
+            }
+        }
+    }
+
     /// <inheritdoc />
     public async Task GenerateDiscoveryRecommendationsAsync(CancellationToken cancellationToken)
     {
@@ -305,6 +543,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
 
         var dryRun = config.RecommendationsTaskMode == TaskMode.DryRun;
+        var connection = new GenerationConnection(config.SeerrUrl, config.SeerrApiKey, config.SeerrSkipCertificateValidation);
+        var generationSourceScope = UserSourceScope(connection.Configuration);
 
         _pluginLog.LogInfo(
             LogCategory,
@@ -315,16 +555,30 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         // The live provider excludes deleted/disabled accounts. Enabled users without history
         // still need a metadata-only cold-start pool, not fabricated personal preferences.
+        var policyEpoch = (_watchHistoryService as WatchHistoryService)?.PolicyEpoch;
         var activeProfiles = _watchHistoryService.GetAllUserWatchProfiles().ToList();
-
-        if (activeProfiles.Count == 0)
+        var enabledUsers = _watchHistoryService.GetAllUserIds();
+        if (enabledUsers is null)
         {
-            _pluginLog.LogInfo(LogCategory, "No enabled user profiles found. Skipping.", _logger);
+            _pluginLog.LogWarning(LogCategory, "Discovery roster is unavailable; retaining cached pools without generating partial results.", null, _logger);
             return;
         }
 
+        var enabled = enabledUsers.ToHashSet();
+        activeProfiles.RemoveAll(profile => !enabled.Contains(profile.UserId));
+
+        if (activeProfiles.Count == 0)
+        {
+            await ReconcileZeroProfilePoolsAsync(enabledUsers, policyEpoch, dryRun, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var profiledUsers = activeProfiles.Select(profile => profile.UserId).ToHashSet();
+        var unavailableProfiles = enabledUsers.Where(user => !profiledUsers.Contains(user)).Distinct().ToArray();
+
         // Build exclusion set from the Jellyfin library plus the configured Arr instances
-        var excludedTmdbIds = await GetCachedExclusionSetAsync(config, cancellationToken).ConfigureAwait(false);
+        ExclusionCommitStamp? exclusionScope = null;
+        var excludedTmdbIds = await GetScopedCachedExclusionsCoreAsync(config, includeLibrary: true, scope => exclusionScope = scope, cancellationToken).ConfigureAwait(false);
         _pluginLog.LogDebug(
             LogCategory,
             $"Built exclusion set with {excludedTmdbIds.Count} TMDb IDs (library + Arr - per-user dismissed/requested merged later).",
@@ -346,12 +600,21 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         // double-counting training signal.
         var carriedForwardUsers = new HashSet<Guid>();
 
+        foreach (var user in unavailableProfiles)
+        {
+            if (previousByUser.TryGetValue(user, out var priorPool))
+            {
+                allResults.Add(priorPool.Clone());
+                carriedForwardUsers.Add(user);
+            }
+        }
+
         foreach (var profile in activeProfiles)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             var outcome = await TryGenerateForUserAsync(
-                profile, config, excludedTmdbIds, seriesEpisodeCounts, collectionMemberships, cancellationToken).ConfigureAwait(false);
+                profile, config, connection, excludedTmdbIds, seriesEpisodeCounts, collectionMemberships, cancellationToken).ConfigureAwait(false);
 
             switch (outcome.Status)
             {
@@ -362,7 +625,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 case UserGenerationStatus.TransientFailure
                     when previousByUser.TryGetValue(profile.UserId, out var priorPool):
                     // Preserve the user's last-known-good pool; a transient hiccup must not empty their sidebar.
-                    allResults.Add(priorPool);
+                    allResults.Add(priorPool.Clone());
                     carriedForwardUsers.Add(profile.UserId);
                     _pluginLog.LogDebug(
                         LogCategory,
@@ -378,7 +641,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
         }
 
-        // Persist or log
+        await PersistGenerationOutcomeAsync(dryRun, allResults, carriedForwardUsers, excludedTmdbIds, exclusionScope, generationSourceScope, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task PersistGenerationOutcomeAsync(bool dryRun, List<DiscoveryResult> allResults, HashSet<Guid> carriedForwardUsers, HashSet<(int TmdbId, string MediaType)> excludedTmdbIds, ExclusionCommitStamp? exclusionScope, string? generationSourceScope, CancellationToken cancellationToken)
+    {
         if (dryRun)
         {
             _pluginLog.LogInfo(
@@ -388,19 +655,110 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
         else
         {
-            PersistResultsAndRecordFeedback(allResults, carriedForwardUsers);
+            await PersistValidatedResultsAsync(
+                allResults,
+                carriedForwardUsers,
+                snapshots =>
+                {
+                    if (UserSourceScope(Plugin.Instance?.Configuration) != generationSourceScope)
+                    {
+                        throw new IOException("The Seerr source changed before Discovery generation could commit.");
+                    }
+
+                    FilterCarriedPoolsAtCommit(snapshots, carriedForwardUsers, excludedTmdbIds, exclusionScope);
+                },
+                cancellationToken).ConfigureAwait(false);
         }
     }
 
+    private void FilterCarriedPoolsAtCommit(IReadOnlyList<DiscoveryResult> snapshots, HashSet<Guid> carriedUsers, HashSet<(int TmdbId, string MediaType)> excluded, ExclusionCommitStamp? sourceScope)
+    {
+        if (sourceScope is null)
+        {
+            return;
+        }
+
+        var current = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var effective = excluded;
+        if (!IsExclusionCommitStampCurrent(sourceScope))
+        {
+            effective = ExclusionSourceScope(current) == sourceScope.ArrScope ? sourceScope.ArrExclusions : [];
+        }
+
+        // A metadata revision/expiry can invalidate library aliases without
+        // withdrawing still-configured Arr ownership. Never discard both together.
+        foreach (var pool in snapshots.Where(pool => carriedUsers.Contains(pool.UserId)))
+        {
+            pool.Recommendations.RemoveAll(item => effective.Contains((item.TmdbId, NormalizeReconcileMediaType(item.MediaType))));
+        }
+    }
+
+    private async Task ReconcileZeroProfilePoolsAsync(IReadOnlyCollection<Guid>? enabledUsers, long? policyEpoch, bool dryRun, CancellationToken cancellationToken)
+    {
+        if (enabledUsers is null)
+        {
+            _pluginLog.LogWarning(LogCategory, "Discovery roster is unavailable; retaining cached pools while all profiles are deferred.", null, _logger);
+            return;
+        }
+
+        var previous = await _cache.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var enabled = enabledUsers.ToHashSet();
+        var retained = previous.Where(pool => enabled.Contains(pool.UserId)).ToArray();
+        if (dryRun || retained.Length == previous.Count)
+        {
+            return;
+        }
+
+        await _cache.SaveValidatedWithCompletionAsync(
+            retained,
+            _ => Task.CompletedTask,
+            _ =>
+            {
+                if (policyEpoch != (_watchHistoryService as WatchHistoryService)?.PolicyEpoch)
+                {
+                    throw new IOException("The roster changed before zero-profile pool reconciliation could commit.");
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private ExclusionCommitStamp CaptureExclusionCommitStamp(string arrScope, PluginConfiguration config, HashSet<(int TmdbId, string MediaType)> arrExclusions)
+        => new(arrScope, UserSourceScope(config), _titleMetadataCache?.MetadataLanguage, IsTraktAliasSourceAvailable(config), (_watchHistoryService as WatchHistoryService)?.LibraryEpoch, _titleMetadataCache?.CaptureExclusionStamp(), arrExclusions);
+
+    private ExclusionCommitStamp? CaptureExclusionCommitStampIfNeeded(Action<ExclusionCommitStamp>? capture, string arrScope, PluginConfiguration config, HashSet<(int TmdbId, string MediaType)> arrExclusions)
+        => capture is null ? null : CaptureExclusionCommitStamp(arrScope, config, arrExclusions.ToHashSet());
+
+    private static void PublishExclusionCommitStamp(Action<ExclusionCommitStamp>? capture, ExclusionCommitStamp? stamp)
+    {
+        if (stamp is not null)
+        {
+            capture?.Invoke(stamp);
+        }
+    }
+
+    private bool IsTraktAliasSourceAvailable(PluginConfiguration config)
+        => config.TraktSourcingEnabled && (_titleMetadataCache?.TraktMetadataAvailable(config) ?? false);
+
+    private bool IsExclusionCommitStampCurrent(ExclusionCommitStamp stamp)
+    {
+        var current = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        return ExclusionSourceScope(current) == stamp.ArrScope && UserSourceScope(current) == stamp.SeerrScope
+            && _titleMetadataCache?.MetadataLanguage == stamp.Language && IsTraktAliasSourceAvailable(current) == stamp.TraktAvailable
+            && (_watchHistoryService as WatchHistoryService)?.LibraryEpoch == stamp.LibraryEpoch
+            && (_titleMetadataCache?.IsExclusionStampCurrent(stamp.Metadata.GetValueOrDefault()) ?? true);
+    }
+
     /// <inheritdoc />
-    public async Task<int> ReconcileRequestedItemsAsync(Guid jellyfinUserId, CancellationToken cancellationToken)
+    public Task<int> ReconcileRequestedItemsAsync(Guid jellyfinUserId, CancellationToken cancellationToken)
+        => ReconcileRequestedItemsAsync(jellyfinUserId, CaptureSeerrConfiguration(Plugin.Instance?.Configuration), cancellationToken);
+
+    private async Task<int> ReconcileRequestedItemsAsync(Guid jellyfinUserId, PluginConfiguration? config, CancellationToken cancellationToken)
     {
         if (jellyfinUserId == Guid.Empty)
         {
             return 0;
         }
 
-        var config = Plugin.Instance?.Configuration;
         if (config == null
             || string.IsNullOrWhiteSpace(config.SeerrUrl)
             || string.IsNullOrWhiteSpace(config.SeerrApiKey))
@@ -408,7 +766,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return 0;
         }
 
-        var seerrUserId = await ResolveSeerrUserIdAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false);
+        var seerrUserId = await ResolveSeerrUserIdAsync(jellyfinUserId, config, cancellationToken).ConfigureAwait(false);
         if (seerrUserId is not > 0)
         {
             return 0;
@@ -416,12 +774,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         var requestedKeys = await FetchRequestedKeysForSeerrUserAsync(
             config, seerrUserId.Value, cancellationToken).ConfigureAwait(false);
-        if (requestedKeys is null || requestedKeys.Count == 0)
+        if (requestedKeys is null || UserSourceScope(Plugin.Instance?.Configuration) != UserSourceScope(config))
         {
             return 0;
         }
 
-        return await ApplyReconciliationAsync(jellyfinUserId, requestedKeys).ConfigureAwait(false);
+        return await ApplyReconciliationAsync(jellyfinUserId, requestedKeys, UserSourceScope(config), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -429,16 +787,43 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// </summary>
     /// <param name="jellyfinUserId">The Jellyfin user whose cache and feedback are updated.</param>
     /// <param name="requestedKeys">The user's requested (TmdbId, MediaType) keys fetched from Seerr.</param>
+    /// <param name="sourceScope">The captured Seerr source whose feedback may be admitted.</param>
+    /// <param name="cancellationToken">Scheduled-task cancellation, including cache-lock waits.</param>
     /// <returns>The number of cached recommendations newly reconciled.</returns>
     private async Task<int> ApplyReconciliationAsync(
         Guid jellyfinUserId,
-        HashSet<(int TmdbId, string MediaType)> requestedKeys)
+        HashSet<(int TmdbId, string MediaType)> requestedKeys,
+        string? sourceScope,
+        CancellationToken cancellationToken)
     {
-        var userResult = (await _cache.LoadAsync(CancellationToken.None).ConfigureAwait(false)).FirstOrDefault(r => r.UserId.Equals(jellyfinUserId));
-        if (userResult == null || userResult.Recommendations.Count == 0)
+        var userResult = (await _cache.LoadAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(r => r.UserId.Equals(jellyfinUserId));
+        if (UserSourceScope(Plugin.Instance?.Configuration) != sourceScope)
         {
             return 0;
         }
+
+        ObservePreparedRequestSnapshot(jellyfinUserId, requestedKeys, sourceScope);
+
+        var candidates = (userResult?.Recommendations ?? []).Where(rec => rec.TmdbId > 0)
+            .Select(rec => (rec.TmdbId, MediaType: NormalizeReconcileMediaType(rec.MediaType))).ToHashSet();
+        // A rejected receipt remains confirmed work even after fresh generation drops
+        // its card. Retry only against this user's complete current Seerr request set.
+        HashSet<(int TmdbId, string MediaType)> pendingRequests;
+        try
+        {
+            pendingRequests = (_feedbackStore.GetPendingRequestedItems(jellyfinUserId) ?? new HashSet<(int, string)>()).ToHashSet();
+            if (_feedbackStore is DiscoveryFeedbackStore durable)
+            {
+                pendingRequests.UnionWith(durable.GetPreparedRequestItems(jellyfinUserId, sourceScope));
+            }
+        }
+        catch (Exception ex) when (!ex.IsFatal() && ex is not OperationCanceledException)
+        {
+            _pluginLog.LogDebug(LogCategory, $"Reconcile: could not load pending requested items for user {jellyfinUserId}: {ex.Message}", _logger);
+            pendingRequests = new HashSet<(int, string)>();
+        }
+
+        candidates.UnionWith(pendingRequests);
 
         HashSet<(int TmdbId, string MediaType)> alreadyRecorded;
         try
@@ -455,15 +840,20 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
 
         var reconciled = 0;
-        foreach (var rec in userResult.Recommendations)
+        foreach (var key in candidates)
         {
-            (int TmdbId, string MediaType) key = (rec.TmdbId, NormalizeReconcileMediaType(rec.MediaType));
-            if (rec.TmdbId <= 0 || alreadyRecorded.Contains(key) || !requestedKeys.Contains(key))
+            cancellationToken.ThrowIfCancellationRequested();
+            if (UserSourceScope(Plugin.Instance?.Configuration) != sourceScope)
+            {
+                break;
+            }
+
+            if (key.TmdbId <= 0 || (alreadyRecorded.Contains(key) && !pendingRequests.Contains(key)) || !requestedKeys.Contains(key))
             {
                 continue;
             }
 
-            if (await ReconcileSingleItemAsync(jellyfinUserId, key.TmdbId, key.MediaType).ConfigureAwait(false))
+            if (await ReconcileSingleItemAsync(jellyfinUserId, key.TmdbId, key.MediaType, sourceScope, cancellationToken).ConfigureAwait(false))
             {
                 reconciled++;
             }
@@ -480,26 +870,74 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         return reconciled;
     }
 
+    private void ObservePreparedRequestSnapshot(Guid jellyfinUserId, IReadOnlySet<(int TmdbId, string MediaType)> requestedKeys, string? sourceScope)
+    {
+        if (_feedbackStore is not DiscoveryFeedbackStore originalStore)
+        {
+            return;
+        }
+
+        try
+        {
+            originalStore.ObserveCompleteRequestSnapshot(jellyfinUserId, requestedKeys, sourceScope);
+        }
+        catch (Exception exception) when (!exception.IsFatal() && exception is not OperationCanceledException)
+        {
+            _pluginLog.LogWarning(LogCategory, "Unresolved request originals remain retained because their bounded dormancy transition could not complete.", exception, _logger);
+        }
+    }
+
     /// <summary>
-    ///     Records a single reconciled item as requested and marks it in the cache. Side effects use CancellationToken.None so a disconnected caller cannot leave the feedback and cache stores inconsistent.
+    ///     Records durable feedback before marking the cache. Cancellation between the two
+    ///     leaves the authoritative requested set intact; later delivery filters still exclude it.
     /// </summary>
     /// <param name="jellyfinUserId">The owning Jellyfin user.</param>
     /// <param name="tmdbId">The TMDb ID of the item.</param>
     /// <param name="mediaType">The normalized media type.</param>
+    /// <param name="sourceScope">Captured Seerr provenance, rechecked before admitting a receipt.</param>
+    /// <param name="cancellationToken">Scheduled-task cancellation honored by both persistence waits.</param>
     /// <returns><see langword="true"/> when the item was recorded without a fatal failure.</returns>
-    private async Task<bool> ReconcileSingleItemAsync(Guid jellyfinUserId, int tmdbId, string mediaType)
+    private async Task<bool> ReconcileSingleItemAsync(Guid jellyfinUserId, int tmdbId, string mediaType, string? sourceScope, CancellationToken cancellationToken)
     {
         try
         {
+            if (UserSourceScope(Plugin.Instance?.Configuration) != sourceScope)
+            {
+                return false;
+            }
+
             // Record the durable feedback signal before touching the cache. The training signal is
             // the point of reconciliation, and GetRequestedItems reads only the feedback store, so a
             // later cache failure still leaves the item excluded from the view and from regeneration.
             // The reverse order would risk stamping the cache while the durable signal is lost.
-            _feedbackStore.RecordRequested(jellyfinUserId, tmdbId, mediaType);
-            await _cache.MarkAsRequestedAsync(tmdbId, mediaType, jellyfinUserId, CancellationToken.None).ConfigureAwait(false);
+            if (_feedbackStore is DiscoveryFeedbackStore durable
+                && !await durable.ConfirmPreparedForTitleAsync(jellyfinUserId, tmdbId, mediaType, sourceScope, cancellationToken).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            if (UserSourceScope(Plugin.Instance?.Configuration) != sourceScope)
+            {
+                return false;
+            }
+
+            var recorded = _feedbackStore is DiscoveryFeedbackStore original
+                ? await original.RecordRequestedForSourceAsync(jellyfinUserId, tmdbId, mediaType, sourceScope, cancellationToken).ConfigureAwait(false)
+                : await _feedbackStore.RecordRequestedAsync(jellyfinUserId, tmdbId, mediaType, cancellationToken).ConfigureAwait(false);
+            if (!recorded)
+            {
+                return false;
+            }
+
+            if (UserSourceScope(Plugin.Instance?.Configuration) != sourceScope)
+            {
+                return false;
+            }
+
+            await _cache.MarkAsRequestedAsync(tmdbId, mediaType, jellyfinUserId, cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch (Exception ex) when (!ex.IsFatal())
+        catch (Exception ex) when (!ex.IsFatal() && !cancellationToken.IsCancellationRequested)
         {
             _pluginLog.LogDebug(
                 LogCategory,
@@ -547,7 +985,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException or JsonException or ResponseTooLargeException)
         {
             _pluginLog.LogWarning(
                 LogCategory,
@@ -644,7 +1082,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return null;
         }
 
-        var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
         return JsonSerializer.Deserialize<SeerrRequestPage>(json, JsonOptions);
     }
 
@@ -705,6 +1143,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private async Task<UserGenerationOutcome> TryGenerateForUserAsync(
         UserWatchProfile profile,
         PluginConfiguration config,
+        GenerationConnection connection,
         HashSet<(int TmdbId, string MediaType)> excludedTmdbIds,
         IReadOnlyDictionary<Guid, int> seriesEpisodeCounts,
         Lazy<CollectionMembershipResolver.Snapshot?> collectionMemberships,
@@ -713,7 +1152,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         try
         {
             var result = await GenerateForUserAsync(
-                profile, config, excludedTmdbIds, seriesEpisodeCounts, collectionMemberships, cancellationToken).ConfigureAwait(false);
+                profile, config, connection, excludedTmdbIds, seriesEpisodeCounts, collectionMemberships, cancellationToken).ConfigureAwait(false);
 
             return result != null
                 ? new UserGenerationOutcome(UserGenerationStatus.Generated, result)
@@ -734,27 +1173,31 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
     }
 
-    /// <summary>
-    ///     Persists the discovery results and, on success, records the freshly-generated shown items in the
-    ///     feedback store for training-data collection (best-effort per user). Carried-forward pools (retained
-    ///     from a prior run after a transient failure) are persisted but excluded from feedback recording so
-    ///     their items are not counted as shown twice.
-    /// </summary>
-    /// <param name="allResults">All pools to persist: freshly generated plus any carried-forward.</param>
-    /// <param name="carriedForwardUsers">Users whose pool is a carried-forward snapshot, not fresh this run.</param>
-    private void PersistResultsAndRecordFeedback(
-        List<DiscoveryResult> allResults,
-        HashSet<Guid> carriedForwardUsers)
+    private async Task PersistValidatedResultsAsync(List<DiscoveryResult> allResults, HashSet<Guid> carriedForwardUsers, Action<IReadOnlyList<DiscoveryResult>>? beforeCommit, CancellationToken cancellationToken)
     {
-        var persisted = _cache.Save(allResults);
+        var retained = carriedForwardUsers.ToHashSet();
+        var persisted = await _cache.SaveValidatedWithCompletionAsync(
+            allResults,
+            snapshot => CompletePersistedResultsAsync(snapshot, retained),
+            beforeCommit ?? (_ => { }),
+            cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!persisted)
         {
-            _pluginLog.LogWarning(
+            _pluginLog.LogInfo(
                 LogCategory,
-                $"Failed to persist {allResults.Count} user results. Skipping feedback recording to avoid stale training data.",
-                null,
+                $"Discovery persistence/follow-up for {allResults.Count} user results was not confirmed within the wait budget. Admitted writes retain their own completion; rejected or failed writes produce no generation feedback.",
                 _logger);
-            return;
+        }
+    }
+
+    private async Task CompletePersistedResultsAsync(IReadOnlyList<DiscoveryResult> allResults, HashSet<Guid> carriedForwardUsers)
+    {
+        // Completion belongs to the admitted cache writer, not the scheduled caller.
+        // Both optional stores retain their existing bounded waits and writer limits.
+        if (_titleMetadataCache is not null)
+        {
+            await _titleMetadataCache.SaveAsync(CancellationToken.None).ConfigureAwait(false);
         }
 
         _pluginLog.LogInfo(
@@ -774,7 +1217,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             {
                 // Keep the established store contract; RecordShown is now explicitly a generation alias,
                 // never evidence of a viewport impression. The displayed response supplies the exact generation time.
-                _feedbackStore.RecordShown(result.UserId, result.UserName, result.Recommendations);
+                if (!await _feedbackStore.RecordGeneratedAsync(result.UserId, result.UserName, result.Recommendations, result.GeneratedAt, CancellationToken.None).ConfigureAwait(false))
+                {
+                    _pluginLog.LogDebug(LogCategory, $"Optional generation feedback for {result.UserName} was not confirmed within the persistence budget.", _logger);
+                }
             }
             catch (Exception ex) when (!ex.IsFatal())
             {
@@ -787,7 +1233,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     }
 
     /// <inheritdoc />
-    public async Task<SeerrRequestResult> SubmitRequestAsync(
+    public Task<SeerrRequestResult> SubmitRequestAsync(
         int tmdbId,
         string mediaType,
         int? seerrUserId,
@@ -795,7 +1241,18 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         int? profileId,
         string? rootFolder,
         CancellationToken cancellationToken)
+        => SubmitCapturedRequestAsync(new CapturedSubmission(tmdbId, mediaType, seerrUserId, serverId, profileId, rootFolder, RequestSourceScope(Plugin.Instance?.Configuration)), cancellationToken);
+
+    internal static string? RequestSourceScope(PluginConfiguration? configuration) => UserSourceScope(configuration);
+
+    internal async Task<SeerrRequestResult> SubmitCapturedRequestAsync(CapturedSubmission submission, CancellationToken cancellationToken)
     {
+        var tmdbId = submission.TmdbId;
+        var mediaType = submission.MediaType;
+        var seerrUserId = submission.SeerrUserId;
+        var serverId = submission.ServerId;
+        var profileId = submission.ProfileId;
+        var rootFolder = submission.RootFolder;
         if (tmdbId <= 0)
         {
             return new(false, "Invalid TMDb ID.");
@@ -807,7 +1264,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return new(false, "mediaType must be 'movie' or 'tv'.");
         }
 
-        var config = Plugin.Instance?.Configuration;
+        var config = CaptureSeerrConfiguration(Plugin.Instance?.Configuration);
+        if (UserSourceScope(config) != submission.SourceScope)
+        {
+            return new(false, "Seerr configuration changed while the request was being validated. Please retry.");
+        }
+
         if (config == null)
         {
             _pluginLog.LogWarning(LogCategory, PluginInstanceUnavailableMessage, null, _logger);
@@ -843,7 +1305,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
 
         var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
-        var requestParams = new SeerrRequestParams(tmdbId, mediaType, seerrUserId, serverId, profileId, rootFolder);
+        var requestParams = new SeerrRequestParams(tmdbId, mediaType, seerrUserId, serverId, profileId, rootFolder, submission.SourceScope)
+        {
+            BeforeSend = submission.BeforeSend,
+            SendStarted = submission.SendStarted
+        };
         var key = MetadataCacheKey(baseUri, apiKey, $"api/v1/{mediaType}/{tmdbId}");
         return await _requestCoordinator.ExecuteAsync(
             key,
@@ -859,10 +1325,20 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         bool submittedWhileWaiting,
         CancellationToken cancellationToken)
     {
-        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, requestParams.TmdbId, requestParams.MediaType, cancellationToken).ConfigureAwait(false);
+        if (UserSourceScope(Plugin.Instance?.Configuration) != requestParams.SourceScope)
+        {
+            return new(false, "Seerr configuration changed before request submission. Please retry.");
+        }
+
+        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, requestParams.TmdbId, requestParams.MediaType, cancellationToken, cancellationToken).ConfigureAwait(false);
         if (!status.Verified)
         {
             return new SeerrRequestResult(false, status.ErrorMessage ?? "Seerr status check failed. Please try again later.");
+        }
+
+        if (UserSourceScope(Plugin.Instance?.Configuration) != requestParams.SourceScope)
+        {
+            return new(false, "Seerr configuration changed during request verification. Please retry.");
         }
 
         // A successful in-flight POST also proves the duplicate when Seerr's detail projection lags.
@@ -912,19 +1388,31 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 "application/json");
 
             using var request = BuildRequest(HttpMethod.Post, baseUri, "api/v1/request", apiKey, content);
-            using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            p.BeforeSend?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (UserSourceScope(Plugin.Instance?.Configuration) != p.SourceScope)
+            {
+                return new(false, "Seerr configuration changed while original submission evidence was being persisted. Please retry.");
+            }
+
+            p.SendStarted?.Invoke();
+            var (statusCode, body) = await ReadSubmissionResponseAsync(client, request, cancellationToken).ConfigureAwait(false);
 
             // Seerr reports duplicate creates as 409, and TV requests with no new seasons as 202.
             // Neither status alone proves a successful intent; confirm the same title freshly.
-            if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.Accepted)
+            var confirmation = string.Empty;
+            if (statusCode is HttpStatusCode.Conflict or HttpStatusCode.Accepted)
             {
-                var status = await FetchTitleStatusAsync(client, baseUri, apiKey, tmdbId, mediaType, cancellationToken).ConfigureAwait(false);
+                var status = await FetchTitleStatusAsync(client, baseUri, apiKey, tmdbId, mediaType, cancellationToken, cancellationToken).ConfigureAwait(false);
                 if (status.Verified && status.AlreadyRequested)
                 {
                     return SeerrRequestResult.ExistingRequest();
                 }
+
+                confirmation = ExistingRequestDiagnostic(status.Verified);
             }
-            else if (response.IsSuccessStatusCode)
+            else if ((int)statusCode is >= 200 and < 300)
             {
                 var userInfo = seerrUserId is > 0 ? $" (as user #{seerrUserId})" : string.Empty;
                 _pluginLog.LogInfo(
@@ -934,15 +1422,18 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 return new(true, "Request submitted successfully.");
             }
 
-            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             _pluginLog.LogWarning(
                 LogCategory,
-                $"Request failed for TMDb#{tmdbId}: HTTP {(int)response.StatusCode} - {body}",
+                $"Request failed for TMDb#{tmdbId}: HTTP {(int)statusCode} - {confirmation}{body}",
                 null,
                 _logger);
 
-            // The full error body is already logged above for admin diagnostics. Only return a generic status code to the client to avoid leaking internal Seerr server details (hostnames, config paths, stack traces).
-            return new(false, $"Seerr returned HTTP {(int)response.StatusCode}. Check the plugin log for details.");
+            // Duplicate diagnostics use the confirmation outcome, not an unread
+            // response body. Provider details never become a client-facing error.
+            return new(false, $"Seerr returned HTTP {(int)statusCode}. Check the plugin log for details.")
+            {
+                SubmissionUncertain = (int)statusCode >= 500 || statusCode == HttpStatusCode.Accepted
+            };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -955,17 +1446,40 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 $"Request timed out for TMDb#{tmdbId}",
                 ex,
                 _logger);
-            return new(false, "Request timed out.");
+            return new(false, "Request timed out.") { SubmissionUncertain = true };
         }
-        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or JsonException or ResponseTooLargeException)
         {
             _pluginLog.LogWarning(
                 LogCategory,
                 $"Request failed for TMDb#{tmdbId}: {ex.Message}",
                 ex,
                 _logger);
-            return new(false, "Request failed.");
+            return new(false, "Request failed.") { SubmissionUncertain = true };
         }
+    }
+
+    private static string ExistingRequestDiagnostic(bool verified)
+        => verified ? "Title status verified, but no existing request was confirmed." : "Existing-request confirmation could not be verified.";
+
+    private static async Task<(HttpStatusCode Status, string Body)> ReadSubmissionResponseAsync(HttpClient client, HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        var body = response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.Accepted
+            ? string.Empty
+            : await ReadRequestErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
+        // This scope releases exactly once before the independent confirmation GET.
+        return (response.StatusCode, body);
+    }
+
+    private static Task<string> ReadRequestErrorBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.Accepted)
+        {
+            return Task.FromResult(string.Empty);
+        }
+
+        return HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes);
     }
 
     /// <summary>
@@ -1053,9 +1567,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     ///     Fetches the paginated Seerr user list and returns both the user roster and a flag indicating whether all pages were fetched successfully.
     /// </summary>
     private async Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> FetchSeerrUsersInternalAsync(
+        PluginConfiguration? config,
         CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance?.Configuration;
         if (config == null)
         {
             _pluginLog.LogWarning(LogCategory, PluginInstanceUnavailableMessage, null, _logger);
@@ -1093,7 +1607,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             _pluginLog.LogWarning(
                 LogCategory,
@@ -1199,7 +1713,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return (false, null);
         }
 
-        var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
         var pageResult = JsonSerializer.Deserialize<SeerrUserPage>(json, JsonOptions);
         return (true, pageResult);
     }
@@ -1209,8 +1723,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         string serviceType,
         CancellationToken cancellationToken)
     {
-        if (!string.Equals(serviceType, "radarr", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(serviceType, "sonarr", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(serviceType, RadarrServiceType, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(serviceType, SonarrServiceType, StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException($"Unsupported service type '{serviceType}'. Expected 'radarr' or 'sonarr'.", nameof(serviceType));
         }
@@ -1226,7 +1740,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         string serviceType,
         CancellationToken cancellationToken)
     {
-        if (serviceType is not ("radarr" or "sonarr"))
+        if (serviceType is not (RadarrServiceType or SonarrServiceType))
         {
             return ([], true);
         }
@@ -1264,21 +1778,24 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
         try
         {
-            using var listRequest = BuildRequest(HttpMethod.Get, baseUri, $"api/v1/service/{serviceType}", apiKey);
-            using var listResponse = await client.SendAsync(listRequest, cancellationToken).ConfigureAwait(false);
-
-            if (!listResponse.IsSuccessStatusCode)
+            List<SeerrServiceInfo>? servers;
+            using (var listRequest = BuildRequest(HttpMethod.Get, baseUri, $"api/v1/service/{serviceType}", apiKey))
+            using (var listResponse = await client.SendAsync(listRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
             {
-                _pluginLog.LogWarning(
-                    LogCategory,
-                    $"Failed to fetch Seerr {serviceType} services: HTTP {(int)listResponse.StatusCode}.",
-                    null,
-                    _logger);
-                return ([], false);
+                if (!listResponse.IsSuccessStatusCode)
+                {
+                    _pluginLog.LogWarning(
+                        LogCategory,
+                        $"Failed to fetch Seerr {serviceType} services: HTTP {(int)listResponse.StatusCode}.",
+                        null,
+                        _logger);
+                    return ([], false);
+                }
+
+                var listJson = await HttpResponseReader.ReadLimitedAsync(listResponse.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
+                servers = JsonSerializer.Deserialize<List<SeerrServiceInfo>>(listJson, JsonOptions);
             }
 
-            var listJson = await listResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            var servers = JsonSerializer.Deserialize<List<SeerrServiceInfo>>(listJson, JsonOptions);
             if (servers == null || servers.Count == 0)
             {
                 // Successfully fetched but no servers configured
@@ -1300,7 +1817,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             _pluginLog.LogWarning(
                 LogCategory,
@@ -1330,7 +1847,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
             if (detailResponse.IsSuccessStatusCode)
             {
-                var detailJson = await detailResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                var detailJson = await HttpResponseReader.ReadLimitedAsync(detailResponse.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
                 var detail = JsonSerializer.Deserialize<SeerrServiceInfo>(detailJson, JsonOptions);
                 if (detail != null)
                 {
@@ -1352,7 +1869,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or TimeoutException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or TimeoutException or ResponseTooLargeException)
         {
             _pluginLog.LogDebug(
                 LogCategory,
@@ -1362,7 +1879,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     }
 
     /// <inheritdoc />
-    public async Task<int?> ResolveSeerrUserIdAsync(Guid jellyfinUserId, CancellationToken cancellationToken)
+    public Task<int?> ResolveSeerrUserIdAsync(Guid jellyfinUserId, CancellationToken cancellationToken)
+        => ResolveSeerrUserIdAsync(jellyfinUserId, CaptureSeerrConfiguration(Plugin.Instance?.Configuration), cancellationToken);
+
+    private async Task<int?> ResolveSeerrUserIdAsync(Guid jellyfinUserId, PluginConfiguration? configuration, CancellationToken cancellationToken)
     {
         if (jellyfinUserId == Guid.Empty)
         {
@@ -1371,7 +1891,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         try
         {
-            var seerrUsers = await GetCachedSeerrUsersAsync(cancellationToken).ConfigureAwait(false);
+            var seerrUsers = await GetCachedSeerrUsersAsync(configuration, cancellationToken).ConfigureAwait(false);
             if (seerrUsers.Count == 0)
             {
                 // Empty list means either Seerr is unavailable or a partial fetch occurred. Return null - callers on the admin request path (DiscoveryController) treat this as "omit userId" which falls back to the API-key owner.
@@ -1430,7 +1950,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             };
         }
 
-        if (serviceType is not ("radarr" or "sonarr"))
+        if (serviceType is not (RadarrServiceType or SonarrServiceType))
         {
             return new UserRequestPermissionResult
             {
@@ -1662,74 +2182,76 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <summary>
     ///     Returns the Seerr user list from the in-memory TTL cache, refreshing it from the Seerr API if the cache is expired or empty.
     /// </summary>
-    private async Task<IReadOnlyList<SeerrUser>> GetCachedSeerrUsersAsync(CancellationToken cancellationToken)
+    private Task<IReadOnlyList<SeerrUser>> GetCachedSeerrUsersAsync(CancellationToken cancellationToken)
+        => GetCachedSeerrUsersAsync(CaptureSeerrConfiguration(Plugin.Instance?.Configuration), cancellationToken);
+
+    private async Task<IReadOnlyList<SeerrUser>> GetCachedSeerrUsersAsync(PluginConfiguration? config, CancellationToken cancellationToken)
     {
-        // Honor an already-cancelled token before any work. The shared fetch below runs on its own
-        // token so one caller cannot abort it for the others, which means the caller's cancellation
-        // would otherwise go unobserved on a cache hit or a synchronously completed fetch.
         cancellationToken.ThrowIfCancellationRequested();
-
-        // Fast path: check if cache is still valid under lock to ensure atomicity
-        // of the (_cachedSeerrUsers, _cachedSeerrUsersExpiry) pair across threads.
-        lock (_userCacheLock)
-        {
-            if (_cachedSeerrUsers != null && DateTime.UtcNow < _cachedSeerrUsersExpiry)
-            {
-                return _cachedSeerrUsers;
-            }
-        }
-
-        // Slow path: coalesce concurrent callers onto one fetch so a discovery run that fans out over
-        // many users, or a burst of frontend requests, does not stampede Seerr with N parallel roster
-        // reads. The shared fetch runs on its own token so one caller cancelling does not abort it for
-        // the others; each caller still observes its own cancellation while awaiting.
-        Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> fetch;
-        lock (_userCacheLock)
-        {
-            if (_cachedSeerrUsers != null && DateTime.UtcNow < _cachedSeerrUsersExpiry)
-            {
-                return _cachedSeerrUsers;
-            }
-
-            // Reuse an in-flight fetch, but never a settled one: a completed task holds a stale result
-            // (including a failed fetch that must not be cached), so a fresh miss starts a new fetch
-            // rather than replaying the old outcome. This does not depend on the completion cleanup
-            // having run yet, which would otherwise race a caller arriving right after the fetch settles.
-            if (_inflightUserFetch is not { IsCompleted: false })
-            {
-                _inflightUserFetch = StartSeerrUserFetchAsync();
-            }
-
-            fetch = _inflightUserFetch;
-        }
-
-        (IReadOnlyList<SeerrUser> freshUsers, bool complete) = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // The shared fetch has already written a successful, complete result to the cache before completing
-        // (see StartSeerrUserFetchAsync), so once it settles the cache is warm and the fast path above catches
-        // any later caller in this burst. Read the cached copy here so every caller returns the same instance.
-        if (freshUsers.Count > 0 && complete)
-        {
-            lock (_userCacheLock)
-            {
-                if (_cachedSeerrUsers != null && DateTime.UtcNow < _cachedSeerrUsersExpiry)
-                {
-                    return _cachedSeerrUsers;
-                }
-            }
-        }
-
-        // Return empty list for incomplete fetches so callers stay on the retriable "temporarily unavailable" path instead of consuming truncated data that would incorrectly mark users on unfetched pages as "not linked to Seerr".
-        if (!complete)
+        if (config is null || string.IsNullOrWhiteSpace(config.SeerrUrl) || string.IsNullOrWhiteSpace(config.SeerrApiKey)
+            || UserSourceScope(Plugin.Instance?.Configuration) != UserSourceScope(config))
         {
             return [];
         }
 
-        lock (_userCacheLock)
+        var scope = UserSourceScope(config);
+        BeforeRosterCacheSelection?.Invoke();
+
+        while (true)
         {
-            return _cachedSeerrUsers ?? freshUsers;
+            cancellationToken.ThrowIfCancellationRequested();
+            Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> fetch;
+            string? fetchScope;
+            lock (_userCacheLock)
+            {
+                if (UserSourceScope(Plugin.Instance?.Configuration) != scope)
+                {
+                    return [];
+                }
+
+                if (_cachedSeerrUsers is not null && _cachedSeerrUsersScope == scope && DateTime.UtcNow < _cachedSeerrUsersExpiry)
+                {
+                    return _cachedSeerrUsers;
+                }
+
+                // Source changes also share the one background slot. Wait for an older scope
+                // to settle, then retry this scope, rather than launching unbounded old workers.
+                if (_inflightUserFetch is not { IsCompleted: false })
+                {
+                    _inflightUserScope = scope;
+                    _inflightUserFetch = StartSeerrUserFetchAsync(config, scope);
+                }
+
+                fetch = _inflightUserFetch;
+                fetchScope = _inflightUserScope;
+            }
+
+            var (users, complete) = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (fetchScope == scope)
+            {
+                return SelectCurrentRoster(scope, users, complete);
+            }
         }
+    }
+
+    private static string? UserSourceScope(PluginConfiguration? config)
+        => config is null ? null : TitleMetadataCache.SourceDigest(new MetadataSourceScope("seerr-roster", config.SeerrUrl, config.SeerrApiKey), config.SeerrSkipCertificateValidation.ToString());
+
+    private static IReadOnlyList<SeerrUser> SelectCurrentRoster(string? scope, IReadOnlyList<SeerrUser> users, bool complete)
+        => complete && UserSourceScope(Plugin.Instance?.Configuration) == scope ? users : [];
+
+    private static PluginConfiguration? CaptureSeerrConfiguration(PluginConfiguration? config)
+    {
+        if (config is null)
+        {
+            return null;
+        }
+
+        return new PluginConfiguration
+        {
+            SeerrUrl = config.SeerrUrl, SeerrApiKey = config.SeerrApiKey, SeerrSkipCertificateValidation = config.SeerrSkipCertificateValidation
+        };
     }
 
     // Starts a single shared roster fetch, publishes a successful complete result to the cache before the
@@ -1738,9 +2260,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     // second fetch: by the time the task is observably complete the cache is already warm. An incomplete or
     // failed fetch writes nothing, so it stays on the retriable path and is never replayed from a settled task.
     // Runs on its own token so it is not cancelled by any one caller's token.
-    private Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> StartSeerrUserFetchAsync()
+    private Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> StartSeerrUserFetchAsync(PluginConfiguration config, string? scope)
     {
-        Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> fetch = FetchAndCacheSeerrUsersAsync();
+        Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> fetch = FetchAndCacheSeerrUsersAsync(config, scope);
         _ = fetch.ContinueWith(
             _ =>
             {
@@ -1763,9 +2285,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     // Fetches the roster and, on a successful complete read, writes it to the cache before returning, so the
     // cache is warm the instant the shared task is observably complete.
-    private async Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> FetchAndCacheSeerrUsersAsync()
+    private async Task<(IReadOnlyList<SeerrUser> Users, bool Complete)> FetchAndCacheSeerrUsersAsync(PluginConfiguration config, string? scope)
     {
-        (IReadOnlyList<SeerrUser> users, bool complete) = await FetchSeerrUsersInternalAsync(CancellationToken.None).ConfigureAwait(false);
+        (IReadOnlyList<SeerrUser> users, bool complete) = await FetchSeerrUsersInternalAsync(config, CancellationToken.None).ConfigureAwait(false);
 
         // Only cache complete, non-empty results to allow retry on the next call when Seerr is temporarily
         // unavailable or returns partial data.
@@ -1773,10 +2295,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             lock (_userCacheLock)
             {
-                if (_cachedSeerrUsers == null || DateTime.UtcNow >= _cachedSeerrUsersExpiry)
+                if (UserSourceScope(Plugin.Instance?.Configuration) == scope)
                 {
                     _cachedSeerrUsers = users;
                     _cachedSeerrUsersExpiry = DateTime.UtcNow.Add(SeerrUserCacheTtl);
+                    _cachedSeerrUsersScope = scope;
                 }
             }
         }
@@ -1787,13 +2310,17 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private async Task<DiscoveryResult?> GenerateForUserAsync(
         UserWatchProfile profile,
         PluginConfiguration config,
+        GenerationConnection connection,
         HashSet<(int TmdbId, string MediaType)> excludedTmdbIds,
         IReadOnlyDictionary<Guid, int> seriesEpisodeCounts,
         Lazy<CollectionMembershipResolver.Snapshot?> collectionMemberships,
         CancellationToken cancellationToken)
     {
         // Fold in any requests the user made outside discovery before building the exclusion set, so the fresh signal both excludes those items from this run and reaches training.
-        await ReconcileRequestedItemsAsync(profile.UserId, cancellationToken).ConfigureAwait(false);
+        if (config.RecommendationsTaskMode != TaskMode.DryRun)
+        {
+            await ReconcileRequestedItemsAsync(profile.UserId, connection.Configuration, cancellationToken).ConfigureAwait(false);
+        }
 
         var genreCatalogVersion = GenreNormalizer.CatalogVersion;
         var genrePreferences = PreferenceBuilder.BuildGenrePreferenceVector(profile, seriesEpisodeCounts);
@@ -1819,9 +2346,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         // propagate so TryGenerateForUserAsync classifies it as a transient failure and preserves the
         // user's last-known-good pool rather than clearing it. (In practice the global config check at the
         // top of GenerateDiscoveryRecommendationsAsync already guards the common blank-config case.)
-        var (baseUri, apiKey) = ValidateSeerrConfig(config.SeerrUrl, _secretProtector.Unprotect(config.SeerrApiKey));
+        var (baseUri, apiKey) = ValidateSeerrConfig(connection.Url, _secretProtector.Unprotect(connection.ApiKey));
 
-        var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
+        var client = GetSeerrClient(connection.SkipCertificateValidation);
         var allCandidates = new List<TmdbDiscoverItem>();
 
         // Correct: /api/v1/discover/movies/genre/{genreId}?page=1 Correct: /api/v1/discover/movies/language/{language}?page=1 WRONG: /api/v1/discover/movies?genre=16&sortBy=...
@@ -1829,7 +2356,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         // Children retain the age-appropriate retrieval routes; certifications remain authoritative.
         if (isChildAccount)
         {
-            await GatherChildCandidatesAsync(client, baseUri, apiKey, allCandidates, cancellationToken, requireSuccess: topGenres.Count == 0).ConfigureAwait(false);
+            await GatherChildCandidatesAsync(client, baseUri, apiKey, allCandidates, cancellationToken, requireSuccess: true).ConfigureAwait(false);
         }
         else if (topGenres.Count > 0)
         {
@@ -1887,7 +2414,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             UserId = profile.UserId,
             UserName = profile.UserName,
             Recommendations = recommendations,
-            GeneratedAt = DateTime.UtcNow
+            GeneratedAt = DateTime.UtcNow,
+            TargetSeriesShare = MediaTypeBalance.TargetSeriesShare(profile)
         };
     }
 
@@ -1910,6 +2438,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
 
         var fetched = await EnrichRequiredMetadataAsync(client, baseUri, apiKey, candidates, cancellationToken).ConfigureAwait(false);
+        RequireCompleteLocalAdmission(fetched);
         if (candidates.Count > 0 && fetched.EnrichedKeys.Count == 0)
         {
             throw new HttpRequestException("No provider certification metadata could be fetched.");
@@ -1919,6 +2448,25 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         if (!fetched.Complete && candidates.Count == 0)
         {
             throw new HttpRequestException("Certification enrichment was incomplete; no safe replacement pool could be verified.");
+        }
+    }
+
+    /// <summary>
+    ///     Validates the configured Seerr connection used by external candidate scoring, returning the
+    ///     reachable base URL and API key or null when the configuration cannot produce a valid connection.
+    /// </summary>
+    /// <param name="config">The Seerr configuration whose connection must be validated.</param>
+    /// <returns>The validated connection coordinates, or null when validation failed.</returns>
+    private (Uri BaseUri, string ApiKey)? TryResolveExternalSeerrCredentials(PluginConfiguration config)
+    {
+        try
+        {
+            return ValidateSeerrConfig(config.SeerrUrl, _secretProtector.Unprotect(config.SeerrApiKey));
+        }
+        catch (Exception ex) when (ex is UriFormatException or ArgumentException)
+        {
+            _pluginLog.LogWarning(LogCategory, $"External scoring: invalid Seerr configuration: {ex.Message}", logger: _logger);
+            return null;
         }
     }
 
@@ -1935,12 +2483,13 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
 
         var config = Plugin.Instance?.Configuration;
-        if (config is null || string.IsNullOrWhiteSpace(config.SeerrUrl) || string.IsNullOrWhiteSpace(config.SeerrApiKey))
+        if (config is null)
         {
-            // Enrichment and the shared scorer both need a reachable Seerr; without it we cannot score.
-            _pluginLog.LogDebug(LogCategory, "External scoring skipped: Seerr is not configured.", _logger);
+            _pluginLog.LogDebug(LogCategory, "External scoring skipped: plugin configuration is unavailable.", _logger);
             return null;
         }
+
+        RequireExternalScoringCapacity();
 
         var profile = _watchHistoryService.GetUserWatchProfile(jellyfinUserId);
         if (profile is null)
@@ -1963,40 +2512,47 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var genreExposure = PreferenceBuilder.BuildGenreExposureAnalysis(genrePreferences, profile);
         var isChildAccount = profile.MaxParentalRating.HasValue && profile.MaxParentalRating.Value <= ChildAccountMaxParentalRating;
 
-        Uri baseUri;
-        string apiKey;
-        try
-        {
-            (baseUri, apiKey) = ValidateSeerrConfig(config.SeerrUrl, _secretProtector.Unprotect(config.SeerrApiKey));
-        }
-        catch (Exception ex) when (ex is UriFormatException or ArgumentException)
-        {
-            _pluginLog.LogWarning(LogCategory, $"External scoring: invalid Seerr configuration: {ex.Message}", logger: _logger);
-            return null;
-        }
+        var configured = !string.IsNullOrWhiteSpace(config.SeerrUrl) && !string.IsNullOrWhiteSpace(config.SeerrApiKey);
+        var credentials = configured ? TryResolveExternalSeerrCredentials(config) : null;
+        var baseUri = credentials?.BaseUri;
+        var apiKey = credentials?.ApiKey;
 
         // Score external candidates through the same exclusion + parental + quality filter as local
         // ones, so owned titles are never suggested or offered for duplicate requests.
         var mapped = candidates.Select(ToTmdbItem).ToList();
+        ApplyExternalCandidateMetadata(mapped, config);
+
         var mappedCount = mapped.Count;
-        var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
+        var client = credentials.HasValue ? GetSeerrClient(config.SeerrSkipCertificateValidation) : null;
         var enrichedKeys = new HashSet<(int TmdbId, string MediaType)>();
         if (profile.MaxParentalRating.HasValue && profile.MaxParentalRating.Value < ParentalRatingHelper.UnrestrictedThreshold)
         {
+            if (client is null || baseUri is null || apiKey is null)
+            {
+                _pluginLog.LogDebug(LogCategory, "Restricted external discovery withheld: authoritative certification source is unavailable.", _logger);
+                return null;
+            }
+
             var required = await EnrichRequiredMetadataAsync(client, baseUri, apiKey, mapped, cancellationToken).ConfigureAwait(false);
+            RequireCompleteLocalAdmission(required);
             enrichedKeys = required.EnrichedKeys;
             // Fail closed for restricted profiles: without enriched genres the parental blacklist cannot
             // judge, so drop items the enrichment could not reach rather than risk restricted titles.
             mapped.RemoveAll(c => !enrichedKeys.Contains((c.Id, c.MediaType)));
         }
 
-        var sharedExclusions = await GetCachedExclusionSetAsync(config, cancellationToken).ConfigureAwait(false);
-        var userExcluded = BuildUserExclusionSet(profile, sharedExclusions);
+        var sharedExclusions = await GetCachedExclusionsCoreAsync(config, includeLibrary: false, cancellationToken).ConfigureAwait(false);
+        AddCurrentLibraryOwnership(mapped.Select(item => new DiscoveryRecommendation { TmdbId = item.Id, MediaType = item.MediaType, TitleMetadata = item.TitleMetadata }).ToList(), sharedExclusions, cancellationToken);
+        var userExcluded = TryBuildExternalExclusionSet(profile, sharedExclusions);
+        if (userExcluded is null)
+        {
+            return null;
+        }
 
         // Drop anything our own local discovery already recommends to this user, so the Trakt tab never
         // duplicates a title the "For you" tab is already showing. Best-effort: a cache miss or read failure
         // must not break Trakt scoring.
-        await AddOwnRecommendationExclusionsAsync(jellyfinUserId, userExcluded).ConfigureAwait(false);
+        await AddOwnRecommendationExclusionsAsync(jellyfinUserId, userExcluded, cancellationToken).ConfigureAwait(false);
 
         // The Trakt tab preserves Trakt's own ranking, so our soft quality floors (minimum rating, minimum
         // year) must not silently prune what Trakt deliberately surfaced. Disable both for this path by passing
@@ -2074,13 +2630,52 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return new DiscoveryResult { UserId = jellyfinUserId, GeneratedAt = result.GeneratedAt };
         }
 
-        var excluded = ConsumedItemKeys(jellyfinUserId);
+        var excluded = ConsumedItemKeys(jellyfinUserId, out var feedbackAvailable) ?? [];
+        if (!feedbackAvailable)
+        {
+            // Keep the persisted pool intact, but unknown durable exclusions cannot
+            // authorize an unfiltered delivery while the initial read is unavailable.
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+        }
+
+        var libraryEpoch = (_watchHistoryService as WatchHistoryService)?.LibraryEpoch;
+        var ownershipConfig = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var ownershipStamp = CaptureExclusionCommitStamp(ExclusionSourceScope(ownershipConfig), ownershipConfig, []);
+        AddCurrentLibraryOwnership(result.Recommendations, excluded);
+        var targetSeriesShare = result.TargetSeriesShare.HasValue ? CurrentMediaTarget(jellyfinUserId) : null;
+        var feedbackRevision = (_feedbackStore as DiscoveryFeedbackStore)?.ServingRevision;
+        var policyEpoch = (_watchHistoryService as WatchHistoryService)?.PolicyEpoch;
+        var currentFeedback = ConsumedItemKeys(jellyfinUserId, out feedbackAvailable);
+        if (!feedbackAvailable)
+        {
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+        }
+
+        excluded.UnionWith(currentFeedback ?? []);
+
+        policy = CurrentParentalPolicy(jellyfinUserId);
+        if (!policy.Available)
+        {
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+        }
+
+        if (feedbackRevision != (_feedbackStore as DiscoveryFeedbackStore)?.ServingRevision
+            || policyEpoch != (_watchHistoryService as WatchHistoryService)?.PolicyEpoch
+            || libraryEpoch != (_watchHistoryService as WatchHistoryService)?.LibraryEpoch
+            || !IsExclusionCommitStampCurrent(ownershipStamp))
+        {
+            // These cheap versions close the last cross-lookup handoff. A changed
+            // view defers delivery instead of alternating unbounded rereads.
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+        }
+
         var filtered = new DiscoveryResult
         {
             UserId = result.UserId,
             UserName = result.UserName,
             Recommendations = result.Recommendations.Where(recommendation =>
                 IsCertifiedForPolicy(recommendation, policy.MaximumRating, certificationCountry) && !IsConsumed(recommendation, excluded)).ToList(),
+            TargetSeriesShare = targetSeriesShare,
             GeneratedAt = result.GeneratedAt
         };
         if (policy.MaximumRating.HasValue && policy.MaximumRating.Value < ParentalRatingHelper.UnrestrictedThreshold
@@ -2089,19 +2684,152 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             filtered.Recommendations = [];
         }
 
+        if (filtered.TargetSeriesShare.HasValue)
+        {
+            // Balance the visible prefix after current policy/request filtering. Pool
+            // sorting alone would lose the mix when the controllers take their first page.
+            var visible = DiscoverySelection.Select(filtered.Recommendations, MaxVisiblePerUser, targetSeriesShare: filtered.TargetSeriesShare);
+            var keys = visible.Select(item => (item.TmdbId, item.MediaType)).ToHashSet();
+            filtered.Recommendations = visible.Concat(filtered.Recommendations.Where(item => !keys.Contains((item.TmdbId, item.MediaType))
+                && ScoringHelper.IsContentEligible(item.ScoringFeatures) && (!item.IsPersonalized || item.Score >= DiscoverySelection.MinimumPersonalScore))).ToList();
+        }
+
         return filtered;
     }
 
-    private HashSet<(int TmdbId, string MediaType)>? ConsumedItemKeys(Guid jellyfinUserId)
+    private double? CurrentMediaTarget(Guid jellyfinUserId)
     {
+        try
+        {
+            // Reuse the authoritative current library/user boundary. A persisted
+            // generation's profile cannot certify exclusions or taste changes today.
+            return _watchHistoryService.GetCurrentMediaTarget(jellyfinUserId);
+        }
+        catch (Exception ex) when (!ex.IsFatal() && ex is not OperationCanceledException)
+        {
+            _pluginLog.LogDebug(LogCategory, "Current media preference unavailable; retaining eligible candidates without a stale format target.", _logger);
+            return null;
+        }
+    }
+
+    private void AddCurrentLibraryOwnership(List<DiscoveryRecommendation> candidates, HashSet<(int TmdbId, string MediaType)> excluded, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var requested = candidates.Select(item => (item.TmdbId, MediaType: NormalizeReconcileMediaType(item.MediaType))).ToHashSet();
+        var identities = candidates.Select(item => CandidateOwnershipIdentity(item, config)).ToArray();
+        var providerIds = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        void Add(string provider, string id)
+        {
+            if (!providerIds.TryGetValue(provider, out var ids))
+            {
+                ids = [];
+                providerIds[provider] = ids;
+            }
+
+            ids.Add(id);
+        }
+
+        foreach (var metadata in identities)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Add("Tmdb", metadata.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (metadata.TvdbId > 0)
+            {
+                Add("Tvdb", metadata.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+
+            if (metadata.ImdbId is { } imdb)
+            {
+                Add("Imdb", imdb);
+            }
+        }
+
+        try
+        {
+            // Ownership deliberately spans hidden/admin-excluded libraries, but only
+            // identity metadata is read; virtual stubs do not establish ownership.
+            var items = _libraryManager.GetItemList(new InternalItemsQuery
+            {
+                IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series], Recursive = true,
+                HasAnyProviderIds = providerIds.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray())
+            });
+            excluded.UnionWith(TitleProviderIdentity.ResolveTmdbKeys(items.Where(item => !_virtualItemDetector.IsVirtual(item)), _titleMetadataCache, config, cancellationToken).Where(requested.Contains));
+            AddCandidateAliasOwnership(items, identities, excluded, config, cancellationToken);
+        }
+        catch (Exception exception) when (!exception.IsFatal() && exception is not OperationCanceledException)
+        {
+            _pluginLog.LogDebug(LogCategory, "Current Discovery ownership verification unavailable; retaining known request exclusions.", _logger);
+        }
+    }
+
+    private void AddCandidateAliasOwnership(IEnumerable<BaseItem> items, TitleMetadataSnapshot[] identities, HashSet<(int TmdbId, string MediaType)> excluded, PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        foreach (var item in items.Where(item => item is Movie or Series && !_virtualItemDetector.IsVirtual(item)))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (TmdbLibraryMapper.TryGetTmdbId(item, out _))
+            {
+                continue;
+            }
+
+            var alias = new TitleMetadataSnapshot { MediaType = item is Series ? "tv" : MediaTypeMovie, TvdbId = TitleProviderIdentity.Tvdb(item), ImdbId = TitleProviderIdentity.Imdb(item) };
+            var matches = identities.Where(identity => TitleProviderIdentity.Compatible(identity, alias) && TitleProviderIdentity.SharesIdentity(identity, alias))
+                .Select(identity => (identity.TmdbId, identity.MediaType)).Distinct().Take(2).ToArray();
+            if (matches.Length != 1)
+            {
+                continue;
+            }
+
+            // Retained card metadata can locate a copy, but only a unique current
+            // configured alias may establish ownership of its typed title.
+            var current = _titleMetadataCache?.Get(config, 0, alias.MediaType, alias.TvdbId, alias.ImdbId);
+            if (current is not null && (current.TmdbId, current.MediaType) == matches[0])
+            {
+                excluded.Add(matches[0]);
+            }
+        }
+    }
+
+    private TitleMetadataSnapshot CandidateOwnershipIdentity(DiscoveryRecommendation item, PluginConfiguration config)
+    {
+        var type = NormalizeReconcileMediaType(item.MediaType);
+        var exact = _titleMetadataCache?.Get(config, item.TmdbId, type);
+        var supplied = item.TitleMetadata is { } original ? TitleMetadataCache.FreshProjection(original, DateTime.UtcNow) : null;
+        var compatible = supplied is not null && supplied.MediaType == type && (supplied.TmdbId <= 0 || supplied.TmdbId == item.TmdbId)
+            && (exact is null || TitleProviderIdentity.Compatible(exact, supplied));
+        var metadata = exact;
+        if (compatible)
+        {
+            metadata = TitleMetadataMerger.CombineCurrentObservations(exact is null ? [supplied!] : [exact, supplied!], DateTime.UtcNow);
+        }
+
+        return new TitleMetadataSnapshot { TmdbId = item.TmdbId, MediaType = type, TvdbId = metadata?.TvdbId ?? 0, ImdbId = metadata?.ImdbId };
+    }
+
+    private HashSet<(int TmdbId, string MediaType)>? ConsumedItemKeys(Guid jellyfinUserId, out bool available)
+    {
+        available = true;
         HashSet<(int TmdbId, string MediaType)>? excluded = null;
         try
         {
+            // Pending first preserves a receipt across its later durable handoff.
+            var pending = _feedbackStore.GetPendingRequestedItems(jellyfinUserId);
+            if (pending is { Count: > 0 })
+            {
+                excluded = new HashSet<(int TmdbId, string MediaType)>(pending);
+            }
+
             var dismissed = _feedbackStore.GetDismissedItems(jellyfinUserId);
             var requested = _feedbackStore.GetRequestedItems(jellyfinUserId);
             if ((dismissed?.Count ?? 0) > 0 || (requested?.Count ?? 0) > 0)
             {
-                excluded = new HashSet<(int TmdbId, string MediaType)>();
+                excluded ??= new HashSet<(int TmdbId, string MediaType)>();
                 if (dismissed is not null)
                 {
                     excluded.UnionWith(dismissed);
@@ -2115,9 +2843,13 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
+            // This read failed even if another reader recovered the snapshot before
+            // this catch runs. Never reinterpret that failure as a completed read.
+            available = _feedbackStore is not DiscoveryFeedbackStore;
+            var response = available ? "using already collected exclusions" : "withholding this delivery";
             _pluginLog.LogDebug(
                 LogCategory,
-                $"Consumed-item filter unavailable for user {jellyfinUserId}; serving unfiltered: {ex.Message}",
+                $"Consumed-item snapshot unavailable for user {jellyfinUserId}; {response}: {ex.Message}",
                 _logger);
         }
 
@@ -2218,23 +2950,33 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         // 0 / negative / >9999 year, and letting that reach the constructor would throw and sink the whole
         // list. An out-of-range year is treated as no date, so the rest of the item still scores.
         var yearForDate = c.Year is >= 1 and <= 9999 ? c.Year : null;
-        return new TmdbDiscoverItem
+        var item = new TmdbDiscoverItem
         {
             Id = c.TmdbId,
             MediaType = isTv ? "tv" : MediaTypeMovie,
             Title = isTv ? null : c.Title,
             Name = isTv ? c.Title : null,
             GenreIds = [.. c.GenreIds],
-            VoteAverage = c.VoteAverage,
-            Popularity = c.Popularity,
+            SourceGenres = c.SourceGenresFromMetadata ? null : c.SourceGenres?.ToArray(),
+            TitleMetadata = c.TitleMetadata,
+            VoteAverageValue = c.VoteAverageValue,
+            PopularityValue = c.PopularityValue,
             PosterPath = c.PosterPath,
             Overview = c.Overview,
             Adult = c.Adult,
             ReleaseDate = !isTv && yearForDate.HasValue ? new DateTime(yearForDate.Value, 1, 1, 0, 0, 0, DateTimeKind.Utc) : null,
             FirstAirDate = isTv && yearForDate.HasValue ? new DateTime(yearForDate.Value, 1, 1, 0, 0, 0, DateTimeKind.Utc) : null,
+            ReleaseDateFromYear = yearForDate.HasValue,
+            SourceYear = yearForDate,
             TraktSlug = c.TraktSlug,
             SourceRank = c.SourceRank,
         };
+        if (c.SourceGenresFromMetadata)
+        {
+            item.ProjectSourceGenres(c.SourceGenres);
+        }
+
+        return item;
     }
 
     /// <summary>
@@ -2261,9 +3003,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             _pluginLog.LogDebug(LogCategory, $"External scoring uses a metadata-only cold-start prior for {context.Profile.UserName}.", _logger);
         }
 
-        var userStrategy = isPersonalized ? _perUserRegistry.GetEnsembleForUser(context.Profile.UserId) : null;
-        featureContext = featureContext with { FeatureMeans = userStrategy?.LearnedStrategy.GetFeatureMeans() };
-        var preScored = PreScoreCandidates(context, featureContext, userStrategy);
+        var userStrategy = isPersonalized ? ResolveUserScoringEnsemble(context.Profile.UserId) : null;
+        var serving = userStrategy?.CaptureServingSnapshot();
+        featureContext = featureContext with { FeatureMeans = serving?.FeatureMeans };
+        var preScored = PreScoreCandidates(context, featureContext, serving?.Strategy);
         await EnrichOptionalCandidatesAsync(context, preScored, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (GenreNormalizer.CatalogVersion != catalogVersion)
@@ -2281,22 +3024,44 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             };
         }
 
-        var recommendations = FinalScoreCandidates(context, featureContext, userStrategy);
-        return await VerifySelectedTitlesAsync(context, recommendations, cancellationToken).ConfigureAwait(false);
+        var recommendations = FinalScoreCandidates(context, featureContext, serving?.Strategy);
+        var verified = await VerifySelectedTitlesAsync(context, recommendations, cancellationToken).ConfigureAwait(false);
+        Coverage?.RecordDiscovery(verified.Select(item => item.ScoringFeatures).OfType<CandidateFeatures>());
+        return verified;
+    }
+
+    private EnsembleScoringStrategy ResolveUserScoringEnsemble(Guid userId)
+    {
+        try
+        {
+            return _perUserRegistry.GetEnsembleForUser(userId);
+        }
+        catch (RuntimeMemoryPressureException exception)
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, exception.Message, exception);
+        }
     }
 
     private async Task<List<DiscoveryRecommendation>> VerifySelectedTitlesAsync(
         CandidateScoringContext context, List<DiscoveryRecommendation> candidates, CancellationToken cancellationToken)
     {
+        if (context.Client is not { } client || context.BaseUri is not { } baseUri || context.ApiKey is not { } apiKey)
+        {
+            // Library/ARR ownership and parental filtering already ran. A Trakt-only
+            // result remains explicitly unverified by Seerr and cannot authorize a request.
+            return DiscoverySelection.Select(candidates, MaxPoolPerUser, context.RankBasedOrdering, context.RankBasedOrdering ? null : MediaTypeBalance.TargetSeriesShare(context.Profile));
+        }
+
         var inspected = new HashSet<(int, string)>();
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var deadline = Environment.TickCount64 + MetadataEnrichmentTimeoutMs;
-        budget.CancelAfter(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
+        var deadline = Environment.TickCount64 + RequiredMetadataBudgetMs;
+        budget.CancelAfter(TimeSpan.FromMilliseconds(RequiredMetadataBudgetMs));
         using var semaphore = new SemaphoreSlim(MetadataEnrichmentParallelism, MetadataEnrichmentParallelism);
+        var targetSeriesShare = context.RankBasedOrdering ? null : MediaTypeBalance.TargetSeriesShare(context.Profile);
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var selected = DiscoverySelection.Select(candidates, MaxPoolPerUser, context.RankBasedOrdering);
+            var selected = DiscoverySelection.Select(candidates, MaxPoolPerUser, context.RankBasedOrdering, targetSeriesShare);
             var pending = selected.Where(item => inspected.Add((item.TmdbId, item.MediaType))).ToList();
             if (pending.Count == 0)
             {
@@ -2312,7 +3077,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     try
                     {
                         ThrowIfStatusBudgetExpired(budget, deadline);
-                        var status = await FetchTitleStatusAsync(context.Client, context.BaseUri, context.ApiKey, item.TmdbId, item.MediaType, budget.Token).ConfigureAwait(false);
+                        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, item.TmdbId, item.MediaType, cancellationToken, budget.Token).ConfigureAwait(false);
                         return (Item: item, Status: status);
                     }
                     finally
@@ -2358,14 +3123,19 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         string apiKey,
         int tmdbId,
         string mediaType,
+        CancellationToken callerCancellation,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
+        var admitted = false;
         try
         {
+            await _metadataSlots.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
+            admitted = true;
             using var request = BuildRequest(HttpMethod.Get, baseUri, $"api/v1/{mediaType}/{tmdbId}", apiKey);
+            request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, callerCancellation);
             timeout.Token.ThrowIfCancellationRequested();
             using var response = await client.SendAsync(request, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -2373,14 +3143,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 return new SeerrTitleStatus { ErrorMessage = $"Seerr status check failed: HTTP {(int)response.StatusCode}. Please try again later." };
             }
 
-            var json = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, timeout.Token, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
             return SeerrTitleStatus.Parse(json, tmdbId, mediaType);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or TimeoutException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or TimeoutException or ResponseTooLargeException)
         {
             _pluginLog.LogDebug(LogCategory, $"Seerr status check failed for {mediaType}#{tmdbId}: {ex.Message}", _logger);
             return new SeerrTitleStatus
@@ -2390,11 +3160,19 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     : "Seerr status check failed. Please try again later."
             };
         }
+        finally
+        {
+            if (admitted)
+            {
+                _metadataSlots.Writer.TryWrite(0);
+            }
+        }
     }
 
     private static bool HasPersonalPreferences(CandidateScoringContext context, ExternalCandidateFeatureBuilder.UserContext user)
         => context.GenrePreferences.Count > 0 || context.PreferredPeople.Count > 0
-            || user.Franchises.Count > 0 || user.Tags.Count > 0 || user.Studios.Count > 0;
+            || user.Franchises.Count > 0 || user.Tags.Count > 0 || user.Studios.Count > 0
+            || user.HasPeoplePreferences || user.HasWriterPreferences || user.Countries.Count > 0;
 
     private ExternalCandidateFeatureBuilder.Context PrepareFeatureContext(CandidateScoringContext context, ExternalCandidateFeatureBuilder.UserContext user, IReadOnlyList<double>? means, int catalogVersion)
     {
@@ -2416,18 +3194,119 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private void ApplyCachedCandidateMetadata(CandidateScoringContext context)
     {
-        foreach (var candidate in context.Candidates.Where(candidate => !candidate.MetadataFetchAttempted))
+        var baseUri = context.BaseUri;
+        var apiKey = context.ApiKey;
+        var config = CachedCandidateConfiguration(baseUri, apiKey);
+        var language = _serverConfiguration?.Configuration?.PreferredMetadataLanguage;
+        var scopeConfig = baseUri is not null && apiKey is not null ? config ?? CurrentMetadataConfiguration(baseUri, apiKey) : null;
+        var scope = scopeConfig is null ? null : TitleMetadataCache.SeerrScope(scopeConfig, language);
+        foreach (var candidate in context.Candidates)
         {
-            var detail = CachedDetail(MetadataCacheKey(context.BaseUri, context.ApiKey, MetadataPath(candidate)));
+            if (_titleMetadataCache is not null && config is not null)
+            {
+                ApplySharedCandidateMetadata(candidate, config, language);
+            }
+
+            var detail = candidate.MetadataFetchAttempted || baseUri is null || apiKey is null ? null : CachedDetail(MetadataCacheKey(baseUri, apiKey, MetadataPath(candidate, language)));
             if (detail is not null)
             {
                 candidate.MetadataFetchAttempted = true;
-                candidate.MetadataFetchSucceeded = ApplyFetchedDetail(candidate, detail);
+                candidate.MetadataFetchSucceeded = ApplyCachedDetail(candidate, detail, scope);
             }
         }
     }
 
-    private static List<TmdbDiscoverItem> PreScoreCandidates(CandidateScoringContext context, ExternalCandidateFeatureBuilder.Context features, EnsembleScoringStrategy? strategy)
+    private PluginConfiguration? CachedCandidateConfiguration(Uri? baseUri, string? apiKey)
+    {
+        if (_titleMetadataCache is null)
+        {
+            return null;
+        }
+
+        if (baseUri is not null && apiKey is not null)
+        {
+            return CurrentMetadataConfiguration(baseUri, apiKey);
+        }
+
+        return Plugin.Instance?.Configuration;
+    }
+
+    private void ApplyExternalCandidateMetadata(IReadOnlyList<TmdbDiscoverItem> candidates, PluginConfiguration configuration)
+    {
+        if (_titleMetadataCache is null)
+        {
+            return;
+        }
+
+        var language = _serverConfiguration?.Configuration?.PreferredMetadataLanguage;
+        foreach (var candidate in candidates)
+        {
+            ApplySharedCandidateMetadata(candidate, configuration, language);
+        }
+    }
+
+    private void ApplySharedCandidateMetadata(TmdbDiscoverItem candidate, PluginConfiguration config, string? language)
+    {
+        var original = candidate.TitleMetadata;
+        var alias = _titleMetadataCache!.CurrentProjection(config, original, language);
+        candidate.TitleMetadata = alias;
+        var cached = _titleMetadataCache.GetForLanguage(config, candidate.Id, candidate.MediaType, 0, null, language);
+        var compatible = alias is not null && alias.MediaType == candidate.MediaType && (alias.TmdbId <= 0 || alias.TmdbId == candidate.Id)
+            && (cached is null || TitleProviderIdentity.Compatible(cached, alias));
+        if (original is not null && !compatible)
+        {
+            candidate.ProjectSourceGenres(null);
+            candidate.TitleMetadata = null;
+            candidate.KnownKeywords = null;
+        }
+
+        if (compatible)
+        {
+            var supplement = _titleMetadataCache.GetForLanguage(config, candidate.Id, candidate.MediaType, alias!.TvdbId, alias.ImdbId, language);
+            if (supplement is not null)
+            {
+                cached = TitleMetadataMerger.CombineCurrentObservations(cached is null ? [supplement] : [cached, supplement], DateTime.UtcNow);
+            }
+        }
+
+        ApplyCachedSnapshot(candidate, cached);
+    }
+
+    private static void ApplyCachedSnapshot(TmdbDiscoverItem candidate, TitleMetadataSnapshot? cached)
+    {
+        candidate.TitleMetadata = TitleMetadataMerger.CombineCurrentObservations(new[] { cached, candidate.TitleMetadata }.OfType<TitleMetadataSnapshot>().ToArray(), DateTime.UtcNow);
+        if (candidate.TitleMetadata?.Credits is { } credits && credits.TmdbId == candidate.Id && credits.MediaType == candidate.MediaType)
+        {
+            SetCandidateCredits(candidate, credits);
+        }
+        else
+        {
+            SetCandidateCredits(candidate, null);
+        }
+
+        TitleMetadataSnapshot? seerr = null;
+        if (candidate.TitleMetadata is { } metadata)
+        {
+            seerr = TitleMetadataMerger.Observations(metadata).FirstOrDefault(observation => observation.Source == SeerrMetadataSource);
+        }
+
+        var projected = seerr is not null && ProjectWinningSeerrGenres(candidate, seerr.ObservationScope);
+        if (!projected)
+        {
+            candidate.ProjectGenreIds(!candidate.HasIndependentGenreIds && candidate.TitleMetadata?.GenreIds is { } genreIds ? genreIds : null);
+        }
+
+        // Projection is authoritative even when a formerly present field expired.
+        // Only independently supplied input labels survive a missing projection.
+        candidate.ProjectSourceGenres(candidate.TitleMetadata?.SourceGenres is { } labels ? labels : null);
+
+        if (seerr is null || !ProjectWinningSeerrKeywords(candidate, seerr.ObservationScope))
+        {
+            candidate.KnownKeywords = candidate.TitleMetadata?.Keywords?.ToList();
+        }
+    }
+
+    private static List<TmdbDiscoverItem> PreScoreCandidates(CandidateScoringContext context, ExternalCandidateFeatureBuilder.Context features, IScoringStrategy? strategy)
     {
         // Phase 1: pre-score all candidates, including any reusable provider metadata already in cache.
         var preScored = new List<(TmdbDiscoverItem Item, double Score)>(context.Candidates.Count);
@@ -2455,6 +3334,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private async Task EnrichOptionalCandidatesAsync(CandidateScoringContext context, List<TmdbDiscoverItem> ordered, CancellationToken cancellationToken)
     {
+        if (context.Client is null || context.BaseUri is null || context.ApiKey is null)
+        {
+            return;
+        }
+
         var inspected = context.RankBasedOrdering
             ? ordered.Where(candidate => CanFinalScore(context, candidate)).Take(CreditsEnrichmentBudget).ToList()
             : PersonalDiscoveryRetrieval.DetailFrontier(ordered.Where(candidate => CanFinalScore(context, candidate)), CreditsEnrichmentBudget);
@@ -2489,18 +3373,28 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private async Task FetchOptionalDetailsAsync(CandidateScoringContext context, List<TmdbDiscoverItem> candidates, CancellationToken cancellationToken)
     {
+        if (context.Client is not { } client || context.BaseUri is not { } baseUri || context.ApiKey is not { } apiKey)
+        {
+            return;
+        }
+
         if (context.PreferredPeople.Count > 0)
         {
-            await EnrichTopCandidatesWithCreditsAsync(context.Client, context.BaseUri, context.ApiKey, candidates, cancellationToken).ConfigureAwait(false);
+            await EnrichTopCandidatesWithCreditsAsync(client, baseUri, apiKey, candidates, cancellationToken).ConfigureAwait(false);
         }
         else
         {
-            await EnrichCandidatesWithMetadataAsync(context.Client, context.BaseUri, context.ApiKey, candidates, cancellationToken).ConfigureAwait(false);
+            await EnrichCandidatesWithMetadataAsync(client, baseUri, apiKey, candidates, cancellationToken).ConfigureAwait(false);
         }
     }
 
     private async Task EnrichRankedCandidatesAsync(CandidateScoringContext context, List<TmdbDiscoverItem> ordered, CancellationToken cancellationToken)
     {
+        if (context.Client is not { } client || context.BaseUri is not { } baseUri || context.ApiKey is not { } apiKey)
+        {
+            return;
+        }
+
         var requests = 0;
         while (requests < CreditsEnrichmentBudget)
         {
@@ -2515,7 +3409,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
 
             requests += pending.Count;
-            await EnrichCandidatesWithMetadataAsync(context.Client, context.BaseUri, context.ApiKey, pending, cancellationToken).ConfigureAwait(false);
+            await EnrichCandidatesWithMetadataAsync(client, baseUri, apiKey, pending, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -2548,14 +3442,15 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         return pending;
     }
 
-    private static List<DiscoveryRecommendation> FinalScoreCandidates(CandidateScoringContext context, ExternalCandidateFeatureBuilder.Context featureContext, EnsembleScoringStrategy? userStrategy)
+    private static List<DiscoveryRecommendation> FinalScoreCandidates(CandidateScoringContext context, ExternalCandidateFeatureBuilder.Context featureContext, IScoringStrategy? userStrategy)
     {
         // Phase 3: score all age-eligible candidates, including those outside optional enrichment.
         // Only the selected pool is checked for current Seerr status afterward.
         var scored = new List<(TmdbDiscoverItem Item, CandidateFeatures Features, double Score, bool Personalized)>(context.Candidates.Count);
+        var minimumYear = context.RankBasedOrdering ? 0 : ComputeMinYear(context.AvgYear, context.Profile.MaxParentalRating is <= ChildAccountMaxParentalRating);
         foreach (var candidate in context.Candidates)
         {
-            if (!CanFinalScore(context, candidate))
+            if (!CanFinalScore(context, candidate) || !PassesYearFilter(candidate, minimumYear))
             {
                 continue;
             }
@@ -2600,6 +3495,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private static bool HasCandidatePersonalEvidence(TmdbDiscoverItem candidate, CandidateFeatures features, ExternalCandidateFeatureBuilder.Context context)
         => features.HasGenreEvidence
             || (context.PreferredPeople.Count > 0 && candidate.KnownPeople is not null)
+            || (context.User.HasPeoplePreferences && features.HasPeopleMetadata == true && features.IsExternalFeatureKnown(FeatureIndex.PeopleSimilarity))
+            || (context.User.HasPeoplePreferences && features.HasBillingMetadata == true && features.IsExternalFeatureKnown(FeatureIndex.BillingWeightedPeople))
+            || (context.User.HasWriterPreferences && features.HasWriterMetadata == true && features.IsExternalFeatureKnown(FeatureIndex.WriterAffinity))
+            || (context.User.Countries.Count > 0 && features.IsExternalFeatureKnown(FeatureIndex.ProductionLocationAffinity))
             || (context.User.Tags.Count > 0 && features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity))
             || (context.User.Studios.Count > 0 && features.IsExternalFeatureKnown(FeatureIndex.StudioMatch))
             || (HasCollectionPreference(context) && features.IsExternalFeatureKnown(FeatureIndex.FranchiseAffinity));
@@ -2641,7 +3540,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
     }
 
-    private static double ScoreExternalCandidate(CandidateFeatures features, EnsembleScoringStrategy? strategy)
+    private static double ScoreExternalCandidate(CandidateFeatures features, IScoringStrategy? strategy)
         => strategy is not null ? strategy.Score(features) : EngineConstants.ComputeColdStartPrior(features.CombinedCriticScore, features.RecencyScore, features.PopularityScore);
 
     /// <summary>Retrieves public popular/trending titles without requiring personal history or changing account filters.</summary>
@@ -2701,6 +3600,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         ExternalCandidateFeatureBuilder.UserContext? userContext = null)
     {
         var genres = TmdbGenreMap.ToJellyfinGenres(item.GenreIds);
+        if (genres.Count == 0 && item.SourceGenres is { } sourceGenres)
+        {
+            genres = GenreNormalizer.Set(sourceGenres).ToList();
+        }
+
         var (reasonKey, relatedInfo) = genrePreferences is null
             ? DetermineReason(features, item, topGenres, preferredPeople)
             : DetermineReasonFromPreferences(features, item, genrePreferences, preferredPeople);
@@ -2721,9 +3625,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 ? "tv"
                 : MediaTypeMovie,
             Title = item.DisplayTitle,
-            Year = item.EffectiveReleaseDate?.Year,
+            Year = item.EffectiveReleaseDate?.Year ?? item.SourceYear,
             Score = score,
             ScoringFeatures = features.Copy(),
+            TitleMetadata = item.TitleMetadata,
             CertificationScore = item.CertificationScore,
             CertificationPolicyCountry = item.CertificationPolicyCountry,
             ReasonKey = reasonKey,
@@ -2731,8 +3636,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             RelatedInfo = relatedInfo,
             Genres = genres,
             TmdbRating = item.VoteAverage,
+            HasRatingMetadata = item.HasRatingMetadata,
             // Raw TMDb popularity carried through so RecordShown can persist it for training.
             Popularity = item.Popularity,
+            HasPopularityMetadata = item.HasPopularityMetadata,
             PosterPath = item.PosterPath,
             Overview = item.Overview,
             AlreadyRequested = false,
@@ -2786,7 +3693,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     }
 
     /// <summary>
-    ///     Runs genre/language retrieval; personal provider-title routes replace, rather than add to, the two page-2 variety slots.
+    ///     Runs bounded genre/language retrieval plus at most two supported family lanes beyond the ordinary theme seeds.
     /// </summary>
     private async Task GatherNormalCandidatesAsync(
         HttpClient client,
@@ -2803,7 +3710,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         foreach (var genreId in movieGenreIds)
         {
             var items = await ExecuteDiscoverQueryAsync(
-                client, baseUri, apiKey, $"api/v1/discover/movies/genre/{genreId}?page=1", cancellationToken).ConfigureAwait(false);
+                client, baseUri, apiKey, $"api/v1/discover/movies/genre/{genreId}?page=1", cancellationToken, requireSuccess: true).ConfigureAwait(false);
             allCandidates.AddRange(items);
         }
 
@@ -2812,13 +3719,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             // Custom or newly localized genres must not leave retrieval empty; metadata can resolve new aliases before scoring.
             await GatherColdStartCandidatesAsync(client, baseUri, apiKey, allCandidates, cancellationToken).ConfigureAwait(false);
-            return;
         }
 
         foreach (var genreId in tvGenreIds)
         {
             var items = await ExecuteDiscoverQueryAsync(
-                client, baseUri, apiKey, $"api/v1/discover/tv/genre/{genreId}?page=1", cancellationToken).ConfigureAwait(false);
+                client, baseUri, apiKey, $"api/v1/discover/tv/genre/{genreId}?page=1", cancellationToken, requireSuccess: true).ConfigureAwait(false);
             StampMediaType(items, "tv");
             allCandidates.AddRange(items);
         }
@@ -2834,16 +3740,22 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             await GatherVarietyCandidatesAsync(client, baseUri, apiKey, ("tv", tvGenreIds[0]), personal.Seeds, allCandidates, cancellationToken).ConfigureAwait(false);
         }
 
+        foreach (var lane in personal.Seeds.Where(pair => pair.Key.Contains(':', StringComparison.Ordinal)).Take(2))
+        {
+            var type = lane.Key.Split(':')[0];
+            await GatherSeedCandidatesAsync(client, baseUri, apiKey, type, lane.Value, allCandidates, cancellationToken).ConfigureAwait(false);
+        }
+
         // Query C: Language-based discovery if user has clear preference.
         // primaryLanguage is already validated as ISO 639-1 by GetPrimaryLanguageForDiscovery.
         if (!string.IsNullOrEmpty(primaryLanguage))
         {
             var langMovies = await ExecuteDiscoverQueryAsync(
-                client, baseUri, apiKey, $"api/v1/discover/movies/language/{primaryLanguage}?page=1", cancellationToken).ConfigureAwait(false);
+                client, baseUri, apiKey, $"api/v1/discover/movies/language/{primaryLanguage}?page=1", cancellationToken, requireSuccess: true).ConfigureAwait(false);
             allCandidates.AddRange(langMovies);
 
             var langTv = await ExecuteDiscoverQueryAsync(
-                client, baseUri, apiKey, $"api/v1/discover/tv/language/{primaryLanguage}?page=1", cancellationToken).ConfigureAwait(false);
+                client, baseUri, apiKey, $"api/v1/discover/tv/language/{primaryLanguage}?page=1", cancellationToken, requireSuccess: true).ConfigureAwait(false);
             StampMediaType(langTv, "tv");
             allCandidates.AddRange(langTv);
         }
@@ -2875,6 +3787,18 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         candidates.AddRange(items);
     }
 
+    private async Task GatherSeedCandidatesAsync(HttpClient client, Uri baseUri, string apiKey, string mediaType, int seed, List<TmdbDiscoverItem> candidates, CancellationToken cancellationToken)
+    {
+        var items = await ExecuteDiscoverQueryAsync(client, baseUri, apiKey, $"api/v1/{mediaType}/{seed}/recommendations?page=1", cancellationToken).ConfigureAwait(false);
+        StampMediaType(items, mediaType);
+        foreach (var item in items)
+        {
+            item.PersonalSeedKey = $"{mediaType}:{seed}";
+        }
+
+        candidates.AddRange(items);
+    }
+
     /// <summary>
     ///     Builds the per-user exclusion set by merging the shared library exclusions with the user's dismissed and previously requested items (best-effort; failures are logged).
     /// </summary>
@@ -2885,6 +3809,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var userExcluded = new HashSet<(int TmdbId, string MediaType)>(excludedTmdbIds);
         try
         {
+            var pending = _feedbackStore.GetPendingRequestedItems(profile.UserId);
+            if (pending is not null)
+            {
+                userExcluded.UnionWith(pending);
+            }
+
             var dismissed = _feedbackStore.GetDismissedItems(profile.UserId);
             var requested = _feedbackStore.GetRequestedItems(profile.UserId);
             if (dismissed.Count > 0 || requested.Count > 0)
@@ -2895,6 +3825,13 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
+            if (_feedbackStore is DiscoveryFeedbackStore)
+            {
+                // The outer generation boundary retains the previous pool. Never
+                // publish fresh candidates against an unknown existing feedback file.
+                throw;
+            }
+
             _pluginLog.LogDebug(
                 LogCategory,
                 $"Could not load dismissed/requested items for user {profile.UserName}: {ex.Message}",
@@ -2904,15 +3841,30 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         return userExcluded;
     }
 
+    private HashSet<(int TmdbId, string MediaType)>? TryBuildExternalExclusionSet(UserWatchProfile profile, HashSet<(int TmdbId, string MediaType)> shared)
+    {
+        try
+        {
+            return BuildUserExclusionSet(profile, shared);
+        }
+        catch (IOException ex) when (_feedbackStore is DiscoveryFeedbackStore)
+        {
+            // Provider fetches succeeded. Local evidence unavailability is retryable
+            // here and must not poison Trakt's shared provider-failure backoff.
+            _pluginLog.LogWarning(LogCategory, "External scoring deferred: local feedback evidence is unavailable.", ex, _logger);
+            return null;
+        }
+    }
+
     // Folds the user's own currently-cached local discovery recommendations into an exclusion set, so an
     // external source (Trakt) never surfaces a title the "For you" tab already shows. Keyed on
     // (TmdbId, lowercased MediaType) to match DeduplicateAndFilter's exclusion lookup. Best-effort: any read
     // failure leaves the set untouched rather than aborting external scoring.
-    private async Task AddOwnRecommendationExclusionsAsync(Guid jellyfinUserId, HashSet<(int TmdbId, string MediaType)> userExcluded)
+    private async Task AddOwnRecommendationExclusionsAsync(Guid jellyfinUserId, HashSet<(int TmdbId, string MediaType)> userExcluded, CancellationToken cancellationToken)
     {
         try
         {
-            var ownResult = (await _cache.LoadAsync(CancellationToken.None).ConfigureAwait(false))
+            var ownResult = (await _cache.LoadAsync(cancellationToken).ConfigureAwait(false))
                 .FirstOrDefault(r => r.UserId.Equals(jellyfinUserId));
             if (ownResult is null)
             {
@@ -2925,7 +3877,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 userExcluded.Add((rec.TmdbId, mediaType));
             }
         }
-        catch (Exception ex) when (!ex.IsFatal())
+        catch (Exception ex) when (!ex.IsFatal() && !cancellationToken.IsCancellationRequested)
         {
             _pluginLog.LogDebug(
                 LogCategory,
@@ -2956,7 +3908,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     LogCategory,
                     $"Query returned HTTP {(int)response.StatusCode}: {queryPath}",
                     _logger);
-                if (requireSuccess)
+                if (requireSuccess || response.StatusCode != HttpStatusCode.NotFound)
                 {
                     response.EnsureSuccessStatusCode();
                 }
@@ -2964,15 +3916,15 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 return [];
             }
 
-            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var json = await HttpResponseReader.ReadLimitedAsync(response.Content, cancellationToken, HttpResponseReader.MetadataMaxBytes).ConfigureAwait(false);
             var page = JsonSerializer.Deserialize<TmdbDiscoverResponse>(json, JsonOptions);
-            if (requireSuccess && page is null)
+            if (page?.Results is not { } results)
             {
-                throw new JsonException("Provider discovery response was null.");
+                throw new JsonException("Provider discovery response or its results were null.");
             }
 
             delayAfter = true;
-            return page?.Results ?? [];
+            return results;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -2981,22 +3933,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             _pluginLog.LogWarning(LogCategory, $"Query timed out: {queryPath}", ex, _logger);
-            if (requireSuccess)
-            {
-                throw;
-            }
-
-            return [];
+            throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or JsonException or ResponseTooLargeException)
         {
             _pluginLog.LogWarning(LogCategory, $"Query failed: {queryPath} - {ex.Message}", ex, _logger);
-            if (requireSuccess)
-            {
-                throw;
-            }
-
-            return [];
+            throw;
         }
         finally
         {
@@ -3023,47 +3965,81 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
     }
 
-    /// <summary>
-    ///     Returns the shared exclusion set (library + Arr titles), serving the cached copy while fresh.
-    ///     A defensive copy is returned so callers can never mutate the cached set.
-    /// </summary>
-    private async Task<HashSet<(int TmdbId, string MediaType)>> GetCachedExclusionSetAsync(
+    private Task<HashSet<(int TmdbId, string MediaType)>> GetCachedExclusionsCoreAsync(PluginConfiguration config, bool includeLibrary, CancellationToken cancellationToken)
+        => GetScopedCachedExclusionsCoreAsync(config, includeLibrary, null, cancellationToken);
+
+    private async Task<HashSet<(int TmdbId, string MediaType)>> GetScopedCachedExclusionsCoreAsync(
         PluginConfiguration config,
+        bool includeLibrary,
+        Action<ExclusionCommitStamp>? captureScope,
         CancellationToken cancellationToken)
     {
-        Task<HashSet<(int TmdbId, string MediaType)>> build;
-        lock (_exclusionCacheLock)
+        while (true)
         {
-            if (_cachedExclusions is not null && DateTime.UtcNow < _exclusionsExpiry)
+            cancellationToken.ThrowIfCancellationRequested();
+            var live = Plugin.Instance?.Configuration ?? config;
+            var captured = new PluginConfiguration
             {
-                return new HashSet<(int TmdbId, string MediaType)>(_cachedExclusions);
+                RadarrInstances = CaptureInstances(live.GetEffectiveRadarrInstances()),
+                SonarrInstances = CaptureInstances(live.GetEffectiveSonarrInstances())
+            };
+            var scope = ExclusionSourceScope(captured);
+            Task<HashSet<(int TmdbId, string MediaType)>>? build;
+            HashSet<(int TmdbId, string MediaType)>? cached = null;
+            string? buildScope;
+            lock (_exclusionCacheLock)
+            {
+                if (_cachedExclusions is not null && _cachedExclusionsScope == scope && DateTime.UtcNow < _exclusionsExpiry)
+                {
+                    cached = new HashSet<(int TmdbId, string MediaType)>(_cachedExclusions);
+                }
+
+                if (cached is null && _inflightExclusionBuild is not { IsCompleted: false })
+                {
+                    _inflightExclusionScope = scope;
+                    _inflightExclusionBuild = StartExclusionBuildAsync(captured, scope);
+                }
+
+                build = _inflightExclusionBuild;
+                buildScope = _inflightExclusionScope;
             }
 
-            // Reuse an in-flight build, but never a settled one: same pattern as the Seerr user
-            // roster, so concurrent Trakt tab loads share one rebuild instead of N parallel ones.
-            if (_inflightExclusionBuild is not { IsCompleted: false })
+            if (cached is null)
             {
-                _inflightExclusionBuild = StartExclusionBuildAsync(config);
+                var fresh = await build!.WaitAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (buildScope != scope)
+                {
+                    continue;
+                }
+
+                cached = new HashSet<(int TmdbId, string MediaType)>(fresh);
             }
 
-            build = _inflightExclusionBuild;
+            var commitStamp = CaptureExclusionCommitStampIfNeeded(captureScope, scope, Plugin.Instance?.Configuration ?? config, cached);
+            AddOptionalLibraryExclusions(cached, includeLibrary, cancellationToken);
+            if (ExclusionSourceScope(Plugin.Instance?.Configuration ?? config) == scope)
+            {
+                PublishExclusionCommitStamp(captureScope, commitStamp);
+                return cached;
+            }
         }
+    }
 
-        var fresh = await build.WaitAsync(cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // The shared build already wrote a successful result to the cache before completing, so
-        // once it settles the cache is warm and the fast path above catches any later caller in
-        // this burst. Read the cached copy here so every caller returns the same data.
-        lock (_exclusionCacheLock)
+    private void AddOptionalLibraryExclusions(HashSet<(int TmdbId, string MediaType)> excluded, bool includeLibrary, CancellationToken cancellationToken)
+    {
+        if (includeLibrary)
         {
-            if (_cachedExclusions is not null && DateTime.UtcNow < _exclusionsExpiry)
-            {
-                return new HashSet<(int TmdbId, string MediaType)>(_cachedExclusions);
-            }
+            AddLibraryExclusions(excluded, cancellationToken);
         }
+    }
 
-        return new HashSet<(int TmdbId, string MediaType)>(fresh);
+    private static string ExclusionSourceScope(PluginConfiguration config)
+    {
+        static string Scope(string source, ArrInstanceConfig instance)
+            => TitleMetadataCache.SourceDigest(new MetadataSourceScope(source, instance.Url, instance.ApiKey), instance.SkipCertificateValidation.ToString());
+        return string.Join(':', config.GetEffectiveRadarrInstances().Select(instance => Scope(RadarrServiceType, instance))
+            .Concat(config.GetEffectiveSonarrInstances().Select(instance => Scope(SonarrServiceType, instance))).OrderBy(value => value, StringComparer.Ordinal));
     }
 
     // Starts a single shared exclusion build, publishes the result to the cache before the task
@@ -3071,9 +4047,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     // the window where a caller arriving after the build settled but before the cache was written
     // would start a second build. Runs on its own token so it is not cancelled by any one caller's
     // token; a failed build writes nothing, so it stays on the retriable path.
-    private Task<HashSet<(int TmdbId, string MediaType)>> StartExclusionBuildAsync(PluginConfiguration config)
+    private Task<HashSet<(int TmdbId, string MediaType)>> StartExclusionBuildAsync(PluginConfiguration config, string scope)
     {
-        Task<HashSet<(int TmdbId, string MediaType)>> build = BuildAndCacheExclusionSetAsync(config);
+        Task<HashSet<(int TmdbId, string MediaType)>> build = BuildAndCacheExclusionSetAsync(config, scope);
         _ = build.ContinueWith(
             _ =>
             {
@@ -3094,33 +4070,24 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         return build;
     }
 
-    private async Task<HashSet<(int TmdbId, string MediaType)>> BuildAndCacheExclusionSetAsync(PluginConfiguration config)
+    private async Task<HashSet<(int TmdbId, string MediaType)>> BuildAndCacheExclusionSetAsync(PluginConfiguration config, string scope)
     {
-        var fresh = await BuildExclusionSetAsync(config, CancellationToken.None).ConfigureAwait(false);
+        var fresh = await BuildArrExclusionsAsync(config, CancellationToken.None).ConfigureAwait(false);
         lock (_exclusionCacheLock)
         {
             _cachedExclusions = fresh;
             _exclusionsExpiry = DateTime.UtcNow.Add(ExclusionCacheTtl);
+            _cachedExclusionsScope = scope;
         }
 
         return fresh;
     }
 
-    private async Task<HashSet<(int TmdbId, string MediaType)>> BuildExclusionSetAsync(
-        PluginConfiguration config,
-        CancellationToken cancellationToken)
+    private async Task<HashSet<(int TmdbId, string MediaType)>> BuildArrExclusionsAsync(PluginConfiguration config, CancellationToken cancellationToken)
     {
+        // Cache only ARR ownership. Resolve physical library identities afresh so
+        // withdrawn alias sources or expired mappings cannot outlive their evidence.
         var excluded = new HashSet<(int TmdbId, string MediaType)>();
-
-        // Exclude titles already in the Jellyfin library. This covers items that no configured Arr
-        // instance tracks (manually added, imported, or when Arr is not configured at all). A failed
-        // library scan is contained inside the helper so discovery still runs the Arr sources; only a
-        // requested cancellation propagates.
-        cancellationToken.ThrowIfCancellationRequested();
-        AddLibraryExclusions(excluded, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // Exclude movies already in Radarr
         await AddRadarrExclusionsAsync(config, excluded, cancellationToken).ConfigureAwait(false);
 
         // Exclude TV series already in Sonarr (Sonarr v4+ provides tmdbId; v3 entries are skipped via TmdbId > 0 guard)
@@ -3158,7 +4125,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             var ownedItems = libraryItems.Where(item => !_virtualItemDetector.IsVirtual(item)).ToList();
 
             var before = excluded.Count;
-            foreach (var key in TmdbLibraryMapper.BuildTmdbKeySet(ownedItems))
+            foreach (var key in TitleProviderIdentity.ResolveTmdbKeys(ownedItems, _titleMetadataCache, Plugin.Instance?.Configuration ?? new PluginConfiguration(), cancellationToken))
             {
                 excluded.Add(key);
             }
@@ -3371,11 +4338,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return false;
         }
 
-        // Year-based post-filtering (soft: only if year is available and min is set)
-        return !(minYear > 0
-            && candidate.EffectiveReleaseDate.HasValue
-            && candidate.EffectiveReleaseDate.Value.Year < minYear);
+        return PassesYearFilter(candidate, minYear);
     }
+
+    private static bool PassesYearFilter(TmdbDiscoverItem candidate, int minimumYear)
+        => minimumYear <= 0 || (candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear) is not { } year || year >= minimumYear;
 
     /// <summary>
     ///     Computes the minimum acceptable release year for year-based post-filtering, or 0 when no year filtering applies (child accounts or no average year signal).
@@ -3539,12 +4506,28 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         try
         {
             var enriched = await EnrichCandidatesWithMetadataAsync(client, baseUri, apiKey, candidates, budget.Token).ConfigureAwait(false);
-            return new MetadataEnrichmentResult(enriched, candidates.All(candidate => candidate.MetadataFetchSucceeded));
+            return new MetadataEnrichmentResult(enriched, candidates.All(candidate => candidate.MetadataFetchSucceeded), candidates.Any(candidate => candidate.MetadataFetchLocallyDeferred));
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             var enriched = candidates.Where(candidate => candidate.MetadataFetchSucceeded).Select(candidate => (candidate.Id, candidate.MediaType)).ToHashSet();
-            return new MetadataEnrichmentResult(enriched, false);
+            return new MetadataEnrichmentResult(enriched, false, candidates.Any(candidate => candidate.MetadataFetchLocallyDeferred));
+        }
+    }
+
+    private static void RequireCompleteLocalAdmission(MetadataEnrichmentResult result)
+    {
+        if (result.LocallyDeferred)
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Required certification acquisition was locally deferred; the previous complete pool must be retained.");
+        }
+    }
+
+    private void RequireExternalScoringCapacity()
+    {
+        if (!Resources.TryRequireCapacity())
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "External scoring locally deferred under runtime memory pressure; existing pools and evidence remain retained.");
         }
     }
 
@@ -3587,13 +4570,23 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     ///     Fetches Seerr metadata for a single candidate and fills missing fields, bounded by MetadataEnrichmentTimeoutMs.
     /// </summary>
     /// <returns>True when the detail fetch succeeded (even if it carried no new fields).</returns>
-    private async Task<bool> EnrichCandidateWithMetadataAsync(
+    private Task<bool> EnrichCandidateWithMetadataAsync(
         HttpClient client,
         Uri baseUri,
         string apiKey,
         TmdbDiscoverItem candidate,
         CancellationToken cancellationToken,
         bool forceRefresh = false)
+        => EnrichMetadataRequestAsync(client, baseUri, apiKey, candidate, cancellationToken, forceRefresh, null);
+
+    private async Task<bool> EnrichMetadataRequestAsync(
+        HttpClient client,
+        Uri baseUri,
+        string apiKey,
+        TmdbDiscoverItem candidate,
+        CancellationToken cancellationToken,
+        bool forceRefresh = false,
+        MetadataRequestContext? requestContext = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!forceRefresh && candidate.MetadataFetchAttempted)
@@ -3603,36 +4596,33 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         candidate.MetadataFetchAttempted = true;
         candidate.MetadataFetchSucceeded = false;
+        candidate.MetadataFetchLocallyDeferred = false;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
 
-        var mediaPath = MetadataPath(candidate);
+        var requestedLanguage = requestContext is null ? _serverConfiguration?.Configuration?.PreferredMetadataLanguage : requestContext.Language;
+        var scopeConfig = CurrentMetadataConfiguration(baseUri, apiKey);
+        var scope = scopeConfig is null ? null : TitleMetadataCache.SeerrScope(scopeConfig, requestedLanguage);
+        var mediaPath = MetadataPath(candidate, requestedLanguage);
         var cacheKey = MetadataCacheKey(baseUri, apiKey, mediaPath);
         var cachedDetail = forceRefresh ? null : CachedDetail(cacheKey);
         if (cachedDetail is not null)
         {
-            candidate.MetadataFetchSucceeded = ApplyFetchedDetail(candidate, cachedDetail);
+            candidate.MetadataFetchSucceeded = ApplyDetail(candidate, cachedDetail.Detail, cachedDetail.ExpiresAtUtc.Subtract(SeerrUserCacheTtl), scope);
+            CacheSharedTitleMetadata(baseUri, apiKey, requestedLanguage, candidate);
             return candidate.MetadataFetchSucceeded;
         }
 
         try
         {
-            using var req = BuildRequest(HttpMethod.Get, baseUri, mediaPath, apiKey);
-            using var response = await client.SendAsync(req, cts.Token).ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
+            cts.Token.ThrowIfCancellationRequested();
+            var fetched = await GetMetadataDetailAsync(new(client, baseUri, apiKey, mediaPath, cacheKey, candidate.Id, forceRefresh, requestContext), cts.Token).ConfigureAwait(false);
+            if (fetched.Detail is null || !ApplyDetail(candidate, fetched.Detail, fetched.AcquiredAtUtc, scope))
             {
                 return false;
             }
 
-            var json = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-            var detail = JsonSerializer.Deserialize<SeerrMediaDetailResponse>(json, JsonOptions);
-            if (detail is null || !ApplyFetchedDetail(candidate, detail))
-            {
-                return false;
-            }
-
-            CacheDetail(cacheKey, detail);
+            CacheSharedTitleMetadata(baseUri, apiKey, requestedLanguage, candidate);
 
             candidate.MetadataFetchSucceeded = true;
             return true;
@@ -3641,7 +4631,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or TimeoutException)
+        catch (ProviderDeferredException)
+        {
+            candidate.MetadataFetchLocallyDeferred = true;
+            return false;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or TimeoutException or ResponseTooLargeException)
         {
             _pluginLog.LogDebug(
                 LogCategory,
@@ -3651,65 +4646,390 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
     }
 
-    private string MetadataPath(TmdbDiscoverItem candidate)
+    private async Task<MetadataDetailResponse> GetMetadataDetailAsync(MetadataDetailRequest request, CancellationToken cancellationToken)
+    {
+        MetadataDetailFlight flight;
+        var flightKey = request.ForceRefresh ? request.CacheKey + ":fresh:" + Guid.NewGuid().ToString("N") : request.CacheKey;
+        lock (_metadataCacheLock)
+        {
+            if (!request.ForceRefresh && _metadataCache.TryGetValue(request.CacheKey, out var cached) && cached.ExpiresAtUtc > DateTime.UtcNow)
+            {
+                return new(cached.Detail, cached.ExpiresAtUtc.Subtract(SeerrUserCacheTtl));
+            }
+
+            if (_detailFlights.TryGetValue(flightKey, out var current) && !current.Fetch.IsCompleted)
+            {
+                flight = current;
+                AttachWarmupToFlight(flight, request.Context);
+                AfterMetadataFlightJoin?.Invoke();
+            }
+            else
+            {
+                flight = StartMetadataDetailFlight(request, flightKey);
+            }
+
+            if (request.Context is null)
+            {
+                flight.ScoringWaiters.Add(cancellationToken);
+            }
+        }
+
+        try
+        {
+            return await flight.Fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (request.Context is null)
+            {
+                lock (_metadataCacheLock)
+                {
+                    flight.ScoringWaiters.Remove(cancellationToken);
+                }
+            }
+        }
+    }
+
+    private MetadataDetailFlight StartMetadataDetailFlight(MetadataDetailRequest request, string flightKey)
+    {
+        // The caller holds _metadataCacheLock through admission and waiter
+        // registration, so a queued owner cannot skip ahead of a joining scorer.
+        if (_detailFlights.Count >= MaximumMetadataFlights)
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Metadata flight capacity is full.");
+        }
+
+        if (!Resources.TryRequireCapacity())
+        {
+            throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "New optional metadata acquisition deferred under runtime memory pressure.");
+        }
+
+        var flight = new MetadataDetailFlight(request, flightKey);
+        _detailFlights[flightKey] = flight;
+        AttachWarmupToFlight(flight, request.Context);
+        var fetch = FetchMetadataDetailAsync(request, flight);
+        _ = fetch.ContinueWith(
+            completed => CompleteMetadataDetailFlight(flight, completed),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return flight;
+    }
+
+    private void CompleteMetadataDetailFlight(MetadataDetailFlight flight, Task<MetadataDetailResponse> completed)
+    {
+        lock (_metadataCacheLock)
+        {
+            if (_detailFlights.TryGetValue(flight.Key, out var active) && ReferenceEquals(active, flight))
+            {
+                _detailFlights.Remove(flight.Key);
+            }
+        }
+
+        if (completed.IsCanceled)
+        {
+            flight.Completion.TrySetCanceled();
+        }
+        else if (completed.IsFaulted)
+        {
+            flight.Completion.TrySetException(completed.Exception.InnerExceptions);
+            _ = flight.Fetch.Exception;
+        }
+        else
+        {
+            flight.Completion.TrySetResult(completed.Result);
+        }
+    }
+
+    private static void AttachWarmupToFlight(MetadataDetailFlight flight, MetadataRequestContext? context)
+    {
+        if (context is null)
+        {
+            return;
+        }
+
+        context.ClaimReservation();
+        if (flight.LocallyDeferred)
+        {
+            context.ReleaseReservation();
+            return;
+        }
+
+        flight.Warmups.Add(context);
+        if (flight.TransportAttempted)
+        {
+            context.BeginJoinedTransport();
+        }
+    }
+
+    private bool BeginMetadataTransport(MetadataDetailFlight flight)
+    {
+        lock (_metadataCacheLock)
+        {
+            var owner = flight.Request.Context;
+            if (owner is not null && !flight.ScoringWaiters.Any(token => !token.IsCancellationRequested))
+            {
+                if (!owner.BeginRequest())
+                {
+                    _detailFlights.Remove(flight.Key);
+                    return false;
+                }
+            }
+            else
+            {
+                owner?.BeginJoinedTransport();
+            }
+
+            foreach (var warmup in flight.Warmups.Where(context => !ReferenceEquals(context, owner)))
+            {
+                warmup.BeginJoinedTransport();
+            }
+
+            flight.TransportAttempted = true;
+            return true;
+        }
+    }
+
+    private static Channel<byte> CreateMetadataSlots()
+    {
+        var slots = Channel.CreateBounded<byte>(MetadataEnrichmentParallelism);
+        for (var index = 0; index < MetadataEnrichmentParallelism; index++)
+        {
+            slots.Writer.TryWrite(0);
+        }
+
+        return slots;
+    }
+
+    private async Task<MetadataDetailResponse> FetchMetadataDetailAsync(MetadataDetailRequest input, MetadataDetailFlight flight)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
+        var admitted = false;
+        var dispatchChecked = false;
+        try
+        {
+            await _metadataSlots.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
+            admitted = true;
+            if (!Resources.TryRequireCapacity())
+            {
+                throw new ProviderDeferredException(TimeSpan.FromSeconds(30), HttpStatusCode.ServiceUnavailable, "Queued metadata acquisition deferred under runtime memory pressure.");
+            }
+
+            dispatchChecked = true;
+            if (!BeginMetadataTransport(flight))
+            {
+                return new(null, default);
+            }
+
+            using var request = BuildRequest(HttpMethod.Get, input.BaseUri, input.MediaPath, input.ApiKey);
+            request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, CancellationToken.None);
+            using var response = await input.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            var detail = await HttpResponseReader.ReadJsonAsync<SeerrMediaDetailResponse>(response.Content, JsonOptions, timeout.Token).ConfigureAwait(false);
+            if (detail is null || detail.Id != input.ExpectedId)
+            {
+                throw new JsonException("Provider detail does not identify the requested title.");
+            }
+
+            var acquired = DateTime.UtcNow;
+            try
+            {
+                CacheDetail(input.CacheKey, detail, acquired);
+            }
+            catch (ResponseTooLargeException)
+            {
+                // Cache admission is optional. The bounded, validated response
+                // still supplies its current caller's evidence and certification.
+            }
+
+            return new(detail, acquired);
+        }
+        catch (ProviderDeferredException)
+        {
+            // The shared HTTP coordinator rejects before its one transport send.
+            // Retire only this locally deferred attempt, never a started request.
+            lock (_metadataCacheLock)
+            {
+                flight.LocallyDeferred = true;
+                foreach (var context in flight.Warmups)
+                {
+                        context.ReleaseUndispatched();
+                }
+            }
+
+            throw; // Local admission/cooldown is not a failed provider fetch.
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            Interlocked.Increment(ref _detailFetchFailures);
+            throw;
+        }
+        finally
+        {
+            // Before dispatch, only this flight owns the original reservation.
+            // After the dispatch check it has already been consumed; releasing by
+            // title then could erase a later reservation after local deferral.
+            if (!dispatchChecked)
+            {
+                lock (_metadataCacheLock)
+                {
+                    foreach (var context in flight.Warmups)
+                    {
+                        context.ReleaseReservation();
+                    }
+                }
+            }
+
+            if (admitted)
+            {
+                _metadataSlots.Writer.TryWrite(0);
+            }
+        }
+    }
+
+    internal MetadataCacheStatistics CaptureMetadataStatistics()
+    {
+        lock (_metadataCacheLock)
+        {
+            return new(_metadataCache.Count, _detailCacheBytes, _detailFlights.Count, Interlocked.Read(ref _detailFetchFailures), MaximumDetailCacheBytes, MaximumDetailEntryBytes);
+        }
+    }
+
+    private void CacheSharedTitleMetadata(Uri baseUri, string apiKey, string? requestedLanguage, TmdbDiscoverItem candidate)
+    {
+        if (_titleMetadataCache is null || candidate.SeerrTitleMetadata is not { } snapshot)
+        {
+            return;
+        }
+
+        if (CurrentMetadataConfiguration(baseUri, apiKey) is { } config)
+        {
+            var stored = _titleMetadataCache.Store(config, snapshot, requestedLanguage);
+            if (stored is null)
+            {
+                return;
+            }
+
+            candidate.SeerrTitleMetadata = stored;
+            var alias = candidate.TitleMetadata;
+            var compatible = alias is not null && TitleProviderIdentity.Compatible(alias, stored);
+            var suppliedTvdb = compatible ? alias!.TvdbId : 0;
+            var linkedTvdb = stored.TvdbId > 0 ? stored.TvdbId : suppliedTvdb;
+            var complementary = _titleMetadataCache.GetForLanguage(
+                config,
+                candidate.Id,
+                candidate.MediaType,
+                linkedTvdb,
+                stored.ImdbId ?? (compatible ? alias!.ImdbId : null),
+                requestedLanguage);
+            var local = TitleMetadataMerger.WithSeerrObservation(stored, candidate.TitleMetadata, DateTime.UtcNow);
+            candidate.TitleMetadata = TitleMetadataMerger.CombineCurrentObservations(new[] { stored, complementary, local }.OfType<TitleMetadataSnapshot>().ToArray(), DateTime.UtcNow) ?? stored;
+            ProjectWinningSeerrGenres(candidate, stored.ObservationScope);
+            ProjectWinningSeerrKeywords(candidate, stored.ObservationScope);
+        }
+    }
+
+    private PluginConfiguration? CurrentMetadataConfiguration(Uri baseUri, string apiKey)
+    {
+        if (Plugin.Instance?.Configuration is not { } current)
+        {
+            return null;
+        }
+
+        var captured = new PluginConfiguration
+        {
+            SeerrUrl = current.SeerrUrl,
+            SeerrApiKey = current.SeerrApiKey,
+            RadarrInstances = CaptureInstances(current.GetEffectiveRadarrInstances()),
+            SonarrInstances = CaptureInstances(current.GetEffectiveSonarrInstances()),
+            TraktSourcingEnabled = current.TraktSourcingEnabled
+        };
+        try
+        {
+            var (configuredUri, configuredKey) = ValidateSeerrConfig(captured.SeerrUrl, _secretProtector.Unprotect(captured.SeerrApiKey));
+            return configuredUri == baseUri && configuredKey == apiKey ? captured : null;
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            // A configuration change during enrichment must not publish metadata into the new scope.
+            return null;
+        }
+    }
+
+    private static string MetadataPath(TmdbDiscoverItem candidate, string? language)
     {
         var path = string.Equals(candidate.MediaType, "tv", StringComparison.OrdinalIgnoreCase)
             ? $"api/v1/tv/{candidate.Id}"
             : $"api/v1/movie/{candidate.Id}";
-        var language = _serverConfiguration?.Configuration?.PreferredMetadataLanguage;
         return string.IsNullOrWhiteSpace(language) ? path : path + "?language=" + Uri.EscapeDataString(language);
     }
 
     private static string MetadataCacheKey(Uri baseUri, string apiKey, string mediaPath)
         => baseUri.AbsoluteUri + mediaPath + ":" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(apiKey)));
 
-    private SeerrMediaDetailResponse? CachedDetail(string key)
+    private CachedMediaDetail? CachedDetail(string key)
     {
         lock (_metadataCacheLock)
         {
-            return _metadataCache.TryGetValue(key, out var cached) && cached.ExpiresAtUtc > DateTime.UtcNow ? cached.Detail : null;
+            return _metadataCache.TryGetValue(key, out var cached) && cached.ExpiresAtUtc > DateTime.UtcNow ? cached : null;
         }
     }
 
-    private void CacheDetail(string key, SeerrMediaDetailResponse detail)
+    private void CacheDetail(string key, SeerrMediaDetailResponse detail, DateTime acquiredAtUtc)
     {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(detail, DetailCacheOptions).Length + Encoding.UTF8.GetByteCount(key);
+        if (bytes > MaximumDetailEntryBytes)
+        {
+            throw new ResponseTooLargeException();
+        }
+
         lock (_metadataCacheLock)
         {
-            if (_metadataCache.Count >= 512 && !_metadataCache.ContainsKey(key))
+            if (_metadataCache.TryGetValue(key, out var previous) && previous.ExpiresAtUtc.Subtract(SeerrUserCacheTtl) > acquiredAtUtc)
             {
-                _metadataCache.Remove(_metadataCache.MinBy(pair => pair.Value.ExpiresAtUtc).Key);
+                return;
             }
 
-            _metadataCache[key] = new CachedMediaDetail(detail, DateTime.UtcNow.Add(SeerrUserCacheTtl));
+            var remainingBytes = _detailCacheBytes - _detailBytes.GetValueOrDefault(key);
+            while ((_metadataCache.Count >= 512 && !_metadataCache.ContainsKey(key)) || remainingBytes + bytes > MaximumDetailCacheBytes)
+            {
+                var oldest = _metadataCache.Where(pair => pair.Key != key).MinBy(pair => pair.Value.ExpiresAtUtc).Key;
+                remainingBytes -= _detailBytes[oldest];
+                _metadataCache.Remove(oldest);
+                _detailBytes.Remove(oldest);
+            }
+
+            _metadataCache[key] = new CachedMediaDetail(detail, acquiredAtUtc.Add(SeerrUserCacheTtl));
+            _detailBytes[key] = bytes;
+            _detailCacheBytes = remainingBytes + bytes;
         }
     }
 
-    private bool ApplyFetchedDetail(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail)
+    private bool ApplyDetail(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail, DateTime acquiredAtUtc, string? scope = null)
     {
         if (detail.Id <= 0 || detail.Id != candidate.Id)
         {
             return false;
         }
 
-        ApplyEnrichedMetadata(candidate, detail);
-        if (detail.Genres is not null)
+        var previous = candidate.TitleMetadata;
+        var genreTime = LatestSeerrFieldAcquisition(previous, scope, nameof(TitleMetadataSnapshot.GenreIds));
+        ApplyEnrichedMetadata(candidate, detail, acquiredAtUtc >= genreTime);
+        candidate.SeerrTitleMetadata = TitleMetadataSnapshot.FromDetail(detail, candidate.MediaType, acquiredAtUtc) with { ObservationScope = scope };
+        candidate.TitleMetadata = TitleMetadataMerger.WithSeerrObservation(candidate.SeerrTitleMetadata, previous, DateTime.UtcNow);
+        ProjectWinningSeerrGenres(candidate, scope);
+        RegisterDetailGenres(detail);
+        ApplyDetailCollection(candidate, detail);
+        ApplyReleaseMetadata(candidate, detail);
+
+        if (candidate.SeerrTitleMetadata.Keywords is { } keywords && acquiredAtUtc >= LatestSeerrFieldAcquisition(previous, scope, nameof(TitleMetadataSnapshot.Keywords)))
         {
-            foreach (var genre in detail.Genres.OfType<SeerrMediaDetailResponse.GenreRef>())
-            {
-                GenreNormalizer.RegisterProviderGenre(genre.Id, genre.Name);
-            }
+            candidate.KnownKeywords = keywords.ToList();
         }
 
-        if (detail.HasCollectionMetadata)
+        if (!ProjectWinningSeerrKeywords(candidate, scope))
         {
-            candidate.HasCollectionMetadata = true;
-            candidate.CollectionId = detail.Collection?.Id > 0 ? detail.Collection.Id : 0;
-            candidate.CollectionName = detail.Collection?.Name;
-        }
-
-        if (detail.Keywords is not null)
-        {
-            candidate.KnownKeywords = detail.Keywords.OfType<SeerrMediaDetailResponse.GenreRef>().Select(keyword => keyword.Name).OfType<string>().Where(name => !string.IsNullOrWhiteSpace(name)).ToList();
+            candidate.KnownKeywords = candidate.TitleMetadata?.Keywords?.ToList();
         }
 
         if (detail.ProductionCompanies is not null)
@@ -3720,21 +5040,158 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var certificationCountry = CurrentCertificationCountry();
         candidate.CertificationScore = CertificationResolver.Resolve(detail, _localization, candidate.Adult, certificationCountry == "*" ? null : certificationCountry);
         candidate.CertificationPolicyCountry = candidate.CertificationScore.HasValue ? certificationCountry : null;
-        if (detail.Credits is not null)
-        {
-            candidate.KnownPeople = ExtractTopPeople(detail.Credits);
-        }
-
+        ApplyDetailCredits(candidate, detail, acquiredAtUtc);
         return true;
     }
 
-    // Fills a candidate's missing fields from a fetched detail payload. Every rule is latch-only or
-    // fill-if-empty: enrichment must never clear what is already known.
-    private static void ApplyEnrichedMetadata(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail)
+    private static void RegisterDetailGenres(SeerrMediaDetailResponse detail)
     {
-        if (detail.Genres is { Count: > 0 })
+        foreach (var genre in detail.Genres?.OfType<SeerrMediaDetailResponse.GenreRef>() ?? [])
         {
-            candidate.GenreIds = detail.Genres.Select(g => g.Id).ToList();
+            GenreNormalizer.RegisterProviderGenre(genre.Id, genre.Name);
+        }
+    }
+
+    private static void ApplyDetailCollection(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail)
+    {
+        if (!detail.HasCollectionMetadata)
+        {
+            return;
+        }
+
+        candidate.HasCollectionMetadata = true;
+        candidate.CollectionId = detail.Collection?.Id > 0 ? detail.Collection.Id : 0;
+        candidate.CollectionName = detail.Collection?.Name;
+    }
+
+    private static void ApplyDetailCredits(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail, DateTime acquiredAtUtc)
+    {
+        if (detail.Credits is not null)
+        {
+            SetCandidateCredits(candidate, CreditMetadataCapture.External(detail.Credits, acquiredAtUtc, candidate.Id, candidate.MediaType).WithFallback(candidate.Credits));
+        }
+    }
+
+    private static void ApplyReleaseMetadata(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail)
+    {
+        var raw = candidate.MediaType == "tv" ? detail.FirstAirDate : detail.ReleaseDate;
+        if (raw is null)
+        {
+            return;
+        }
+
+        DateTime? date = null;
+        if (DateTime.TryParseExact(raw, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
+        {
+            date = parsed;
+        }
+        else if (raw.Length > 0)
+        {
+            return;
+        }
+
+        if (candidate.MediaType == "tv")
+        {
+            candidate.FirstAirDate = date;
+        }
+        else
+        {
+            candidate.ReleaseDate = date;
+        }
+
+        candidate.ReleaseDateFromYear = false;
+    }
+
+    private static void SetCandidateCredits(TmdbDiscoverItem candidate, CreditMetadataSnapshot? credits)
+    {
+        candidate.Credits = credits;
+        if (credits is null)
+        {
+            candidate.KnownPeople = null;
+            return;
+        }
+
+        var names = credits.People().OrderBy(person => person.Kind == PersonKind.Director ? 0 : 1)
+            .ThenByDescending(person => person.BillingWeight).Select(person => person.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxCastPerCandidate).ToList();
+        candidate.KnownPeople = names.Count > 0 || credits.PeopleComplete ? names : null;
+    }
+
+    private bool ApplyCachedDetail(TmdbDiscoverItem candidate, CachedMediaDetail cached, string? scope)
+        => ApplyDetail(candidate, cached.Detail, cached.ExpiresAtUtc.Subtract(SeerrUserCacheTtl), scope);
+
+    private static DateTime LatestSeerrFieldAcquisition(TitleMetadataSnapshot? metadata, string? scope, string field)
+    {
+        if (metadata is null)
+        {
+            return DateTime.MinValue;
+        }
+
+        return TitleMetadataMerger.Observations(metadata)
+            .Where(observation => observation.Source == SeerrMetadataSource && observation.ObservationScope == scope
+                && (field == nameof(TitleMetadataSnapshot.GenreIds) ? observation.GenreIds.HasValue : observation.Keywords.HasValue))
+            .Select(observation => observation.FieldFetchedAtUtc?.GetValueOrDefault(field, observation.FetchedAtUtc) ?? observation.FetchedAtUtc)
+            .DefaultIfEmpty(DateTime.MinValue).Max();
+    }
+
+    private static bool ProjectWinningSeerrKeywords(TmdbDiscoverItem candidate, string? scope)
+    {
+        if (candidate.TitleMetadata is not { } metadata)
+        {
+            return false;
+        }
+
+        var observations = TitleMetadataMerger.Observations(metadata)
+            .Where(observation => observation.Source == SeerrMetadataSource && observation.ObservationScope == scope
+                && observation.TmdbId == candidate.Id && observation.MediaType == candidate.MediaType).ToArray();
+        if (observations.Length == 0)
+        {
+            return false;
+        }
+
+        var selected = observations.Where(observation => observation.Keywords.HasValue)
+            .MaxBy(observation => observation.FieldFetchedAtUtc?.GetValueOrDefault(nameof(TitleMetadataSnapshot.Keywords), observation.FetchedAtUtc) ?? observation.FetchedAtUtc);
+        if (selected is null)
+        {
+            candidate.KnownKeywords = null;
+            return false;
+        }
+
+        // Keep independent providers in TitleMetadata. This raw field belongs to
+        // Seerr; an explicit clear stays empty and expired evidence becomes unknown.
+        candidate.KnownKeywords = selected.Keywords!.Value.ToList();
+        return true;
+    }
+
+    private static bool ProjectWinningSeerrGenres(TmdbDiscoverItem candidate, string? scope)
+    {
+        if (candidate.TitleMetadata is not { } metadata)
+        {
+            return false;
+        }
+
+        var selected = TitleMetadataMerger.Observations(metadata)
+            .Where(observation => observation.Source == SeerrMetadataSource && observation.ObservationScope == scope
+                && observation.TmdbId == candidate.Id && observation.MediaType == candidate.MediaType && observation.GenreIds.HasValue)
+            .MaxBy(observation => observation.FieldFetchedAtUtc?.GetValueOrDefault(nameof(TitleMetadataSnapshot.GenreIds), observation.FetchedAtUtc) ?? observation.FetchedAtUtc);
+        if (selected is null)
+        {
+            return false;
+        }
+
+        // Project the selected observation, not the discover list that happened to
+        // arrive first. A missing field preserves IDs; a winning explicit empty clears.
+        candidate.ProjectGenreIds(selected.GenreIds!.Value);
+        return true;
+    }
+
+    // Omitted fields retain known values. Explicit genre lists replace prior provider
+    // IDs, including an authoritative empty list; independent source labels remain separate.
+    private static void ApplyEnrichedMetadata(TmdbDiscoverItem candidate, SeerrMediaDetailResponse detail, bool currentGenres)
+    {
+        if (currentGenres && TitleMetadataSnapshot.CaptureGenreIds(detail.Genres) is { } genres)
+        {
+            candidate.ProjectGenreIds(genres);
         }
 
         // Latch-only: a missing flag must never clear what is already known.
@@ -3756,60 +5213,20 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             candidate.Overview = detail.Overview;
         }
 
-        if (candidate.VoteAverage <= 0 && detail.VoteAverage > 0)
+        if (!candidate.HasRatingMetadata && detail.HasRatingMetadata)
         {
-            candidate.VoteAverage = detail.VoteAverage;
+            candidate.VoteAverageValue = detail.VoteAverageValue;
         }
 
-        if (candidate.Popularity <= 0 && detail.Popularity > 0)
+        if (!candidate.HasPopularityMetadata && detail.HasPopularityMetadata)
         {
-            candidate.Popularity = detail.Popularity;
+            candidate.PopularityValue = detail.PopularityValue;
         }
 
         if (detail.MediaInfo is not null)
         {
             candidate.MediaInfo = detail.MediaInfo;
         }
-    }
-
-    /// <summary>
-    ///     Extracts up to <see cref="MaxCastPerCandidate"/> top-billed people (directors first,
-    ///     then top-ordered cast) from the given credits payload.
-    /// </summary>
-    private static List<string> ExtractTopPeople(SeerrCredits credits)
-    {
-        var people = new List<string>(MaxCastPerCandidate);
-
-        if (credits.Crew is { Count: > 0 })
-        {
-            foreach (var crew in credits.Crew.Where(
-                c => string.Equals(c.Job, "Director", StringComparison.OrdinalIgnoreCase)
-                     && !string.IsNullOrWhiteSpace(c.Name)))
-            {
-                if (people.Count >= MaxCastPerCandidate)
-                {
-                    break;
-                }
-
-                people.Add(crew.Name);
-            }
-        }
-
-        if (credits.Cast is { Count: > 0 })
-        {
-            var actorsToTake = MaxCastPerCandidate - people.Count;
-            if (actorsToTake > 0)
-            {
-                var topActors = credits.Cast
-                    .Where(c => !string.IsNullOrWhiteSpace(c.Name))
-                    .OrderBy(c => c.Order)
-                    .Take(actorsToTake)
-                    .Select(c => c.Name);
-                people.AddRange(topActors);
-            }
-        }
-
-        return people;
     }
 
     /// <summary>
@@ -3859,7 +5276,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         if (features.IsExternalFeatureKnown(FeatureIndex.StudioMatch) && features.StudioMatch)
         {
-            var studio = candidate.KnownStudios?.FirstOrDefault(userContext.Studios.Contains);
+            var studio = ProducerEvidence.MatchedName(candidate.TitleMetadata, userContext.Studios);
             if (!string.IsNullOrWhiteSpace(studio))
             {
                 return ("reasonStudioNamed", studio);
@@ -3884,13 +5301,15 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
         }
 
-        var matchedGenre = GenreNormalizer.BestMatch(TmdbGenreMap.ToJellyfinGenres(candidate.GenreIds), genrePreferences);
+        var matchedGenre = GenreNormalizer.BestMatch(ExternalCandidateFeatureBuilder.ResolveGenres(candidate), genrePreferences);
         if (features.GenreSimilarity > ReasonGenreThreshold && matchedGenre is not null)
         {
             return ("reasonGenre", matchedGenre);
         }
 
-        if (features.RecencyScore > ReasonRecencyThreshold && features.CombinedCriticScore > ReasonCriticThreshold)
+        var hasRating = features.HasRatingMetadata ?? candidate.HasRatingMetadata;
+        var hasPopularity = features.HasPopularityMetadata ?? candidate.HasPopularityMetadata;
+        if (hasRating && features.RecencyScore > ReasonRecencyThreshold && features.CombinedCriticScore > ReasonCriticThreshold)
         {
             return ("reasonTrending", null);
         }
@@ -3898,12 +5317,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         // Popularity and critic rating are distinct signals. Popularity is checked first by design: when a title
         // is both widely watched and well reviewed, "popular with other viewers" is the more relatable headline
         // and critical acclaim is the secondary note, so popularity dominates the single-line reason.
-        if (features.PopularityScore > ReasonPopularityThreshold)
+        if (hasPopularity && features.PopularityScore > ReasonPopularityThreshold)
         {
             return ("reasonPopularAmongViewers", null);
         }
 
-        if (features.CombinedCriticScore > ReasonCriticThreshold)
+        if (hasRating && features.CombinedCriticScore > ReasonCriticThreshold)
         {
             return ("reasonHighlyRated", null);
         }
@@ -3938,7 +5357,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         EnsureApiKeyHeaderSafe(apiKey);
 
-        var baseUri = new Uri(parsedBaseUrl.AbsoluteUri.TrimEnd('/') + "/");
+        var baseUri = ProviderUri.AsDirectory(parsedBaseUrl);
         return (baseUri, apiKey);
     }
 
@@ -3993,13 +5412,20 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <param name="ServerId">Optional target server id.</param>
     /// <param name="ProfileId">Optional quality profile id.</param>
     /// <param name="RootFolder">Optional root folder path.</param>
+    /// <param name="SourceScope">The Seerr source validated for this request.</param>
     private readonly record struct SeerrRequestParams(
         int TmdbId,
         string MediaType,
         int? SeerrUserId,
         int? ServerId,
         int? ProfileId,
-        string? RootFolder);
+        string? RootFolder,
+        string? SourceScope)
+    {
+        internal Action? BeforeSend { get; init; }
+
+        internal Action? SendStarted { get; init; }
+    }
 
     /// <summary>
     ///     Result of generating discovery for a single user: the status plus the fresh result (only set when
@@ -4007,14 +5433,38 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// </summary>
     private readonly record struct UserGenerationOutcome(UserGenerationStatus Status, DiscoveryResult? Result);
 
+    internal sealed record CapturedSubmission(int TmdbId, string MediaType, int? SeerrUserId, int? ServerId, int? ProfileId, string? RootFolder, string? SourceScope)
+    {
+        internal Action? BeforeSend { get; init; }
+
+        internal Action? SendStarted { get; init; }
+    }
+
+    private sealed record ExclusionCommitStamp(string ArrScope, string? SeerrScope, string? Language, bool TraktAvailable, long? LibraryEpoch, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Metadata, HashSet<(int TmdbId, string MediaType)> ArrExclusions);
+
     private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc);
+
+    private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest, Action ReleaseUndispatched, Action ClaimReservation, Action ReleaseReservation, Func<bool> BeginJoinedTransport);
 
     /// <summary>Separates verified detail keys from the completion of the required provider pass.</summary>
     /// <param name="EnrichedKeys">Successfully fetched provider identities.</param>
     /// <param name="Complete">Whether every candidate's detail metadata was available.</param>
-    private sealed record MetadataEnrichmentResult(HashSet<(int TmdbId, string MediaType)> EnrichedKeys, bool Complete);
+    /// <param name="LocallyDeferred">Whether local acquisition admission deferred the required pass.</param>
+    private sealed record MetadataEnrichmentResult(HashSet<(int TmdbId, string MediaType)> EnrichedKeys, bool Complete, bool LocallyDeferred);
 
     private sealed record PersonalRetrievalContext(string? PrimaryLanguage, IReadOnlyDictionary<string, int> Seeds);
+
+    // Separate connection capture: behavioral configuration stays on the original
+    // argument and cannot be accidentally replaced by a partial configuration copy.
+    private sealed record GenerationConnection(string Url, string ApiKey, bool SkipCertificateValidation)
+    {
+        internal PluginConfiguration Configuration => new()
+        {
+            SeerrUrl = Url,
+            SeerrApiKey = ApiKey,
+            SeerrSkipCertificateValidation = SkipCertificateValidation
+        };
+    }
 
     /// <summary>
     ///     Inputs for <see cref="ScoreCandidatesForUserAsync"/>: everything the shared scoring pipeline
@@ -4045,11 +5495,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         /// <summary>Gets one membership snapshot shared by the complete generation; null keeps live single-user reads on demand.</summary>
         public Lazy<CollectionMembershipResolver.Snapshot?>? CollectionMemberships { get; init; }
 
-        public required HttpClient Client { get; init; }
+        /// <summary>Gets optional Seerr transport; absent transport does not prevent pure external scoring.</summary>
+        public HttpClient? Client { get; init; }
 
-        public required Uri BaseUri { get; init; }
+        /// <summary>Gets the captured optional enrichment endpoint.</summary>
+        public Uri? BaseUri { get; init; }
 
-        public required string ApiKey { get; init; }
+        /// <summary>Gets the captured optional enrichment credential, never exposed by diagnostics.</summary>
+        public string? ApiKey { get; init; }
 
         /// <summary>
         ///     Gets a value indicating whether to order and truncate by the candidate's
@@ -4059,4 +5512,29 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         /// </summary>
         public bool RankBasedOrdering { get; init; }
     }
+
+    internal sealed record MetadataCacheStatistics(int CachedDetails, long CachedBytes, int ActiveFlights, long FailedFetches, int CacheByteCapacity, int EntryByteCapacity);
+
+    private sealed record MetadataDetailRequest(HttpClient Client, Uri BaseUri, string ApiKey, string MediaPath, string CacheKey, int ExpectedId, bool ForceRefresh, MetadataRequestContext? Context);
+
+    private sealed class MetadataDetailFlight(MetadataDetailRequest request, string key)
+    {
+        internal MetadataDetailRequest Request { get; } = request;
+
+        internal string Key { get; } = key;
+
+        internal TaskCompletionSource<MetadataDetailResponse> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task<MetadataDetailResponse> Fetch => Completion.Task;
+
+        internal List<CancellationToken> ScoringWaiters { get; } = [];
+
+        internal List<MetadataRequestContext> Warmups { get; } = [];
+
+        internal bool TransportAttempted { get; set; }
+
+        internal bool LocallyDeferred { get; set; }
+    }
+
+    private sealed record MetadataDetailResponse(SeerrMediaDetailResponse? Detail, DateTime AcquiredAtUtc);
 }

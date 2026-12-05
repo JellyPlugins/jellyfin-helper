@@ -96,9 +96,8 @@ public sealed class HistoricalLanguageFeaturesTests
         profile.LanguageProfile["ja"] = new LanguageProfileEntry { ChosenCount = 1000 };
         var examples = new List<TrainingExample>();
         TrainingFeatureComputer.AddAggregatedSeriesExample(examples, [target], series, profile,
-            new Dictionary<string, double> { ["Action"] = 1 }, [], 1, 2026, PreferenceBuilder.BuildGenreExposureAnalysis([], profile),
-            [], new Dictionary<string, double>(), [], [], [], [], new Dictionary<string, double>(), new Dictionary<string, double>(), [],
-            new Dictionary<string, double>(), null, Prediction);
+            new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = new Dictionary<string, double> { ["Action"] = 1 }, GenreExposure = PreferenceBuilder.BuildGenreExposureAnalysis([], profile),
+                CollaborativeMax = 1, AvgYear = 2026, OrganicFallbackTimestamp = Prediction });
         Assert.Equal(1, Assert.Single(examples).Features.LanguageAffinity);
         Assert.True(examples[0].Features.HasAudioLanguageEvidence);
         Assert.Equal(1000, profile.LanguageProfile["ja"].ChosenCount);
@@ -117,8 +116,9 @@ public sealed class HistoricalLanguageFeaturesTests
         Assert.False(features.HasAudioLanguageEvidence);
         var means = Enumerable.Repeat(.8, CandidateFeatures.FeatureCount).ToArray();
         Assert.Equal(.8, features.ToModelVector(means)[28]);
-        Assert.False(TrainingFeatureComputer.HasLanguageEvidence(["und"], 1));
-        Assert.True(TrainingFeatureComputer.HasLanguageEvidence(["de"], 1, true));
+        var choices = new Dictionary<string, LanguageProfileEntry> { ["de"] = new() { ChosenCount = 1 } };
+        Assert.False(TrainingFeatureComputer.HasLanguageEvidence(["und"], choices));
+        Assert.True(TrainingFeatureComputer.HasLanguageEvidence(["de"], choices, true));
     }
 
     private static WatchedItemInfo Watch(DateTime? date, string language) => new()

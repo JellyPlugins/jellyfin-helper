@@ -87,6 +87,9 @@ public sealed class RecommendedItem
     /// </summary>
     public float? CriticRating { get; set; }
 
+    /// <summary>Gets or sets the dated numeric observation captured with this prediction.</summary>
+    public Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleScoringMetadataSnapshot? ScoringMetadata { get; set; }
+
     /// <summary>
     ///     Gets or sets the primary image tag for poster display.
     /// </summary>
@@ -96,6 +99,12 @@ public sealed class RecommendedItem
     ///     Gets or sets the official rating.
     /// </summary>
     public string? OfficialRating { get; set; }
+
+    /// <summary>Gets or sets metadata captured with this recommendation, never substituted into a saved prediction later.</summary>
+    public Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataSnapshot? TitleMetadata { get; set; }
+
+    /// <summary>Gets or sets immutable credits captured with the prediction; later reads never retimestamp them.</summary>
+    public Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.CreditMetadataSnapshot? Credits { get; set; }
 
     /// <summary>
     ///     Gets or sets the premiere date.

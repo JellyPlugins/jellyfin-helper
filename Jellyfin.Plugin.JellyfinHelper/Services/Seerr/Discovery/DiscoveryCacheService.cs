@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -36,8 +37,12 @@ public sealed class DiscoveryCacheService : IDisposable
     ///     Serialises access to _memoryCache and the on-disk file.
     /// </summary>
     private readonly SemaphoreSlim _fileLock = new(initialCount: 1, maxCount: 1);
+    private readonly Lock _saveGate = new();
     private readonly IPluginLogService _pluginLog;
     private readonly ILogger<DiscoveryCacheService> _logger;
+    private Task<bool>? _pendingSave;
+    private bool _disposed;
+    private int _activeOperations;
 
     /// <summary>
     ///     In-memory cache of discovery results. Avoids reading from disk on every API call.
@@ -88,12 +93,22 @@ public sealed class DiscoveryCacheService : IDisposable
         _filePath = Path.Join(dataPath, FileName);
     }
 
+    /// <summary>Gets the caller-wait clock; production retains the two-second save deadline.</summary>
+    internal TimeProvider WaitTimeProvider { get; init; } = TimeProvider.System;
+
+    /// <summary>Gets or sets the test handoff immediately before an admitted asynchronous cache read waits on the file gate.</summary>
+    internal Action? BeforeLoadWait { get; set; }
+
+    /// <summary>Gets or sets the test handoff immediately before the managed writer waits on the file gate.</summary>
+    internal Action? BeforeSaveWait { get; set; }
+
     /// <summary>
     ///     Loads cached discovery results. Returns a deep-copied snapshot of the in-memory cache if available, otherwise reads from disk and populates the cache first.
     /// </summary>
     /// <returns>A deep-copied list of discovery results, or an empty list if the file does not exist or is invalid.</returns>
     public IReadOnlyList<DiscoveryResult> Load()
     {
+        using var operation = AdmitOperation();
         _fileLock.Wait();
         try
         {
@@ -130,6 +145,8 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <returns>A deep-copied list of discovery results, or an empty list if the file does not exist or is invalid.</returns>
     public async Task<IReadOnlyList<DiscoveryResult>> LoadAsync(CancellationToken cancellationToken = default)
     {
+        using var operation = AdmitOperation();
+        BeforeLoadWait?.Invoke();
         await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -165,14 +182,15 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <param name="mediaType">The media type ("movie" or "tv").</param>
     /// <param name="userId">The Jellyfin user ID. Only removes from this user's list.</param>
     /// <remarks>
-    ///     Uses _fileLock synchronously (matching the MarkAsRequested pattern) and calls synchronous I/O, avoiding the sync-over-async pitfall that the previous Task.Run wrapper was designed to work around.
+    ///     Uses the scheduled-thread synchronous bridge; the shared atomic write does not capture a synchronization context.
     /// </remarks>
     public void RemoveItem(int tmdbId, string mediaType, Guid userId)
     {
+        using var operation = AdmitOperation();
         _fileLock.Wait();
         try
         {
-            RemoveItemLocked(tmdbId, mediaType, userId, useAsyncWrite: false, CancellationToken.None)
+            RemoveItemLocked(tmdbId, mediaType, userId, CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();
         }
@@ -192,10 +210,11 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <returns>A task that completes once the removal (and its persistence attempt) have finished.</returns>
     public async Task RemoveItemAsync(int tmdbId, string mediaType, Guid userId, CancellationToken cancellationToken = default)
     {
+        using var operation = AdmitOperation();
         await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await RemoveItemLocked(tmdbId, mediaType, userId, useAsyncWrite: true, cancellationToken).ConfigureAwait(false);
+            await RemoveItemLocked(tmdbId, mediaType, userId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -206,7 +225,7 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <summary>
     ///     Core removal logic shared by RemoveItem and RemoveItemAsync. Must be called while holding _fileLock.
     /// </summary>
-    private async Task RemoveItemLocked(int tmdbId, string mediaType, Guid userId, bool useAsyncWrite, CancellationToken cancellationToken)
+    private async Task RemoveItemLocked(int tmdbId, string mediaType, Guid userId, CancellationToken cancellationToken)
     {
         try
         {
@@ -252,20 +271,7 @@ public sealed class DiscoveryCacheService : IDisposable
             {
                 var updatedJson = JsonSerializer.Serialize(cache, JsonOptions);
 
-                // Use AtomicFile: bounded retry on transient AV/indexer locks +
-                // internal temp-file cleanup, so no manual .tmp handling required.
-                if (useAsyncWrite)
-                {
-                    // cancellationToken is passed by name because AtomicFile.WriteAllTextAsync orders parameters as (path, contents, maxAttempts, cancellationToken) to satisfy the CA1068 "CancellationToken is last" convention.
-                    await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    // This branch is only ever taken when the caller is the synchronous RemoveItem overload, which invokes us via .GetAwaiter().GetResult() on a background scheduled-task thread.
-#pragma warning disable CA1849 // Call async methods when in an async method
-                    AtomicFile.WriteAllText(_filePath, updatedJson);
-#pragma warning restore CA1849
-                }
+                await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -310,10 +316,11 @@ public sealed class DiscoveryCacheService : IDisposable
     /// </remarks>
     public void MarkAsRequested(int tmdbId, string mediaType)
     {
+        using var operation = AdmitOperation();
         _fileLock.Wait();
         try
         {
-            MarkAsRequestedLocked(tmdbId, mediaType, userId: null, useAsyncWrite: false, CancellationToken.None)
+            MarkAsRequestedLocked(tmdbId, mediaType, userId: null, CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();
         }
@@ -346,10 +353,11 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <returns>A task that completes once the mark (and its persistence attempt) have finished.</returns>
     public async Task MarkAsRequestedAsync(int tmdbId, string mediaType, Guid? userId, CancellationToken cancellationToken = default)
     {
+        using var operation = AdmitOperation();
         await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await MarkAsRequestedLocked(tmdbId, mediaType, userId, useAsyncWrite: true, cancellationToken).ConfigureAwait(false);
+            await MarkAsRequestedLocked(tmdbId, mediaType, userId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -360,7 +368,7 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <summary>
     ///     Core mark-as-requested logic shared by MarkAsRequested and MarkAsRequestedAsync(int,string,Guid?,CancellationToken).
     /// </summary>
-    private async Task MarkAsRequestedLocked(int tmdbId, string mediaType, Guid? userId, bool useAsyncWrite, CancellationToken cancellationToken)
+    private async Task MarkAsRequestedLocked(int tmdbId, string mediaType, Guid? userId, CancellationToken cancellationToken)
     {
         EnsureLoadedLocked();
         var cache = _memoryCache ??= [];
@@ -389,20 +397,7 @@ public sealed class DiscoveryCacheService : IDisposable
         {
             var updatedJson = JsonSerializer.Serialize(cache, JsonOptions);
 
-            // Use AtomicFile: bounded retry on transient AV/indexer locks +
-            // internal temp-file cleanup, so no manual .tmp handling required.
-            if (useAsyncWrite)
-            {
-                // cancellationToken is passed by name because AtomicFile.WriteAllTextAsync orders parameters as (path, contents, maxAttempts, cancellationToken) to satisfy the CA1068 "CancellationToken is last" convention.
-                await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                // Same rationale as the identical branch in RemoveItemLocked - the sync branch is only entered from the synchronous MarkAsRequested overload via .GetAwaiter().GetResult() on a background thread.
-#pragma warning disable CA1849 // Call async methods when in an async method
-                AtomicFile.WriteAllText(_filePath, updatedJson);
-#pragma warning restore CA1849
-            }
+            await AtomicFile.WriteAllTextAsync(_filePath, updatedJson, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -578,13 +573,21 @@ public sealed class DiscoveryCacheService : IDisposable
     /// <returns><c>true</c> if the results were successfully persisted to disk; <c>false</c> if a write error occurred.</returns>
     public bool Save(IReadOnlyList<DiscoveryResult> results)
     {
+        using var operation = AdmitOperation();
+        return SaveCore(results);
+    }
+
+    private bool SaveCore(IReadOnlyList<DiscoveryResult> results, Action<IReadOnlyList<DiscoveryResult>>? beforeCommit = null)
+    {
         ArgumentNullException.ThrowIfNull(results);
 
+        BeforeSaveWait?.Invoke();
         _fileLock.Wait();
         try
         {
             try
             {
+                using var mutation = Plugin.Instance?.EnterDataMutation(_filePath);
                 var directory = Path.GetDirectoryName(_filePath);
                 if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
                 {
@@ -592,8 +595,13 @@ public sealed class DiscoveryCacheService : IDisposable
                 }
 
                 // Snapshot first so the serialized JSON and the in-memory cache are guaranteed to be the same object graph, even if the caller mutates one of the passed-in DiscoveryResult objects between Serialize and Clone.
+                beforeCommit?.Invoke(results);
                 var snapshot = results.Select(r => r.Clone()).ToList();
                 var json = JsonSerializer.Serialize(snapshot, JsonOptions);
+                if (Encoding.UTF8.GetByteCount(json) > MaxFileSizeBytes)
+                {
+                    throw new IOException("The new Discovery snapshot exceeds the readable cache byte budget; the previous cache remains retained.");
+                }
 
                 // Use AtomicFile so a transient sharing violation on the final File.Move (typical when an AV scanner or the Search indexer briefly holds the file handle) gets a bounded retry with backoff.
                 AtomicFile.WriteAllText(_filePath, json);
@@ -631,11 +639,143 @@ public sealed class DiscoveryCacheService : IDisposable
         }
     }
 
-    /// <summary>
-    ///     Releases the SemaphoreSlim used to serialise cache access. The DI container (Microsoft.Extensions.DependencyInjection) owns this service's lifetime and will call Dispose when the plugin is torn down.
-    /// </summary>
+    /// <summary>Persists a detached snapshot with one managed writer and a bounded, cancellation-aware caller wait.</summary>
+    /// <param name="results">The results to persist.</param>
+    /// <param name="cancellationToken">Cancels the caller wait, never an atomic write already in progress.</param>
+    /// <returns>True only when this snapshot was persisted; false on timeout or while another snapshot is being written.</returns>
+    public Task<bool> SaveAsync(IReadOnlyList<DiscoveryResult> results, CancellationToken cancellationToken = default)
+        => SaveManagedAsync(results, null, null, cancellationToken);
+
+    /// <summary>Owns one post-commit follow-up with the detached snapshot, even when its caller stops waiting.</summary>
+    /// <param name="results">The snapshot to persist.</param>
+    /// <param name="onCommitted">Bounded follow-up attempted only after this snapshot reaches disk.</param>
+    /// <param name="cancellationToken">Cancels this caller's wait, not the admitted write or its follow-up.</param>
+    /// <returns>Whether the managed operation completed within the wait budget.</returns>
+    internal Task<bool> SaveWithCompletionAsync(IReadOnlyList<DiscoveryResult> results, Func<IReadOnlyList<DiscoveryResult>, Task> onCommitted, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(onCommitted);
+        return SaveManagedAsync(results, onCommitted, null, cancellationToken);
+    }
+
+    /// <summary>Revalidates a detached snapshot inside the file gate immediately before its atomic commit.</summary>
+    /// <param name="results">Detached server-owned results.</param>
+    /// <param name="onCommitted">Managed post-commit follow-up.</param>
+    /// <param name="beforeCommit">Synchronous validation without I/O or asynchronous handoffs.</param>
+    /// <param name="cancellationToken">Cancels only the caller wait.</param>
+    /// <returns>Whether this managed commit was confirmed within the wait budget.</returns>
+    internal Task<bool> SaveValidatedWithCompletionAsync(IReadOnlyList<DiscoveryResult> results, Func<IReadOnlyList<DiscoveryResult>, Task> onCommitted, Action<IReadOnlyList<DiscoveryResult>> beforeCommit, CancellationToken cancellationToken)
+        => SaveManagedAsync(results, onCommitted, beforeCommit, cancellationToken);
+
+    private async Task<bool> SaveManagedAsync(IReadOnlyList<DiscoveryResult> results, Func<IReadOnlyList<DiscoveryResult>, Task>? onCommitted, Action<IReadOnlyList<DiscoveryResult>>? beforeCommit, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(results);
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<bool> writer;
+        lock (_saveGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_pendingSave is { IsCompleted: false })
+            {
+                // The existing writer owns different results. Joining it must not
+                // report success for this caller or accumulate queued disk work.
+                return false;
+            }
+
+            var snapshot = results.Select(result => result.Clone()).ToArray();
+            // Admission includes the write and its follow-up, independently of caller timeout.
+            _activeOperations++;
+            writer = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    var committed = SaveCore(snapshot, beforeCommit);
+                    return onCommitted is null || !committed
+                        ? committed
+                        : await CompleteSaveAsync(Task.FromResult(true), snapshot, onCommitted).ConfigureAwait(false);
+                }
+                finally
+                {
+                    CompleteOperation();
+                }
+            },
+            CancellationToken.None);
+            _pendingSave = writer;
+        }
+
+        try
+        {
+            return await writer.WaitAsync(TimeSpan.FromSeconds(2), WaitTimeProvider, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> CompleteSaveAsync(Task<bool> commit, IReadOnlyList<DiscoveryResult> snapshot, Func<IReadOnlyList<DiscoveryResult>, Task> onCommitted)
+    {
+        if (!await commit.ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        try
+        {
+            // This task owns the follow-up too: later submissions cannot build an
+            // unbounded continuation queue or attribute success to another snapshot.
+            await onCommitted(snapshot).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            _pluginLog.LogWarning(LogCategory, "Discovery snapshot committed, but its optional follow-up failed.", ex, _logger);
+        }
+
+        return true;
+    }
+
+    /// <summary>Releases the cache lock after any safely abandoned writer finishes, without blocking plugin teardown.</summary>
     public void Dispose()
     {
-        _fileLock.Dispose();
+        lock (_saveGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_activeOperations == 0)
+            {
+                _fileLock.Dispose();
+            }
+        }
+    }
+
+    private OperationLease AdmitOperation()
+    {
+        lock (_saveGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _activeOperations++;
+            return new OperationLease(this);
+        }
+    }
+
+    private void CompleteOperation()
+    {
+        lock (_saveGate)
+        {
+            _activeOperations--;
+            if (_disposed && _activeOperations == 0)
+            {
+                _fileLock.Dispose();
+            }
+        }
+    }
+
+    private sealed class OperationLease(DiscoveryCacheService owner) : IDisposable
+    {
+        public void Dispose() => owner.CompleteOperation();
     }
 }

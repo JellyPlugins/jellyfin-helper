@@ -43,7 +43,10 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
             _userManagerMock.Object,
             _libraryManagerMock.Object,
             _pluginLogMock.Object,
-            _loggerMock.Object);
+            _loggerMock.Object)
+        {
+            RecoveryDirectory = Path.Join(_playlistsRoot, "creation-recovery")
+        };
 
     private void SetupUserManagerSingleUser(Guid userId, string username)
     {
@@ -73,6 +76,172 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
             Name = RecommendationPlaylistService.BuildPlaylistName(userName),
             Path = path
         };
+
+    [Fact]
+    public async Task AReturnedPlaylistWhoseOwnerChangedStillRetainsItsOriginalPendingRecoveryEvidence()
+    {
+        var originalOwner = Guid.NewGuid();
+        var playlist = BuildManagedPlaylist("changed owner", string.Empty);
+        playlist.OwnerUserId = Guid.NewGuid();
+        var service = CreateSut();
+        var journal = new PlaylistCreationJournal(service.RecoveryDirectory!);
+        var attempt = journal.Begin(originalOwner, new HashSet<Guid>());
+        journal.RecordReturned(originalOwner, attempt.Id, playlist.Id);
+        SetupPlaylistLookup([playlist]);
+
+        var result = await service.RemoveVerifiedForUninstallWithRetentionAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, result.Removed);
+        Assert.NotNull(result.RetainedOwners);
+        Assert.Contains(originalOwner, result.RetainedOwners);
+        Assert.Equal(attempt.Id, new PlaylistCreationJournal(service.RecoveryDirectory!).Get(originalOwner)!.Id);
+        _libraryManagerMock.Verify(value => value.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task AMissingPlaylistFileCannotAuthorizeNativeDeletionOfItsMixedParentFolder()
+    {
+        var owner = Guid.NewGuid();
+        var directory = Path.Join(_playlistsRoot, "mixed-folder");
+        Directory.CreateDirectory(directory);
+        var export = Path.Join(directory, "user-export.json");
+        File.WriteAllText(export, "foreign original export");
+        var playlist = BuildManagedPlaylist("Alice", Path.Join(directory, "missing-playlist.xml"));
+        playlist.OwnerUserId = owner;
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        SetupPlaylistLookup([playlist]);
+        _libraryManagerMock.Setup(value => value.GetItemById(playlist.Id)).Returns(playlist);
+        _playlistManagerMock.Setup(value => value.GetPlaylistsFolder(owner)).Returns(new Folder { Path = _playlistsRoot });
+
+        var result = await CreateSut().RemoveVerifiedForUninstallWithRetentionAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, result.Removed);
+        Assert.Contains(owner, result.RetainedOwners!);
+        _libraryManagerMock.Verify(value => value.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+        Assert.Equal("foreign original export", File.ReadAllText(export));
+    }
+
+    [Fact]
+    public async Task AnUnavailableRecoveryInventoryRetainsAllOwnersInsteadOfClaimingAnEmptyJournal()
+    {
+        var service = CreateSut();
+        Directory.CreateDirectory(service.RecoveryDirectory!);
+        var file = Path.Join(service.RecoveryDirectory!, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(file, "{}");
+        SetupPlaylistLookup([]);
+        var result = await service.RemoveVerifiedForUninstallWithRetentionAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(0, result.Removed);
+        Assert.Null(result.RetainedOwners);
+        Assert.Equal("{}", File.ReadAllText(file));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AVerifiedExclusivePlaylistFileCanBeRemovedWithoutDeletingItsSharedRoot(bool present)
+    {
+        var owner = Guid.NewGuid();
+        var directory = Path.Join(_playlistsRoot, "exclusive-folder");
+        Directory.CreateDirectory(directory);
+        var path = Path.Join(directory, "playlist.xml");
+        if (present) File.WriteAllText(path, "owned playlist");
+        var playlist = BuildManagedPlaylist("Alice", path);
+        playlist.OwnerUserId = owner;
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        SetupPlaylistLookup([playlist]);
+        _libraryManagerMock.Setup(value => value.GetItemById(playlist.Id)).Returns(playlist);
+        _playlistManagerMock.Setup(value => value.GetPlaylistsFolder(owner)).Returns(new Folder { Path = _playlistsRoot });
+        _libraryManagerMock.Setup(value => value.DeleteItem(playlist, It.IsAny<DeleteOptions>())).Callback(() => File.Delete(path));
+        var result = await CreateSut().RemoveVerifiedForUninstallWithRetentionAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(1, result.Removed);
+        Assert.Empty(result.RetainedOwners!);
+        Assert.True(Directory.Exists(_playlistsRoot));
+        Assert.False(File.Exists(path));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeUninstallRejectsMediaTargetsAndPlaylistRootItself(bool rootTarget)
+    {
+        var owner = Guid.NewGuid();
+        var path = rootTarget ? _playlistsRoot : _outsideRoot;
+        var playlist = BuildManagedPlaylist("Alice", path);
+        playlist.OwnerUserId = owner;
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        SetupPlaylistLookup([playlist]);
+        _libraryManagerMock.Setup(value => value.GetItemById(playlist.Id)).Returns(playlist);
+        _playlistManagerMock.Setup(value => value.GetPlaylistsFolder(owner)).Returns(new Folder { Path = _playlistsRoot });
+        Assert.Equal(0, await CreateSut().RemoveVerifiedForUninstallAsync(TestContext.Current.CancellationToken));
+        _libraryManagerMock.Verify(value => value.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+        Assert.True(Directory.Exists(path));
+    }
+
+    [Fact]
+    public async Task NativeUninstallNeverHandsAForeignExportFolderToNativeDeletion()
+    {
+        var owner = Guid.NewGuid();
+        var folder = Path.Join(_playlistsRoot, "owner-renamed-playlist");
+        Directory.CreateDirectory(folder);
+        var manual = Path.Join(folder, "user-export.json");
+        File.WriteAllText(manual, "preserve");
+        var playlist = BuildManagedPlaylist("Alice", folder);
+        playlist.OwnerUserId = owner;
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        SetupPlaylistLookup([playlist]);
+        _libraryManagerMock.Setup(value => value.GetItemById(playlist.Id)).Returns(playlist);
+        _playlistManagerMock.Setup(value => value.GetPlaylistsFolder(owner)).Returns(new Folder { Path = _playlistsRoot });
+        _libraryManagerMock.Setup(value => value.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation))).Throws(new IOException("locked native file"));
+        Assert.Equal(0, await CreateSut().RemoveVerifiedForUninstallAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("preserve", File.ReadAllText(manual));
+        _libraryManagerMock.Verify(value => value.DeleteItem(playlist, It.IsAny<DeleteOptions>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task NativeUninstallDbFallbackDoesNotRunTheRecursiveFilesystemFallback()
+    {
+        var owner = Guid.NewGuid();
+        var folder = Path.Join(_playlistsRoot, "verified-playlist");
+        Directory.CreateDirectory(folder);
+        var data = Path.Join(folder, "playlist.xml");
+        File.WriteAllText(data, "owned native data");
+        var playlist = BuildManagedPlaylist("Alice", folder);
+        playlist.OwnerUserId = owner;
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        SetupPlaylistLookup([playlist]);
+        _libraryManagerMock.Setup(value => value.GetItemById(playlist.Id)).Returns(playlist);
+        _playlistManagerMock.Setup(value => value.GetPlaylistsFolder(owner)).Returns(new Folder { Path = _playlistsRoot });
+        _libraryManagerMock.Setup(value => value.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation))).Throws(new IOException("locked native file"));
+        Assert.Equal(1, await CreateSut().RemoveVerifiedForUninstallAsync(TestContext.Current.CancellationToken));
+        Assert.True(File.Exists(data));
+        _libraryManagerMock.Verify(value => value.DeleteItem(playlist, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), Times.Once);
+    }
+
+    [Fact]
+    public async Task NativeUninstallRetainsUnreadablePublicationProofButContinuesOtherVerifiedPlaylists()
+    {
+        var owner = Guid.NewGuid();
+        var bad = BuildManagedPlaylist("Alice", string.Empty);
+        var good = BuildManagedPlaylist("Alice", string.Empty);
+        foreach (var playlist in new[] { bad, good })
+        {
+            playlist.OwnerUserId = owner;
+            playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+            playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        }
+
+        bad.ProviderIds[PlaylistPublicationProof.ProviderKey] = "not-json";
+        SetupPlaylistLookup([bad, good]);
+        _libraryManagerMock.Setup(value => value.GetItemById(good.Id)).Returns(good);
+        Assert.Equal(1, await CreateSut().RemoveVerifiedForUninstallAsync(TestContext.Current.CancellationToken));
+        _libraryManagerMock.Verify(value => value.DeleteItem(bad, It.IsAny<DeleteOptions>()), Times.Never);
+        _libraryManagerMock.Verify(value => value.DeleteItem(good, It.IsAny<DeleteOptions>()), Times.Once);
+    }
 
     [Fact]
     public async Task RemoveAllRecommendationPlaylists_FirstDeleteThrows_FallsBackToDbDeleteAndRemovesOrphanFolder()

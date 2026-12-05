@@ -2,11 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using Moq;
 using Xunit;
 
@@ -17,6 +22,88 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public sealed class EngineInstanceTests
 {
+    [Fact]
+    public void AResidentModelCapacityRejectionUsesSharedScoringWithoutDroppingAnyCompleteUsersBatchResult()
+    {
+        var root = Path.Join(Path.GetTempPath(), "opencode", "resident-capacity-batch-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var global = new EnsembleScoringStrategy();
+        var harness = EngineTestFactory.Create(global);
+        using var engine = harness.Engine;
+        using var registry = new PerUserEnsembleRegistry(global, null, root, new(.15, .65, .1), harness.PluginLog.Object)
+        {
+            MaximumResidentModels = 1, Resources = new ResourceBudget(() => new ResourceUsage(0, 100, 0, 2147483648, 4))
+        };
+        var existing = Guid.NewGuid();
+        var rejected = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var parameters = global.LearnedStrategy.CapturePredictionSnapshot().ExportParameters();
+        Assert.True(LearnedScoringStrategy.IsValidParameters(parameters));
+        var model = Path.Join(root, $"ml_weights_{rejected:N}.json");
+        var original = JsonSerializer.Serialize(parameters);
+        var existingModel = Path.Join(root, $"ml_weights_{existing:N}.json");
+        File.WriteAllText(existingModel, original);
+        var retained = registry.GetOrCreateTrainableEnsembleForUser(existing);
+        File.WriteAllText(model, original);
+        var profiles = new Collection<UserWatchProfile>(new[] { existing, rejected, other }.Select(id => new UserWatchProfile
+        {
+            UserId = id, UserName = id.ToString("N"),
+            WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, PlayCount = 1, Genres = ["Drama"], LastPlayedDate = DateTime.UtcNow.AddDays(-1) }]
+        }).ToList());
+        BaseItem[] candidates =
+        [
+            new Movie { Id = Guid.NewGuid(), Name = "First drama", Path = "/media/first-drama.mkv", Genres = ["Drama"], ProductionYear = 2020, CommunityRating = 8 },
+            new Movie { Id = Guid.NewGuid(), Name = "Second drama", Path = "/media/second-drama.mkv", Genres = ["Drama"], ProductionYear = 2021, CommunityRating = 7 }
+        ];
+        harness.WatchHistory.Setup(value => value.GetAllUserWatchProfiles()).Returns(profiles);
+        harness.LibraryManager.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? candidates : []);
+        harness.PerUserRegistry.Setup(value => value.GetScoringStrategyForUser(It.IsAny<Guid>())).Returns((Guid id) => registry.GetScoringStrategyForUser(id));
+        try
+        {
+            var results = engine.GetAllRecommendations(2, TestContext.Current.CancellationToken);
+            Assert.Equal(3, results.Count);
+            Assert.Equal(profiles.Select(profile => profile.UserId).Order(), results.Select(result => result.UserId).Order());
+            Assert.All(results, result =>
+            {
+                Assert.Equal(2, result.Recommendations.Count);
+                Assert.Equal(candidates.Select(candidate => candidate.Id).Order(), result.Recommendations.Select(candidate => candidate.ItemId).Order());
+            });
+            Assert.Same(global, registry.GetScoringStrategyForUser(rejected));
+            Assert.Throws<ResidentModelCapacityException>(() => registry.GetOrCreateTrainableEnsembleForUser(rejected));
+            Assert.Same(retained, registry.GetOrCreateTrainableEnsembleForUser(existing));
+            Assert.Equal(1, registry.ResidentModelCount);
+            Assert.Equal(original, File.ReadAllText(model));
+            Assert.Equal(original, File.ReadAllText(existingModel));
+            Assert.Equal(0, registry.Resources.Deferrals);
+        }
+        finally
+        {
+            registry.Dispose();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+    [Fact]
+    public async Task IncompleteProfilesCannotOverwriteTheScheduledRecommendationCacheOrPlaylists()
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var available = Guid.NewGuid();
+        var missing = Guid.NewGuid();
+        harness.WatchHistory.Setup(history => history.GetAllUserIds()).Returns([available, missing]);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = available }]);
+        var cache = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.IRecommendationCacheService>();
+        var playlists = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist.IRecommendationPlaylistService>();
+        var task = new Jellyfin.Plugin.JellyfinHelper.ScheduledTasks.RecommendationsTask(engine, cache.Object, harness.PluginLog.Object, playlists.Object, harness.Logger.Object);
+        Assert.Throws<InvalidOperationException>(() => engine.GetAllRecommendations(20, TestContext.Current.CancellationToken));
+        await task.ExecuteAsync(
+            new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { RecommendationsTaskMode = Jellyfin.Plugin.JellyfinHelper.Configuration.TaskMode.Activate, SyncRecommendationsToPlaylist = true },
+            new Progress<double>(), TestContext.Current.CancellationToken);
+        cache.Verify(value => value.SaveResults(It.IsAny<IReadOnlyList<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult>>()), Times.Never);
+        playlists.Verify(value => value.UpdatePlaylistsForAllUsersAsync(It.IsAny<IReadOnlyList<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult>>(), It.IsAny<CancellationToken>()), Times.Never);
+        harness.PerUserRegistry.Verify(registry => registry.PruneOrphans(It.Is<IReadOnlyCollection<Guid>>(users => users.Contains(missing))), Times.Once);
+        harness.PluginLog.Verify(log => log.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains("batch deferred", StringComparison.Ordinal)), It.IsAny<Exception>(), It.IsAny<Microsoft.Extensions.Logging.ILogger>()), Times.Once);
+    }
+
     // GetRecommendations - outer contract
 
     [Fact]
@@ -195,7 +282,7 @@ public sealed class EngineInstanceTests
         using var ensemble = new EnsembleScoringStrategy();
         var harness = EngineTestFactory.Create(ensemble);
         var userId = new Guid(6, 0, 0, new byte[8]);
-        var snapshot = new EnsembleDiagnostics { Alpha = 0.5, AlphaMin = 0.3, AlphaMax = 0.75 };
+        var snapshot = new EnsembleDiagnostics { Alpha = 0.5, AlphaMin = 0.3, AlphaMax = 0.75, ModelFeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion };
         harness.PerUserRegistry.Setup(r => r.GetUserModelDiagnostics(userId)).Returns((snapshot, personal));
         harness.StrategySelector.Setup(s => s.GetAlphaOffset(userId, snapshot)).Returns(0.12);
 
@@ -282,12 +369,12 @@ public sealed class EngineInstanceTests
         Assert.True(result);
     }
 
-    // GetAllRecommendations - one throwing user does not abort the batch
+    // GetAllRecommendations - one failed user must not erase their last complete cache
 
     [Fact]
-    public void GetAllRecommendations_OneUserThrows_BatchContinuesAndLogsWarning()
+    public async Task GetAllRecommendations_OneUserThrows_DefersPublicationAndLogsWarning()
     {
-        // BUG GUARD: the Parallel.ForEach body catches non-fatal exceptions and logs a warning, then continues processing remaining users.
+        // Other users may finish scoring, but the scheduled task must not publish a partial batch.
         var failingUserId = Guid.NewGuid();
         var succeedingUserId = Guid.NewGuid();
 
@@ -311,9 +398,15 @@ public sealed class EngineInstanceTests
             .Setup(s => s.GetAlphaOffset(failingUserId))
             .Throws(new InvalidOperationException("simulated per-user failure"));
 
-        // Must not throw - the catch-and-continue contract absorbs it.
-        var results = harness.Engine.GetAllRecommendations(10, CancellationToken.None);
-        Assert.NotNull(results);
+        using var engine = harness.Engine;
+        var cache = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.IRecommendationCacheService>();
+        var playlists = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist.IRecommendationPlaylistService>();
+        var task = new Jellyfin.Plugin.JellyfinHelper.ScheduledTasks.RecommendationsTask(engine, cache.Object, harness.PluginLog.Object, playlists.Object, harness.Logger.Object);
+        await task.ExecuteAsync(
+            new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { RecommendationsTaskMode = Jellyfin.Plugin.JellyfinHelper.Configuration.TaskMode.Activate, SyncRecommendationsToPlaylist = true },
+            new Progress<double>(), TestContext.Current.CancellationToken);
+        cache.Verify(value => value.SaveResults(It.IsAny<IReadOnlyList<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult>>()), Times.Never);
+        playlists.Verify(value => value.UpdatePlaylistsForAllUsersAsync(It.IsAny<IReadOnlyList<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult>>(), It.IsAny<CancellationToken>()), Times.Never);
 
         // Warning logged for the failing user.
         harness.PluginLog.Verify(
@@ -323,6 +416,7 @@ public sealed class EngineInstanceTests
                 It.IsAny<Exception>(),
                 It.IsAny<Microsoft.Extensions.Logging.ILogger>()),
             Times.Once);
+        harness.PluginLog.Verify(log => log.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains("batch deferred", StringComparison.Ordinal)), It.IsAny<Exception>(), It.IsAny<Microsoft.Extensions.Logging.ILogger>()), Times.Once);
     }
 
     // GetOrBuildCommunityPopularity - concurrent callers compute only once

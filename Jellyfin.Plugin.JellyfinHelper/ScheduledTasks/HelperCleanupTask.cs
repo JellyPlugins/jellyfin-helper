@@ -61,69 +61,41 @@ public class HelperCleanupTask : IScheduledTask
     /// <summary>
     ///     Initializes a new instance of the <see cref="HelperCleanupTask" /> class.
     /// </summary>
-    /// <param name="libraryManager">The library manager.</param>
-    /// <param name="fileSystem">The file system.</param>
-    /// <param name="pluginLog">The plugin log service.</param>
-    /// <param name="loggerFactory">The logger factory.</param>
-    /// <param name="statisticsService">The media statistics service.</param>
-    /// <param name="cacheService">The statistics cache service.</param>
-    /// <param name="growthService">The growth timeline service.</param>
-    /// <param name="configHelper">The cleanup configuration helper.</param>
-    /// <param name="trackingService">The cleanup tracking service.</param>
-    /// <param name="trashService">The trash service.</param>
-    /// <param name="linkRepairService">The link repair service.</param>
-    /// <param name="seerrService">The Seerr integration service.</param>
-    /// <param name="secretProtector">Decrypts the stored Seerr API key before the cleanup call uses it.</param>
-    /// <param name="userActivityInsightsService">The user activity insights service.</param>
-    /// <param name="userActivityCacheService">The user activity cache service.</param>
-    /// <param name="recsEngine">The recommendation engine.</param>
-    /// <param name="recsCacheService">The recommendation cache service.</param>
-    /// <param name="playlistService">The recommendation playlist service.</param>
-    /// <param name="seerrDiscoveryService">The Seerr discovery service.</param>
-    /// <param name="traktDiscoveryService">The Trakt discovery service, refreshed alongside Seerr discovery.</param>
+    /// <param name="host">Host library, filesystem, logging and statistics services.</param>
+    /// <param name="cleanup">Cleanup execution and secret protection.</param>
+    /// <param name="activity">Observed user-activity services.</param>
+    /// <param name="recommendations">Recommendation, playlist and Discovery services.</param>
     public HelperCleanupTask(
-        ILibraryManager libraryManager,
-        IFileSystem fileSystem,
-        IPluginLogService pluginLog,
-        ILoggerFactory loggerFactory,
-        IMediaStatisticsService statisticsService,
-        IStatisticsCacheService cacheService,
-        IGrowthTimelineService growthService,
-        ICleanupConfigHelper configHelper,
-        ICleanupTrackingService trackingService,
-        ITrashService trashService,
-        ILinkRepairService linkRepairService,
-        ISeerrIntegrationService seerrService,
-        ISecretProtector secretProtector,
-        IUserActivityInsightsService userActivityInsightsService,
-        IUserActivityCacheService userActivityCacheService,
-        IRecommendationEngine recsEngine,
-        IRecommendationCacheService recsCacheService,
-        IRecommendationPlaylistService playlistService,
-        ISeerrDiscoveryService seerrDiscoveryService,
-        ITraktDiscoveryService traktDiscoveryService)
+        HelperCleanupHostServices host,
+        HelperCleanupExecutionServices cleanup,
+        HelperCleanupActivityServices activity,
+        HelperCleanupRecommendationServices recommendations)
     {
-        _libraryManager = libraryManager;
-        _fileSystem = fileSystem;
-        _pluginLog = pluginLog;
-        _loggerFactory = loggerFactory;
-        _logger = loggerFactory.CreateLogger<HelperCleanupTask>();
-        _statisticsService = statisticsService;
-        _cacheService = cacheService;
-        _growthService = growthService;
-        _configHelper = configHelper;
-        _trackingService = trackingService;
-        _trashService = trashService;
-        _linkRepairService = linkRepairService;
-        _seerrService = seerrService;
-        _secretProtector = secretProtector;
-        _userActivityInsightsService = userActivityInsightsService;
-        _userActivityCacheService = userActivityCacheService;
-        _recsEngine = recsEngine;
-        _recsCacheService = recsCacheService;
-        _playlistService = playlistService;
-        _seerrDiscoveryService = seerrDiscoveryService;
-        _traktDiscoveryService = traktDiscoveryService;
+        ArgumentNullException.ThrowIfNull(host);
+        ArgumentNullException.ThrowIfNull(cleanup);
+        ArgumentNullException.ThrowIfNull(activity);
+        ArgumentNullException.ThrowIfNull(recommendations);
+        _libraryManager = host.LibraryManager;
+        _fileSystem = host.FileSystem;
+        _pluginLog = host.PluginLog;
+        _loggerFactory = host.LoggerFactory;
+        _logger = host.LoggerFactory.CreateLogger<HelperCleanupTask>();
+        _statisticsService = host.StatisticsService;
+        _cacheService = host.CacheService;
+        _growthService = host.GrowthService;
+        _configHelper = cleanup.ConfigHelper;
+        _trackingService = cleanup.TrackingService;
+        _trashService = cleanup.TrashService;
+        _linkRepairService = cleanup.LinkRepairService;
+        _seerrService = cleanup.SeerrService;
+        _secretProtector = cleanup.SecretProtector;
+        _userActivityInsightsService = activity.InsightsService;
+        _userActivityCacheService = activity.CacheService;
+        _recsEngine = recommendations.Engine;
+        _recsCacheService = recommendations.Cache;
+        _playlistService = recommendations.Playlists;
+        _seerrDiscoveryService = recommendations.Seerr;
+        _traktDiscoveryService = recommendations.Trakt;
     }
 
     /// <inheritdoc />
@@ -443,15 +415,31 @@ public class HelperCleanupTask : IScheduledTask
         return task.ExecuteAsync(progress, cancellationToken, config.RecommendationsTaskMode);
     }
 
-    private Task RunRecommendationsUpdate(PluginConfiguration config, IProgress<double> progress, CancellationToken cancellationToken)
+    private async Task RunRecommendationsUpdate(PluginConfiguration config, IProgress<double> progress, CancellationToken cancellationToken)
     {
+        if (config.RecommendationsTaskMode != TaskMode.Deactivate)
+        {
+            try
+            {
+                await _seerrDiscoveryService.WarmTitleMetadataAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (!ex.IsFatal())
+            {
+                _pluginLog.LogWarning("Recommendations", "Optional metadata refresh failed; generating recommendations with local or cached data.", ex, _logger);
+            }
+        }
+
         var task = new RecommendationsTask(
             _recsEngine,
             _recsCacheService,
             _pluginLog,
             _playlistService,
             _loggerFactory.CreateLogger<RecommendationsTask>());
-        return task.ExecuteAsync(config, progress, cancellationToken);
+        await task.ExecuteAsync(config, progress, cancellationToken).ConfigureAwait(false);
     }
 
     private Task RunLinkRepair(IProgress<double> progress, CancellationToken cancellationToken)

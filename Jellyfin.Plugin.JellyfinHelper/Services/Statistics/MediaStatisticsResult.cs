@@ -264,26 +264,22 @@ public class MediaStatisticsResult
     /// <summary>
     /// Gets the aggregated list of video file paths that have no subtitle file in the same directory.
     /// </summary>
-    public Collection<string> TotalVideosWithoutSubtitlesPaths =>
-        new(Libraries.SelectMany(l => l.VideosWithoutSubtitlesPaths).ToList());
+    public IEnumerable<string> TotalVideosWithoutSubtitlesPaths => Libraries.SelectMany(l => l.VideosWithoutSubtitlesPaths);
 
     /// <summary>
     /// Gets the aggregated list of video file paths that have no image/poster in the same directory.
     /// </summary>
-    public Collection<string> TotalVideosWithoutImagesPaths =>
-        new(Libraries.SelectMany(l => l.VideosWithoutImagesPaths).ToList());
+    public IEnumerable<string> TotalVideosWithoutImagesPaths => Libraries.SelectMany(l => l.VideosWithoutImagesPaths);
 
     /// <summary>
     /// Gets the aggregated list of video file paths that have no NFO metadata in the same directory.
     /// </summary>
-    public Collection<string> TotalVideosWithoutNfoPaths =>
-        new(Libraries.SelectMany(l => l.VideosWithoutNfoPaths).ToList());
+    public IEnumerable<string> TotalVideosWithoutNfoPaths => Libraries.SelectMany(l => l.VideosWithoutNfoPaths);
 
     /// <summary>
     /// Gets the aggregated list of directory paths that contain only metadata but no video.
     /// </summary>
-    public Collection<string> TotalOrphanedMetadataDirectoriesPaths =>
-        new(Libraries.SelectMany(l => l.OrphanedMetadataDirectoriesPaths).ToList());
+    public IEnumerable<string> TotalOrphanedMetadataDirectoriesPaths => Libraries.SelectMany(l => l.OrphanedMetadataDirectoriesPaths);
 
     /// <summary>
     /// Gets the set of root paths for all movie libraries.
@@ -314,6 +310,22 @@ public class MediaStatisticsResult
     /// </summary>
     [JsonInclude]
     public HashSet<string> OtherRootPaths => AggregateRootPaths(Other);
+
+    /// <summary>Materializes an independent subtitle-health path snapshot on explicit request.</summary>
+    /// <returns>A detached path collection.</returns>
+    public Collection<string> SnapshotVideosWithoutSubtitlesPaths() => new(TotalVideosWithoutSubtitlesPaths.ToList());
+
+    /// <summary>Materializes an independent image-health path snapshot on explicit request.</summary>
+    /// <returns>A detached path collection.</returns>
+    public Collection<string> SnapshotVideosWithoutImagesPaths() => new(TotalVideosWithoutImagesPaths.ToList());
+
+    /// <summary>Materializes an independent NFO-health path snapshot on explicit request.</summary>
+    /// <returns>A detached path collection.</returns>
+    public Collection<string> SnapshotVideosWithoutNfoPaths() => new(TotalVideosWithoutNfoPaths.ToList());
+
+    /// <summary>Materializes an independent orphaned-directory snapshot on explicit request.</summary>
+    /// <returns>A detached path collection.</returns>
+    public Collection<string> SnapshotOrphanedMetadataDirectoriesPaths() => new(TotalOrphanedMetadataDirectoriesPaths.ToList());
 
     /// <summary>
     ///     Rebuilds the in-memory union from the typed groups. Libraries is excluded from the
