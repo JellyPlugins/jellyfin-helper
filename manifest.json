@@ -13,8 +13,8 @@
         "changelog": "v3.1.1.2 - Richer metadata, fairer recommendations and safer playlists\n\n- Recommendations share available cached title details from Seerr, Trakt, Radarr and Sonarr, using typed provider IDs and multilingual genre aliases rather than translated title names\n- More specific personal matches distinguish content beyond broad genres; balanced movie/series lists respect unfinished collection order and gently rotate recent playlist picks\n- Improved learning from real choices among available titles while retaining original feedback dates, older confirmed requests and dismissals, and independent ranking-quality checks\n- New read-only administrator diagnostics explain provider, cache and metadata status; explicit recovery resolves ambiguous playlist creation without deleting playlists\n- Bounded provider requests, caches and memory-aware work preserve working Discovery results during malformed metadata, slow providers and incomplete refreshes; stale Trakt results cannot reappear as fresh\n- Private playlist updates preserve exact selections and rich prediction details through recovery, respect current access rules, and protect manual playlists and unrelated files during cleanup\n- The V6 model schema is unchanged; Activate runs refresh available details and let learning adapt without resetting media, watch history or saved feedback\n- Published Codecov coverage: 94% backend and 98% UI; Docker E2E suite inventory: 411 tests\n- Requires Jellyfin 12.4",
         "targetAbi": "12.4.0.0",
         "sourceUrl": "https://github.com/JellyPlugins/jellyfin-helper/releases/download/3.1.1.2/JellyfinHelper_3.1.1.2.zip",
-        "checksum": "TBD",
-        "timestamp": "2026-12-03T16:22:08Z"
+        "checksum": "cc99f01d22335e62843286e1724e197a",
+        "timestamp": "2026-12-05T09:35:14Z"
       },
       {
         "version": "3.1.1.1",
