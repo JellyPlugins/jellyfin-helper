@@ -984,7 +984,7 @@ public class TrainingFeatureComputerTests
             TrainingFeatureComputer.AddAggregatedSeriesExample(output, episodes, series, profile, new TrainingFeatureComputer.SeriesFeatureInputs
             {
                 GenrePreferences = preferences, GenreExposure = BuildExposure(preferences, profile), OrganicFallbackTimestamp = prediction,
-                SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(ContentFit: content)
+                SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(ContentFit: content, Credits: CreditPreferenceProfile.Empty)
             });
             return Assert.Single(output);
         }

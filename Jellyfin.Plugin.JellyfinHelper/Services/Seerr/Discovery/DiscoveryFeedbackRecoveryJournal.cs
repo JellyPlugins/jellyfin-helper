@@ -60,8 +60,11 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
     /// <summary>Gets the race-test handoff after failed-write readback, before the original admission releases its ID lease.</summary>
     internal Action? AfterFailedWriteReadback { get; init; }
 
-    /// <summary>Gets the other bounded journals sharing the same durable admission counter.</summary>
-    internal Func<Ticket[]>? CounterPeers { get; init; }
+    /// <summary>Gets the race-test handoff after lookup reconciliation, before the final receipt snapshot.</summary>
+    internal Action? AfterFindReconciliation { get; init; }
+
+    /// <summary>Gets only retained epoch/order metadata from other journals sharing the durable counter, never replay receipts.</summary>
+    internal Func<AdmissionOrder[]>? CounterPeers { get; init; }
 
     internal bool HasPending
     {
@@ -80,6 +83,23 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         lock (_gate)
         {
             return _tickets.Values.Where(ticket => !_uncertainPublications.ContainsKey(ticket.Id)).OrderBy(ticket => ticket.Acquired).ThenBy(ticket => ticket.AdmissionOrder).ToArray();
+        }
+    }
+
+    /// <summary>Captures immutable allocated order metadata without reading or authorizing uncertain payloads/statuses.</summary>
+    /// <returns>Retained and acknowledged admission orders, including unresolved publications and the live high watermark.</returns>
+    internal AdmissionOrder[] CaptureAdmissionOrders()
+    {
+        lock (_gate)
+        {
+            var orders = _tickets.Values.Concat(_uncertainPublications.Values.Select(publication => publication.Expected))
+                .Select(ticket => new AdmissionOrder(ticket.AdmissionEpoch, ticket.AdmissionOrder)).Where(order => order.Epoch != Guid.Empty);
+            if (_lastCounter is { } counter)
+            {
+                orders = orders.Append(new AdmissionOrder(counter.Epoch, counter.Order));
+            }
+
+            return orders.Distinct().ToArray();
         }
     }
 
@@ -194,19 +214,19 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         var peers = CounterPeers?.Invoke() ?? [];
         lock (_gate)
         {
-            var existing = _tickets.Values.Concat(peers).Where(value => value.AdmissionEpoch != Guid.Empty).ToArray();
+            var existing = CaptureAdmissionOrders().Concat(peers).Where(value => value.Epoch != Guid.Empty).ToArray();
             if (counter is null)
             {
-                var epochs = existing.Select(value => value.AdmissionEpoch).Distinct().ToArray();
+                var epochs = existing.Select(value => value.Epoch).Distinct().ToArray();
                 if (epochs.Length > 1)
                 {
                     throw new IOException("The original feedback admission epochs are inconsistent.");
                 }
 
-                counter = _lastCounter ?? new CounterState(epochs.FirstOrDefault(Guid.NewGuid()), existing.Select(value => value.AdmissionOrder).DefaultIfEmpty(0).Max());
+                counter = _lastCounter ?? new CounterState(epochs.FirstOrDefault(Guid.NewGuid()), existing.Select(value => value.Order).DefaultIfEmpty(0).Max());
             }
 
-            if (existing.Any(value => value.AdmissionEpoch != counter.Epoch))
+            if (existing.Any(value => value.Epoch != counter.Epoch))
             {
                 throw new IOException("The original feedback admission counter is inconsistent.");
             }
@@ -216,7 +236,7 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
                 throw new IOException("The live feedback admission epoch changed unexpectedly.");
             }
 
-            var order = Math.Max(Math.Max(counter.Order, _lastCounter?.Order ?? 0), existing.Select(value => value.AdmissionOrder).DefaultIfEmpty(0).Max());
+            var order = Math.Max(Math.Max(counter.Order, _lastCounter?.Order ?? 0), existing.Select(value => value.Order).DefaultIfEmpty(0).Max());
             if (order == long.MaxValue)
             {
                 throw new IOException("The feedback admission order is exhausted.");
@@ -309,9 +329,23 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
 
     internal Ticket? Find(Guid id)
     {
-        RequireVerifiedPublication(id);
         lock (_gate)
         {
+            if (!_uncertainPublications.ContainsKey(id))
+            {
+                return _tickets.GetValueOrDefault(id);
+            }
+        }
+
+        RequireVerifiedPublication(id);
+        AfterFindReconciliation?.Invoke();
+        lock (_gate)
+        {
+            if (_uncertainPublications.ContainsKey(id))
+            {
+                throw new IOException("An uncertain feedback publication cannot be used or overwritten before its original is verified.");
+            }
+
             return _tickets.GetValueOrDefault(id);
         }
     }
@@ -497,8 +531,8 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
                 var length = new FileInfo(PathFor(id)).Length;
                 observed = true;
                 var envelope = ReadEnvelope(PathFor(id));
-                var match = SameReceipt(envelope.Ticket, publication.Expected) ? publication.Expected : publication.Previous;
-                if (match is null || !SameReceipt(envelope.Ticket, match) || length > match.ReservedBytes)
+                var match = MatchReadback(envelope.Ticket, publication, length);
+                if (match is null)
                 {
                     return false;
                 }
@@ -532,6 +566,16 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
 
             return true;
         }
+    }
+
+    private static Ticket? MatchReadback(Ticket captured, UncertainPublication publication, long length)
+    {
+        if (SameReceipt(captured, publication.Expected) && length <= publication.Expected.ReservedBytes)
+        {
+            return publication.Expected;
+        }
+
+        return publication.Previous is { } previous && SameReceipt(captured, previous) && length <= previous.ReservedBytes ? previous : null;
     }
 
     private string CounterPath() => Path.Join(_counterDirectory, ".admission-order");
@@ -790,6 +834,11 @@ internal sealed class DiscoveryFeedbackRecoveryJournal
         ValidateTicket(envelope.Ticket);
         return envelope;
     }
+
+    /// <summary>Immutable counter reconstruction metadata, with no user, payload, status or replay authority.</summary>
+    /// <param name="Epoch">The original allocated admission epoch.</param>
+    /// <param name="Order">The original allocated ordinal.</param>
+    internal readonly record struct AdmissionOrder(Guid Epoch, long Order);
 
     internal sealed record Ticket(Guid Id, Guid User, int Tmdb, string Type, string Kind, DateTime Acquired, string Hash)
     {
