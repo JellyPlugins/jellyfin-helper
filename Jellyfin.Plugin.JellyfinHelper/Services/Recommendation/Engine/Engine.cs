@@ -293,7 +293,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         // Train the global model (learned + neural + global blend) once, then a per-user learned model for
         // every user above the example threshold, warm-started from the global fit.
         TaskWorkProgress.Report(progress, 10);
-        var trained = _trainingService.TrainPerUserWithProgress(_perUserRegistry, previousResults, seriesEpisodeCounts, incremental, genreStudioIdf, libraryItemMetadata, progress, cancellationToken);
+        var trained = _trainingService.TrainPerUserWithProgress(_perUserRegistry, previousResults, seriesEpisodeCounts, incremental, genreStudioIdf, libraryItemMetadata, new(progress, cancellationToken));
 
         // Adjust learning speed based on cohort watch rates. Cohort A/B calibration stays global. It tunes
         // the shared sigmoid midpoint from aggregate cohort watch-rates, which would be meaningless per user.

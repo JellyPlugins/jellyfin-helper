@@ -33,7 +33,7 @@ public sealed class RecommendationTaskEngineTests
     {
         var harness = EngineTestFactory.Create();
         using var engine = harness.Engine;
-        var taskEngine = Assert.IsAssignableFrom<IRecommendationTaskEngine>(engine);
+        var taskEngine = Assert.IsType<IRecommendationTaskEngine>(engine, exactMatch: false);
         var values = new List<double>();
         var before = BatchCounter(engine);
 

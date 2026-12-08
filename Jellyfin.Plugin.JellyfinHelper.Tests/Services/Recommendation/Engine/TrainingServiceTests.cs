@@ -65,11 +65,11 @@ public class TrainingServiceTests
             var values = new List<double>();
             var previous = new[] { new RecommendationResult { UserId = rejected }, new RecommendationResult { UserId = existing } };
             Assert.True(taskProgress
-                ? service.TrainPerUserWithProgress(registry, previous, null, false, null, null, new InlineProgress(value =>
+                ? service.TrainPerUserWithProgress(registry, previous, null, false, null, null, new(new InlineProgress(value =>
                 {
                     values.Add(value);
                     throw new IOException("observer unavailable");
-                }), TestContext.Current.CancellationToken)
+                }), TestContext.Current.CancellationToken))
                 : service.TrainPerUser(registry, previous, cancellationToken: TestContext.Current.CancellationToken));
             if (taskProgress) Assert.Equal([25, 60, 80, 100], values);
             Assert.True(global.GetDiagnosticsSnapshot().TrainingExampleCount > 0);

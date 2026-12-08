@@ -182,11 +182,23 @@ public sealed class CleanupSafetyRegressionTests : CleanupTaskTestBase
         protected override string TaskName => "LegacyCleanup";
         protected override string ItemLabel => "items";
         protected override TaskMode GetTaskMode() => mode;
+        public void ProcessWithoutTotals() => ProcessLocationWithTracking(owner._root, false, null!, CancellationToken.None);
         protected override (int Deleted, long BytesFreed) ProcessLocation(string libraryPath, bool dryRun, CancellationToken cancellationToken)
         {
             LocationsProcessed++;
             return (int.MaxValue, long.MaxValue);
         }
+    }
+
+    [Fact]
+    public void MissingTrackingTotalsAreRejectedBeforeLegacyCleanupStarts()
+    {
+        var task = new LegacyCleanupTask(this, TaskMode.Activate);
+
+        var exception = Assert.Throws<ArgumentNullException>(task.ProcessWithoutTotals);
+
+        Assert.Equal("totals", exception.ParamName);
+        Assert.Equal(0, task.LocationsProcessed);
     }
 
     public override void Dispose()

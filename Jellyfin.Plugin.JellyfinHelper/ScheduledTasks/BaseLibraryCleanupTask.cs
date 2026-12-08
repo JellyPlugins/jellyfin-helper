@@ -121,6 +121,7 @@ public abstract class BaseLibraryCleanupTask
     /// <returns>The location summary.</returns>
     protected virtual (int Deleted, long BytesFreed) ProcessLocationWithTracking(string libraryPath, bool dryRun, CleanupTotals totals, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(totals);
         var result = ProcessLocation(libraryPath, dryRun, cancellationToken);
         totals.Add(result.Deleted, result.BytesFreed);
         return result;

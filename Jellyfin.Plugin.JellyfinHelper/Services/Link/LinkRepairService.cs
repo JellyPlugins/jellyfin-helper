@@ -536,7 +536,7 @@ public class LinkRepairService : ILinkRepairService
         {
             _pluginLog.LogWarning(LogSource, $"Cannot access directory: {directory} - {ex.Message}", ex, _logger);
             // A partial list cannot establish that a repair candidate is unique.
-            mediaFiles.Clear();
+            return [];
         }
 
         return mediaFiles;

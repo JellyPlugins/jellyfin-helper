@@ -146,11 +146,19 @@ internal sealed class TrainingService : IDisposable
         IReadOnlyDictionary<string, double>? genreStudioIdf = null,
         LibraryItemMetadata? libraryItemMetadata = null,
         CancellationToken cancellationToken = default)
-        => TrainPerUserWithProgress(registry, previousResults, seriesEpisodeCounts, incremental, genreStudioIdf, libraryItemMetadata, null, cancellationToken);
+        => TrainPerUserWithProgress(registry, previousResults, seriesEpisodeCounts, incremental, genreStudioIdf, libraryItemMetadata, new(null, cancellationToken));
 
-    internal bool TrainPerUserWithProgress(IPerUserEnsembleRegistry registry, IReadOnlyList<RecommendationResult> previousResults, IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts, bool incremental, IReadOnlyDictionary<string, double>? genreStudioIdf, LibraryItemMetadata? libraryItemMetadata, IProgress<double>? progress, CancellationToken cancellationToken)
+    internal bool TrainPerUserWithProgress(
+        IPerUserEnsembleRegistry registry,
+        IReadOnlyList<RecommendationResult> previousResults,
+        IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts,
+        bool incremental,
+        IReadOnlyDictionary<string, double>? genreStudioIdf,
+        LibraryItemMetadata? libraryItemMetadata,
+        TrainingObservation observation)
     {
         ArgumentNullException.ThrowIfNull(registry);
+        var (progress, cancellationToken) = observation;
 
         if (previousResults.Count == 0)
         {
@@ -1029,6 +1037,9 @@ internal sealed class TrainingService : IDisposable
             heldOutSplit = [];
         }
     }
+
+    /// <summary>Keeps optional observations and cancellation scoped to one training invocation.</summary>
+    internal readonly record struct TrainingObservation(IProgress<double>? Progress, CancellationToken CancellationToken);
 
     private sealed record TrainingBatch(List<TrainingExample> Examples, IReadOnlyList<RecommendationResult> PreviousResults);
 
