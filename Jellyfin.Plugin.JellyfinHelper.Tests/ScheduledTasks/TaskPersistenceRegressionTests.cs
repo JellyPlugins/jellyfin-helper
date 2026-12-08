@@ -37,8 +37,10 @@ public sealed class TaskPersistenceRegressionTests : IDisposable
         Assert.Equal(!blocked, statistics.TrySave(new MediaStatisticsResult()));
     }
 
-    [Fact]
-    public async Task FailedRecommendationPersistenceNeverPublishesNewPlaylists()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedRecommendationPersistenceOnlyCleansUpPlaylistsWhenSyncIsDisabled(bool syncEnabled)
     {
         var engine = new Mock<IRecommendationEngine>();
         engine.Setup(x => x.GetAllRecommendations(It.IsAny<int>(), It.IsAny<CancellationToken>())).Returns([]);
@@ -47,10 +49,11 @@ public sealed class TaskPersistenceRegressionTests : IDisposable
         var log = TestMockFactory.CreatePluginLogService();
         var task = new RecommendationsTask(engine.Object, cache, log, playlists.Object, TestMockFactory.CreateLogger<RecommendationsTask>().Object);
 
-        await task.ExecuteAsync(new PluginConfiguration { RecommendationsTaskMode = TaskMode.Activate, SyncRecommendationsToPlaylist = true }, new Progress<double>(), CancellationToken.None);
+        await task.ExecuteAsync(new PluginConfiguration { RecommendationsTaskMode = TaskMode.Activate, SyncRecommendationsToPlaylist = syncEnabled }, new Progress<double>(), CancellationToken.None);
 
         Assert.Equal(1, cache.Attempts);
         playlists.Verify(x => x.UpdatePlaylistsForAllUsersAsync(It.IsAny<IReadOnlyList<RecommendationResult>>(), It.IsAny<CancellationToken>()), Times.Never);
+        playlists.Verify(x => x.RemoveAllRecommendationPlaylistsAsync(It.IsAny<CancellationToken>()), syncEnabled ? Times.Never() : Times.Once());
         Assert.Contains(log.GetEntries("WARN", "Recommendations"), entry => entry.Message.Contains("persistence failed", StringComparison.Ordinal));
         Assert.DoesNotContain(log.GetEntries("INFO", "Recommendations"), entry => entry.Message.Contains("Saved to cache", StringComparison.Ordinal));
     }

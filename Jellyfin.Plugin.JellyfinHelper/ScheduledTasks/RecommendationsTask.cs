@@ -203,7 +203,13 @@ public class RecommendationsTask
         {
             if (!persistence.TrySave(results))
             {
-                _pluginLog.LogWarning(LogSource, "Recommendation cache persistence failed; preserving existing playlists.", logger: _logger);
+                _pluginLog.LogWarning(LogSource, "Recommendation cache persistence failed; no new playlists were published.", logger: _logger);
+
+                if (!config.SyncRecommendationsToPlaylist && _playlistService != null)
+                {
+                    await CleanupOldPlaylistsAsync(_playlistService, cancellationToken).ConfigureAwait(false);
+                }
+
                 return;
             }
         }
