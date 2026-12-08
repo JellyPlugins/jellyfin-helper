@@ -14,7 +14,8 @@ public sealed class LinkRepairEnumerationRegressionTests
     public void APartialCandidateEnumerationNeverAuthorizesARepair(bool dryRun)
     {
         var paths = new FileSystem();
-        var directory = paths.Path.GetFullPath(Path.Join(Path.GetTempPath(), "jfh-link-candidates"));
+        // Only path operations are real; all filesystem access is mocked. Avoid TMPDIR and protected system roots.
+        var directory = OperatingSystem.IsWindows() ? @"C:\jfh-test-media\link-candidates" : "/jfh-test-media/link-candidates";
         var original = paths.Path.Combine(directory, "Missing.mkv");
         var link = paths.Path.Combine(directory, "Movie.strm");
         var candidate = paths.Path.Combine(directory, "First.mkv");
@@ -34,6 +35,7 @@ public sealed class LinkRepairEnumerationRegressionTests
 
         Assert.Equal(LinkFileStatus.Broken, result.Status);
         Assert.Null(result.NewTargetPath);
+        directories.Verify(x => x.EnumerateFiles(directory), Times.Once);
         handler.Verify(x => x.WriteTarget(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
     }
 

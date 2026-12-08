@@ -34,7 +34,7 @@ public class HelperCleanupTaskTests
     private readonly Mock<IMediaStatisticsService> _statistics;
     private readonly Mock<IGrowthTimelineService> _timeline;
     private readonly Mock<IRecommendationEngine> _recommendationEngine;
-    private readonly Mock<IStatisticsCacheService> _statisticsCache;
+    private readonly ConfirmedStatisticsCache _statisticsCache;
     private PluginConfiguration _config;
 
     public HelperCleanupTaskTests()
@@ -58,9 +58,7 @@ public class HelperCleanupTaskTests
         libraryManagerMock.Setup(m => m.GetVirtualFolders()).Returns([]);
 
         var statisticsServiceMock = TestMockFactory.CreateMediaStatisticsService();
-        var cacheServiceMock = TestMockFactory.CreateStatisticsCacheService();
-        _statisticsCache = cacheServiceMock;
-        _statisticsCache.As<ICachePersistence<MediaStatisticsResult>>().Setup(cache => cache.TrySave(It.IsAny<MediaStatisticsResult>())).Returns(true);
+        _statisticsCache = new ConfirmedStatisticsCache();
         var growthServiceMock = TestMockFactory.CreateGrowthTimelineService();
         _statistics = statisticsServiceMock;
         _timeline = growthServiceMock;
@@ -119,7 +117,7 @@ public class HelperCleanupTaskTests
         _traktDiscoveryMock = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>();
 
         _task = new HelperCleanupTask(
-            new(libraryManagerMock.Object, fileSystemMock.Object, TestMockFactory.CreatePluginLogService(), loggerFactoryMock.Object, statisticsServiceMock.Object, cacheServiceMock.Object, growthServiceMock.Object),
+            new(libraryManagerMock.Object, fileSystemMock.Object, TestMockFactory.CreatePluginLogService(), loggerFactoryMock.Object, statisticsServiceMock.Object, _statisticsCache, growthServiceMock.Object),
             new(configHelperMock.Object, trackingServiceMock.Object, trashServiceMock.Object, linkRepairServiceMock.Object, _seerrServiceMock.Object, TestMockFactory.CreateSecretProtector()),
             new(userActivityInsightsMock.Object, userActivityCacheMock.Object),
             new(recsEngineMock.Object, recsCacheMock.Object, _playlistServiceMock.Object, _seerrDiscoveryServiceMock.Object, _traktDiscoveryMock.Object));
@@ -136,10 +134,12 @@ public class HelperCleanupTaskTests
     [InlineData(true)]
     public async Task StatisticsPersistenceOutcomeIsHonestAndDoesNotSkipTimeline(bool saved)
     {
-        _statisticsCache.As<ICachePersistence<MediaStatisticsResult>>().Setup(cache => cache.TrySave(It.IsAny<MediaStatisticsResult>())).Returns(saved);
+        _statisticsCache.SaveSucceeds = saved;
+        var result = new MediaStatisticsResult();
+        _statistics.Setup(service => service.CalculateStatisticsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(result);
         await _task.ExecuteAsync(new SynchronousProgress<double>(_ => { }), TestContext.Current.CancellationToken);
-        _statisticsCache.As<ICachePersistence<MediaStatisticsResult>>().Verify(cache => cache.TrySave(It.IsAny<MediaStatisticsResult>()), Times.Once);
-        _statisticsCache.Verify(cache => cache.SaveLatestResult(It.IsAny<MediaStatisticsResult>()), Times.Never);
+        Assert.Equal(1, _statisticsCache.Attempts);
+        Assert.Same(result, _statisticsCache.LastAttempt);
         _timeline.Verify(service => service.ComputeTimelineAsync(It.IsAny<CancellationToken>()), Times.Once);
         if (saved)
         {
@@ -785,6 +785,23 @@ public class HelperCleanupTaskTests
 
         VerifyLogContains("Invalid Seerr cleanup age '0'", LogLevel.Warning);
         VerifySeerrNeverCalled();
+    }
+
+    private sealed class ConfirmedStatisticsCache : IStatisticsCacheService, ICachePersistence<MediaStatisticsResult>
+    {
+        public bool SaveSucceeds { get; set; } = true;
+        public int Attempts { get; private set; }
+        public MediaStatisticsResult? LastAttempt { get; private set; }
+
+        public bool TrySave(MediaStatisticsResult snapshot)
+        {
+            Attempts++;
+            LastAttempt = snapshot;
+            return SaveSucceeds;
+        }
+
+        public void SaveLatestResult(MediaStatisticsResult result) => throw new InvalidOperationException("Unconfirmed legacy save must not be used.");
+        public MediaStatisticsResult? LoadLatestResult() => null;
     }
 
     private void VerifySeerrCalledWith(string url, string apiKey, int ageDays, bool dryRun)

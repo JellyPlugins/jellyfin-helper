@@ -17,7 +17,7 @@ and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin
 - **Cleanup respects cancellation and keeps confirmed counters.** Empty-folder scans stop before starting further removals, and already confirmed cleanup actions remain counted when a later part of the run is cancelled. Unreadable partial scans preserve the affected folder without skipping other reachable folders.
 - **Empty subtitle files count correctly when moved to trash.** A successful 0-byte move is distinguished from a failed move; subtitles already missing from disk do not add a new deletion to the Overview counters.
 - **Broken links are repaired only from a complete candidate list.** A directory read that fails after finding one video cannot make an incomplete list look like an unambiguous replacement.
-- **Background saves report their real outcome.** Failed cache writes retain existing data without a misleading saved/persisted message, and recommendation cache failures preserve the working playlists. Recommendation Dry Run does not advance the saved batch-generation counter.
+- **Statistics, activity and recommendation cache saves report their real outcome.** Failed writes to these caches retain existing data without a misleading saved/persisted message, and recommendation cache failures preserve the working playlists. Recommendation Dry Run does not advance the saved batch-generation counter.
 
 ### Tests
 

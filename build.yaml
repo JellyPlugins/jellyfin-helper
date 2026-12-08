@@ -19,6 +19,6 @@ changelog: |-
   - Cleanup stops before further removals after cancellation and retains counters for confirmed actions; partial directory reads preserve affected folders and allow other reachable folders to be checked
   - Empty subtitle trash moves count correctly, and files already missing from disk do not inflate Overview deletion counters
   - Link repair does not treat an incomplete candidate list as an unambiguous replacement
-  - Failed cache saves retain existing data and working playlists without misleading success messages; recommendation Dry Run leaves the saved batch counter unchanged
+  - Failed statistics, user-activity and recommendation cache saves retain existing data without misleading success messages; recommendation cache failures preserve working playlists and Dry Run leaves the saved batch counter unchanged
   - The V6 model schema, media, watch history and saved feedback remain unchanged
   - Requires Jellyfin 12.4

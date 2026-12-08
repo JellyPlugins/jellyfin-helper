@@ -63,7 +63,7 @@ public sealed class HelperTaskProgressTests
         var values = new List<double>();
         var reporting = new HelperTaskProgress(new InlineProgress(values.Add));
         var phase = reporting.BeginPhase(0, 100);
-        await Task.WhenAll(Enumerable.Range(0, 20).Select(value => Task.Run(() => phase.Report(value * 5), TestContext.Current.CancellationToken)));
+        await Task.WhenAll(Enumerable.Range(0, 20).Select(value => Task.Run(() => phase.Report(value * 5.0), TestContext.Current.CancellationToken)));
         reporting.Complete();
         Assert.Equal(100, values[^1]);
         Assert.True(values.Zip(values.Skip(1)).All(pair => pair.First <= pair.Second));
