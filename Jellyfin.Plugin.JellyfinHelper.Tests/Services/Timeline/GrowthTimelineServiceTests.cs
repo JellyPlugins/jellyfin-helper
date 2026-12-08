@@ -115,8 +115,10 @@ public sealed class GrowthTimelineServiceTests : IDisposable
             _sut.ComputeTimelineAsync(cts.Token));
     }
 
-    [Fact]
-    public async Task ComputeTimelineAsync_FirstScan_CreatesBaselineAndTimelineFiles()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ComputeTimelineAsync_FirstScan_CreatesBaselineAndTimelineFiles(bool taskProgress)
     {
         var libRoot = Path.Join(_dataPath, "library");
         Directory.CreateDirectory(libRoot);
@@ -135,13 +137,22 @@ public sealed class GrowthTimelineServiceTests : IDisposable
             ]);
         _fileSystemMock.Setup(f => f.GetDirectories(movieDir)).Returns(Array.Empty<FileSystemMetadata>());
 
-        var result = await _sut.ComputeTimelineAsync(CancellationToken.None);
+        var values = new List<double>();
+        var result = taskProgress
+            ? await _sut.ComputeTimelineForTaskAsync(new InlineProgress(values.Add), TestContext.Current.CancellationToken)
+            : await _sut.ComputeTimelineAsync(TestContext.Current.CancellationToken);
 
         Assert.NotNull(result);
         Assert.NotEmpty(result.DataPoints);
         Assert.Equal(1, result.TotalDirectoriesScanned);
         Assert.True(File.Exists(Path.Join(_dataPath, "jellyfin-helper-growth-timeline.json")));
         Assert.True(File.Exists(Path.Join(_dataPath, "jellyfin-helper-growth-baseline.json")));
+        if (taskProgress) Assert.Equal([15, 80, 100], values);
+    }
+
+    private sealed class InlineProgress(Action<double> action) : IProgress<double>
+    {
+        public void Report(double value) => action(value);
     }
 
     [Fact]

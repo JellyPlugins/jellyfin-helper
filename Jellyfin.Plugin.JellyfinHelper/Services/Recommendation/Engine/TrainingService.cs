@@ -146,6 +146,9 @@ internal sealed class TrainingService : IDisposable
         IReadOnlyDictionary<string, double>? genreStudioIdf = null,
         LibraryItemMetadata? libraryItemMetadata = null,
         CancellationToken cancellationToken = default)
+        => TrainPerUserWithProgress(registry, previousResults, seriesEpisodeCounts, incremental, genreStudioIdf, libraryItemMetadata, null, cancellationToken);
+
+    internal bool TrainPerUserWithProgress(IPerUserEnsembleRegistry registry, IReadOnlyList<RecommendationResult> previousResults, IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts, bool incremental, IReadOnlyDictionary<string, double>? genreStudioIdf, LibraryItemMetadata? libraryItemMetadata, IProgress<double>? progress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(registry);
 
@@ -173,6 +176,7 @@ internal sealed class TrainingService : IDisposable
             var batch = BuildTrainingExamples(
                 globalEnsemble, previousResults, seriesEpisodeCounts, genreStudioIdf, libraryItemMetadata, cancellationToken, registry);
             var pooled = batch.Examples;
+            TaskWorkProgress.Report(progress, 25);
             if (pooled.Count == 0)
             {
                 return false;
@@ -220,10 +224,18 @@ internal sealed class TrainingService : IDisposable
 
             // Global pass: trains the learned model, the neural MLP (once), and the global blend state.
             var globalTrained = TrainStrategyOnExamples(globalEnsemble, globalExamples, trainNeural: true, cancellationToken, globalHoldout);
+            TaskWorkProgress.Report(progress, 60);
 
             // Per-user passes train on the full per-user slices so incremental subsampling of the pooled set
             // never drops a user below the threshold or starves their model of their own recent history.
-            TrainPerUserModels(registry, pooled, cancellationToken, preparedModels);
+            if (progress is null)
+            {
+                TrainPerUserModels(registry, pooled, cancellationToken, preparedModels);
+            }
+            else
+            {
+                TrainPerUserModelsCore(registry, pooled, preparedModels, progress, cancellationToken);
+            }
 
             return globalTrained;
         }
@@ -292,12 +304,22 @@ internal sealed class TrainingService : IDisposable
         List<TrainingExample> pooled,
         CancellationToken cancellationToken,
         Dictionary<Guid, EnsembleScoringStrategy?>? preparedModels = null)
+        => TrainPerUserModelsCore(registry, pooled, preparedModels, null, cancellationToken);
+
+    private void TrainPerUserModelsCore(
+        IPerUserEnsembleRegistry registry,
+        List<TrainingExample> pooled,
+        Dictionary<Guid, EnsembleScoringStrategy?>? preparedModels,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
     {
         var trainedUsers = 0;
         var skippedUsers = 0;
         var deferredUsers = 0;
 
-        foreach (var group in pooled.GroupBy(e => e.UserId))
+        var groups = pooled.GroupBy(e => e.UserId).ToArray();
+        var completed = 0;
+        foreach (var group in groups)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -305,6 +327,7 @@ internal sealed class TrainingService : IDisposable
             // the global model rather than spawning a bogus per-user model.
             if (group.Key == Guid.Empty)
             {
+                TaskWorkProgress.Report(progress, 60 + ((40.0 * ++completed) / groups.Length));
                 continue;
             }
 
@@ -315,6 +338,7 @@ internal sealed class TrainingService : IDisposable
                 // Insufficient new fitting support is unknown, not counterevidence against an incumbent.
                 // Explicit removed-user/idle retirement remains separate from a failed or sparse fit.
                 skippedUsers++;
+                TaskWorkProgress.Report(progress, 60 + ((40.0 * ++completed) / groups.Length));
                 continue;
             }
 
@@ -324,6 +348,7 @@ internal sealed class TrainingService : IDisposable
             if (ensemble is null)
             {
                 deferredUsers++;
+                TaskWorkProgress.Report(progress, 60 + ((40.0 * ++completed) / groups.Length));
                 continue;
             }
 
@@ -331,6 +356,8 @@ internal sealed class TrainingService : IDisposable
             {
                 trainedUsers++;
             }
+
+            TaskWorkProgress.Report(progress, 60 + ((40.0 * ++completed) / groups.Length));
         }
 
         _pluginLog.LogInfo(

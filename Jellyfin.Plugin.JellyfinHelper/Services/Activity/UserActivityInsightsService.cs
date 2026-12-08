@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
@@ -50,6 +51,12 @@ public class UserActivityInsightsService : IUserActivityInsightsService
 
     /// <inheritdoc />
     public UserActivityResult BuildActivityReport()
+        => BuildActivityReportCore(null, CancellationToken.None);
+
+    internal UserActivityResult BuildActivityReportForTask(IProgress<double> progress, CancellationToken cancellationToken)
+        => BuildActivityReportCore(progress, cancellationToken);
+
+    private UserActivityResult BuildActivityReportCore(IProgress<double>? progress, CancellationToken cancellationToken)
     {
         var users = _userManager.GetUsers()?.ToList() ?? new List<Jellyfin.Database.Implementations.Entities.User>();
         _pluginLog.LogInfo(
@@ -77,18 +84,22 @@ public class UserActivityInsightsService : IUserActivityInsightsService
         var summaries = new Dictionary<Guid, UserActivitySummary>();
         long totalPlayCount = 0;
 
+        var completedItems = 0;
         foreach (var item in allItems)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var aggregate = new ItemActivityAggregate();
 
             foreach (var user in users)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 AccumulateUserActivity(item, user, userDataByUser, aggregate);
             }
 
             // Only include items that have at least one user interaction
             if (aggregate.Activities.Count == 0)
             {
+                TaskWorkProgress.Report(progress, (100.0 * ++completedItems) / allItems.Count);
                 continue;
             }
 
@@ -96,6 +107,7 @@ public class UserActivityInsightsService : IUserActivityInsightsService
 
             summaries[item.Id] = summary;
             totalPlayCount += aggregate.TotalPlays;
+            TaskWorkProgress.Report(progress, (100.0 * ++completedItems) / allItems.Count);
         }
 
         // Sort by total play count descending

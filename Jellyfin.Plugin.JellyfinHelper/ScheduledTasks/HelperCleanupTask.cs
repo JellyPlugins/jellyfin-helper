@@ -117,6 +117,7 @@ public class HelperCleanupTask : IScheduledTask
         ArgumentNullException.ThrowIfNull(progress);
 
         var config = _configHelper.GetConfig();
+        var reporting = new HelperTaskProgress(progress, exception => _pluginLog.LogDebug(LogSource, $"Progress observer unavailable: {exception.Message}", _logger));
 
         // RunOnDeactivate: most sub-tasks are true no-ops when Deactivated and are skipped.
         var subTasks = new (string Name, TaskMode Mode, bool RunOnDeactivate, Func<IProgress<double>, CancellationToken, Task> Execute)[]
@@ -132,41 +133,60 @@ public class HelperCleanupTask : IScheduledTask
             ("Trakt Discovery", config.RecommendationsTaskMode, false, (p, ct) => RunTraktDiscovery(config, p, ct))
         };
 
-        await RunSubTasksAsync(subTasks, progress, cancellationToken).ConfigureAwait(false);
+        var purge = config is { UseTrash: true, TrashRetentionDays: > 0 };
+        var totalWeight = subTasks.Select((stage, index) => StageWeight(index, stage.Mode, stage.RunOnDeactivate)).Sum() + (purge ? 3 : 0) + 9;
+        var completedWeight = await RunSubTasksAsync(subTasks, reporting, totalWeight, cancellationToken).ConfigureAwait(false);
 
-        if (config is { UseTrash: true, TrashRetentionDays: > 0 })
+        if (purge)
         {
+            var phase = reporting.BeginPhase(completedWeight / totalWeight * 100, (completedWeight + 3) / totalWeight * 100);
+            phase.Report(0);
             RunTrashPurge(config, cancellationToken);
+            phase.Report(100);
+            completedWeight += 3;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        await RunPostCleanupStatisticsAsync(cancellationToken).ConfigureAwait(false);
+        var statistics = reporting.BeginPhase(completedWeight / totalWeight * 100, (completedWeight + 6) / totalWeight * 100);
+        statistics.Report(0);
+        await RunPostCleanupStatisticsAsync(statistics, cancellationToken).ConfigureAwait(false);
+        statistics.Report(100);
+        completedWeight += 6;
 
         cancellationToken.ThrowIfCancellationRequested();
-        await RunGrowthTimelineAsync(cancellationToken).ConfigureAwait(false);
+        var timeline = reporting.BeginPhase(completedWeight / totalWeight * 100, 100);
+        timeline.Report(0);
+        await RunGrowthTimelineAsync(timeline, cancellationToken).ConfigureAwait(false);
+        timeline.Report(100);
 
         _pluginLog.LogInfo(LogSource, "Helper Cleanup finished.", _logger);
+        reporting.Complete();
     }
 
     /// <summary>
     ///     Runs each configured sub-task sequentially, honouring Deactivate/RunOnDeactivate semantics and reporting incremental progress.
     /// </summary>
-    private async Task RunSubTasksAsync(
+    private async Task<double> RunSubTasksAsync(
         (string Name, TaskMode Mode, bool RunOnDeactivate, Func<IProgress<double>, CancellationToken, Task> Execute)[] subTasks,
-        IProgress<double> progress,
+        HelperTaskProgress reporting,
+        double totalWeight,
         CancellationToken cancellationToken)
     {
         var totalTasks = subTasks.Length;
+        double completedWeight = 0;
 
         for (var i = 0; i < totalTasks; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (name, mode, runOnDeactivate, execute) = subTasks[i];
+            var weight = StageWeight(i, mode, runOnDeactivate);
+            var subProgress = reporting.BeginPhase(completedWeight / totalWeight * 100, (completedWeight + weight) / totalWeight * 100);
+            subProgress.Report(0);
 
             if (mode == TaskMode.Deactivate && !runOnDeactivate)
             {
                 _pluginLog.LogInfo(LogSource, $"Skipping {name} (deactivated in settings).", _logger);
-                progress.Report((double)(i + 1) / totalTasks * 100);
+                subProgress.Report(100);
                 continue;
             }
 
@@ -181,10 +201,6 @@ public class HelperCleanupTask : IScheduledTask
             var succeeded = true;
             try
             {
-                var subProgress = new SubProgress(
-                    progress,
-                    (double)i / totalTasks * 100,
-                    (double)(i + 1) / totalTasks * 100);
                 await execute(subProgress, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -199,8 +215,21 @@ public class HelperCleanupTask : IScheduledTask
             }
 
             _pluginLog.LogInfo(LogSource, succeeded ? $"Finished {name}." : $"Finished {name} (with errors).", _logger);
-            progress.Report((double)(i + 1) / totalTasks * 100);
+            subProgress.Report(100);
+            completedWeight += weight;
         }
+
+        return completedWeight;
+    }
+
+    private static double StageWeight(int index, TaskMode mode, bool runOnDeactivate)
+    {
+        if (mode == TaskMode.Deactivate)
+        {
+            return runOnDeactivate ? 4 : 0;
+        }
+
+        return index switch { 0 => 4, 1 => 4, 2 => 3, 3 => 3, 4 => 3, 5 => 6, 6 => 44, 7 => 15, _ => 6 };
     }
 
     /// <summary>
@@ -271,13 +300,27 @@ public class HelperCleanupTask : IScheduledTask
     /// <summary>
     ///     Runs the post-cleanup statistics scan and persists the latest result. Failures are logged.
     /// </summary>
-    private async Task RunPostCleanupStatisticsAsync(CancellationToken cancellationToken)
+    private async Task RunPostCleanupStatisticsAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         try
         {
             _pluginLog.LogInfo(LogSource, "Running post-cleanup statistics scan...", _logger);
-            var result = await _statisticsService.CalculateStatisticsAsync(cancellationToken).ConfigureAwait(false);
-            _cacheService.SaveLatestResult(result);
+            var result = _statisticsService is MediaStatisticsService observed
+                ? await observed.CalculateStatisticsForTaskAsync(progress, cancellationToken).ConfigureAwait(false)
+                : await _statisticsService.CalculateStatisticsAsync(cancellationToken).ConfigureAwait(false);
+            if (_cacheService is ICachePersistence<MediaStatisticsResult> persistence)
+            {
+                if (!persistence.TrySave(result))
+                {
+                    _pluginLog.LogWarning(LogSource, "Post-cleanup statistics built but not persisted; previous cache retained.", logger: _logger);
+                    return;
+                }
+            }
+            else
+            {
+                _cacheService.SaveLatestResult(result);
+            }
+
             _pluginLog.LogInfo(LogSource, "Post-cleanup statistics scan completed and persisted.", _logger);
         }
         catch (OperationCanceledException)
@@ -294,12 +337,20 @@ public class HelperCleanupTask : IScheduledTask
     /// <summary>
     ///     Recomputes and persists the library growth timeline. Failures are logged.
     /// </summary>
-    private async Task RunGrowthTimelineAsync(CancellationToken cancellationToken)
+    private async Task RunGrowthTimelineAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         try
         {
             _pluginLog.LogInfo(LogSource, "Recomputing growth timeline...", _logger);
-            await _growthService.ComputeTimelineAsync(cancellationToken).ConfigureAwait(false);
+            if (_growthService is GrowthTimelineService observed)
+            {
+                await observed.ComputeTimelineForTaskAsync(progress, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await _growthService.ComputeTimelineAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             _pluginLog.LogInfo(LogSource, "Growth timeline recomputed and persisted.", _logger);
         }
         catch (OperationCanceledException)
@@ -417,11 +468,21 @@ public class HelperCleanupTask : IScheduledTask
 
     private async Task RunRecommendationsUpdate(PluginConfiguration config, IProgress<double> progress, CancellationToken cancellationToken)
     {
+        var reporting = new HelperTaskProgress(progress);
+        var metadata = reporting.BeginPhase(0, 15);
+        metadata.Report(0);
         if (config.RecommendationsTaskMode != TaskMode.Deactivate)
         {
             try
             {
-                await _seerrDiscoveryService.WarmTitleMetadataAsync(cancellationToken).ConfigureAwait(false);
+                if (_seerrDiscoveryService is SeerrDiscoveryService observed)
+                {
+                    await observed.WarmTitleMetadataForTaskAsync(metadata, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _seerrDiscoveryService.WarmTitleMetadataAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -433,13 +494,16 @@ public class HelperCleanupTask : IScheduledTask
             }
         }
 
+        metadata.Report(100);
+
         var task = new RecommendationsTask(
             _recsEngine,
             _recsCacheService,
             _pluginLog,
             _playlistService,
             _loggerFactory.CreateLogger<RecommendationsTask>());
-        await task.ExecuteAsync(config, progress, cancellationToken).ConfigureAwait(false);
+        await task.ExecuteAsync(config, reporting.BeginPhase(15, 100), cancellationToken).ConfigureAwait(false);
+        reporting.Complete();
     }
 
     private Task RunLinkRepair(IProgress<double> progress, CancellationToken cancellationToken)
@@ -465,8 +529,15 @@ public class HelperCleanupTask : IScheduledTask
         }
 
         _pluginLog.LogInfo(SeerrDiscoveryLogSource, "Generating discovery recommendations...", _logger);
-        await _seerrDiscoveryService.GenerateDiscoveryRecommendationsAsync(cancellationToken)
-            .ConfigureAwait(false);
+        if (_seerrDiscoveryService is SeerrDiscoveryService observed)
+        {
+            await observed.GenerateDiscoveryForTaskAsync(progress, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await _seerrDiscoveryService.GenerateDiscoveryRecommendationsAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         _pluginLog.LogInfo(SeerrDiscoveryLogSource, "Discovery recommendations generated.", _logger);
         progress.Report(100);
     }
@@ -492,16 +563,15 @@ public class HelperCleanupTask : IScheduledTask
                 ? "Refreshing Trakt discovery caches (Dry Run - cache only)..."
                 : "Refreshing Trakt discovery caches...",
             _logger);
-        await _traktDiscoveryService.RefreshAllAsync(cancellationToken).ConfigureAwait(false);
-        progress.Report(100);
-    }
-
-    private sealed class SubProgress(IProgress<double> parent, double start, double end) : IProgress<double>
-    {
-        public void Report(double value)
+        if (_traktDiscoveryService is TraktDiscoveryService observed)
         {
-            var mapped = start + (value / 100.0 * (end - start));
-            parent.Report(mapped);
+            await observed.RefreshAllForTaskAsync(progress, cancellationToken).ConfigureAwait(false);
         }
+        else
+        {
+            await _traktDiscoveryService.RefreshAllAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        progress.Report(100);
     }
 }

@@ -324,6 +324,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     /// <inheritdoc />
     public async Task WarmTitleMetadataAsync(CancellationToken cancellationToken)
+        => await WarmTitleMetadataCoreAsync(null, cancellationToken).ConfigureAwait(false);
+
+    internal Task WarmTitleMetadataForTaskAsync(IProgress<double> progress, CancellationToken cancellationToken)
+        => WarmTitleMetadataCoreAsync(progress, cancellationToken);
+
+    private async Task WarmTitleMetadataCoreAsync(IProgress<double>? progress, CancellationToken cancellationToken)
     {
         var current = Plugin.Instance?.Configuration;
         if (_titleMetadataCache is null || current is null || current.RecommendationsTaskMode == TaskMode.Deactivate)
@@ -356,7 +362,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         try
         {
             var supplemental = hasArr ? WarmSupplementalMetadataAsync(config, budget.Token) : Task.CompletedTask;
-            var seerr = hasSeerr ? WarmSeerrTitleMetadataAsync(config, budget.Token) : Task.CompletedTask;
+            var seerr = hasSeerr ? WarmSeerrTitleMetadataAsync(config, progress, budget.Token) : Task.CompletedTask;
             await Task.WhenAll(supplemental, seerr).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -372,6 +378,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             _pluginLog.LogDebug(LogCategory, "Title metadata stays in memory; optional persistence was unavailable.", _logger);
         }
+
+        TaskWorkProgress.Report(progress, 100);
     }
 
     private static List<ArrInstanceConfig> CaptureInstances(IReadOnlyList<ArrInstanceConfig> instances)
@@ -447,7 +455,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         => (local.MediaType == incoming.MediaType && local.TmdbId > 0 && local.TmdbId == incoming.TmdbId)
             || (TitleProviderIdentity.Compatible(local, incoming) && TitleProviderIdentity.SharesIdentity(local, incoming));
 
-    private async Task WarmSeerrTitleMetadataAsync(PluginConfiguration config, CancellationToken cancellationToken)
+    private async Task WarmSeerrTitleMetadataAsync(PluginConfiguration config, IProgress<double>? progress, CancellationToken cancellationToken)
     {
         var (baseUri, apiKey) = ValidateSeerrConfig(config.SeerrUrl, _secretProtector.Unprotect(config.SeerrApiKey));
         var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
@@ -462,6 +470,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 && (scope is null || LibraryPathResolver.IsAllowed(item.Path, scope))).ToArray();
         var library = TitleProviderIdentity.ResolveTmdbKeys(libraryItems, _titleMetadataCache, config, cancellationToken);
         var pending = _titleMetadataCache.ReserveRefreshes(config, history.Concat(library), TitleWarmupMaximum, language);
+        TaskWorkProgress.Report(progress, 10);
+        var completed = 0;
         var unclaimed = new ConcurrentDictionary<(int TmdbId, string MediaType), byte>(pending.Select(key => new KeyValuePair<(int, string), byte>(key, 0)));
         var options = new ParallelOptions
         {
@@ -481,6 +491,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     () => _titleMetadataCache.ReleaseRefreshes(config, [key], language),
                     () => _titleMetadataCache.DispatchRefresh(config, key.TmdbId, key.MediaType, language, out attemptedAt, requireScoringRefresh: false));
                 await EnrichMetadataRequestAsync(client, baseUri, apiKey, candidate, token, false, request).ConfigureAwait(false);
+                var finished = Interlocked.Increment(ref completed);
+                TaskWorkProgress.Report(progress, 10 + ((80.0 * finished) / Math.Max(1, pending.Length)));
             }).ConfigureAwait(false);
         }
         finally
@@ -522,6 +534,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     /// <inheritdoc />
     public async Task GenerateDiscoveryRecommendationsAsync(CancellationToken cancellationToken)
+        => await GenerateDiscoveryCoreAsync(null, cancellationToken).ConfigureAwait(false);
+
+    internal Task GenerateDiscoveryForTaskAsync(IProgress<double> progress, CancellationToken cancellationToken)
+        => GenerateDiscoveryCoreAsync(progress, cancellationToken);
+
+    private async Task GenerateDiscoveryCoreAsync(IProgress<double>? progress, CancellationToken cancellationToken)
     {
         var config = Plugin.Instance?.Configuration;
         if (config == null)
@@ -609,6 +627,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
         }
 
+        var completedProfiles = 0;
+        TaskWorkProgress.Report(progress, 10);
         foreach (var profile in activeProfiles)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -639,9 +659,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     // TransientFailure with no prior pool: nothing to lose. EmptyByDesign: correct to clear.
                     break;
             }
+
+            TaskWorkProgress.Report(progress, 10 + ((80.0 * ++completedProfiles) / activeProfiles.Count));
         }
 
         await PersistGenerationOutcomeAsync(dryRun, allResults, carriedForwardUsers, excludedTmdbIds, exclusionScope, generationSourceScope, cancellationToken).ConfigureAwait(false);
+        TaskWorkProgress.Report(progress, 100);
     }
 
     private async Task PersistGenerationOutcomeAsync(bool dryRun, List<DiscoveryResult> allResults, HashSet<Guid> carriedForwardUsers, HashSet<(int TmdbId, string MediaType)> excludedTmdbIds, ExclusionCommitStamp? exclusionScope, string? generationSourceScope, CancellationToken cancellationToken)

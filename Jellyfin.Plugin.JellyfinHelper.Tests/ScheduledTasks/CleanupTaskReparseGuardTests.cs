@@ -594,7 +594,7 @@ public sealed class CleanupTaskReparseGuardTests
             // The guard short-circuits before any file listing happens.
             _fileSystemMock.Verify(f => f.GetFiles(libraryPath), Times.Never);
             MockTrashService.Verify(
-                t => t.MoveFileToTrash(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ILogger>(), It.IsAny<DateTime?>()),
+                t => t.MoveFileToTrashWithResult(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ILogger>(), It.IsAny<DateTime?>()),
                 Times.Never);
         }
 
@@ -743,7 +743,7 @@ public sealed class CleanupTaskReparseGuardTests
 
             VerifyLogContains(_loggerMock, "Skipping symlinked subtitle file", LogLevel.Warning);
             MockTrashService.Verify(
-                t => t.MoveFileToTrash(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ILogger>(), It.IsAny<DateTime?>()),
+                t => t.MoveFileToTrashWithResult(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ILogger>(), It.IsAny<DateTime?>()),
                 Times.Never);
             MockTrackingService.Verify(
                 t => t.RecordCleanup(It.IsAny<long>(), It.IsAny<int>(), It.IsAny<ILogger>()),
@@ -822,7 +822,7 @@ public sealed class CleanupTaskReparseGuardTests
 
             VerifyLogContains(_loggerMock, "Could not stat subtitle, skipping", LogLevel.Warning);
             MockTrashService.Verify(
-                t => t.MoveFileToTrash(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ILogger>(), It.IsAny<DateTime?>()),
+                t => t.MoveFileToTrashWithResult(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ILogger>(), It.IsAny<DateTime?>()),
                 Times.Never);
             MockTrackingService.Verify(
                 t => t.RecordCleanup(It.IsAny<long>(), It.IsAny<int>(), It.IsAny<ILogger>()),

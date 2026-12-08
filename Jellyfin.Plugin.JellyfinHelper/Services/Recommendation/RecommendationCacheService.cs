@@ -20,7 +20,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 ///     Persists recommendation results to disk (JSON) following the same pattern
 ///     as <see cref="Statistics.StatisticsCacheService" />.
 /// </summary>
-public sealed class RecommendationCacheService : IRecommendationCacheService
+public sealed class RecommendationCacheService : IRecommendationCacheService, ICachePersistence<IReadOnlyList<RecommendationResult>>
 {
     private const string LogSource = "RecommendationCache";
 
@@ -68,6 +68,10 @@ public sealed class RecommendationCacheService : IRecommendationCacheService
 
     /// <inheritdoc />
     public void SaveResults(IReadOnlyList<RecommendationResult> results)
+        => TrySave(results);
+
+    /// <inheritdoc />
+    public bool TrySave(IReadOnlyList<RecommendationResult> results)
     {
         ArgumentNullException.ThrowIfNull(results);
 
@@ -83,7 +87,7 @@ public sealed class RecommendationCacheService : IRecommendationCacheService
                 $"Could not serialize recommendation results for {_cacheFilePath}",
                 ex,
                 _logger);
-            return;
+            return false;
         }
 
         lock (_fileLock)
@@ -103,6 +107,7 @@ public sealed class RecommendationCacheService : IRecommendationCacheService
                     LogSource,
                     $"Saved {results.Count} recommendation results to {_cacheFilePath}",
                     _logger);
+                return true;
             }
 
             // Broader filter than plain IOException / UnauthorizedAccessException / JsonException because AtomicFile.WriteAllText can also surface SecurityException, NotSupportedException and ArgumentException (malformed path characters from OS layer).
@@ -118,6 +123,7 @@ public sealed class RecommendationCacheService : IRecommendationCacheService
                     $"Could not save recommendation results to {_cacheFilePath}",
                     ex,
                     _logger);
+                return false;
             }
         }
     }

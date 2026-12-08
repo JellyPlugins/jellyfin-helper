@@ -1954,12 +1954,15 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         Assert.Single(journal.Pending());
     }
 
-    [Fact]
-    public void ARecoveryPayloadPublishedBeforeAnIoFailureKeepsItsOriginalAndBudgetReservation()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1234000)]
+    [InlineData(1234567)]
+    public void ARecoveryPayloadPublishedBeforeAnIoFailureKeepsItsOriginalAndBudgetReservation(int fractionalTicks)
     {
         var directory = Path.Join(_tempDir, "published-admission-failure");
         byte[] payload = [1];
-        var original = JournalTicket(payload);
+        var original = JournalTicket(payload) with { Acquired = new DateTime(2026, 12, 8, 9, 0, 0, DateTimeKind.Utc).AddTicks(fractionalTicks) };
         var prototype = original with { AdmissionEpoch = Guid.NewGuid(), AdmissionOrder = 1 };
         var budget = DiscoveryFeedbackRecoveryJournal.MetadataReservationBytes + System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { ticket = prototype, payload }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options).LongLength;
         var fail = true;
@@ -1976,13 +1979,31 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         Assert.Equal(original.Acquired, retained.Acquired);
         Assert.Equal(payload, journal.Read(retained));
         fail = false;
-        Assert.Throws<IOException>(() => journal.Admit(JournalTicket(payload), payload));
+        Assert.Throws<IOException>(() => journal.Admit(JournalTicket(payload) with { Acquired = original.Acquired }, payload));
         Assert.Equal(1, writes);
         Assert.Single(Directory.GetFiles(directory, "*.json"));
         journal.Complete(retained.Id);
-        var next = journal.Admit(JournalTicket(payload), payload);
+        var next = journal.Admit(JournalTicket(payload) with { Acquired = original.Acquired }, payload);
         Assert.Equal(retained.AdmissionEpoch, next.AdmissionEpoch);
         Assert.Equal(retained.AdmissionOrder + 1, next.AdmissionOrder);
+    }
+
+    [Fact]
+    public void ACompletedRecoveryReservationStillRejectsALargerSerializedTimestamp()
+    {
+        byte[] payload = [1];
+        var original = JournalTicket(payload) with { Acquired = new DateTime(2026, 12, 8, 9, 0, 0, DateTimeKind.Utc) };
+        var prototype = original with { AdmissionEpoch = Guid.NewGuid(), AdmissionOrder = 1 };
+        var budget = DiscoveryFeedbackRecoveryJournal.MetadataReservationBytes + System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { ticket = prototype, payload }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options).LongLength;
+        var journal = new DiscoveryFeedbackRecoveryJournal(Path.Join(_tempDir, "timestamp-byte-boundary"), (path, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text), byteBudget: budget);
+        var admitted = journal.Admit(original, payload);
+        journal.Complete(admitted.Id);
+
+        Assert.Throws<IOException>(() => journal.Admit(JournalTicket(payload) with { Acquired = original.Acquired.AddTicks(1234567) }, payload));
+        Assert.Empty(journal.Pending());
+        var next = journal.Admit(JournalTicket(payload) with { Acquired = original.Acquired }, payload);
+        Assert.Equal(admitted.AdmissionOrder + 1, next.AdmissionOrder);
+        Assert.Equal(admitted.AdmissionEpoch, next.AdmissionEpoch);
     }
 
     [Fact]

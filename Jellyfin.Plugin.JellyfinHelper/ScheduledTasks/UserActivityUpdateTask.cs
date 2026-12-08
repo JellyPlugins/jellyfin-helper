@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.Activity;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Microsoft.Extensions.Logging;
 
@@ -64,7 +65,10 @@ public class UserActivityUpdateTask
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        var result = _userActivityInsightsService.BuildActivityReport();
+        var reporting = new HelperTaskProgress(progress);
+        var result = _userActivityInsightsService is UserActivityInsightsService observed
+            ? observed.BuildActivityReportForTask(reporting.BeginPhase(10, 80), cancellationToken)
+            : _userActivityInsightsService.BuildActivityReport();
         progress.Report(80);
 
         // Check cancellation between the build and the save: if the token was signalled
@@ -73,7 +77,20 @@ public class UserActivityUpdateTask
 
         if (taskMode == TaskMode.Activate)
         {
-            _userActivityCacheService.SaveResult(result);
+            if (_userActivityCacheService is ICachePersistence<UserActivityResult> persistence)
+            {
+                if (!persistence.TrySave(result))
+                {
+                    _pluginLog.LogWarning(LogSource, "User activity report built but not saved; previous cache retained.", logger: _logger);
+                    progress.Report(100);
+                    return Task.CompletedTask;
+                }
+            }
+            else
+            {
+                _userActivityCacheService.SaveResult(result);
+            }
+
             _pluginLog.LogInfo(
                 LogSource,
                 $"User activity update completed (Active): {result.TotalItemsWithActivity} items, " +

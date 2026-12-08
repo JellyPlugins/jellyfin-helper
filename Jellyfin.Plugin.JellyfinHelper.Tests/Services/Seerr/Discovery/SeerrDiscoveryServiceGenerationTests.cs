@@ -64,6 +64,11 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     private readonly ServerConfiguration _serverConfiguration = new() { PreferredMetadataLanguage = "" };
     private readonly OffsetClock _metadataClock = new();
 
+    private sealed class InlineProgress(Action<double> action) : IProgress<double>
+    {
+        public void Report(double value) => action(value);
+    }
+
     [Theory]
     [InlineData(200, false)]
     [InlineData(404, false)]
@@ -88,7 +93,13 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         _handler.ResponseOverride = (request, _) => Task.FromResult(_handler.CreateResponse(
             request.RequestUri!.AbsolutePath.Contains("/discover/", StringComparison.Ordinal) ? (HttpStatusCode)status : HttpStatusCode.OK,
             request.RequestUri.AbsolutePath.Contains("/discover/", StringComparison.Ordinal) ? "{\"results\":[]}" : "{\"results\":[],\"pageInfo\":{\"results\":0}}"));
-        await _sut.GenerateDiscoveryRecommendationsAsync(TestContext.Current.CancellationToken);
+        var progress = new List<double>();
+        await _sut.GenerateDiscoveryForTaskAsync(new InlineProgress(value =>
+        {
+            progress.Add(value);
+            throw new IOException("observer unavailable");
+        }), TestContext.Current.CancellationToken);
+        Assert.Equal([10, 90, 100], progress);
         Assert.Contains(_handler.Requests, request => request.Path.Contains("/discover/", StringComparison.Ordinal));
         var after = await _cache.LoadAsync(TestContext.Current.CancellationToken);
         if (status == 200)
@@ -924,8 +935,10 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         Assert.All(profiles, profile => Assert.Equal(450, profile.WatchedItems.Count));
     }
 
-    [Fact]
-    public async Task MetadataWarmupDoesNotSeedAnExcludedNestedLibraryOrAVirtualLibraryEntry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MetadataWarmupDoesNotSeedAnExcludedNestedLibraryOrAVirtualLibraryEntry(bool taskProgress)
     {
         Plugin.Instance!.Configuration.ExcludedLibraries = "Excluded";
         _libraryManager.Setup(manager => manager.GetVirtualFolders()).Returns(
@@ -939,7 +952,16 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         var placeholder = new Movie { Id = Guid.NewGuid(), Path = "/media/virtual/movie.mkv", IsVirtualItem = true, ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "103" } };
         _libraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([allowed, excluded, placeholder]);
         _handler.RegisterResponse(HttpMethod.Get, "/api/v1/movie/101", HttpStatusCode.OK, """{"id":101,"genres":[{"id":18}]}""");
-        await _sut.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        var values = new List<double>();
+        if (taskProgress)
+            await _sut.WarmTitleMetadataForTaskAsync(new InlineProgress(value =>
+            {
+                values.Add(value);
+                throw new IOException("observer unavailable");
+            }), TestContext.Current.CancellationToken);
+        else
+            await _sut.WarmTitleMetadataAsync(TestContext.Current.CancellationToken);
+        if (taskProgress) Assert.Equal([10, 90, 100], values);
         Assert.NotNull(_titleMetadata.Get(Plugin.Instance.Configuration, 101, "movie"));
         Assert.Null(_titleMetadata.Get(Plugin.Instance.Configuration, 102, "movie"));
         Assert.Null(_titleMetadata.Get(Plugin.Instance.Configuration, 103, "movie"));

@@ -2,11 +2,14 @@ using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.ScheduledTasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Activity;
 using Jellyfin.Plugin.JellyfinHelper.Services.Cleanup;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Link;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
+using Jellyfin.Plugin.JellyfinHelper.Services.Statistics;
+using Jellyfin.Plugin.JellyfinHelper.Services.Timeline;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using System.Collections.ObjectModel;
 using MediaBrowser.Controller.Library;
@@ -28,7 +31,10 @@ public class HelperCleanupTaskTests
     private readonly Mock<IRecommendationPlaylistService> _playlistServiceMock;
     private readonly Mock<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService> _traktDiscoveryMock;
     private readonly HelperCleanupTask _task;
+    private readonly Mock<IMediaStatisticsService> _statistics;
+    private readonly Mock<IGrowthTimelineService> _timeline;
     private readonly Mock<IRecommendationEngine> _recommendationEngine;
+    private readonly Mock<IStatisticsCacheService> _statisticsCache;
     private PluginConfiguration _config;
 
     public HelperCleanupTaskTests()
@@ -53,7 +59,11 @@ public class HelperCleanupTaskTests
 
         var statisticsServiceMock = TestMockFactory.CreateMediaStatisticsService();
         var cacheServiceMock = TestMockFactory.CreateStatisticsCacheService();
+        _statisticsCache = cacheServiceMock;
+        _statisticsCache.As<ICachePersistence<MediaStatisticsResult>>().Setup(cache => cache.TrySave(It.IsAny<MediaStatisticsResult>())).Returns(true);
         var growthServiceMock = TestMockFactory.CreateGrowthTimelineService();
+        _statistics = statisticsServiceMock;
+        _timeline = growthServiceMock;
 
         // Setup mock-based config helper
         _config = new PluginConfiguration
@@ -119,6 +129,27 @@ public class HelperCleanupTaskTests
     public void Name_ReturnsHelperCleanup()
     {
         Assert.Equal("Helper Cleanup", _task.Name);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StatisticsPersistenceOutcomeIsHonestAndDoesNotSkipTimeline(bool saved)
+    {
+        _statisticsCache.As<ICachePersistence<MediaStatisticsResult>>().Setup(cache => cache.TrySave(It.IsAny<MediaStatisticsResult>())).Returns(saved);
+        await _task.ExecuteAsync(new SynchronousProgress<double>(_ => { }), TestContext.Current.CancellationToken);
+        _statisticsCache.As<ICachePersistence<MediaStatisticsResult>>().Verify(cache => cache.TrySave(It.IsAny<MediaStatisticsResult>()), Times.Once);
+        _statisticsCache.Verify(cache => cache.SaveLatestResult(It.IsAny<MediaStatisticsResult>()), Times.Never);
+        _timeline.Verify(service => service.ComputeTimelineAsync(It.IsAny<CancellationToken>()), Times.Once);
+        if (saved)
+        {
+            VerifyLogContains("statistics scan completed and persisted", LogLevel.Information);
+        }
+        else
+        {
+            VerifyLogContains("statistics built but not persisted", LogLevel.Warning);
+            VerifyLogNeverContains("statistics scan completed and persisted", LogLevel.Information);
+        }
     }
 
     [Theory]
@@ -343,6 +374,41 @@ public class HelperCleanupTaskTests
 
         Assert.Contains(100.0, reportedValues);
         Assert.Equal(100.0, reportedValues[^1]);
+    }
+
+    [Fact]
+    public async Task ProgressCannotReachCompletionWhileTheFinalStatisticsAndTimelineAreStillRunning()
+    {
+        _config = new PluginConfiguration
+        {
+            TrickplayTaskMode = TaskMode.Deactivate, EmptyMediaFolderTaskMode = TaskMode.Deactivate,
+            OrphanedSubtitleTaskMode = TaskMode.Deactivate, LinkRepairTaskMode = TaskMode.Deactivate,
+            SeerrCleanupTaskMode = TaskMode.Deactivate, RecommendationsTaskMode = TaskMode.Deactivate,
+        };
+        var statistics = new TaskCompletionSource<MediaStatisticsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeline = new TaskCompletionSource<GrowthTimelineResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var statisticsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timelineStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _statistics.Setup(x => x.CalculateStatisticsAsync(It.IsAny<CancellationToken>())).Returns(() =>
+        {
+            statisticsStarted.SetResult();
+            return statistics.Task;
+        });
+        _timeline.Setup(x => x.ComputeTimelineAsync(It.IsAny<CancellationToken>())).Returns(() =>
+        {
+            timelineStarted.SetResult();
+            return timeline.Task;
+        });
+        var values = new List<double>();
+        var execution = _task.ExecuteAsync(new SynchronousProgress<double>(values.Add), TestContext.Current.CancellationToken);
+        await statisticsStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(100, values);
+        statistics.SetResult(new MediaStatisticsResult());
+        await timelineStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(100, values);
+        timeline.SetResult(new GrowthTimelineResult());
+        await execution;
+        Assert.Equal(100, values[^1]);
     }
 
     [Fact]

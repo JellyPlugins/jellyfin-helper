@@ -33,6 +33,30 @@ public class MediaStatisticsServiceTests
     private static string TestPath(params string[] segments)
         => Path.DirectorySeparatorChar + string.Join(Path.DirectorySeparatorChar, segments);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TaskStatisticsReportsCompletedLibrariesAndIgnoresObserverFailures(bool observerFails)
+    {
+        _libraryManagerMock.Setup(m => m.GetVirtualFolders()).Returns([
+            new VirtualFolderInfo { Name = "First", Locations = [] },
+            new VirtualFolderInfo { Name = "Second", Locations = [] }
+        ]);
+        var values = new List<double>();
+        var result = await _service.CalculateStatisticsForTaskAsync(new InlineProgress(value =>
+        {
+            values.Add(value);
+            if (observerFails) throw new IOException("observer unavailable");
+        }), TestContext.Current.CancellationToken);
+        Assert.Equal(2, result.Libraries.Count);
+        Assert.Equal([5, 50, 95], values);
+    }
+
+    private sealed class InlineProgress(Action<double> action) : IProgress<double>
+    {
+        public void Report(double value) => action(value);
+    }
+
     private MediaStatisticsService CreateServiceWithInternalPath(string? internalPath)
     {
         var loggerMock = TestMockFactory.CreateLogger<MediaStatisticsService>();

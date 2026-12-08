@@ -31,7 +31,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 /// <summary>
 ///     Recommendation engine orchestrator. Delegates to specialized components.
 /// </summary>
-public sealed class Engine : IRecommendationEngine, IDisposable
+public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, IDisposable
 {
     // File name for the persisted batch-generation counter. Sits in the plugin data folder.
     private const string BatchGenerationFileName = "jellyfin-helper-batch-generation.txt";
@@ -219,6 +219,12 @@ public sealed class Engine : IRecommendationEngine, IDisposable
         IReadOnlyList<RecommendationResult> previousResults,
         bool incremental = false,
         CancellationToken cancellationToken = default)
+        => TrainStrategyCore(previousResults, incremental, null, cancellationToken);
+
+    bool IRecommendationTaskEngine.TrainForTask(IReadOnlyList<RecommendationResult> previous, IProgress<double> progress, CancellationToken cancellationToken)
+        => TrainStrategyCore(previous, true, progress, cancellationToken);
+
+    private bool TrainStrategyCore(IReadOnlyList<RecommendationResult> previousResults, bool incremental, IProgress<double>? progress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(previousResults);
 
@@ -286,7 +292,8 @@ public sealed class Engine : IRecommendationEngine, IDisposable
 
         // Train the global model (learned + neural + global blend) once, then a per-user learned model for
         // every user above the example threshold, warm-started from the global fit.
-        var trained = _trainingService.TrainPerUser(_perUserRegistry, previousResults, seriesEpisodeCounts, incremental, genreStudioIdf, libraryItemMetadata, cancellationToken);
+        TaskWorkProgress.Report(progress, 10);
+        var trained = _trainingService.TrainPerUserWithProgress(_perUserRegistry, previousResults, seriesEpisodeCounts, incremental, genreStudioIdf, libraryItemMetadata, progress, cancellationToken);
 
         // Adjust learning speed based on cohort watch rates. Cohort A/B calibration stays global. It tunes
         // the shared sigmoid midpoint from aggregate cohort watch-rates, which would be meaningless per user.
@@ -405,14 +412,25 @@ public sealed class Engine : IRecommendationEngine, IDisposable
     public IReadOnlyList<RecommendationResult> GetAllRecommendations(
         int maxResultsPerUser = 20,
         CancellationToken cancellationToken = default)
+        => GenerateRecommendationsCore(maxResultsPerUser, true, null, cancellationToken);
+
+    IReadOnlyList<RecommendationResult> IRecommendationTaskEngine.GenerateForTask(int maximum, bool persistGeneration, IProgress<double> progress, CancellationToken cancellationToken)
+        => GenerateRecommendationsCore(maximum, persistGeneration, progress, cancellationToken);
+
+    private Collection<RecommendationResult> GenerateRecommendationsCore(int maxResultsPerUser, bool persistGeneration, IProgress<double>? progress, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Resources.RequireCapacity();
         maxResultsPerUser = Math.Clamp(maxResultsPerUser, 1, EngineConstants.MaxRecommendationsPerUserLimit);
 
         // Bump the batch counter once per invocation and snapshot it so every user in this batch shares the same exploration seed context.
-        var batchGeneration = Interlocked.Increment(ref _batchGeneration);
-        PersistBatchGeneration(batchGeneration);
+        var batchGeneration = persistGeneration ? Interlocked.Increment(ref _batchGeneration) : unchecked(Volatile.Read(ref _batchGeneration) + 1);
+        if (persistGeneration)
+        {
+            PersistBatchGeneration(batchGeneration);
+        }
+
+        TaskWorkProgress.Report(progress, 5);
 
         // Freshness watermark for the stale-publish guard: read the publication sequence NOW, before the slow candidate build, so if a live-refresh publishes a newer snapshot while this batch assembles, TryPublishSnapshot can drop this write instead of clobbering the fresher one.
         var observedSequence = Interlocked.Read(ref _publicationSequence);
@@ -476,7 +494,9 @@ public sealed class Engine : IRecommendationEngine, IDisposable
             _logger);
 
         // Process users in parallel - each user's scoring is CPU-bound and independent. ConcurrentBag collects results safely; shared read-only data (candidates, peopleLookup, precomputedUserSets) is never mutated, so no locking.
+        TaskWorkProgress.Report(progress, 35);
         var concurrentResults = new ConcurrentBag<RecommendationResult>();
+        var completedUsers = 0;
         var includePlaylistPool = _configService.GetConfiguration().SyncRecommendationsToPlaylist;
 
         Parallel.ForEach(
@@ -524,6 +544,8 @@ public sealed class Engine : IRecommendationEngine, IDisposable
                             new CollectionSelectionContext(continuation, boxSetProviderIds),
                             cancellationToken);
                     concurrentResults.Add(result);
+                    var completed = Interlocked.Increment(ref completedUsers);
+                    TaskWorkProgress.Report(progress, 35 + ((65.0 * completed) / Math.Max(1, allProfiles.Count)));
                 }
                 catch (OperationCanceledException)
                 {

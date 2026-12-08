@@ -114,6 +114,46 @@ public class UserActivityInsightsServiceTests
         IsFavorite = false
     };
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TaskActivityReportsIdleAndPlayedItemsWithoutObserverSideEffects(bool cancelAfterFirst)
+    {
+        var (service, library, users, data) = CreateSut();
+        var user = User("viewer");
+        var idle = NewMovie("Idle");
+        var played = NewMovie("Played");
+        users.Setup(m => m.GetUsers()).Returns([user]);
+        library.Setup(m => m.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([idle, played]);
+        data.Setup(m => m.GetUserData(user, idle)).Returns(Idle());
+        data.Setup(m => m.GetUserData(user, played)).Returns(Played());
+        using var cancellation = new CancellationTokenSource();
+        var values = new List<double>();
+        var progress = new InlineProgress(value =>
+        {
+            values.Add(value);
+            if (cancelAfterFirst) cancellation.Cancel();
+            throw new IOException("observer unavailable");
+        });
+        if (cancelAfterFirst)
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() => service.BuildActivityReportForTask(progress, cancellation.Token));
+            Assert.Equal([50], values);
+            data.Verify(m => m.GetUserData(user, played), Times.Never);
+        }
+        else
+        {
+            var result = service.BuildActivityReportForTask(progress, cancellation.Token);
+            Assert.Equal(1, result.TotalItemsWithActivity);
+            Assert.Equal([50, 100], values);
+        }
+    }
+
+    private sealed class InlineProgress(Action<double> action) : IProgress<double>
+    {
+        public void Report(double value) => action(value);
+    }
+
     private static Movie NewMovie(string name, long runtimeMinutes = 100) => new()
     {
         Id = Guid.NewGuid(),

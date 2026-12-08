@@ -58,6 +58,13 @@ public class CleanTrickplayTask : BaseLibraryCleanupTask
         string libraryPath,
         bool dryRun,
         CancellationToken cancellationToken)
+        => ProcessLocationCore(libraryPath, dryRun, null, cancellationToken);
+
+    /// <inheritdoc />
+    protected override (int Deleted, long BytesFreed) ProcessLocationWithTracking(string libraryPath, bool dryRun, CleanupTotals totals, CancellationToken cancellationToken)
+        => ProcessLocationCore(libraryPath, dryRun, totals, cancellationToken);
+
+    private (int Deleted, long BytesFreed) ProcessLocationCore(string libraryPath, bool dryRun, CleanupTotals? totals, CancellationToken cancellationToken)
     {
         var deletedCount = 0;
         long bytesFreed = 0;
@@ -95,6 +102,7 @@ public class CleanTrickplayTask : BaseLibraryCleanupTask
                     dryRun);
                 deletedCount += itemDeleted;
                 bytesFreed += itemBytes;
+                totals?.Add(itemDeleted, itemBytes);
             }
         }
         catch (OperationCanceledException)

@@ -536,6 +536,12 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
     /// <inheritdoc />
     public async Task RefreshAllAsync(CancellationToken cancellationToken)
+        => await RefreshAllCoreAsync(null, cancellationToken).ConfigureAwait(false);
+
+    internal Task RefreshAllForTaskAsync(IProgress<double> progress, CancellationToken cancellationToken)
+        => RefreshAllCoreAsync(progress, cancellationToken);
+
+    private async Task RefreshAllCoreAsync(IProgress<double>? progress, CancellationToken cancellationToken)
     {
         var config = GetConfig();
         if (config is null || !config.TraktSourcingEnabled)
@@ -563,6 +569,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // Warm every user the official plugin holds a usable token for. The population comes from the
         // source service, which owns the foreign token store.
         var userIds = _personalSources.GetLinkedUserIds();
+        TaskWorkProgress.Report(progress, 5);
 
         var attempted = 0;
         var warmed = 0;
@@ -588,6 +595,8 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 // the remaining users; a requested cancellation still propagates to the caller.
                 _pluginLog.LogWarning(LogSource, "Personal refresh failed for a user.", ex, _logger);
             }
+
+            TaskWorkProgress.Report(progress, 5 + ((95.0 * attempted) / Math.Max(1, userIds.Count)));
         }
 
         // One honest summary line: how many linked users were tried and how many actually got personal picks.

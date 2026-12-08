@@ -12,7 +12,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Activity;
 /// <summary>
 ///     Persists user activity results to disk (JSON) following the same pattern as RecommendationCacheService.
 /// </summary>
-public sealed class UserActivityCacheService : IUserActivityCacheService
+public sealed class UserActivityCacheService : IUserActivityCacheService, ICachePersistence<UserActivityResult>
 {
     private const string LogSource = "UserActivityCache";
 
@@ -44,6 +44,10 @@ public sealed class UserActivityCacheService : IUserActivityCacheService
 
     /// <inheritdoc />
     public void SaveResult(UserActivityResult result)
+        => TrySave(result);
+
+    /// <inheritdoc />
+    public bool TrySave(UserActivityResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
 
@@ -66,6 +70,7 @@ public sealed class UserActivityCacheService : IUserActivityCacheService
                     LogSource,
                     $"Saved activity result with {result.TotalItemsWithActivity} items to {_cacheFilePath}",
                     _logger);
+                return true;
             }
             catch (Exception ex) when (ex is IOException
                                         or UnauthorizedAccessException
@@ -79,6 +84,7 @@ public sealed class UserActivityCacheService : IUserActivityCacheService
                     $"Could not save activity result to {_cacheFilePath}",
                     ex,
                     _logger);
+                return false;
             }
         }
     }

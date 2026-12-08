@@ -95,7 +95,7 @@ public class LinkRepairService : ILinkRepairService
         foreach (var (filePath, handler) in linkFiles)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var fileResult = ProcessLinkFile(filePath, handler, dryRun, normalizedLibraryPaths);
+            var fileResult = ProcessLinkFileCore(filePath, handler, dryRun, normalizedLibraryPaths, cancellationToken);
             result.FileResults.Add(fileResult);
         }
 
@@ -264,6 +264,9 @@ public class LinkRepairService : ILinkRepairService
     /// <param name="normalizedLibraryPaths">Normalized absolute library root paths used to validate relative targets.</param>
     /// <returns>The result for this file.</returns>
     internal LinkFileResult ProcessLinkFile(string linkFilePath, ILinkHandler handler, bool dryRun, IReadOnlyList<string>? normalizedLibraryPaths = null)
+        => ProcessLinkFileCore(linkFilePath, handler, dryRun, normalizedLibraryPaths, CancellationToken.None);
+
+    private LinkFileResult ProcessLinkFileCore(string linkFilePath, ILinkHandler handler, bool dryRun, IReadOnlyList<string>? normalizedLibraryPaths, CancellationToken cancellationToken)
     {
         var fileResult = new LinkFileResult { LinkFilePath = linkFilePath };
 
@@ -365,7 +368,7 @@ public class LinkRepairService : ILinkRepairService
         // Target path is broken - try to repair
         _pluginLog.LogInfo(LogSource, $"Broken link file: {linkFilePath} -> {targetPath}", _logger);
 
-        return TryRepairLinkFile(fileResult, handler, dryRun, normalizedTargetPath);
+        return TryRepairLinkFile(fileResult, handler, dryRun, normalizedTargetPath, cancellationToken);
     }
 
     /// <summary>
@@ -424,8 +427,9 @@ public class LinkRepairService : ILinkRepairService
     /// <param name="handler">The handler to use for writing the repaired target.</param>
     /// <param name="dryRun">If true, no files will be modified.</param>
     /// <param name="normalizedTargetPath">The normalized (absolute) target path for filesystem operations.</param>
+    /// <param name="cancellationToken">Cancellation before a repaired target is written.</param>
     /// <returns>The updated file result.</returns>
-    private LinkFileResult TryRepairLinkFile(LinkFileResult fileResult, ILinkHandler handler, bool dryRun, string normalizedTargetPath)
+    private LinkFileResult TryRepairLinkFile(LinkFileResult fileResult, ILinkHandler handler, bool dryRun, string normalizedTargetPath, CancellationToken cancellationToken)
     {
         var parentDir = _fileSystem.Path.GetDirectoryName(normalizedTargetPath);
 
@@ -480,6 +484,7 @@ public class LinkRepairService : ILinkRepairService
 
                         try
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             handler.WriteTarget(fileResult.LinkFilePath, newTargetPath);
                             fileResult.Status = LinkFileStatus.Repaired;
                         }
@@ -530,6 +535,8 @@ public class LinkRepairService : ILinkRepairService
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or DirectoryNotFoundException)
         {
             _pluginLog.LogWarning(LogSource, $"Cannot access directory: {directory} - {ex.Message}", ex, _logger);
+            // A partial list cannot establish that a repair candidate is unique.
+            mediaFiles.Clear();
         }
 
         return mediaFiles;

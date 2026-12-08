@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin plugin ecosystem.
 
+## [3.1.1.3] - 2026-12-08
+
+### Changed
+
+- **More precise background-task progress.** Long recommendation and metadata work reports completed work instead of leaving the Helper Cleanup percentage unchanged for most of the run. Progress gives expensive phases more room and reaches 100% only after the final statistics and timeline work has finished.
+
+### Fixed
+
+- **Successful trickplay cleanup no longer produces a follow-up warning.** After an orphaned `.trickplay` folder is deleted or moved to trash, the scanner treats its missing original path as expected rather than warning that its subdirectories cannot be read.
+- **Cleanup respects cancellation and keeps confirmed counters.** Empty-folder scans stop before starting further removals, and already confirmed cleanup actions remain counted when a later part of the run is cancelled. Unreadable partial scans preserve the affected folder without skipping other reachable folders.
+- **Empty subtitle files count correctly when moved to trash.** A successful 0-byte move is distinguished from a failed move; subtitles already missing from disk do not add a new deletion to the Overview counters.
+- **Broken links are repaired only from a complete candidate list.** A directory read that fails after finding one video cannot make an incomplete list look like an unambiguous replacement.
+- **Background saves report their real outcome.** Failed cache writes retain existing data without a misleading saved/persisted message, and recommendation cache failures preserve the working playlists. Recommendation Dry Run does not advance the saved batch-generation counter.
+
+### Tests
+
+- Regression checks cover cancellation, exact cleanup counters, empty-file moves, partial directory reads, cache-write failures and bounded task progress. Controlled timestamps stabilize feedback-recovery budget tests without increasing production capacity or weakening recovery checks. E2E assertions are maintained separately; no Docker E2E execution was performed for this local verification.
+
 ## [3.1.1.2] - 2026-12-03
 
 The existing V6 model schema is unchanged. Keep the recommendation task in Activate mode to refresh available title details and let learning adapt; your media, watch history and saved feedback stay intact.
