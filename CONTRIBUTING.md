@@ -327,6 +327,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   └── FolderBrowserHtmlTests.cs  # Server-side folder picker dialog
 ├── ScheduledTasks/                # Task execution tests
 │   ├── CleanTrickplayTrashExclusionTests.cs              # Trash folder excluded from trickplay scan
+│   ├── CleanTrickplayTraversalRegressionTests.cs        # Real delete/trash moves, Overview counters, and disappeared/lazy-failing directory scans
 │   ├── CleanOrphanedSubtitlesTaskProcessLocationTests.cs # ProcessLocation: library setup, GetDirectories, file-leaf enumeration
 │   ├── CleanOrphanedSubtitlesTaskDirectDeleteTests.cs   # Direct File.Delete path: success, failure, trash-path fallthrough, nested enumeration errors
 │   ├── HelperCleanupTaskErrorHandlingTests.cs           # Per-step failure isolation: one failing cleanup step must not abort the rest
@@ -1105,6 +1106,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `CleanOrphanedSubtitlesTaskTests.cs` - Tests CleanOrphanedSubtitlesTask base-name parsing and BCP-47 language/flag suffix stripping
 - `CleanTrickplayTaskTests.cs` - Tests CleanTrickplayTask orphaned .trickplay folder detection, media-match keeps, and error handling
 - `CleanTrickplayTrashExclusionTests.cs`
+- `CleanTrickplayTraversalRegressionTests.cs` - Tests real deletion and trash moves without follow-up warnings, exact Overview API counters and idempotence, dry-run/failed-move safety, and eager/deferred scan-error isolation
 - `HelperCleanupTaskTests.cs` - Tests HelperCleanupTask orchestration: sub-task activate/dry-run/skip, Seerr, progress, trash purge
 - `ServiceDependencyGroupTests.cs` - Required cleanup and Discovery groups fail before member access; logger categories remain owned by the consumer
 - `RecommendationsTaskTests.cs`

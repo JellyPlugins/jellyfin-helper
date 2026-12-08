@@ -290,20 +290,17 @@ public class CleanTrickplayTask : BaseLibraryCleanupTask
     private IEnumerable<string> GetSubdirectoriesIterative(string root, CancellationToken cancellationToken)
     {
         var stack = new Stack<string>();
-        IEnumerable<FileSystemMetadata> topLevel;
         try
         {
-            topLevel = FileSystem.GetDirectories(root);
+            foreach (var directory in FileSystem.GetDirectories(root))
+            {
+                stack.Push(directory.FullName);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             PluginLog.LogWarning(TaskName, $"Could not enumerate subdirectories of: {root}", ex, Logger);
             yield break;
-        }
-
-        foreach (var d in topLevel)
-        {
-            stack.Push(d.FullName);
         }
 
         while (stack.Count > 0)
@@ -334,22 +331,28 @@ public class CleanTrickplayTask : BaseLibraryCleanupTask
                 continue;
             }
 
-            IEnumerable<FileSystemMetadata> children;
-            try
-            {
-                children = FileSystem.GetDirectories(current);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                PluginLog.LogWarning(TaskName, $"Could not enumerate subdirectories of: {current}", ex, Logger);
-                continue;
-            }
+            PushChildDirectories(current, stack, cancellationToken);
+        }
+    }
 
-            foreach (var child in children)
+    private void PushChildDirectories(string directoryPath, Stack<string> stack, CancellationToken cancellationToken)
+    {
+        try
+        {
+            foreach (var child in FileSystem.GetDirectories(directoryPath))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 stack.Push(child.FullName);
             }
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Processing a yielded directory can delete or move it before traversal resumes.
+            PluginLog.LogDebug(TaskName, $"Directory disappeared before child enumeration, skipping: {directoryPath}", Logger);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            PluginLog.LogWarning(TaskName, $"Could not enumerate subdirectories of: {directoryPath}", ex, Logger);
         }
     }
 }

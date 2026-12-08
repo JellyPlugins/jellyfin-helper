@@ -84,6 +84,16 @@ async function cleanupLog(): Promise<string[]> {
   return body.Entries.map((e) => e.Message);
 }
 
+async function assertNoTrickplayTraversalWarnings() {
+  const res = await ctx.get(p('Logs?source=TrickplayCleaner&minLevel=WARN&limit=2000'));
+  expect(res.ok(), `GET TrickplayCleaner logs failed: ${res.status()}`).toBeTruthy();
+  const body = (await res.json()) as { Entries: LogEntry[] };
+  const warnings = body.Entries.filter((entry) =>
+    entry.Message.includes('Could not enumerate subdirectories of:')
+    && entry.Message.includes(TRICKPLAY_ORPHAN));
+  expect(warnings, 'successful removal must not warn about scanning the removed trickplay folder').toEqual([]);
+}
+
 /** All SeerrCleanup-sourced log messages since the last clear. */
 async function seerrLog(): Promise<string[]> {
   const res = await ctx.get(p('Logs?source=SeerrCleanup&limit=2000'));
@@ -146,10 +156,11 @@ test.describe.serial('TaskMode is observable in the plugin log', () => {
 
 // --------------------------------------------------------------------------- On-disk behaviour (container required).
 test.describe.serial('TaskMode drives the real on-disk outcome, per stage', () => {
-  test.beforeEach(() => {
+  test.beforeEach(async () => {
     ensureCanariesPlanted(); // skips loudly w/o docker; guarantees a canary exists
     regenFixtures();
     containerRm(TRASH);
+    await clearLogs();
   });
   test.afterEach(() => {
     expect(verifyCanaries(), 'nothing outside /media may be touched').toEqual([]);
@@ -171,6 +182,7 @@ test.describe.serial('TaskMode drives the real on-disk outcome, per stage', () =
     expect(containerFileExists(SUBTITLE_ORPHAN), 'DryRun subtitle orphan must survive').toBe(true);
     // Deactivated stage -> its orphan survives (never processed).
     expect(containerDirExists(EMPTYFOLDER_ORPHAN), 'Deactivated empty-folder orphan must survive').toBe(true);
+    await assertNoTrickplayTraversalWarnings();
     await assertPluginActive(ctx);
   });
 
@@ -190,6 +202,7 @@ test.describe.serial('TaskMode drives the real on-disk outcome, per stage', () =
     expect(containerExists(TRICKPLAY_ORPHAN), 'Activate must remove the orphan from its folder').toBe(false);
     expect(containerDirExists(TRASH), 'Activate+UseTrash must create the trash folder').toBe(true);
     expect(containerFindCount(TRASH), 'the removed orphan must land in trash').toBeGreaterThan(0);
+    await assertNoTrickplayTraversalWarnings();
     await assertPluginActive(ctx);
   });
 });
