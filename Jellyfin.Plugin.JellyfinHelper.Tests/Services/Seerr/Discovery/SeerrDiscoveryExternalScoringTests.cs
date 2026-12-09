@@ -2967,6 +2967,12 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         Assert.Equal(prediction.Recommendations[0].SourceRank, recovered.Recommendations[0].SourceRank);
     }
 
+    [Fact]
+    public async Task PosterHydrationRejectsNullPredictionBeforeReadingConfiguration()
+    {
+        await Assert.ThrowsAsync<ArgumentNullException>(() => CreateService().HydratePosterPathsAsync(Guid.NewGuid(), null!, TestContext.Current.CancellationToken));
+    }
+
     [Theory]
     [InlineData("unconfigured")]
     [InlineData("existing")]

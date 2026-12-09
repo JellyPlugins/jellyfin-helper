@@ -3205,8 +3205,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <inheritdoc />
     public async Task<DiscoveryResult> HydratePosterPathsAsync(Guid jellyfinUserId, DiscoveryResult result, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(result);
         var response = result.Clone();
-        var config = CaptureSeerrConfiguration(Plugin.Instance?.Configuration);
+        var config = CaptureCurrentSeerrConfiguration();
         if (result.UserId != jellyfinUserId || config is null || string.IsNullOrWhiteSpace(config.SeerrUrl)
             || string.IsNullOrWhiteSpace(config.SeerrApiKey) || TryResolveExternalSeerrCredentials(config) is not { } credentials)
         {
@@ -3260,9 +3261,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             }
         })).ConfigureAwait(false);
 
-        var current = CaptureSeerrConfiguration(Plugin.Instance?.Configuration);
+        var current = CaptureCurrentSeerrConfiguration();
         return current is not null && TitleMetadataCache.SeerrScope(current, _serverConfiguration?.Configuration?.PreferredMetadataLanguage) == scope ? response : result.Clone();
     }
+
+    private static PluginConfiguration? CaptureCurrentSeerrConfiguration()
+        => CaptureSeerrConfiguration(Plugin.Instance?.Configuration);
 
     private static bool HasPersonalPreferences(CandidateScoringContext context, ExternalCandidateFeatureBuilder.UserContext user)
         => context.GenrePreferences.Count > 0 || context.PreferredPeople.Count > 0

@@ -120,6 +120,66 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WarmPosterRetryAfterCooldownKeepsPredictionIdentityAcrossPartialHydration(bool personal)
+    {
+        var user = Guid.NewGuid();
+        var prediction = Scored(user, (11, "movie", "First"), (12, "movie", "Still missing"));
+        if (personal) _cache.SetPersonal(user, prediction);
+        else _cache.SetTrending(user, prediction);
+        _discovery.Setup(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Guid owner, DiscoveryResult copy, CancellationToken token) =>
+            {
+                copy.Recommendations[0].PosterPath = "/first.jpg";
+                return copy;
+            });
+        var service = CreateService();
+        var identity = _cache.GetPredictionLease(user, personal, TimeSpan.FromHours(12))!;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var result = personal
+                ? await service.GetPersonalAsync(user, TestContext.Current.CancellationToken)
+                : await service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+            Assert.NotNull(result);
+            Assert.Equal(2, result.Recommendations.Count);
+            Assert.Equal("/first.jpg", result.Recommendations[0].PosterPath);
+            Assert.Null(result.Recommendations[1].PosterPath);
+            Assert.Equal(prediction.GeneratedAt, result.GeneratedAt);
+            Assert.Equal(identity.EntryId, _cache.GetPredictionLease(user, personal, TimeSpan.FromHours(12))!.EntryId);
+            _cacheNow = _cacheNow.AddSeconds(31);
+        }
+
+        _discovery.Verify(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()), Times.Exactly(3));
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task WarmTrendingHydrationCannotServeAfterItsOlderRawPoolExpires()
+    {
+        var user = Guid.NewGuid();
+        _cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 11 }]);
+        _cacheNow = _cacheNow.AddHours(12).AddSeconds(-2);
+        _cache.SetTrending(user, Scored(user, (11, "movie", "Fresh score on old pool")));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _discovery.Setup(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()))
+            .Returns(async (Guid owner, DiscoveryResult copy, CancellationToken token) =>
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+                copy.Recommendations[0].PosterPath = "/late.jpg";
+                return copy;
+            });
+        var pending = CreateService().GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        _cacheNow = _cacheNow.AddSeconds(3);
+        release.TrySetResult();
+        Assert.Null(await pending);
+        Assert.Null(_cache.GetTrending(user, TimeSpan.FromHours(12)));
+    }
+
+    [Theory]
     [InlineData(true, "disabled")]
     [InlineData(false, "disabled")]
     [InlineData(true, "unlinked")]

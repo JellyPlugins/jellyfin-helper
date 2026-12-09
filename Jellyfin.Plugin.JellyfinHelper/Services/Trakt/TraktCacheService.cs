@@ -72,14 +72,7 @@ public sealed class TraktCacheService
     /// <param name="ttl">The maximum age a cached entry may have to be served.</param>
     /// <returns>The cached result, or null on miss or stale.</returns>
     public DiscoveryResult? GetPersonal(Guid userId, TimeSpan ttl)
-    {
-        if (_personal.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
-        {
-            return entry.PosterResult ?? entry.Result;
-        }
-
-        return null;
-    }
+        => GetPredictionLease(userId, personal: true, ttl)?.Result;
 
     /// <summary>
     ///     Stores (or replaces) a user's personal result with the current timestamp.
@@ -227,13 +220,20 @@ public sealed class TraktCacheService
     /// <param name="ttl">The maximum age a cached entry may have to be served.</param>
     /// <returns>The cached result, or null on miss or stale.</returns>
     public DiscoveryResult? GetTrending(Guid userId, TimeSpan ttl)
+        => GetPredictionLease(userId, personal: false, ttl)?.Result;
+
+    internal PredictionLease? GetPredictionLease(Guid userId, bool personal, TimeSpan ttl)
     {
+        if (personal)
+        {
+            return GetFreshLease(_personal, userId, ttl);
+        }
+
         lock (_trendingGate)
         {
-            if (!_trendingRefreshRequired && (_trending is null || !IsStale(_trending, ttl))
-                && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            if (!_trendingRefreshRequired && (_trending is null || !IsStale(_trending, ttl)))
             {
-                return entry.PosterResult ?? entry.Result;
+                return GetFreshLease(_trendingScored, userId, ttl);
             }
         }
 
@@ -241,13 +241,15 @@ public sealed class TraktCacheService
     }
 
     internal DiscoveryResult? GetLastGoodTrending(Guid userId, TimeSpan ttl, IReadOnlyList<ExternalDiscoveryCandidate> pool)
+        => GetLastGoodTrendingLease(userId, ttl, pool)?.Result;
+
+    internal PredictionLease? GetLastGoodTrendingLease(Guid userId, TimeSpan ttl, IReadOnlyList<ExternalDiscoveryCandidate> pool)
     {
         lock (_trendingGate)
         {
-            if (ReferenceEquals(_trending?.Result, pool) && GetLastGoodTrendingPool(ttl) is not null
-                && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            if (ReferenceEquals(_trending?.Result, pool) && GetLastGoodTrendingPool(ttl) is not null)
             {
-                return entry.PosterResult ?? entry.Result;
+                return GetFreshLease(_trendingScored, userId, ttl);
             }
 
             return null;
@@ -413,21 +415,55 @@ public sealed class TraktCacheService
 
     private bool IsStale<T>(CacheEntry<T> entry, TimeSpan ttl) => _utcNow() - entry.StoredAtUtc > ttl;
 
-    internal bool IsCurrentPrediction(Guid userId, bool personal, DiscoveryResult expected, TimeSpan ttl)
+    private PredictionLease? GetFreshLease(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, TimeSpan ttl)
     {
         lock (_resultGate)
         {
-            return (personal ? _personal : _trendingScored).TryGetValue(userId, out var entry)
-                && !IsStale(entry, ttl) && (ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected));
+            return cache.TryGetValue(userId, out var entry) && !IsStale(entry, ttl)
+                ? new PredictionLease(entry.PosterResult ?? entry.Result, entry.Id)
+                : null;
+        }
+    }
+
+    internal bool IsCurrentPrediction(Guid userId, bool personal, DiscoveryResult expected, TimeSpan ttl)
+        => IsMatchingPrediction(userId, personal, ttl, entry => ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected));
+
+    internal bool IsCurrentPrediction(Guid userId, bool personal, PredictionLease expected, TimeSpan ttl)
+        => IsMatchingPrediction(userId, personal, ttl, entry => entry.Id == expected.EntryId);
+
+    private bool IsMatchingPrediction(Guid userId, bool personal, TimeSpan ttl, Func<CacheEntry<DiscoveryResult>, bool> matches)
+    {
+        if (personal)
+        {
+            return MatchesFreshEntry(_personal, userId, ttl, matches);
+        }
+
+        lock (_trendingGate)
+        {
+            return (_trending is null || !IsStale(_trending, ttl)) && MatchesFreshEntry(_trendingScored, userId, ttl, matches);
+        }
+    }
+
+    private bool MatchesFreshEntry(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, TimeSpan ttl, Func<CacheEntry<DiscoveryResult>, bool> matches)
+    {
+        lock (_resultGate)
+        {
+            return cache.TryGetValue(userId, out var entry) && !IsStale(entry, ttl) && matches(entry);
         }
     }
 
     internal void InvalidatePrediction(Guid userId, bool personal, DiscoveryResult expected)
+        => InvalidateMatchingPrediction(userId, personal, entry => ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected));
+
+    internal void InvalidatePrediction(Guid userId, bool personal, PredictionLease expected)
+        => InvalidateMatchingPrediction(userId, personal, entry => entry.Id == expected.EntryId);
+
+    private void InvalidateMatchingPrediction(Guid userId, bool personal, Func<CacheEntry<DiscoveryResult>, bool> matches)
     {
         lock (_resultGate)
         {
             var cache = personal ? _personal : _trendingScored;
-            if (cache.TryGetValue(userId, out var entry) && (ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected)))
+            if (cache.TryGetValue(userId, out var entry) && matches(entry))
             {
                 cache.TryRemove(userId, out _);
                 entry.PosterCancellation?.Cancel();
@@ -435,15 +471,29 @@ public sealed class TraktCacheService
         }
     }
 
-    internal async Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, DiscoveryResult expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
+    internal Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, DiscoveryResult expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
+    {
+        PredictionLease? lease;
+        lock (_resultGate)
+        {
+            var cache = personal ? _personal : _trendingScored;
+            lease = cache.TryGetValue(userId, out var entry) && (ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected))
+                ? new PredictionLease(expected, entry.Id)
+                : null;
+        }
+
+        return lease is null ? Task.FromResult(expected.Clone()) : HydratePostersAsync(userId, personal, lease, hydrate, cancellationToken);
+    }
+
+    internal async Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, PredictionLease expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
     {
         var cache = personal ? _personal : _trendingScored;
         Task<DiscoveryResult> flight;
         lock (_resultGate)
         {
-            if (!cache.TryGetValue(userId, out var entry) || (!ReferenceEquals(entry.Result, expected) && !ReferenceEquals(entry.PosterResult, expected)))
+            if (!cache.TryGetValue(userId, out var entry) || entry.Id != expected.EntryId)
             {
-                return expected.Clone();
+                return expected.Result.Clone();
             }
 
             if (entry.PosterFlight is { IsCompleted: false } active)
@@ -496,12 +546,12 @@ public sealed class TraktCacheService
             {
                 var images = hydrated.Recommendations.Where(item => !string.IsNullOrEmpty(item.PosterPath))
                     .GroupBy(item => (item.TmdbId, item.MediaType)).ToDictionary(group => group.Key, group => group.First().PosterPath);
-                foreach (var item in original.Recommendations.Where(item => string.IsNullOrEmpty(item.PosterPath)))
+                var missingImages = original.Recommendations.Where(item => string.IsNullOrEmpty(item.PosterPath))
+                    .Select(item => (Item: item, Poster: images.GetValueOrDefault((item.TmdbId, item.MediaType))))
+                    .Where(pair => pair.Poster is not null);
+                foreach (var (item, poster) in missingImages)
                 {
-                    if (images.TryGetValue((item.TmdbId, item.MediaType), out var poster))
-                    {
-                        item.PosterPath = poster;
-                    }
+                    item.PosterPath = poster;
                 }
             }
 
@@ -514,9 +564,13 @@ public sealed class TraktCacheService
 
     internal sealed record CacheStatistics(int PersonalEntries, int TrendingEntries, int BackoffEntries, int ActivePersonalReservations, int UserEntryCapacity, long CapacityDeferrals);
 
+    internal sealed record PredictionLease(DiscoveryResult Result, Guid EntryId);
+
     private sealed record CacheEntry<T>(T Result, DateTime StoredAtUtc)
     {
         private DiscoveryResult? _posterResult;
+
+        internal Guid Id { get; } = Guid.NewGuid();
 
         internal DiscoveryResult? PosterResult
         {

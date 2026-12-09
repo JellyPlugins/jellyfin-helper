@@ -240,7 +240,7 @@ const DISCOVERY_EXPECTED = [
   // Added for behavioral tests: each name is a real top-level function in
   // discovery-sidebar.js and is driven by at least one spec below.
   'renderShell', 'renderOwnTab', 'renderTraktPersonal', 'renderTraktTrending',
-  'maybeRefreshInBackground', 'injectStyles', 'injectNavigation',
+  'maybeRefreshInBackground', 'observeVisibleDiscoveryCards', 'injectStyles', 'injectNavigation',
   'getDiscoveryNavigationContainer', 'removeDiscoveryNavigation',
   'handleRequest', 'handleDismissClick', 'decideAndSubmit', 'submitRequest',
   'executeDismiss', 'showProfilePopup', 'showDismissConfirmation',

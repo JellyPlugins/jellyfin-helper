@@ -41,6 +41,26 @@ public sealed class TraktCacheServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void PredictionLeaseDistinguishesReplacementEvenWhenTheSameResultObjectIsStoredAgain(bool personal)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var result = Result(user);
+        if (personal) cache.SetPersonal(user, result);
+        else cache.SetTrending(user, result);
+        var old = cache.GetPredictionLease(user, personal, _ttl)!;
+        if (personal) cache.SetPersonal(user, result);
+        else cache.SetTrending(user, result);
+        var replacement = cache.GetPredictionLease(user, personal, _ttl)!;
+        Assert.NotEqual(old.EntryId, replacement.EntryId);
+        Assert.False(cache.IsCurrentPrediction(user, personal, old, _ttl));
+        cache.InvalidatePrediction(user, personal, old);
+        Assert.True(cache.IsCurrentPrediction(user, personal, replacement, _ttl));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task PosterHydration_CoalescesWaitersWithoutMutatingOrRenewingThePrediction(bool personal)
     {
         var cache = Create();

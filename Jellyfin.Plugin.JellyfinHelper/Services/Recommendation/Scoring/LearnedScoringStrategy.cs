@@ -512,6 +512,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     {
         ArgumentNullException.ThrowIfNull(examples);
         var referenceTime = DateTimeNormalization.ToUtc(referenceTimeUtc ?? DateTime.UtcNow);
+        examples = TrainingMath.FilterEffectiveExamples(examples, referenceTime, MinSampleWeight);
         var captured = CapturePermanentCalibration(examples, calibration, referenceTime);
         return TrainCore(examples, calibration is null ? null : captured ?? [], captured, referenceTime);
     }

@@ -30,6 +30,7 @@ public sealed partial class EnsembleScoringStrategy
     private AcceptedModelBundle? _acceptedBundle;
     private AcceptedModelStore.SupersededCheckpoint? _supersededCheckpoint;
     private long _lastKnownAcceptedRevision;
+    private DateTime? _modelRetiredAtUtc;
     private Func<NeuralScoringStrategy.PredictionSnapshot?>? _sharedPredictionProvider;
     private NeuralTrainingPrior? _pinnedSharedNeuralPrior;
     private int _trainingPriorFeatureDerivationVersion;
@@ -1468,7 +1469,8 @@ public sealed partial class EnsembleScoringStrategy
     {
         var modelRevision = _acceptedBundle?.Revision ?? 0;
         var seenRevision = Math.Max(modelRevision, _lastKnownAcceptedRevision);
-        var diagnosticsMatch = modelRevision == seenRevision;
+        var retirementActive = _modelRetiredAtUtc is { } retiredAt && (_acceptedBundle is null || _acceptedBundle.TrainedAtUtc <= retiredAt);
+        var diagnosticsMatch = !retirementActive && modelRevision == seenRevision;
         return new ModelTrainingAssessment
         {
             EvaluatedAtUtc = evaluatedAt,
@@ -1480,7 +1482,10 @@ public sealed partial class EnsembleScoringStrategy
             HeuristicFallbackRequired = _qualityGateFrozen || (_acceptedBundle is null && _acceptedPrediction?.Mixture.Alpha <= 0),
             IndependentRecoveryRequired = _requiresIndependentRecovery,
             AcceptanceLedgerRequired = _acceptanceLedgerRequired,
-            AcceptedModelRevision = seenRevision,
+            AcceptedModelRevision = retirementActive ? 0 : seenRevision,
+            HighestSeenAcceptedModelRevision = seenRevision,
+            ModelRetired = retirementActive,
+            RetiredAtUtc = retirementActive ? _modelRetiredAtUtc : null,
             AcceptanceBlockCursor = _acceptanceBlockCursor,
             LegacyModelSuppressed = _legacyModelSuppressed,
             LegacyWithdrawalUtility = _legacyWithdrawalUtility,
@@ -1576,7 +1581,7 @@ public sealed partial class EnsembleScoringStrategy
         }
 
         var assessment = document.RootElement.Deserialize<ModelTrainingAssessment>(AssessmentJsonOptions);
-        if (assessment is not { Version: 1, ObservedTrainingIds: not null, AcceptanceBlockCursor: >= 0, AcceptedModelRevision: >= 0 and < long.MaxValue })
+        if (assessment is not { Version: 1, ObservedTrainingIds: not null, AcceptanceBlockCursor: >= 0, AcceptedModelRevision: >= 0 and < long.MaxValue, HighestSeenAcceptedModelRevision: >= 0 and < long.MaxValue })
         {
             return null;
         }
@@ -1639,7 +1644,12 @@ public sealed partial class EnsembleScoringStrategy
 
     private void MergeAssessmentReceipts(ModelTrainingAssessment assessment)
     {
-        _lastKnownAcceptedRevision = Math.Max(_lastKnownAcceptedRevision, assessment.AcceptedModelRevision);
+        _lastKnownAcceptedRevision = Math.Max(_lastKnownAcceptedRevision, Math.Max(assessment.AcceptedModelRevision, assessment.HighestSeenAcceptedModelRevision));
+        if (assessment.ModelRetired && assessment.RetiredAtUtc is { } retiredAt && (_modelRetiredAtUtc is null || retiredAt > _modelRetiredAtUtc))
+        {
+            _modelRetiredAtUtc = retiredAt;
+        }
+
         UpdateObservedMaturity(assessment.ObservedTrainingIds.Where(id => id != Guid.Empty).Take(MaxTrackedObservations).ToArray());
         // An interrupted post-commit journal write cannot erase earlier rejection or recovery receipts.
         _reservedOperatingInputs.UnionWith(assessment.ReservedOperatingInputDigests);

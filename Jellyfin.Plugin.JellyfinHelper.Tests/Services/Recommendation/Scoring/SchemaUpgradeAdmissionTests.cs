@@ -604,6 +604,61 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     }
 
     [Fact]
+    public void IneligibleLegacyFittingRowCannotDisableOtherwiseEligibleCalibrationCheckpoints()
+    {
+        var fit = CurrentRows(12, 4);
+        var calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        var legacy = new TrainingExample { Features = new CandidateFeatures(), SampleWeight = 0 };
+        var initial = new LearnedScoringStrategy.WeightsData { Version = 6, TrainingGeneration = 1, Weights = new double[CandidateFeatures.FeatureCount], Bias = .7 };
+        var clean = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        var withIneligible = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        Assert.True(clean.TrainWithCalibration(fit, calibration, ReferenceTime));
+        Assert.True(withIneligible.TrainWithCalibration(fit.Append(legacy).ToArray(), calibration, ReferenceTime));
+        Assert.NotNull(clean.GetFinalCalibrationResult());
+        Assert.Equal(clean.GetFinalCalibrationResult(), withIneligible.GetFinalCalibrationResult());
+        Assert.Equal(clean.CapturePredictionSnapshot().ExportParameters().Weights, withIneligible.CapturePredictionSnapshot().ExportParameters().Weights);
+        Assert.Equal(clean.CapturePredictionSnapshot().ExportParameters().Bias, withIneligible.CapturePredictionSnapshot().ExportParameters().Bias);
+    }
+
+    [Fact]
+    public void RetirementReceiptSurvivesNoPublicationTrainingBeforeAnOldBundleIsRestored()
+    {
+        var statePath = Path.Join(_directory, "retirement-before-attempt.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath))
+        {
+            Assert.Equal("Provisional", seed.GetDiagnosticsSnapshot().ValidationLevel);
+        }
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var original = File.ReadAllBytes(bundlePath);
+        var bundle = new AcceptedModelStore(statePath).Read()!;
+        var retiredAt = bundle.TrainedAtUtc.AddDays(1);
+        var assessmentPath = statePath + ".assessment.json";
+        var journal = JsonNode.Parse(File.ReadAllText(assessmentPath))!;
+        journal["ModelRetired"] = true;
+        journal["RetiredAtUtc"] = retiredAt;
+        journal["AcceptedModelRevision"] = 0;
+        journal["Decision"] = null;
+        File.WriteAllText(assessmentPath, journal.ToJsonString());
+        File.Delete(bundlePath);
+        using (var retired = Create(statePath))
+        {
+            retired.TrainValidated(CurrentRows(12, 4), [], false, TestContext.Current.CancellationToken);
+        }
+
+        var rewritten = EnsembleScoringStrategy.ReadAssessment(assessmentPath, true)!;
+        Assert.True(rewritten.ModelRetired);
+        Assert.Equal(retiredAt, rewritten.RetiredAtUtc);
+        Assert.Equal(0, rewritten.AcceptedModelRevision);
+        Assert.False(File.Exists(bundlePath));
+        File.WriteAllBytes(bundlePath, original);
+        using var restored = Create(statePath);
+        var probe = CurrentRows(1, 4)[0].Features;
+        Assert.Equal(new HeuristicScoringStrategy(1).Score(probe), restored.Score(probe));
+        Assert.Equal(0, restored.GetDiagnosticsSnapshot().EffectiveAlpha);
+        Assert.Equal(original, File.ReadAllBytes(bundlePath));
+    }
+
+    [Fact]
     public void FixedMixtureRefreshCommitFailureDoesNotPublishFittedParameters()
     {
         var statePath = Path.Join(_directory, "failed-frozen-refresh.json");

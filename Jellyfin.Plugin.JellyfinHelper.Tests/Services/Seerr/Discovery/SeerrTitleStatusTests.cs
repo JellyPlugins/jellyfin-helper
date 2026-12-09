@@ -40,6 +40,7 @@ public sealed class SeerrTitleStatusTests
     [InlineData("{\"id\":123,\"mediaInfo\":{\"status\":1,\"requests\":[{}]}}")]
     public void UnverifiedStatus_CannotSupplyPoster(string json)
     {
+        ArgumentNullException.ThrowIfNull(json);
         var result = SeerrTitleStatus.Parse(json.Insert(1, "\"posterPath\":\"/image.jpg\","), 123, "movie");
         Assert.False(result.Verified);
         Assert.Null(result.PosterPath);

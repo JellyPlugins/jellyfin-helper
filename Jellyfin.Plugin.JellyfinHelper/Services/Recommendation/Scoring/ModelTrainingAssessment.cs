@@ -47,6 +47,10 @@ internal sealed class ModelTrainingAssessment
     [JsonRequired]
     public long AcceptedModelRevision { get; set; }
 
+    /// <summary>Gets or sets cumulative revision protection when the retirement receipt has no active checkpoint revision.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long HighestSeenAcceptedModelRevision { get; set; }
+
     /// <summary>Gets or sets a value indicating whether regular lifecycle retirement removed the personal checkpoint, not its trust receipts.</summary>
     public bool ModelRetired { get; set; }
 

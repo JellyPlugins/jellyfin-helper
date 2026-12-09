@@ -132,7 +132,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         var expectedSource = await _personalSources.ResolveAsync(userId, config, cancellationToken).ConfigureAwait(false);
-        var cached = _cache.GetPersonal(userId, CacheTtl);
+        var cached = _cache.GetPredictionLease(userId, personal: true, CacheTtl);
         if (cached is not null)
         {
             return await ServeCachedPostersAsync(userId, cached, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false);
@@ -442,7 +442,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
         // Serve each user's scored trending result from the cache; scoring replays the full
         // Seerr enrichment per candidate, so without this every tab load repeats it.
-        var cached = _cache.GetTrending(userId, CacheTtl);
+        var cached = _cache.GetPredictionLease(userId, personal: false, CacheTtl);
         if (cached is not null)
         {
             return await ServeCachedPostersAsync(userId, cached, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
@@ -461,7 +461,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                     return null;
                 }
 
-                if (_cache.GetLastGoodTrending(userId, CacheTtl, pool) is { } recovered)
+                if (_cache.GetLastGoodTrendingLease(userId, CacheTtl, pool) is { } recovered)
                 {
                     return await ServeCachedPostersAsync(userId, recovered, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
                 }
@@ -490,25 +490,25 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         return _discoveryService.FilterConsumedItems(userId, scored);
     }
 
-    private async Task<DiscoveryResult?> ServeCachedPostersAsync(Guid userId, DiscoveryResult cached, PluginConfiguration config, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
+    private async Task<DiscoveryResult?> ServeCachedPostersAsync(Guid userId, TraktCacheService.PredictionLease lease, PluginConfiguration config, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
     {
-        var original = cached;
         if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false))
         {
-            _cache.InvalidatePrediction(userId, personal, original);
+            _cache.InvalidatePrediction(userId, personal, lease);
             return null;
         }
 
+        var cached = lease.Result;
         var visible = _discoveryService.FilterConsumedItems(userId, cached);
         if (visible.Recommendations.Any(item => string.IsNullOrEmpty(item.PosterPath)))
         {
-            cached = await _cache.HydratePostersAsync(userId, personal, cached, (prediction, token) => _discoveryService.HydratePosterPathsAsync(userId, prediction, token), cancellationToken).ConfigureAwait(false);
+            cached = await _cache.HydratePostersAsync(userId, personal, lease, (prediction, token) => _discoveryService.HydratePosterPathsAsync(userId, prediction, token), cancellationToken).ConfigureAwait(false);
         }
 
         if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false)
-            || !_cache.IsCurrentPrediction(userId, personal, original, CacheTtl))
+            || !_cache.IsCurrentPrediction(userId, personal, lease, CacheTtl))
         {
-            _cache.InvalidatePrediction(userId, personal, original);
+            _cache.InvalidatePrediction(userId, personal, lease);
             return null;
         }
 
@@ -517,20 +517,24 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
     private async Task<bool> IsCurrentSourceAsync(Guid userId, PluginConfiguration originalConfig, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
     {
+        if (!IsLiveSourceConfiguration(userId, originalConfig, personal))
+        {
+            return false;
+        }
+
+        if (personal && (expectedSource is null || await _personalSources.ResolveAsync(userId, originalConfig, cancellationToken).ConfigureAwait(false) != expectedSource))
+        {
+            return false;
+        }
+
+        return IsLiveSourceConfiguration(userId, originalConfig, personal);
+    }
+
+    private bool IsLiveSourceConfiguration(Guid userId, PluginConfiguration expected, bool personal)
+    {
         var current = GetConfig();
-        if (current is null || !ReferenceEquals(current, originalConfig) || !current.TraktSourcingEnabled || !_personalSources.IsAvailable(current)
-            || (personal && !_personalSources.IsLinked(userId, current)))
-        {
-            return false;
-        }
-
-        if (personal && (expectedSource is null || await _personalSources.ResolveAsync(userId, current, cancellationToken).ConfigureAwait(false) != expectedSource))
-        {
-            return false;
-        }
-
-        return ReferenceEquals(current, GetConfig()) && current.TraktSourcingEnabled && _personalSources.IsAvailable(current)
-            && (!personal || _personalSources.IsLinked(userId, current));
+        return current is not null && ReferenceEquals(current, expected) && current.TraktSourcingEnabled
+            && _personalSources.IsAvailable(current) && (!personal || _personalSources.IsLinked(userId, current));
     }
 
     // Single-flights the per-user trending scoring, mirroring the personal single-flight: publish/clear the slot

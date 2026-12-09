@@ -17,6 +17,7 @@
     // Discovery has no standalone page, so the sidebar link activates the native Home tab.
     var API_URL = '/JellyfinHelper/Discovery/My';
     var _reportedImpressions = new WeakMap();
+    var _pendingImpressions = new WeakMap();
     var _invalidDiscoveryDeliveries = new Set();
     var MAX_INVALID_DISCOVERY_DELIVERIES = 128;
 
@@ -35,6 +36,7 @@
     var _discoveryGeneration = 0;
     // Source requests can supersede each other without invalidating another tab's cache.
     var _sourceRequests = {};
+    var _foregroundTraktRequests = {};
     var _discoveryViewGeneration = 0;
     var _discoverySourceVisit = 0;
     var _consumedDiscoveryItems = new Set();
@@ -80,9 +82,27 @@
         return isCurrentDiscoveryRequest(request) && _sourceRequests[request.source] === request;
     }
 
+    function fetchForegroundTrakt(source, view, url) {
+        var pending = _foregroundTraktRequests[source];
+        if (pending?.promise && isCurrentDiscoverySourceRequest(pending) && isCurrentDiscoveryVisit(pending.view)) return pending;
+        var request = beginDiscoverySourceRequest(source);
+        request.view = view;
+        _foregroundTraktRequests[source] = request;
+        request.promise = request.client.ajax({ type: 'GET', url: request.client.getUrl(url), dataType: 'json' });
+        function settled() {
+            if (_foregroundTraktRequests[source] === request) delete _foregroundTraktRequests[source];
+        }
+        request.promise.then(settled, settled);
+        return request;
+    }
+
     function captureDiscoveryView(container) {
         return { source: container._jfhDiscoverySource || _activeTab, version: container._jfhDiscoveryViewVersion || 0,
-            route: window.location.hash, generation: _discoveryViewGeneration, visit: _discoverySourceVisit };
+            ...captureDiscoveryVisit() };
+    }
+
+    function captureDiscoveryVisit() {
+        return { route: window.location.hash, generation: _discoveryViewGeneration, visit: _discoverySourceVisit };
     }
 
     function isCurrentDiscoveryView(container, view) {
@@ -425,6 +445,7 @@
         // commit its (now stale) result.
         _discoveryGeneration++;
         _sourceRequests = {};
+        _foregroundTraktRequests = {};
     }
 
     // Normalized timestamp used to decide whether a background fetch returned
@@ -817,8 +838,8 @@
         _trendingPreloadInFlight = true;
         _trendingPreloadUserId = userId;
         var startedGeneration = _discoveryGeneration;
-        var request = beginDiscoverySourceRequest(TAB_TRENDING);
-        ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt/Trending'), dataType: 'json' })
+        var request = fetchForegroundTrakt(TAB_TRENDING, captureDiscoveryVisit(), '/JellyfinHelper/Discovery/My/Trakt/Trending');
+        request.promise
             .then(function (data) {
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
@@ -1036,8 +1057,8 @@
         host.innerHTML = spinnerHtml();
         var startedUserId = currentDiscoveryUserId();
         var view = captureDiscoveryView(host);
-        var request = beginDiscoverySourceRequest(TAB_TRAKT);
-        ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt'), dataType: 'json' })
+        var request = fetchForegroundTrakt(TAB_TRAKT, view, '/JellyfinHelper/Discovery/My/Trakt');
+        request.promise
             .then(function (resp) {
                 // Drop results that raced an account switch or a mutation:
                 // never cache or render cross-user data.
@@ -1072,8 +1093,8 @@
         host.innerHTML = spinnerHtml();
         var startedUserId = currentDiscoveryUserId();
         var view = captureDiscoveryView(host);
-        var request = beginDiscoverySourceRequest(TAB_TRENDING);
-        ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt/Trending'), dataType: 'json' })
+        var request = fetchForegroundTrakt(TAB_TRENDING, view, '/JellyfinHelper/Discovery/My/Trakt/Trending');
+        request.promise
             .then(function (data) {
                 // Same account-switch/mutation guard as the other tabs.
                 if (!isCurrentDiscoverySourceRequest(request)) {
@@ -1252,16 +1273,23 @@
     }
 
     function postDiscoveryImpressionBatch(container, grid, request, ownsObservation, deliveryId, items) {
-        request.client.ajax({
+        var flight = { deliveryId: deliveryId, request: request };
+        for (var item of items) _pendingImpressions.set(item.card, flight);
+        Promise.resolve().then(function () {
+            if (!isCurrentDiscoveryRequest(request)) return { Success: false };
+            return request.client.ajax({
             type: 'POST', url: request.client.getUrl(API_URL + '/Impressions'),
             contentType: 'application/json',
             data: JSON.stringify({ DeliveryId: deliveryId, Items: items.map(function (item) { return { TmdbId: item.id, MediaType: item.type }; }) })
+            });
         }).then(function (result) {
+            settleImpressionFlight(items, flight);
             if (result?.Success === false || !isCurrentDiscoveryRequest(request)) return;
             for (var item of items) {
                 if (item.card.isConnected && grid.contains(item.card) && item.card._jfhDeliveryId === deliveryId) _reportedImpressions.set(item.card, deliveryId);
             }
         }, function (error) {
+            settleImpressionFlight(items, flight);
             if (error?.status !== 400 || !isSameDiscoverySession(request)) return;
             rememberInvalidDiscoveryDelivery(deliveryId);
             if (ownsObservation()
@@ -1272,6 +1300,17 @@
         });
     }
 
+    function settleImpressionFlight(items, flight) {
+        for (var item of items) {
+            if (_pendingImpressions.get(item.card) === flight) _pendingImpressions.delete(item.card);
+        }
+    }
+
+    function hasPendingImpression(card) {
+        var flight = _pendingImpressions.get(card);
+        return !!flight && flight.deliveryId === card._jfhDeliveryId && isSameDiscoverySession(flight.request);
+    }
+
     function collectVisibleDiscoveryImpressions(grid, pending) {
         var batch = [];
         for (var card of pending.values()) {
@@ -1280,7 +1319,8 @@
             if (!candidate) continue;
             if (deliveryExpired(card)) return null;
             if (!card._jfhDeliveryId || _consumedDiscoveryItems.has(card.dataset.cardKey)
-                || _reportedImpressions.get(card) === card._jfhDeliveryId || !isDiscoveryCardHalfVisible(card)) continue;
+                || _reportedImpressions.get(card) === card._jfhDeliveryId || hasPendingImpression(card)
+                || !isDiscoveryCardHalfVisible(card)) continue;
             batch.push({ card: card, deliveryId: card._jfhDeliveryId, id: candidate.TmdbId, type: candidate.MediaType });
             if (batch.length === 20) break;
         }
@@ -1302,8 +1342,13 @@
             if (deferProtectedDiscoveryConsumption(card)) continue;
             if (card._jfhConsumeTimer) clearTimeout(card._jfhConsumeTimer);
             card._jfhConsumeTimer = null;
-            card.remove();
+            removeDiscoveryCardImmediately(card);
         }
+    }
+
+    function removeDiscoveryCardImmediately(card) {
+        window.JellyfinHelperUi.focusBeforeCardRemoval(card);
+        card.remove();
     }
 
     function discoveryImpressionItem(card) {
@@ -1346,13 +1391,20 @@
         card._jfhDeliveryId = deliveryId;
         if (card._jfhInvalidDeliveryId !== deliveryId) card._jfhInvalidDeliveryId = null;
         card._jfhDeliveryExpiresAt = expiresAt ? Date.parse(expiresAt) : 0;
-        var retryPoster = card._jfhFailedPosterMarkup === markup && Date.now() - card._jfhFailedPosterAt >= POSTER_RETRY_DELAY_MS;
+        var replacement = createSidebarCard(markup, card.dataset.cardKey);
+        var image = replacement.querySelector('.jfh-discovery-flip-front img');
+        var sameFailedUrl = image && image.getAttribute('src') === card._jfhFailedPosterUrl;
+        var retryPoster = sameFailedUrl && Date.now() - card._jfhFailedPosterAt >= POSTER_RETRY_DELAY_MS;
         if (card._jfhMarkup === markup && !retryPoster) return;
+        if (sameFailedUrl && !retryPoster) {
+            image.replaceWith(createFailedPosterPlaceholder(card._jfhFailedPosterUrl));
+        } else {
+            card._jfhFailedPosterUrl = null;
+        }
         var focused = card.contains(document.activeElement) ? document.activeElement.dataset.jfhAction : null;
         var flipped = card.querySelector('.flipped') != null;
-        card.innerHTML = createSidebarCard(markup, card.dataset.cardKey).innerHTML;
+        card.innerHTML = replacement.innerHTML;
         card._jfhMarkup = markup;
-        card._jfhFailedPosterMarkup = null;
         if (flipped) toggleSidebarDetails(card.querySelector('.jfh-discovery-card-poster'), true);
         if (focused) card.querySelector('[data-jfh-action="' + focused + '"]')?.focus({ preventScroll: true });
     }
@@ -1475,7 +1527,7 @@
             if (card !== origin && !dismissed) continue;
             var owner = card.closest('.jfh-ui-surface');
             if (!owner || (card === origin && originView && isCurrentDiscoveryView(owner, originView))) continue;
-            card.remove();
+            removeDiscoveryCardImmediately(card);
             owners.add(owner);
         }
         for (var surface of owners) observeVisibleDiscoveryCards(surface);
@@ -1483,27 +1535,35 @@
 
     function settleDeferredDiscoveryConsumption() {
         for (var card of document.querySelectorAll('.jfh-discovery-card')) {
-            var request = card._jfhDeferredConsumption;
-            if (!request || window.JellyfinHelperUi.ownsDialogTrigger(card)) continue;
+            var deferred = card._jfhDeferredConsumption;
+            if (!deferred || window.JellyfinHelperUi.ownsDialogTrigger(card)) continue;
             card._jfhDeferredConsumption = null;
-            if (isSameDiscoverySession(request) && _consumedDiscoveryItems.has(card.dataset.cardKey)) {
-                removeDeferredDiscoveryCard(card, request);
+            if (isSameDiscoverySession(deferred.request) && _consumedDiscoveryItems.has(card.dataset.cardKey)) {
+                removeDeferredDiscoveryCard(card, deferred);
             }
         }
     }
 
-    function deferProtectedDiscoveryConsumption(card) {
+    function deferProtectedDiscoveryConsumption(card, view, refill) {
         if (!window.JellyfinHelperUi.ownsDialogTrigger(card)) return false;
-        card._jfhDeferredConsumption = captureDiscoveryRequest();
+        var deferred = card._jfhDeferredConsumption;
+        if (!deferred || !isSameDiscoverySession(deferred.request)) deferred = { request: captureDiscoveryRequest() };
+        if (refill) {
+            deferred.view = view;
+            deferred.refill = true;
+        }
+        card._jfhDeferredConsumption = deferred;
         return true;
     }
 
-    function removeDeferredDiscoveryCard(card, request) {
+    function removeDeferredDiscoveryCard(card, deferred) {
         var owner = card.closest('.jfh-ui-surface');
         if (!owner) return;
         var view = captureDiscoveryView(owner);
         window.JellyfinHelperUi.removeCard(card, function () {
-            if (isSameDiscoverySession(request) && isCurrentDiscoveryView(owner, view)) observeVisibleDiscoveryCards(owner);
+            if (!isSameDiscoverySession(deferred.request) || !isCurrentDiscoveryView(owner, view)) return;
+            if (deferred.refill && isCurrentDiscoveryView(owner, deferred.view)) refreshDiscoveryDelivery(owner, captureDiscoveryRequest(), true);
+            else observeVisibleDiscoveryCards(owner);
         });
     }
 
@@ -1651,18 +1711,22 @@
                 if (!this.isConnected) return;
                 var card = this.closest('.jfh-discovery-card');
                 if (card) {
-                    card._jfhFailedPosterMarkup = card._jfhMarkup;
+                    card._jfhFailedPosterUrl = this.getAttribute('src');
                     card._jfhFailedPosterAt = Date.now();
                 }
-                var placeholder = document.createElement('div');
-                placeholder.className = 'jfh-discovery-no-poster';
-                placeholder.setAttribute('aria-hidden', 'true');
-                placeholder.dataset.jfhPosterState = 'failed';
-                placeholder.dataset.jfhPosterUrl = this.currentSrc || this.src;
-                placeholder.textContent = '\uD83C\uDFAC';
-                this.replaceWith(placeholder);
+                this.replaceWith(createFailedPosterPlaceholder(this.currentSrc || this.src));
             });
         }
+    }
+
+    function createFailedPosterPlaceholder(url) {
+        var placeholder = document.createElement('div');
+        placeholder.className = 'jfh-discovery-no-poster';
+        placeholder.setAttribute('aria-hidden', 'true');
+        placeholder.dataset.jfhPosterState = 'failed';
+        placeholder.dataset.jfhPosterUrl = url;
+        placeholder.textContent = '\uD83C\uDFAC';
+        return placeholder;
     }
 
     function toggleSidebarDetails(poster, expanded) {
@@ -1963,7 +2027,7 @@
                 reconcileConsumedDiscoveryCards(tmdbId, mediaType, card, deliveryView);
                 // After 5 seconds: fade out and remove the card (consumed from pool)
                 if (card?.isConnected && deliveryContainer && isCurrentDiscoveryView(deliveryContainer, deliveryView)
-                    && !deferProtectedDiscoveryConsumption(card)) {
+                    && !deferProtectedDiscoveryConsumption(card, deliveryView, true)) {
                     card._jfhConsuming = true;
                     card._jfhConsumeView = deliveryView;
                     var scopeEl = card.closest('.jfh-discovery-container');
@@ -1971,7 +2035,7 @@
                         card._jfhConsumeTimer = null;
                         if (!card.isConnected || !isSameDiscoverySession(request) || _discoveryDisabled
                             || !isCurrentDiscoveryView(deliveryContainer, deliveryView)) return;
-                        if (deferProtectedDiscoveryConsumption(card)) return;
+                        if (deferProtectedDiscoveryConsumption(card, deliveryView, true)) return;
                         window.JellyfinHelperUi.removeCard(card, function () {
                             if (!isSameDiscoverySession(request) || _discoveryDisabled) return;
                             if (isCurrentDiscoveryView(deliveryContainer, deliveryView)) {
@@ -2153,7 +2217,7 @@
             reconcileConsumedDiscoveryCards(tmdbId, mediaType, card, deliveryView, true);
             // Remove the card with a fade-out animation
             if (card?.isConnected && deliveryContainer && isCurrentDiscoveryView(deliveryContainer, deliveryView)
-                && !deferProtectedDiscoveryConsumption(card)) {
+                && !deferProtectedDiscoveryConsumption(card, deliveryView, true)) {
                 card._jfhConsuming = true;
                 card._jfhConsumeView = deliveryView;
                 var scopeEl = card.closest('.jfh-discovery-container');
@@ -2423,6 +2487,7 @@
         _permCache = {};
         _consumedDiscoveryItems.clear();
         _reportedImpressions = new WeakMap();
+        _pendingImpressions = new WeakMap();
         _invalidDiscoveryDeliveries.clear();
         document.querySelectorAll('.jfh-ui-surface').forEach(function (container) {
             stopDiscoveryImpressions(container);
