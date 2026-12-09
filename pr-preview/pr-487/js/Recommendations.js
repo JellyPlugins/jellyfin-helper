@@ -267,6 +267,31 @@ function ensembleStatusSummary(data) {
         + escHtml(T('recsEnsembleStatus', 'Status')) + ' <span class="recs-ensemble-trend">' + status + '</span>';
 }
 
+function ensembleCalibrationSummaryHtml(data) {
+    var fields = [
+        ['ProvisionalIncumbentCalibrationLoss', 'recsCalibrationPrevious', 'Previous model'],
+        ['ProvisionalAttemptedCalibrationLoss', 'recsCalibrationJoint', 'New parameters and mixture'],
+        ['ProvisionalFrozenMixtureCalibrationLoss', 'recsCalibrationFixed', 'New parameters, previous mixture'],
+        ['ProvisionalCalibrationLoss', 'recsCalibrationSelected', 'Selected model']
+    ];
+    var values = [];
+    for (var field of fields) {
+        var loss = data[field[0]];
+        if (Number.isFinite(loss) && loss >= 0) {
+            values.push(escHtml(T(field[1], field[2])) + ': ' + escHtml(loss.toPrecision(6)));
+        }
+    }
+    if (!values.length) return '';
+    var html = '<div class="recs-ensemble-line recs-ensemble-calibration">'
+        + escHtml(T('recsCalibrationHeading', 'Calibration MSE — lower is better; not independent ranking evidence'))
+        + ': ' + values.join(' · ') + '</div>';
+    if (typeof data.AdmissionReason === 'string' && data.AdmissionReason) {
+        html += '<div class="recs-ensemble-line">' + escHtml(T('recsCalibrationDecision', 'Training decision'))
+            + ': ' + escHtml(data.AdmissionReason.slice(0, 128)) + '</div>';
+    }
+    return html;
+}
+
 function renderEnsembleDiagnostics(host, data) {
     host.removeAttribute('aria-busy');
     if (!data || data.Available === false) {
@@ -288,7 +313,7 @@ function renderEnsembleDiagnostics(host, data) {
     }
     host.innerHTML =
         '<div class="recs-ensemble-line recs-ensemble-blend" title="' + escAttr(details) + '"><span class="recs-ensemble-label">' + label + '</span> ' + composition + '</div>' +
-        '<div class="recs-ensemble-line recs-ensemble-status">' + summary + '</div>';
+        '<div class="recs-ensemble-line recs-ensemble-status">' + summary + '</div>' + ensembleCalibrationSummaryHtml(data);
 }
 
 function renderUserRecommendations(index) {

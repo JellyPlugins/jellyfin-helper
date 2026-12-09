@@ -1,4 +1,10 @@
 {
+  "recsCalibrationPrevious": "先前模型",
+  "recsCalibrationJoint": "新参数和混合权重",
+  "recsCalibrationFixed": "新参数、先前混合权重",
+  "recsCalibrationSelected": "选用模型",
+  "recsCalibrationHeading": "校准均方误差 — 越低越好；不是独立排序证据",
+  "recsCalibrationDecision": "训练决策",
   "recsEnsembleModelPersonal": "个人模型",
   "recsEnsembleModelGlobal": "全局模型",
   "recsEnsembleModelPrior": "全局先验，个人混合比例",

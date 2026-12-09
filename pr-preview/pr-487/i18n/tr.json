@@ -1,4 +1,10 @@
 {
+  "recsCalibrationPrevious": "Önceki model",
+  "recsCalibrationJoint": "Yeni parametreler ve karışım",
+  "recsCalibrationFixed": "Yeni parametreler, önceki karışım",
+  "recsCalibrationSelected": "Seçilen model",
+  "recsCalibrationHeading": "Kalibrasyon MSE — düşük değer daha iyi; bağımsız sıralama kanıtı değildir",
+  "recsCalibrationDecision": "Eğitim kararı",
   "recsEnsembleModelPersonal": "Kişisel model",
   "recsEnsembleModelGlobal": "Genel model",
   "recsEnsembleModelPrior": "Genel modeller, kişisel karışım",
