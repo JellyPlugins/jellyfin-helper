@@ -16,7 +16,7 @@ changelog: |-
 
   - Background progress follows completed recommendation and metadata work and reaches 100% only after final statistics and timeline processing
   - Successful deletion or trash moves of orphaned trickplay folders no longer trigger a warning when the scanner revisits the removed original path
-  - Trickplay, empty-folder and subtitle cleanup stop between items on cancellation and retain counters for confirmed actions; empty-folder scans also check cancellation before removal, and partial directory reads preserve affected folders without skipping other reachable folders
+  - Trickplay, empty-folder and subtitle cleanup stop between items on cancellation and retain counters for confirmed actions; empty-folder scans also check cancellation before removal, and incomplete folder scans prevent deletion of the affected folder; a failed library-root listing can leave later folders unchecked until the next run
   - Empty subtitle trash moves count correctly, and files already missing from disk do not inflate Overview deletion counters
   - Link repair does not treat an incomplete candidate list as an unambiguous replacement
   - Failed statistics, user-activity and recommendation cache saves retain existing data without misleading success messages; recommendation cache failures preserve working playlists when sync is enabled, while disabling sync still removes old recommendation playlists; Dry Run leaves the saved batch counter unchanged
