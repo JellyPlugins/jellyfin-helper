@@ -1156,6 +1156,7 @@
     function stopDiscoveryImpressions(container) {
         container._jfhImpressionObserver?.disconnect();
         container._jfhImpressionObserver = null;
+        container._jfhImpressionContext = null;
         if (container._jfhImpressionTimer) clearTimeout(container._jfhImpressionTimer);
         container._jfhImpressionTimer = null;
     }
@@ -1252,11 +1253,12 @@
                     deliveries.get(item.deliveryId).push(item);
                 }
                 for (const [deliveryId, items] of deliveries) {
-                    postDiscoveryImpressionBatch(container, grid, request, ownsObservation, deliveryId, items);
+                    postDiscoveryImpressionBatch(container, grid, request, deliveryId, items);
                 }
             }, 0);
         }, { threshold: 0.5 });
         container._jfhImpressionObserver = observer;
+        container._jfhImpressionContext = { owner: container, grid: grid, request: request, view: view, observer: observer };
         for (var card of container.querySelectorAll('.jfh-discovery-card')) {
             if (!card.hasAttribute('inert') && !card.classList.contains('jfh-card-exiting')) observer.observe(card);
         }
@@ -1272,8 +1274,8 @@
         for (const owner of owners) observeVisibleDiscoveryCards(owner);
     }
 
-    function postDiscoveryImpressionBatch(container, grid, request, ownsObservation, deliveryId, items) {
-        var flight = { deliveryId: deliveryId, request: request };
+    function postDiscoveryImpressionBatch(container, grid, request, deliveryId, items) {
+        var flight = { deliveryId: deliveryId, request: request, context: container._jfhImpressionContext, interests: new Map() };
         for (var item of items) _pendingImpressions.set(item.card, flight);
         Promise.resolve().then(function () {
             if (!isCurrentDiscoveryRequest(request)) return { Success: false };
@@ -1290,12 +1292,13 @@
             }
         }, function (error) {
             settleImpressionFlight(items, flight);
-            if (error?.status !== 400 || !isSameDiscoverySession(request)) return;
-            rememberInvalidDiscoveryDelivery(deliveryId);
-            if (ownsObservation()
-                && items.some(function (item) { return grid.contains(item.card) && item.card._jfhDeliveryId === deliveryId; })) {
-                refreshDiscoveryDelivery(container, request);
+            if (!isSameDiscoverySession(request)) return;
+            if (error?.status !== 400) {
+                retryInterestedImpression(items, flight);
+                return;
             }
+            rememberInvalidDiscoveryDelivery(deliveryId);
+            renewObservedRejectedDelivery(items, flight);
             // Failed feedback writes do not claim an impression; a later render can retry.
         });
     }
@@ -1308,7 +1311,43 @@
 
     function hasPendingImpression(card) {
         var flight = _pendingImpressions.get(card);
-        return !!flight && flight.deliveryId === card._jfhDeliveryId && isSameDiscoverySession(flight.request);
+        if (!flight || flight.deliveryId !== card._jfhDeliveryId || !isSameDiscoverySession(flight.request)) return false;
+        var context = card.closest('.jfh-ui-surface')?._jfhImpressionContext;
+        if (context && context.observer !== flight.context?.observer) flight.interests.set(card, context);
+        return true;
+    }
+
+    function currentInterestedImpression(card, flight) {
+        var context = card.closest('.jfh-ui-surface')?._jfhImpressionContext;
+        return context && context.owner._jfhImpressionObserver === context.observer
+            && isCurrentDiscoveryView(context.owner, context.view) && isCurrentDiscoveryRequest(context.request)
+            && context.view.source === flight.context?.view.source && context.view.visit === flight.context?.view.visit
+            && card.isConnected && context.grid.contains(card) && card._jfhDeliveryId === flight.deliveryId
+            && discoveryImpressionItem(card) && isDiscoveryCardHalfVisible(card) ? context : null;
+    }
+
+    function renewObservedRejectedDelivery(items, flight) {
+        for (var item of items) {
+            var context = currentInterestedImpression(item.card, flight);
+            if (!context) continue;
+            refreshDiscoveryDelivery(context.owner, context.request);
+            return;
+        }
+    }
+
+    function retryInterestedImpression(items, flight) {
+        for (var item of items) {
+            if (!flight.interests.has(item.card) || item.card._jfhRetriedImpression === flight.deliveryId) continue;
+            var context = currentInterestedImpression(item.card, flight);
+            if (!context) continue;
+            for (var retryItem of items) {
+                if (currentInterestedImpression(retryItem.card, flight)?.owner === context.owner) {
+                    retryItem.card._jfhRetriedImpression = flight.deliveryId;
+                }
+            }
+            observeVisibleDiscoveryCards(context.owner);
+            return;
+        }
     }
 
     function collectVisibleDiscoveryImpressions(grid, pending) {
@@ -1446,15 +1485,15 @@
         var source = container._jfhDiscoverySource;
         var view = captureDiscoveryView(container);
         var own = !source || source === TAB_OWN;
-        request = own ? fetchOwnDiscovery(view) : beginDiscoverySourceRequest(source);
-        container._jfhDeliveryRefreshInFlight = request;
         var url = API_URL;
         if (source === TAB_TRAKT) {
             url = API_URL + '/Trakt';
         } else if (source === TAB_TRENDING) {
             url = API_URL + '/Trakt/Trending';
         }
-        var responsePromise = own ? request.promise : request.client.ajax({ type: 'GET', url: request.client.getUrl(url), dataType: 'json' });
+        request = own ? fetchOwnDiscovery(view) : fetchForegroundTrakt(source, view, url);
+        container._jfhDeliveryRefreshInFlight = request;
+        var responsePromise = request.promise;
         responsePromise.then(function (response) {
             if (!isCurrentDiscoverySourceRequest(request) || !isCurrentDiscoveryView(container, view) || _discoveryDisabled) return;
             if (source === TAB_TRAKT && response?.Linked !== true) { renderTraktNotLinked(container); return; }
