@@ -4,13 +4,20 @@ using System.Text.Json;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 
-/// <summary>Recognizes an intact discarded schema for fresh fitting only; never constructs or converts a V5 predictor.</summary>
+/// <summary>Recognizes intact discarded schemas for fresh-fitting eligibility and diagnostics only; never constructs or converts a V5 predictor.</summary>
 internal static class SupersededModelSchema
 {
     private const string VersionField = "Version";
     private const string NeuralField = "Neural";
     private const int PreviousFeatureCount = 38;
     private const int PreviousHidden1Size = 76;
+
+    /// <summary>Identifies an intact standalone V5 file for diagnostics only, not for loading or conversion.</summary>
+    /// <param name="data">The deserialized legacy parameters.</param>
+    /// <param name="root">The original JSON, including field-presence and duplicate checks.</param>
+    /// <returns>Whether this is a complete, unambiguous known legacy file.</returns>
+    internal static bool IsIntactLearnedFile(LearnedScoringStrategy.WeightsData data, JsonElement root)
+        => HasUniqueFields(root) && HasFields(root, VersionField, "Weights", "Bias", "TrainingGeneration") && IntactLearned(data);
 
     internal static bool IsIntact(AcceptedModelBundle bundle, JsonElement root)
         => HasUniqueFields(root) && HasFields(root, VersionField, "IsProvisional", "Revision", "TrainedAtUtc", "Learned", NeuralField, "Mixture", "AlphaCap", "NeuralCap", "AcceptanceObservationIds", "AcceptanceLedgerRequired", "State", "Retired")

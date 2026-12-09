@@ -1171,6 +1171,11 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         {
             var json = File.ReadAllText(_weightsPath);
             var data = JsonSerializer.Deserialize<WeightsData>(json);
+            if (TryReportSupersededWeights(data, json))
+            {
+                return;
+            }
+
             ApplyLoadedWeights(data);
         }
         catch (IOException ex)
@@ -1188,6 +1193,32 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             // Graceful fallback to default weights on parse error - log for diagnostics
             _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to parse weights");
         }
+    }
+
+    private bool TryReportSupersededWeights(WeightsData? data, string json)
+    {
+        if (data is not { Version: 5 })
+        {
+            return false;
+        }
+
+        using var document = JsonDocument.Parse(json);
+        if (!SupersededModelSchema.IsIntactLearnedFile(data, document.RootElement))
+        {
+            return false;
+        }
+
+        if (_logger?.IsEnabled(LogLevel.Information) == true)
+        {
+            _logger.LogInformation(
+                "LearnedScoringStrategy: Ignoring intact legacy weights (file version={FileVersion}, expected={ExpectedVersion}, featureCount={FeatureCount}). "
+                + "Expected schema replacement; legacy weights were not loaded or converted, and the file was retained. Fresh fitting is available in Activate mode.",
+                data.Version,
+                CurrentWeightsVersion,
+                data.Weights.Length);
+        }
+
+        return true;
     }
 
     /// <summary>
