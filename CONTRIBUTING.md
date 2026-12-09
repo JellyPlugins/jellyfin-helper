@@ -327,6 +327,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   └── FolderBrowserHtmlTests.cs  # Server-side folder picker dialog
 ├── ScheduledTasks/                # Task execution tests
 │   ├── CleanTrickplayTrashExclusionTests.cs              # Trash folder excluded from trickplay scan
+│   ├── CleanTrickplayTraversalRegressionTests.cs        # Real delete/trash moves, Overview counters, and disappeared/lazy-failing directory scans
 │   ├── CleanOrphanedSubtitlesTaskProcessLocationTests.cs # ProcessLocation: library setup, GetDirectories, file-leaf enumeration
 │   ├── CleanOrphanedSubtitlesTaskDirectDeleteTests.cs   # Direct File.Delete path: success, failure, trash-path fallthrough, nested enumeration errors
 │   ├── HelperCleanupTaskErrorHandlingTests.cs           # Per-step failure isolation: one failing cleanup step must not abort the rest
@@ -1105,6 +1106,10 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `CleanOrphanedSubtitlesTaskTests.cs` - Tests CleanOrphanedSubtitlesTask base-name parsing and BCP-47 language/flag suffix stripping
 - `CleanTrickplayTaskTests.cs` - Tests CleanTrickplayTask orphaned .trickplay folder detection, media-match keeps, and error handling
 - `CleanTrickplayTrashExclusionTests.cs`
+- `CleanTrickplayTraversalRegressionTests.cs` - Tests real deletion and trash moves without follow-up warnings, exact Overview API counters and idempotence, dry-run/failed-move safety, and eager/deferred scan-error isolation
+- `CleanupSafetyRegressionTests.cs` - Tests cancellation before removal, deferred enumeration isolation, confirmed-action accounting on abort, zero-byte subtitle moves and vanished subtitle sources
+- `HelperTaskProgressTests.cs` - Final-completion ownership, stale/nonfinite callbacks, bounded coalescing, observer failures and concurrent monotonic reporting
+- `TaskPersistenceRegressionTests.cs` - Confirmed cache-write outcomes and preservation of existing playlists after persistence failure
 - `HelperCleanupTaskTests.cs` - Tests HelperCleanupTask orchestration: sub-task activate/dry-run/skip, Seerr, progress, trash purge
 - `ServiceDependencyGroupTests.cs` - Required cleanup and Discovery groups fail before member access; logger categories remain owned by the consumer
 - `RecommendationsTaskTests.cs`
@@ -1180,6 +1185,8 @@ are intentionally excluded. When you add a file, add a line for it here.
 
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Link/`
 
+- `LinkRepairEnumerationRegressionTests.cs` - Partial candidate enumeration cannot authorize a unique link repair
+
 - `LinkRepairPerformanceTests.cs` - Performance tests for LinkRepairService on large .strm/symlink/mixed directory trees
 - `LinkRepairSecurityTests.cs` - Security tests: path traversal, injection, oversized/null-byte link content stay safe
 - `LinkRepairServiceTests.cs` - Unit tests for LinkRepairService find/process/repair logic across strm and symlink handlers
@@ -1201,6 +1208,8 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `RecommendedItemTests.cs`
 
 `Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Engine/`
+
+- `RecommendationTaskEngineTests.cs` - Read-only batch counter invariants, failed observers and intermediate completed-user generation progress
 
 - `CollaborativeFilterTests.cs`
 - `ContentScoringTests.cs`
@@ -1465,6 +1474,7 @@ while the editor closes, including after Escape.
 - `CleanOrphanedSubtitlesTask.cs`
 - `CleanTrickplayTask.cs`
 - `HelperCleanupTask.cs`
+- `HelperTaskProgress.cs` - Bounded, monotonic, thread-safe phase reporting; only the orchestrator confirms final completion
 - `RecommendationsTask.cs`
 - `RepairLinksTask.cs`
 - `UserActivityUpdateTask.cs`
@@ -1528,7 +1538,9 @@ while the editor closes, including after Escape.
 - `AtomicFile.cs`
 - `BatchFallbackHelper.cs`
 - `ExceptionExtensions.cs`
+- `ICachePersistence.cs` - Optional confirmed cache-write contract; legacy best-effort cache APIs remain compatible
 - `LanguageIdentity.cs` - Shared media language identity: track tags to canonical ISO 639-1 codes and stable English display names (codes, endonyms, UI locale exonyms, diacritic folding)
+- `TaskWorkProgress.cs` - Observer failures never change training, scoring or persistence decisions
 
 `Jellyfin.Plugin.JellyfinHelper/Services/ConfigAccess/`
 
@@ -1571,6 +1583,7 @@ while the editor closes, including after Escape.
 
 - `IRecommendationCacheService.cs`
 - `IRecommendationEngine.cs`
+- `IRecommendationTaskEngine.cs` - Optional task-only progress and read-only generation without changing legacy engine calls
 - `RecommendationCacheService.cs`
 - `RecommendationResult.cs`
 - `RecommendedItem.cs`

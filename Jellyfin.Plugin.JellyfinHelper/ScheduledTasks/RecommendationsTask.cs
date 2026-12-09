@@ -101,20 +101,24 @@ public class RecommendationsTask
                 : "Task started (Active). Full training + generation + persistence.",
             _logger);
         progress.Report(5);
+        var workProgress = new HelperTaskProgress(progress);
 
         cancellationToken.ThrowIfCancellationRequested();
 
         // Train the scoring strategy ONLY when TaskMode is Activate. DryRun must NOT train because training writes ML weights to disk (side effect).
-        TrainStrategyIfActive(isActive, cancellationToken);
+        TrainStrategyIfActive(isActive, workProgress.BeginPhase(5, 30), cancellationToken);
 
-        progress.Report(20);
+        var generationProgress = workProgress.BeginPhase(30, 85);
+        generationProgress.Report(0);
         cancellationToken.ThrowIfCancellationRequested();
 
         var maxPerUser = config.MaxRecommendationsPerUser;
         IReadOnlyList<RecommendationResult> results;
         try
         {
-            results = _recsEngine.GetAllRecommendations(maxPerUser, cancellationToken);
+            results = _recsEngine is IRecommendationTaskEngine taskEngine
+                ? taskEngine.GenerateForTask(maxPerUser, isActive, generationProgress, cancellationToken)
+                : _recsEngine.GetAllRecommendations(maxPerUser, cancellationToken);
         }
         catch (InvalidOperationException ex)
         {
@@ -123,18 +127,19 @@ public class RecommendationsTask
             return;
         }
 
-        progress.Report(80);
+        var persistenceProgress = workProgress.BeginPhase(85, 100);
+        persistenceProgress.Report(0);
         cancellationToken.ThrowIfCancellationRequested();
 
         await SaveAndReportResultsAsync(config, results, isActive, cancellationToken).ConfigureAwait(false);
 
-        progress.Report(100);
+        workProgress.Complete();
     }
 
     /// <summary>
     ///     Trains the scoring strategy incrementally from cached results when the task is in Activate mode. Training is a no-op (and logged) in DryRun mode.
     /// </summary>
-    private void TrainStrategyIfActive(bool isActive, CancellationToken cancellationToken)
+    private void TrainStrategyIfActive(bool isActive, IProgress<double> progress, CancellationToken cancellationToken)
     {
         if (!isActive)
         {
@@ -153,7 +158,9 @@ public class RecommendationsTask
             if (previousResults is { Count: > 0 })
             {
                 _pluginLog.LogInfo(LogSource, $"Training scoring strategy from {previousResults.Count} cached user results (incremental=true)...", _logger);
-                var trained = _recsEngine.TrainStrategy(previousResults, incremental: true, cancellationToken: cancellationToken);
+                var trained = _recsEngine is IRecommendationTaskEngine taskEngine
+                    ? taskEngine.TrainForTask(previousResults, progress, cancellationToken)
+                    : _recsEngine.TrainStrategy(previousResults, incremental: true, cancellationToken: cancellationToken);
                 _pluginLog.LogInfo(
                     LogSource,
                     trained
@@ -192,7 +199,17 @@ public class RecommendationsTask
             return;
         }
 
-        _recsCacheService.SaveResults(results);
+        if (!TrySaveResults(results))
+        {
+            _pluginLog.LogWarning(LogSource, "Recommendation cache persistence failed; no new playlists were published.", logger: _logger);
+
+            if (!config.SyncRecommendationsToPlaylist && _playlistService != null)
+            {
+                await CleanupOldPlaylistsAsync(_playlistService, cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        }
 
         // Sync recommendations to Jellyfin playlists if enabled
         if (config.SyncRecommendationsToPlaylist && _playlistService != null)
@@ -224,6 +241,17 @@ public class RecommendationsTask
             LogSource,
             $"Task finished (Active). Generated {totalRecs} recommendations for {results.Count} users. Saved to cache.",
             _logger);
+    }
+
+    private bool TrySaveResults(IReadOnlyList<RecommendationResult> results)
+    {
+        if (_recsCacheService is ICachePersistence<IReadOnlyList<RecommendationResult>> persistence)
+        {
+            return persistence.TrySave(results);
+        }
+
+        _recsCacheService.SaveResults(results);
+        return true;
     }
 
     /// <summary>

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services;
@@ -61,6 +60,13 @@ public class CleanEmptyMediaFoldersTask : BaseLibraryCleanupTask
         string libraryPath,
         bool dryRun,
         CancellationToken cancellationToken)
+        => ProcessLocationCore(libraryPath, dryRun, null, cancellationToken);
+
+    /// <inheritdoc />
+    protected override (int Deleted, long BytesFreed) ProcessLocationWithTracking(string libraryPath, bool dryRun, CleanupTotals totals, CancellationToken cancellationToken)
+        => ProcessLocationCore(libraryPath, dryRun, totals, cancellationToken);
+
+    private (int Deleted, long BytesFreed) ProcessLocationCore(string libraryPath, bool dryRun, CleanupTotals? totals, CancellationToken cancellationToken)
     {
         var deletedCount = 0;
         long bytesFreed = 0;
@@ -91,7 +97,11 @@ public class CleanEmptyMediaFoldersTask : BaseLibraryCleanupTask
                     continue;
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
+                var previousDeleted = deletedCount;
+                var previousBytes = bytesFreed;
                 DeleteOrphanFolder(topDir, trashPath, treeBytes, dryRun, config, ref deletedCount, ref bytesFreed);
+                totals?.Add(deletedCount - previousDeleted, bytesFreed - previousBytes);
             }
         }
         catch (OperationCanceledException)
@@ -301,13 +311,13 @@ public class CleanEmptyMediaFoldersTask : BaseLibraryCleanupTask
             cancellationToken.ThrowIfCancellationRequested();
             var current = stack.Pop();
 
-            if (ScanFilesForVideo(current, state))
+            if (ScanFilesForVideo(current, state, cancellationToken))
             {
                 // A video file means the folder is kept regardless. Return 0 bytes: the caller only uses treeBytes in the hard-delete branch, which never runs when hasVideoFiles==true.
                 return (true, true, state.HasAudioFiles, true, 0, false);
             }
 
-            EnqueueSubdirectories(current, stack, state);
+            EnqueueSubdirectories(current, stack, state, cancellationToken);
         }
 
         return (state.HasAnyFiles, false, state.HasAudioFiles, state.HasNonMetadataFiles, state.TotalBytes, state.HasUnresolvedLink);
@@ -316,12 +326,18 @@ public class CleanEmptyMediaFoldersTask : BaseLibraryCleanupTask
     /// <summary>
     ///     Enumerates and classifies the files directly under , updating . Returns true as soon as a video file is found (short-circuit).
     /// </summary>
-    private bool ScanFilesForVideo(string current, DirectoryScanState state)
+    private bool ScanFilesForVideo(string current, DirectoryScanState state, CancellationToken cancellationToken)
     {
-        IEnumerable<FileSystemMetadata> files;
         try
         {
-            files = FileSystem.GetFiles(current);
+            foreach (var file in FileSystem.GetFiles(current))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ScanFileForVideo(file, state))
+                {
+                    return true;
+                }
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -331,45 +347,47 @@ public class CleanEmptyMediaFoldersTask : BaseLibraryCleanupTask
             return false;
         }
 
-        foreach (var file in files)
+        return false;
+    }
+
+    private bool ScanFileForVideo(FileSystemMetadata file, DirectoryScanState state)
+    {
+        // A directory symlink can surface as a file entry on some mounts.
+        bool fileIsReparsePoint;
+        try
         {
-            // A directory symlink can surface as a FILE entry on some mounts (e.g. Docker Desktop for Windows bind mounts) rather than as a subdirectory.
-            bool fileIsReparsePoint;
-            try
-            {
-                fileIsReparsePoint = IsReparsePointAnyType(file.FullName);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                state.HasUnresolvedLink = true;
-                PluginLog.LogWarning(TaskName, $"Could not stat entry, treating tree as unresolved: {file.FullName}", ex, Logger);
-                continue;
-            }
+            fileIsReparsePoint = IsReparsePointAnyType(file.FullName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            state.HasUnresolvedLink = true;
+            PluginLog.LogWarning(TaskName, $"Could not stat entry, treating tree as unresolved: {file.FullName}", ex, Logger);
+            return false;
+        }
 
-            if (fileIsReparsePoint)
-            {
-                state.HasUnresolvedLink = true;
-                continue;
-            }
+        if (fileIsReparsePoint)
+        {
+            state.HasUnresolvedLink = true;
+            return false;
+        }
 
-            state.HasAnyFiles = true;
-            state.TotalBytes += file.Length;
-            var ext = Path.GetExtension(file.FullName);
-            if (MediaExtensions.VideoExtensions.Contains(ext))
-            {
-                return true;
-            }
+        state.HasAnyFiles = true;
+        state.TotalBytes += file.Length;
+        var ext = Path.GetExtension(file.FullName);
+        if (MediaExtensions.VideoExtensions.Contains(ext))
+        {
+            return true;
+        }
 
-            if (MediaExtensions.AudioExtensionToCodec.ContainsKey(ext))
-            {
-                state.HasAudioFiles = true;
-                state.HasNonMetadataFiles = true;
-            }
-            else if (!MediaExtensions.ImageExtensions.Contains(ext)
-                     && !MediaExtensions.NfoExtensions.Contains(ext))
-            {
-                state.HasNonMetadataFiles = true;
-            }
+        if (MediaExtensions.AudioExtensionToCodec.ContainsKey(ext))
+        {
+            state.HasAudioFiles = true;
+            state.HasNonMetadataFiles = true;
+        }
+        else if (!MediaExtensions.ImageExtensions.Contains(ext)
+                 && !MediaExtensions.NfoExtensions.Contains(ext))
+        {
+            state.HasNonMetadataFiles = true;
         }
 
         return false;
@@ -378,12 +396,15 @@ public class CleanEmptyMediaFoldersTask : BaseLibraryCleanupTask
     /// <summary>
     ///     Enumerates the subdirectories of and pushes traversable (non reparse-point) children onto , flagging unresolved links on .
     /// </summary>
-    private void EnqueueSubdirectories(string current, Stack<string> stack, DirectoryScanState state)
+    private void EnqueueSubdirectories(string current, Stack<string> stack, DirectoryScanState state, CancellationToken cancellationToken)
     {
-        IEnumerable<FileSystemMetadata> subDirs;
         try
         {
-            subDirs = FileSystem.GetDirectories(current);
+            foreach (var subDirectory in FileSystem.GetDirectories(current))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                EnqueueSubdirectory(subDirectory.FullName, stack, state);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -391,40 +412,30 @@ public class CleanEmptyMediaFoldersTask : BaseLibraryCleanupTask
             // Fail closed for the same reason as the file-enumeration failure above.
             state.HasUnresolvedLink = true;
             PluginLog.LogWarning(TaskName, $"Could not list subdirectories in: {current}", ex, Logger);
+        }
+    }
+
+    private void EnqueueSubdirectory(string subDirPath, Stack<string> stack, DirectoryScanState state)
+    {
+        bool subIsReparsePoint;
+        try
+        {
+            subIsReparsePoint = IsReparsePoint(subDirPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            state.HasUnresolvedLink = true;
+            PluginLog.LogWarning(TaskName, $"Could not stat subdirectory, not traversing: {subDirPath}", ex, Logger);
             return;
         }
 
-        foreach (var subDirPath in subDirs.Select(subDir => subDir.FullName))
+        if (subIsReparsePoint)
         {
-            // Skip reparse-point subdirectories to prevent following symlinks or junctions into foreign trees during recursive analysis.
-            bool subIsReparsePoint;
-            try
-            {
-                subIsReparsePoint = IsReparsePoint(subDirPath);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Could not determine, so treat as an unresolved link so the caller does not
-                // delete a folder whose subtree we failed to inspect.
-                state.HasUnresolvedLink = true;
-                PluginLog.LogWarning(
-                    TaskName,
-                    $"Could not stat subdirectory, not traversing: {subDirPath}",
-                    ex,
-                    Logger);
-                continue;
-            }
-
-            if (subIsReparsePoint)
-            {
-                // The subtree behind this link was not analyzed, so the orphan verdict for the
-                // enclosing folder is unproven. Flag it so ProcessLocation suppresses deletion.
-                state.HasUnresolvedLink = true;
-                continue;
-            }
-
-            stack.Push(subDirPath);
+            state.HasUnresolvedLink = true;
+            return;
         }
+
+        stack.Push(subDirPath);
     }
 
     /// <summary>

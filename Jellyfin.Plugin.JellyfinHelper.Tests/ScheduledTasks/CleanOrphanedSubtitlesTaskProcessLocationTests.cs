@@ -121,7 +121,7 @@ public sealed class CleanOrphanedSubtitlesTaskProcessLocationTests : CleanupTask
         await _task.ExecuteAsync(new Progress<double>(), CancellationToken.None);
 
         MockTrashService.Verify(
-            t => t.MoveFileToTrash(It.IsAny<string>(), It.IsAny<string>(),
+            t => t.MoveFileToTrashWithResult(It.IsAny<string>(), It.IsAny<string>(),
                 It.IsAny<ILogger>(), It.IsAny<DateTime?>()),
             Times.Never);
     }
@@ -140,17 +140,17 @@ public sealed class CleanOrphanedSubtitlesTaskProcessLocationTests : CleanupTask
         SetupFilesInDir(dir, "MovieA.mkv", "Orphan.en.srt");
 
         MockTrashService
-            .Setup(t => t.MoveFileToTrash(
+            .Setup(t => t.MoveFileToTrashWithResult(
                 It.Is<string>(s => s.EndsWith("Orphan.en.srt", StringComparison.Ordinal)),
                 It.IsAny<string>(),
                 It.IsAny<ILogger>(),
                 It.IsAny<DateTime?>()))
-            .Returns(1234L);
+            .Returns((true, 1234L));
 
         await _task.ExecuteAsync(new Progress<double>(), CancellationToken.None);
 
         MockTrashService.Verify(
-            t => t.MoveFileToTrash(
+            t => t.MoveFileToTrashWithResult(
                 It.Is<string>(s => s.EndsWith("Orphan.en.srt", StringComparison.Ordinal)),
                 It.IsAny<string>(),
                 It.IsAny<ILogger>(),
@@ -176,16 +176,16 @@ public sealed class CleanOrphanedSubtitlesTaskProcessLocationTests : CleanupTask
         SetupFilesInDir(dir, "MovieA.mkv", "Orphan.en.srt");
 
         MockTrashService
-            .Setup(t => t.MoveFileToTrash(It.IsAny<string>(), It.IsAny<string>(),
+            .Setup(t => t.MoveFileToTrashWithResult(It.IsAny<string>(), It.IsAny<string>(),
                 It.IsAny<ILogger>(), It.IsAny<DateTime?>()))
-            .Returns(0L);
+            .Returns((false, 0L));
 
         await _task.ExecuteAsync(new Progress<double>(), CancellationToken.None);
 
         // Verify the move was actually attempted for the orphan subtitle - otherwise a
         // "Deleted 0 files" summary could just mean the task never processed the file at all.
         MockTrashService.Verify(
-            t => t.MoveFileToTrash(
+            t => t.MoveFileToTrashWithResult(
                 It.Is<string>(s => s.EndsWith("Orphan.en.srt", StringComparison.Ordinal)),
                 It.IsAny<string>(),
                 It.IsAny<ILogger>(),

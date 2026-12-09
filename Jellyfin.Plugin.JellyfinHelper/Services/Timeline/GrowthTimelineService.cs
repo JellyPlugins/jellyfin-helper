@@ -84,6 +84,12 @@ public sealed class GrowthTimelineService : IGrowthTimelineService, IDisposable
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>The growth timeline result.</returns>
     public async Task<GrowthTimelineResult> ComputeTimelineAsync(CancellationToken cancellationToken)
+        => await ComputeTimelineCoreAsync(null, cancellationToken).ConfigureAwait(false);
+
+    internal Task<GrowthTimelineResult> ComputeTimelineForTaskAsync(IProgress<double> progress, CancellationToken cancellationToken)
+        => ComputeTimelineCoreAsync(progress, cancellationToken);
+
+    private async Task<GrowthTimelineResult> ComputeTimelineCoreAsync(IProgress<double>? progress, CancellationToken cancellationToken)
     {
         _pluginLog.LogInfo(LogSource, "Starting growth timeline computation...", _logger);
 
@@ -95,6 +101,7 @@ public sealed class GrowthTimelineService : IGrowthTimelineService, IDisposable
         {
             var now = DateTime.UtcNow;
             var currentDirs = CollectDirectoryEntries(cancellationToken);
+            TaskWorkProgress.Report(progress, 15);
 
             if (currentDirs.Count == 0)
             {
@@ -125,6 +132,7 @@ public sealed class GrowthTimelineService : IGrowthTimelineService, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
 
             // Trim leading zero-value data points but keep one zero just before the first non-zero as a visual baseline start.
+            TaskWorkProgress.Report(progress, 80);
             dataPoints = TimelineAggregator.TrimLeadingZeros(dataPoints);
 
             // Storage is always daily and lossless. Coarser display buckets (week, month, year)
@@ -163,6 +171,7 @@ public sealed class GrowthTimelineService : IGrowthTimelineService, IDisposable
             // Persist to disk
             cancellationToken.ThrowIfCancellationRequested();
             await SaveTimelineAsync(result, cancellationToken).ConfigureAwait(false);
+            TaskWorkProgress.Report(progress, 100);
 
             _pluginLog.LogInfo(
                 LogSource,

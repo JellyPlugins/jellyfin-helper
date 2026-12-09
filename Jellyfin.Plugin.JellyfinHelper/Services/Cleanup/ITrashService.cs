@@ -39,6 +39,14 @@ public interface ITrashService
     /// <returns>The size in bytes of the trashed file, or 0 if the operation failed.</returns>
     long MoveFileToTrash(string sourceFilePath, string trashBasePath, ILogger logger, DateTime? utcNow = null);
 
+    /// <summary>Moves a file and distinguishes a successful empty-file move from a failure.</summary>
+    /// <param name="sourceFilePath">The source file.</param>
+    /// <param name="trashBasePath">The destination trash root.</param>
+    /// <param name="logger">The diagnostic logger.</param>
+    /// <param name="utcNow">Optional fixed UTC timestamp.</param>
+    /// <returns>The confirmed move outcome and byte count.</returns>
+    (bool Success, long BytesMoved) MoveFileToTrashWithResult(string sourceFilePath, string trashBasePath, ILogger logger, DateTime? utcNow = null);
+
     /// <summary>
     ///     Purges items from the trash folder that are older than the specified retention period.
     /// </summary>

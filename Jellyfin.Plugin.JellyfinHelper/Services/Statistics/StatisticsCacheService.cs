@@ -15,7 +15,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Statistics;
 /// <summary>
 ///     Caches the latest full scan result to disk for persistence across restarts.
 /// </summary>
-public class StatisticsCacheService : IStatisticsCacheService
+public class StatisticsCacheService : IStatisticsCacheService, ICachePersistence<MediaStatisticsResult>
 {
     private const string LatestResultFileName = "jellyfin-helper-statistics-latest.json";
     private const string WatchedBucket = "Watched";
@@ -52,6 +52,10 @@ public class StatisticsCacheService : IStatisticsCacheService
     /// </summary>
     /// <param name="result">The statistics result to persist.</param>
     public void SaveLatestResult(MediaStatisticsResult result)
+        => TrySave(result);
+
+    /// <inheritdoc />
+    public bool TrySave(MediaStatisticsResult result)
     {
         string json;
         try
@@ -68,7 +72,7 @@ public class StatisticsCacheService : IStatisticsCacheService
                 $"Could not save latest statistics result to {_latestResultFilePath}",
                 ex,
                 _logger);
-            return;
+            return false;
         }
 
         lock (_fileLock)
@@ -88,6 +92,7 @@ public class StatisticsCacheService : IStatisticsCacheService
                     LogCategory,
                     $"Saved latest statistics result to {_latestResultFilePath}",
                     _logger);
+                return true;
             }
 
             // Broader filter than plain IOException / UnauthorizedAccessException because AtomicFile.WriteAllText can also surface SecurityException, NotSupportedException, ArgumentException (malformed path characters from OS layer), and JsonException (serializer).
@@ -103,6 +108,7 @@ public class StatisticsCacheService : IStatisticsCacheService
                     $"Could not save latest statistics result to {_latestResultFilePath}",
                     ex,
                     _logger);
+                return false;
             }
         }
     }

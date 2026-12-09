@@ -113,6 +113,20 @@ public abstract class BaseLibraryCleanupTask
         bool dryRun,
         CancellationToken cancellationToken);
 
+    /// <summary>Tracks confirmations independently of a location returning normally.</summary>
+    /// <param name="libraryPath">The library root.</param>
+    /// <param name="dryRun">Whether actions are previews only.</param>
+    /// <param name="totals">The run-local confirmations.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The location summary.</returns>
+    protected virtual (int Deleted, long BytesFreed) ProcessLocationWithTracking(string libraryPath, bool dryRun, CleanupTotals totals, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(totals);
+        var result = ProcessLocation(libraryPath, dryRun, cancellationToken);
+        totals.Add(result.Deleted, result.BytesFreed);
+        return result;
+    }
+
     /// <summary>
     ///     Executes the cleanup task using the Template Method pattern. Orchestrates: config loading, start logging, library iteration, summary logging, and cleanup recording.
     /// </summary>
@@ -168,33 +182,54 @@ public abstract class BaseLibraryCleanupTask
             return;
         }
 
-        var totalDeleted = 0;
-        long totalBytesFreed = 0;
-
-        for (var i = 0; i < libraryFolders.Count; i++)
+        var totals = new CleanupTotals();
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var folder = libraryFolders[i];
-            PluginLog.LogDebug(TaskName, $"Scanning library folder: {folder}", Logger);
-            var (deleted, bytesFreed) = ProcessLocation(folder, dryRun, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            totalDeleted += deleted;
-            totalBytesFreed += bytesFreed;
-            progress.Report((double)(i + 1) / libraryFolders.Count * 100);
+            for (var i = 0; i < libraryFolders.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var folder = libraryFolders[i];
+                PluginLog.LogDebug(TaskName, $"Scanning library folder: {folder}", Logger);
+                ProcessLocationWithTracking(folder, dryRun, totals, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                progress.Report((double)(i + 1) / libraryFolders.Count * 100);
+            }
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            // Already-confirmed filesystem actions cannot be rolled back by cancellation.
+            RecordBeforeRethrow(totals, dryRun);
+            throw;
         }
 
         PluginLog.LogInfo(
             TaskName,
             dryRun
-                ? $"Task finished (Dry Run). Would have deleted {totalDeleted} {ItemLabel}."
-                : $"Task finished. Deleted {totalDeleted} {ItemLabel}, freed {totalBytesFreed} bytes.",
+                ? $"Task finished (Dry Run). Would have deleted {totals.Deleted} {ItemLabel}."
+                : $"Task finished. Deleted {totals.Deleted} {ItemLabel}, freed {totals.BytesFreed} bytes.",
             Logger);
 
         // Record cleanup statistics
-        if (!dryRun && totalDeleted > 0)
+        if (!dryRun && totals.Deleted > 0)
         {
-            TrackingService.RecordCleanup(totalBytesFreed, totalDeleted, Logger);
+            TrackingService.RecordCleanup(totals.BytesFreed, totals.Deleted, Logger);
+        }
+    }
+
+    private void RecordBeforeRethrow(CleanupTotals totals, bool dryRun)
+    {
+        if (dryRun || totals.Deleted == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            TrackingService.RecordCleanup(totals.BytesFreed, totals.Deleted, Logger);
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            PluginLog.LogError(TaskName, "Could not record confirmed cleanup actions before aborting.", ex, Logger);
         }
     }
 
@@ -216,4 +251,23 @@ public abstract class BaseLibraryCleanupTask
     /// <returns><see langword="true" /> if the path is a reparse point; otherwise <see langword="false" />.</returns>
     protected virtual bool IsReparsePointAnyType(string path) =>
         ReparsePointGuard.IsReparsePointAnyType(path);
+
+    /// <summary>Run-local confirmations; never shared between simultaneous executions.</summary>
+    protected sealed class CleanupTotals
+    {
+        /// <summary>Gets the confirmed item count.</summary>
+        public int Deleted { get; private set; }
+
+        /// <summary>Gets the confirmed byte count.</summary>
+        public long BytesFreed { get; private set; }
+
+        /// <summary>Accumulates a confirmed action without overflowing lifetime counters.</summary>
+        /// <param name="deleted">The confirmed item delta.</param>
+        /// <param name="bytesFreed">The confirmed byte delta.</param>
+        public void Add(int deleted, long bytesFreed)
+        {
+            Deleted = deleted > int.MaxValue - Deleted ? int.MaxValue : Deleted + deleted;
+            BytesFreed = bytesFreed > long.MaxValue - BytesFreed ? long.MaxValue : BytesFreed + bytesFreed;
+        }
+    }
 }

@@ -27,14 +27,21 @@ public class TrainingServiceTests
     private readonly Mock<IPluginLogService> _pluginLogMock = new();
     private readonly Mock<ILogger> _loggerMock = new();
 
+    private sealed class InlineProgress(Action<double> action) : IProgress<double>
+    {
+        public void Report(double value) => action(value);
+    }
+
     public TrainingServiceTests()
     {
         _feedbackStoreMock.Setup(store => store.LoadAll()).Returns([]);
         _watchHistoryMock.Setup(history => history.GetAllUserIds()).Returns(() => _watchHistoryMock.Object.GetAllUserWatchProfiles().Select(profile => profile.UserId).ToArray());
     }
 
-    [Fact]
-    public void ResidentQuotaDuringPreparationDoesNotStopGlobalTrainingOrAnExistingUsersPersonalPass()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResidentQuotaDuringPreparationDoesNotStopGlobalTrainingOrAnExistingUsersPersonalPass(bool taskProgress)
     {
         var rejected = new Guid(701, 0, 0, new byte[8]);
         var existing = new Guid(702, 0, 0, new byte[8]);
@@ -55,7 +62,16 @@ public class TrainingServiceTests
         using var service = CreateSut();
         try
         {
-            Assert.True(service.TrainPerUser(registry, [new RecommendationResult { UserId = rejected }, new RecommendationResult { UserId = existing }], cancellationToken: TestContext.Current.CancellationToken));
+            var values = new List<double>();
+            var previous = new[] { new RecommendationResult { UserId = rejected }, new RecommendationResult { UserId = existing } };
+            Assert.True(taskProgress
+                ? service.TrainPerUserWithProgress(registry, previous, null, false, null, null, new(new InlineProgress(value =>
+                {
+                    values.Add(value);
+                    throw new IOException("observer unavailable");
+                }), TestContext.Current.CancellationToken))
+                : service.TrainPerUser(registry, previous, cancellationToken: TestContext.Current.CancellationToken));
+            if (taskProgress) Assert.Equal([25, 60, 80, 100], values);
             Assert.True(global.GetDiagnosticsSnapshot().TrainingExampleCount > 0);
             Assert.True(personal.GetDiagnosticsSnapshot().TrainingExampleCount > 0);
             Assert.Same(personal, registry.GetOrCreateTrainableEnsembleForUser(existing));

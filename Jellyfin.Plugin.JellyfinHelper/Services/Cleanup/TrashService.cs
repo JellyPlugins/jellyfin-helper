@@ -127,6 +127,10 @@ public class TrashService : ITrashService
 
     /// <inheritdoc />
     public long MoveFileToTrash(string sourceFilePath, string trashBasePath, ILogger logger, DateTime? utcNow = null)
+        => MoveFileToTrashWithResult(sourceFilePath, trashBasePath, logger, utcNow).BytesMoved;
+
+    /// <inheritdoc />
+    public (bool Success, long BytesMoved) MoveFileToTrashWithResult(string sourceFilePath, string trashBasePath, ILogger logger, DateTime? utcNow = null)
     {
         try
         {
@@ -136,7 +140,7 @@ public class TrashService : ITrashService
                     LogCategory,
                     $"Source file does not exist for trash: {sourceFilePath}",
                     logger: logger);
-                return 0;
+                return (false, 0);
             }
 
             // Prevent re-trashing files that are already inside the trash folder. This mirrors the equivalent guard in MoveDirectoryToTrash() and prevents path-length growth from repeated timestamp prefixing.
@@ -152,7 +156,7 @@ public class TrashService : ITrashService
                     LogCategory,
                     $"Source file is already inside trash folder, skipping: {sourceFilePath}",
                     logger: logger);
-                return 0;
+                return (false, 0);
             }
 
             var fileName = Path.GetFileName(normalizedFile);
@@ -174,12 +178,12 @@ public class TrashService : ITrashService
                 LogCategory,
                 $"Moved file to trash: {sourceFilePath} → {trashItemPath} ({size} bytes)",
                 logger);
-            return size;
+            return (true, size);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _pluginLog.LogError(LogCategory, $"Failed to move file to trash: {sourceFilePath}", ex, logger);
-            return 0;
+            return (false, 0);
         }
     }
 

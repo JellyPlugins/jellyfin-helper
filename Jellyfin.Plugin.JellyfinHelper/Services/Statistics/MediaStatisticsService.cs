@@ -102,11 +102,17 @@ public class MediaStatisticsService : IMediaStatisticsService
     /// <returns>The aggregated media statistics.</returns>
     public MediaStatisticsResult CalculateStatistics()
     {
-        return CalculateStatistics(_configHelper.GetConfig(), _libraryManager.GetVirtualFolders(), OrphanProtectionSnapshot.Empty, CancellationToken.None);
+        return BuildStatistics(_configHelper.GetConfig(), _libraryManager.GetVirtualFolders(), OrphanProtectionSnapshot.Empty, null, CancellationToken.None);
     }
 
     /// <inheritdoc />
     public async Task<MediaStatisticsResult> CalculateStatisticsAsync(CancellationToken cancellationToken = default)
+        => await CalculateStatisticsCoreAsync(null, cancellationToken).ConfigureAwait(false);
+
+    internal Task<MediaStatisticsResult> CalculateStatisticsForTaskAsync(IProgress<double> progress, CancellationToken cancellationToken)
+        => CalculateStatisticsCoreAsync(progress, cancellationToken);
+
+    private async Task<MediaStatisticsResult> CalculateStatisticsCoreAsync(IProgress<double>? progress, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var config = _configHelper.GetConfig();
@@ -114,13 +120,15 @@ public class MediaStatisticsService : IMediaStatisticsService
         var protection = _arrOrphanProtection == null
             ? OrphanProtectionSnapshot.Empty
             : await _arrOrphanProtection.GetSnapshotAsync(config, libraries, cancellationToken).ConfigureAwait(false);
-        return CalculateStatistics(config, libraries, protection, cancellationToken);
+        TaskWorkProgress.Report(progress, 5);
+        return BuildStatistics(config, libraries, protection, progress, cancellationToken);
     }
 
-    private MediaStatisticsResult CalculateStatistics(
+    private MediaStatisticsResult BuildStatistics(
         PluginConfiguration scanConfig,
         List<VirtualFolderInfo> virtualFolders,
         OrphanProtectionSnapshot protection,
+        IProgress<double>? progress,
         CancellationToken cancellationToken)
     {
         var result = new MediaStatisticsResult();
@@ -156,6 +164,7 @@ public class MediaStatisticsService : IMediaStatisticsService
             userContext.WatchLookups[u.Id] = _userDataSource?.TryLoadBatch(u, distinctItems);
         }
 
+        var completedLibraries = 0;
         foreach (var vf in virtualFolders)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -234,6 +243,8 @@ public class MediaStatisticsService : IMediaStatisticsService
             {
                 result.Other.Add(libraryStats);
             }
+
+            TaskWorkProgress.Report(progress, 5 + ((90.0 * ++completedLibraries) / virtualFolders.Count));
         }
 
         result.InternalTrickplaySize = MeasureInternalTrickplaySize(cancellationToken);

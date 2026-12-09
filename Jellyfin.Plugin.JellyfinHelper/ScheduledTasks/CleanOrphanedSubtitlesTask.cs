@@ -60,6 +60,13 @@ public class CleanOrphanedSubtitlesTask : BaseLibraryCleanupTask
         string libraryPath,
         bool dryRun,
         CancellationToken cancellationToken)
+        => ProcessLocationCore(libraryPath, dryRun, null, cancellationToken);
+
+    /// <inheritdoc />
+    protected override (int Deleted, long BytesFreed) ProcessLocationWithTracking(string libraryPath, bool dryRun, CleanupTotals totals, CancellationToken cancellationToken)
+        => ProcessLocationCore(libraryPath, dryRun, totals, cancellationToken);
+
+    private (int Deleted, long BytesFreed) ProcessLocationCore(string libraryPath, bool dryRun, CleanupTotals? totals, CancellationToken cancellationToken)
     {
         var deletedCount = 0;
         long bytesFreed = 0;
@@ -105,6 +112,7 @@ public class CleanOrphanedSubtitlesTask : BaseLibraryCleanupTask
                         trashFullPath);
                     deletedCount += fileDeleted;
                     bytesFreed += fileBytes;
+                    totals?.Add(fileDeleted, fileBytes);
                 }
             }
         }
@@ -268,13 +276,13 @@ public class CleanOrphanedSubtitlesTask : BaseLibraryCleanupTask
         if (config.UseTrash)
         {
             PluginLog.LogInfo(TaskName, $"Moving orphaned subtitle to trash: {file.FullName}", Logger);
-            var size = TrashService.MoveFileToTrash(file.FullName, trashFullPath, Logger);
-            if (size <= 0)
+            var result = TrashService.MoveFileToTrashWithResult(file.FullName, trashFullPath, Logger);
+            if (!result.Success)
             {
                 return (0, 0);
             }
 
-            return (1, size);
+            return (1, result.BytesMoved);
         }
 
         PluginLog.LogInfo(TaskName, $"Deleting orphaned subtitle: {file.FullName}", Logger);
@@ -283,7 +291,18 @@ public class CleanOrphanedSubtitlesTask : BaseLibraryCleanupTask
             // Re-read file size from disk immediately before deletion to avoid
             // stale values from the earlier directory-listing snapshot (H-13).
             var subtitleInfo = new FileInfo(file.FullName);
-            var freshSize = subtitleInfo.Exists ? subtitleInfo.Length : 0;
+            if (!subtitleInfo.Exists)
+            {
+                if (Directory.Exists(file.FullName))
+                {
+                    throw new IOException("The subtitle path is a directory, not a deletable subtitle file.");
+                }
+
+                PluginLog.LogDebug(TaskName, $"Subtitle disappeared before deletion, skipping: {file.FullName}", Logger);
+                return (0, 0);
+            }
+
+            var freshSize = subtitleInfo.Length;
             File.Delete(file.FullName);
             return (1, freshSize);
         }

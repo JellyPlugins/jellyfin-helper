@@ -775,8 +775,10 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             Times.Never);
     }
 
-    [Fact]
-    public async Task RefreshAll_WarmsLinkedUsersAndIsolatesFailures()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RefreshAll_WarmsLinkedUsersAndIsolatesFailures(bool taskProgress)
     {
         var userA = Guid.NewGuid();
         var userB = Guid.NewGuid();
@@ -791,7 +793,16 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         _responses.Enqueue((HttpStatusCode.OK, ShowsJson));
         var sut = CreateService();
 
-        await sut.RefreshAllAsync(CancellationToken.None);
+        var values = new List<double>();
+        if (taskProgress)
+            await sut.RefreshAllForTaskAsync(new InlineProgress(value =>
+            {
+                values.Add(value);
+                throw new System.IO.IOException("observer unavailable");
+            }), TestContext.Current.CancellationToken);
+        else
+            await sut.RefreshAllAsync(TestContext.Current.CancellationToken);
+        if (taskProgress) Assert.Equal([5, 52.5, 100], values);
 
         // User A was warmed despite user B failing: served from cache with an empty queue
         // (the Strict handler would throw on any live fetch).
@@ -809,6 +820,11 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         cts.Cancel();
 
         await Assert.ThrowsAsync<OperationCanceledException>(() => sut.RefreshAllAsync(cts.Token));
+    }
+
+    private sealed class InlineProgress(Action<double> action) : IProgress<double>
+    {
+        public void Report(double value) => action(value);
     }
 
     [Fact]
