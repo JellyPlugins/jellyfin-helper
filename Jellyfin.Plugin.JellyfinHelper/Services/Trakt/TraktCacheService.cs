@@ -80,12 +80,16 @@ public sealed class TraktCacheService
     /// <param name="userId">The Jellyfin user id.</param>
     /// <param name="result">The result to cache.</param>
     public void SetPersonal(Guid userId, DiscoveryResult result)
+        => SetPersonalWithLease(userId, result);
+
+    internal PredictionLease SetPersonalWithLease(Guid userId, DiscoveryResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
-        StoreResult(_personal, userId, result);
+        var lease = StoreResult(_personal, userId, result);
 
         // A fresh positive result clears any backoff so the user is served immediately rather than waiting it out.
         _personalBackoffUntil.TryRemove(userId, out _);
+        return lease;
     }
 
     /// <summary>
@@ -385,7 +389,7 @@ public sealed class TraktCacheService
         }
     }
 
-    private void StoreResult(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, DiscoveryResult result)
+    private PredictionLease StoreResult(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, DiscoveryResult result)
     {
         lock (_resultGate)
         {
@@ -394,7 +398,9 @@ public sealed class TraktCacheService
                 cache.TryRemove(cache.MinBy(pair => pair.Value.StoredAtUtc).Key, out _);
             }
 
-            cache[userId] = new CacheEntry<DiscoveryResult>(result, _utcNow());
+            var entry = new CacheEntry<DiscoveryResult>(result, _utcNow());
+            cache[userId] = entry;
+            return new PredictionLease(result, entry.Id);
         }
     }
 

@@ -225,6 +225,24 @@ public sealed class LearnedScoringStrategyRobustnessTests : IDisposable
     }
 
     [Theory]
+    [InlineData("WeightLimits")]
+    [InlineData("BiasLimit")]
+    public void LegacyClampPairsCannotBePartiallyRemoved(string missing)
+    {
+        var other = missing == "WeightLimits" ? "BiasLimit" : "WeightLimits";
+        var weights = LegacyWeights();
+        weights.WeightLimits = Enumerable.Repeat(2.0, 38).ToArray();
+        weights.BiasLimit = 1.0;
+        var node = Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(weights));
+        Assert.True(node.Remove(missing));
+        Assert.NotNull(node[other]);
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(node.ToJsonString(), logger);
+        VerifyWarning(logger, "Discarding persisted weights");
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Never());
+    }
+
+    [Theory]
     [InlineData("Version")]
     [InlineData("Weights")]
     [InlineData("Bias")]

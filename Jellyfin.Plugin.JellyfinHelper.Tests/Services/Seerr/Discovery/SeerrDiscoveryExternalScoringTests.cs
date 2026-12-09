@@ -2531,12 +2531,12 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     public void RawMetadataCacheIsByteBoundedAsWellAsEntryBounded()
     {
         var service = CreateService();
-        var cache = typeof(SeerrDiscoveryService).GetMethod("CacheDetail", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        for (var id = 1; id <= 100; id++) cache.Invoke(service, ["key-" + id, new SeerrMediaDetailResponse { Id = id, Overview = new string('x', 100 * 1024) }, DateTime.UtcNow]);
+        var cache = typeof(SeerrDiscoveryService).GetMethod("CacheValidatedDetail", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (var id = 1; id <= 100; id++) cache.Invoke(service, ["key-" + id, new SeerrMediaDetailResponse { Id = id, Overview = new string('x', 100 * 1024) }, DateTime.UtcNow, null]);
         var state = service.CaptureMetadataStatistics();
         Assert.InRange(state.CachedBytes, 1, 8 * 1024 * 1024);
         Assert.InRange(state.CachedDetails, 1, 99);
-        var oversized = Assert.Throws<TargetInvocationException>(() => cache.Invoke(service, ["oversized", new SeerrMediaDetailResponse { Id = 101, Overview = new string('x', 300 * 1024) }, DateTime.UtcNow]));
+        var oversized = Assert.Throws<TargetInvocationException>(() => cache.Invoke(service, ["oversized", new SeerrMediaDetailResponse { Id = 101, Overview = new string('x', 300 * 1024) }, DateTime.UtcNow, null]));
         Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Common.ResponseTooLargeException>(oversized.InnerException);
     }
 
@@ -2968,6 +2968,40 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     }
 
     [Fact]
+    public async Task CachedOriginalRequestedStatusCannotLoseItsRequestEvidenceThroughDetailProjection()
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        _detailById[101] = """{"id":101,"posterPath":"/requested.jpg","mediaInfo":{"tmdbId":101,"mediaType":"movie","status":1,"requests":[{"status":1,"is4k":false}]}}""";
+        await service.ScoreExternalCandidatesAsync(user, [RankedCandidate(101, 0)], TestContext.Current.CancellationToken);
+        var before = _detailCalls;
+        var prediction = new DiscoveryResult { UserId = user, Recommendations = [new DiscoveryRecommendation { TmdbId = 101, MediaType = "movie", Score = .7 }] };
+        var result = await service.HydratePosterPathsAsync(user, prediction, TestContext.Current.CancellationToken);
+        Assert.Null(result.Recommendations[0].PosterPath);
+        Assert.Equal(before, _detailCalls);
+        Assert.Equal(.7, result.Recommendations[0].Score);
+    }
+
+    [Theory]
+    [InlineData("tmdbId", "999")]
+    [InlineData("mediaType", "\"tv\"")]
+    public async Task CachedOriginalNestedIdentityMismatchCannotBecomeAVerifiedPoster(string property, string value)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        _detailById[101] = "{\"id\":101,\"posterPath\":\"/wrong.jpg\",\"mediaInfo\":{\"status\":1,\"" + property + "\":" + value + "}}";
+        await service.ScoreExternalCandidatesAsync(user, [RankedCandidate(101, 0)], TestContext.Current.CancellationToken);
+        var before = _detailCalls;
+        var prediction = new DiscoveryResult { UserId = user, Recommendations = [new DiscoveryRecommendation { TmdbId = 101, MediaType = "movie", Score = .7 }] };
+        var result = await service.HydratePosterPathsAsync(user, prediction, TestContext.Current.CancellationToken);
+        Assert.Null(result.Recommendations[0].PosterPath);
+        Assert.Equal(before + 1, _detailCalls);
+        Assert.Equal(.7, result.Recommendations[0].Score);
+    }
+
+    [Fact]
     public async Task PosterHydrationRejectsNullPredictionBeforeReadingConfiguration()
     {
         await Assert.ThrowsAsync<ArgumentNullException>(() => CreateService().HydratePosterPathsAsync(Guid.NewGuid(), null!, TestContext.Current.CancellationToken));
@@ -3222,15 +3256,15 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     public void LateOlderDetailResponseCannotOverwriteANewerCachedSynopsis()
     {
         var service = CreateService();
-        var cache = typeof(SeerrDiscoveryService).GetMethod("CacheDetail", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var cache = typeof(SeerrDiscoveryService).GetMethod("CacheValidatedDetail", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var read = typeof(SeerrDiscoveryService).GetMethod("CachedDetail", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var now = DateTime.UtcNow;
-        cache.Invoke(service, ["same-key", new SeerrMediaDetailResponse { Id = 100, Overview = "new" }, now]);
-        cache.Invoke(service, ["same-key", new SeerrMediaDetailResponse { Id = 100, Overview = "old" }, now.AddMinutes(-1)]);
+        cache.Invoke(service, ["same-key", new SeerrMediaDetailResponse { Id = 100, Overview = "new" }, now, null]);
+        cache.Invoke(service, ["same-key", new SeerrMediaDetailResponse { Id = 100, Overview = "old" }, now.AddMinutes(-1), null]);
         var entry = read.Invoke(service, ["same-key"])!;
         var detail = (SeerrMediaDetailResponse)entry.GetType().GetProperty("Detail")!.GetValue(entry)!;
         Assert.Equal("new", detail.Overview);
-        cache.Invoke(service, ["same-key", new SeerrMediaDetailResponse { Id = 100, Overview = "newer" }, now.AddSeconds(1)]);
+        cache.Invoke(service, ["same-key", new SeerrMediaDetailResponse { Id = 100, Overview = "newer" }, now.AddSeconds(1), null]);
         entry = read.Invoke(service, ["same-key"])!;
         Assert.Equal("newer", ((SeerrMediaDetailResponse)entry!.GetType().GetProperty("Detail")!.GetValue(entry)!).Overview);
     }

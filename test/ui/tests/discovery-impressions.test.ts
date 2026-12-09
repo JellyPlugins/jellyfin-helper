@@ -429,6 +429,108 @@ describe('Discovery delivery-bound impressions', () => {
     expect(posts()).toHaveLength(1);
   });
 
+  test.each(['renew', 'retry'])('a replacement observer retains its pending impression interest for %s', async action => {
+    render(FIRST);
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    const pending: { reject: (error: unknown) => void }[] = [];
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      if (options.type === 'POST') return new Promise((_resolve, reject) => pending.push({ reject }));
+      return options.url === '/JellyfinHelper/Discovery/My' ? Promise.resolve(freshDelivery()) : response;
+    };
+    await show();
+    ui.observeVisibleDiscoveryCards(host);
+    await show();
+    expect(posts()).toHaveLength(1);
+    pending[0].reject({ status: action === 'renew' ? 400 : 503 });
+    await flush();
+    if (action === 'renew') {
+      expect(calls.filter(call => call.method === 'GET' && call.url === '/JellyfinHelper/Discovery/My')).toHaveLength(1);
+      expect((host.querySelector('.jfh-discovery-card') as any)._jfhDeliveryId).toBe(SECOND);
+    } else {
+      expect(calls.filter(call => call.method === 'GET')).toHaveLength(0);
+      await show();
+      expect(posts()).toHaveLength(2);
+      const observerCount = VisibilityObserver.instances.length;
+      pending[1].reject({ status: 503 });
+      await flush();
+      vi.advanceTimersByTime(1);
+      await flush();
+      expect(posts()).toHaveLength(2);
+      expect(VisibilityObserver.instances).toHaveLength(observerCount);
+    }
+  });
+
+  test.each(['trakt', 'trending'])('a %s delivery renewal shares its current foreground GET', async source => {
+    const gridHost = await mountTabs();
+    switchTab(source);
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt' + (source === 'trending' ? '/Trending' : '');
+    const pending = deferGets(endpoint);
+    const load = source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
+    load(gridHost, true);
+    const expired = { ...freshDelivery(), DeliveryId: FIRST, DeliveryExpiresAtUtc: new Date(Date.now() - 1).toISOString(),
+      Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] };
+    ui.renderCards(gridHost, expired);
+    await show();
+    expect(pending).toHaveLength(1);
+    const fresh = { ...expired, DeliveryId: SECOND, DeliveryExpiresAtUtc: new Date(Date.now() + 300_000).toISOString() };
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: fresh } : fresh);
+    await flush();
+    expect((gridHost.querySelector('[data-tmdb="4"]') as any)._jfhDeliveryId).toBe(SECOND);
+    expect(gridHost.querySelector('.jfh-discovery-error')).toBeNull();
+  });
+
+  test('an interested replacement retries a multi-card batch only once', async () => {
+    render(FIRST, [1, 2]);
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    const pending: ((error: unknown) => void)[] = [];
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.type === 'POST' ? new Promise((_resolve, reject) => pending.push(reject)) : response;
+    };
+    await show();
+    ui.observeVisibleDiscoveryCards(host);
+    await show();
+    pending[0]({ status: 503 });
+    await flush();
+    await show();
+    expect(posts()).toHaveLength(2);
+    expect((posts()[1].body as any).Items).toHaveLength(2);
+    ui.observeVisibleDiscoveryCards(host);
+    await show();
+    const observerCount = VisibilityObserver.instances.length;
+    pending[1]({ status: 503 });
+    await flush();
+    expect(VisibilityObserver.instances).toHaveLength(observerCount);
+    expect(posts()).toHaveLength(2);
+  });
+
+  test.each([[400, 'source'], [503, 'source'], [400, 'delivery'], [503, 'delivery']])('a pending %s failure cannot renew or retry another %s', async (status, boundary) => {
+    const gridHost = await mountTabs();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    const pending: ((error: unknown) => void)[] = [];
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.type === 'POST' ? new Promise((_resolve, reject) => pending.push(reject)) : response;
+    };
+    await show();
+    ui.observeVisibleDiscoveryCards(gridHost);
+    await show();
+    if (boundary === 'source') switchTab('trakt');
+    else ui.renderCards(gridHost, freshDelivery());
+    await flush();
+    const observerCount = VisibilityObserver.instances.length;
+    const callCount = calls.length;
+    pending[0]({ status });
+    await flush();
+    expect(VisibilityObserver.instances).toHaveLength(observerCount);
+    expect(calls).toHaveLength(callCount);
+    expect((gridHost.querySelector('.jfh-discovery-card') as any)._jfhDeliveryId).toBe(SECOND);
+  });
+
   test('immediate reconciliation transfers focus without invoking an earlier view refill', async () => {
     render(FIRST, [1, 4]);
     const client = (globalThis as any).ApiClient;

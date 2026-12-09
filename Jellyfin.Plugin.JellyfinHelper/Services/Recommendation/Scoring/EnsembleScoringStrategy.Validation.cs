@@ -1430,8 +1430,8 @@ public sealed partial class EnsembleScoringStrategy
 
     private void TryLoadAcceptedModel()
     {
-        var bundle = new AcceptedModelStore(_statePath, _logger).Read(out _supersededCheckpoint);
-        _lastKnownAcceptedRevision = bundle?.Revision ?? _supersededCheckpoint?.Revision ?? 0;
+        var bundle = new AcceptedModelStore(_statePath, _logger).Read(out _supersededCheckpoint, out var receiptRevision);
+        _lastKnownAcceptedRevision = receiptRevision;
         if (bundle is null)
         {
             if (_supersededCheckpoint is not null)
@@ -1629,8 +1629,15 @@ public sealed partial class EnsembleScoringStrategy
         }
 
         // Diagnostics belong to one exact model revision; cumulative protection receipts do not.
-        if (assessment.AcceptedModelRevision != (_acceptedBundle?.Revision ?? 0))
+        if (assessment.ModelRetired || assessment.AcceptedModelRevision != (_acceptedBundle?.Revision ?? 0))
         {
+            return;
+        }
+
+        if (!DiagnosticsMatchAcceptedBundle(assessment.Decision))
+        {
+            _lastAdmission = null;
+            _metricsHistory.Clear();
             return;
         }
 
@@ -1640,6 +1647,20 @@ public sealed partial class EnsembleScoringStrategy
             _metricsHistory.Clear();
             _metricsHistory.AddRange(assessment.MetricsHistory.TakeLast(10));
         }
+    }
+
+    private bool DiagnosticsMatchAcceptedBundle(AdmissionDecision? decision)
+    {
+        if (decision?.Reason != "ProvisionalFixedMixtureRefresh")
+        {
+            return true;
+        }
+
+        return _acceptedBundle is { IsProvisional: true } bundle
+            && decision.Candidate == bundle.Mixture
+            && decision.ProvisionalServing?.SelectedCalibration is { } selected
+            && bundle.CalibrationLoss.Equals(selected.MixtureLoss)
+            && bundle.CalibrationTitleCount == selected.Titles;
     }
 
     private void MergeAssessmentReceipts(ModelTrainingAssessment assessment)

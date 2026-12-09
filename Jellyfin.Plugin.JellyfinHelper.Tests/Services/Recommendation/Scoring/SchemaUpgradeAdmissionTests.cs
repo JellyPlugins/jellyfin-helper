@@ -416,7 +416,11 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             case "missing-both": trace.AsObject().Remove("FrozenIncumbentMixture"); trace.AsObject().Remove("FrozenIncumbentCalibration"); break;
             case "missing-mixture": trace.AsObject().Remove("FrozenIncumbentMixture"); break;
             case "missing-calibration": trace.AsObject().Remove("FrozenIncumbentCalibration"); break;
-            case "non-improvement": trace["FrozenIncumbentCalibration"]!["MixtureLoss"] = .5; trace["SelectedCalibration"]!["MixtureLoss"] = .5; break;
+            case "non-improvement":
+                var incumbentLoss = trace["FrozenIncumbentCalibration"]!["IncumbentLoss"]!.GetValue<double>();
+                trace["FrozenIncumbentCalibration"]!["MixtureLoss"] = incumbentLoss;
+                trace["SelectedCalibration"]!["MixtureLoss"] = incumbentLoss;
+                break;
             case "mismatching-candidate": decision["Candidate"]!["Learned"] = .65; break;
             case "mismatching-selected": trace["SelectedCalibration"]!["MixtureLoss"] = .5; break;
             case "unsafe-ranking": trace["FrozenIncumbentCalibration"]!["RankingSafe"] = false; trace["SelectedCalibration"]!["RankingSafe"] = false; break;
@@ -439,6 +443,17 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             Assert.True(measured.MixtureLoss < measured.IncumbentLoss - 1e-12);
             Assert.True(measured.MixtureLoss <= measured.HeuristicLoss);
             Assert.True(measured.LearnedLoss <= EnsembleScoringStrategy.ValidationLossCeiling);
+        }
+
+        if (fault == "non-improvement")
+        {
+            var measured = trace["FrozenIncumbentCalibration"]!.Deserialize<EnsembleAdmissionEvaluator.ServingCalibration>()!;
+            Assert.True(JsonNode.DeepEquals(trace["FrozenIncumbentCalibration"], trace["SelectedCalibration"]));
+            Assert.True(measured.RankingSafe);
+            Assert.Equal(measured.IncumbentLoss, measured.MixtureLoss);
+            Assert.True(measured.MixtureLoss <= measured.HeuristicLoss);
+            Assert.True(measured.LearnedLoss <= EnsembleScoringStrategy.ValidationLossCeiling);
+            Assert.True(measured.MixtureLoss <= EnsembleScoringStrategy.ValidationLossCeiling);
         }
 
         File.WriteAllText(path, assessment.ToJsonString());
@@ -873,10 +888,11 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public void UnknownPolicyPreservesSpentReceiptsButRequiresFreshIndependentRecovery(bool previousParameterSchema, bool damagedLedger)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public void UnknownPolicyPreservesSpentReceiptsButRequiresFreshIndependentRecovery(bool previousParameterSchema, bool damagedLedger, bool missingAssessment)
     {
         var statePath = Path.Join(_directory, "unknown-policy-recovery.json");
         if (previousParameterSchema)
@@ -894,8 +910,16 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         var path = AcceptedModelStore.GetBundlePath(statePath)!;
         var json = JsonNode.Parse(File.ReadAllText(path))!;
         json["ProvisionalOperatingPolicyVersion"] = 99;
+        if (missingAssessment)
+        {
+            previous.Revision = 8;
+            json["Revision"] = 8;
+            File.Delete(statePath + ".assessment.json");
+        }
+
         File.WriteAllText(path, json.ToJsonString());
-        Assert.Null(store.Read(out var superseded));
+        Assert.Null(store.Read(out var superseded, out var knownRevision));
+        Assert.Equal(previous.Revision, knownRevision);
         Assert.Null(superseded);
         if (damagedLedger)
         {
@@ -928,6 +952,84 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         Assert.True(replacement.Revision > previous.Revision);
         Assert.True(spent.IsSubsetOf(store.ReadSpentAcceptanceIds(replacement)));
         Assert.NotEmpty(replacement.AcceptanceObservationIds);
+    }
+
+    [Theory]
+    [InlineData("mixture")]
+    [InlineData("loss")]
+    [InlineData("titles")]
+    public void SameRevisionJournalCannotReplaceTheBundlesActualFixedRefreshDiagnostics(string mismatch)
+    {
+        var statePath = Path.Join(_directory, "same-revision-mismatched-diagnostics.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath))
+        {
+            Assert.True(seed.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken));
+        }
+
+        var bundle = new AcceptedModelStore(statePath).Read()!;
+        var before = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
+        var journalPath = statePath + ".assessment.json";
+        var journal = JsonNode.Parse(File.ReadAllText(journalPath))!;
+        var decision = journal["Decision"]!;
+        if (mismatch == "mixture")
+        {
+            decision["Candidate"]!["Learned"] = bundle.Mixture.Learned - .01;
+            decision["ProvisionalServing"]!["FrozenIncumbentMixture"]!["Learned"] = bundle.Mixture.Learned - .01;
+        }
+        else
+        {
+            var property = mismatch == "loss" ? "MixtureLoss" : "Titles";
+            decision["ProvisionalServing"]!["SelectedCalibration"]![property] = mismatch == "loss"
+                ? JsonValue.Create(bundle.CalibrationLoss / 2)
+                : JsonValue.Create(bundle.CalibrationTitleCount + 1);
+            decision["ProvisionalServing"]!["FrozenIncumbentCalibration"]![property] = decision["ProvisionalServing"]!["SelectedCalibration"]![property]!.DeepClone();
+            if (mismatch == "titles")
+            {
+                decision["ProvisionalServing"]!["AttemptedCalibration"]![property] = bundle.CalibrationTitleCount + 1;
+                decision["ProvisionalServing"]!["MaturityTargetCalibration"]![property] = bundle.CalibrationTitleCount + 1;
+            }
+        }
+
+        File.WriteAllText(journalPath, journal.ToJsonString());
+        Assert.NotNull(EnsembleScoringStrategy.ReadAssessment(journalPath, true));
+        using var restarted = Create(statePath);
+        Assert.Null(restarted.GetDiagnosticsSnapshot().ProvisionalCalibrationLoss);
+        Assert.Equal(bundle.Mixture.Alpha, restarted.GetDiagnosticsSnapshot().EffectiveAlpha);
+        Assert.Equal(before, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
+    }
+
+    [Fact]
+    public void RetirementJournalWithAnOldCompletedDecisionCannotAdvertiseRemovedModelCalibration()
+    {
+        var statePath = Path.Join(_directory, "retirement-stale-diag.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath))
+        {
+            Assert.True(seed.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken));
+        }
+
+        var bundle = new AcceptedModelStore(statePath).Read()!;
+        var journalPath = statePath + ".assessment.json";
+        var journal = JsonNode.Parse(File.ReadAllText(journalPath))!;
+        journal["ModelRetired"] = true;
+        journal["RetiredAtUtc"] = bundle.TrainedAtUtc.AddDays(1);
+        journal["AcceptedModelRevision"] = 0;
+        File.WriteAllText(journalPath, journal.ToJsonString());
+        File.Delete(AcceptedModelStore.GetBundlePath(statePath)!);
+        using var retired = Create(statePath);
+        Assert.Null(retired.GetDiagnosticsSnapshot().ProvisionalCalibrationLoss);
+        Assert.NotEqual("ProvisionalFixedMixtureRefresh", retired.LastAdmission?.Reason);
+    }
+
+    [Fact]
+    public void ACompletedMetricOnlyPassClearsEarlierCalibrationCheckpointEvidence()
+    {
+        var fit = CurrentRows(12, 4);
+        var calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        var strategy = new LearnedScoringStrategy();
+        Assert.True(strategy.TrainWithCalibration(fit, calibration, ReferenceTime));
+        Assert.NotNull(strategy.GetFinalCalibrationResult());
+        Assert.True(strategy.Train(fit));
+        Assert.Null(strategy.GetFinalCalibrationResult());
     }
 
     [Theory]

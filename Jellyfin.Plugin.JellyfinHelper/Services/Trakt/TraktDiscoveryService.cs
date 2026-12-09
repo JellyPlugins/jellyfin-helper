@@ -153,7 +153,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // others; each caller still observes its own cancellation on the WaitAsync below.
         cancellationToken.ThrowIfCancellationRequested();
 
-        Task<DiscoveryResult?> fetch;
+        Task<PersonalScoredResult?> fetch;
         lock (_personalFlightLock)
         {
             // Reuse only an in-flight (not completed) task; start one otherwise. GetOrAdd could run the factory
@@ -186,13 +186,14 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         var result = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
-        if (result is not null && !await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false))
+        if (result is not null && (!await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false)
+            || !_cache.IsCurrentPrediction(userId, personal: true, result.Lease, CacheTtl)))
         {
-            _cache.InvalidatePrediction(userId, personal: true, result);
+            _cache.InvalidatePrediction(userId, personal: true, result.Lease);
             return null;
         }
 
-        return result;
+        return result?.Response;
     }
 
     // Clears the flight's slot and disposes its cancellation source once the shared task settles, mirroring the
@@ -200,7 +201,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // waiter that cancels never strands the fetch or lets a later caller spawn a second live fetch. Everything
     // touching flightCts (this dispose and InvalidatePersonal's cancel) runs under _personalFlightLock, so a
     // cancel never hits a disposed source; the ReferenceEquals guard leaves a replacement slot untouched.
-    private void WirePersonalFlightCleanup(Guid userId, Task<DiscoveryResult?> fetch, CancellationTokenSource flightCts, Guid reservation)
+    private void WirePersonalFlightCleanup(Guid userId, Task<PersonalScoredResult?> fetch, CancellationTokenSource flightCts, Guid reservation)
     {
         _ = fetch.ContinueWith(
             _ =>
@@ -227,14 +228,16 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // to cancel the flight, so a cancel cannot land between the check and the write. The lock is reentrant, so a
     // synchronously-completing fetch that writes while GetPersonalAsync still holds the lock is fine. Logging is
     // intentionally not guarded: an outcome line is always recorded.
-    private void CachePersonalIfValid(Guid userId, CancellationTokenSource flightCts, DiscoveryResult result)
+    private TraktCacheService.PredictionLease? CachePersonalIfValid(Guid userId, CancellationTokenSource flightCts, DiscoveryResult result)
     {
         lock (_personalFlightLock)
         {
             if (!flightCts.IsCancellationRequested)
             {
-                _cache.SetPersonal(userId, result);
+                return _cache.SetPersonalWithLease(userId, result);
             }
+
+            return null;
         }
     }
 
@@ -277,7 +280,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // pending write. A non-fatal fault or the timeout degrades to null for every waiter (never a 500) and marks a
     // short failure backoff (unless the flight was cancelled, so a re-linked user is not suppressed).
     // Explicit local deferrals are not failures and retain only their own retry deadline.
-    private async Task<DiscoveryResult?> FetchAndScorePersonalAsync(Guid userId, PluginConfiguration config, CancellationTokenSource flightCts)
+    private async Task<PersonalScoredResult?> FetchAndScorePersonalAsync(Guid userId, PluginConfiguration config, CancellationTokenSource flightCts)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(flightCts.Token);
         linked.CancelAfter(PersonalFetchTimeout);
@@ -302,7 +305,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
     }
 
-    private async Task<DiscoveryResult?> FetchAndScorePersonalCoreAsync(Guid userId, PluginConfiguration config, CancellationTokenSource flightCts, CancellationToken cancellationToken)
+    private async Task<PersonalScoredResult?> FetchAndScorePersonalCoreAsync(Guid userId, PluginConfiguration config, CancellationTokenSource flightCts, CancellationToken cancellationToken)
     {
         // Resolve this user's personal source from the official Trakt plugin's token (strictly read-only;
         // the sole Trakt source). Resolution is per user, not cached globally.
@@ -379,10 +382,15 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 return null;
             }
 
-            CachePersonalIfValid(userId, flightCts, result);
+            var lease = CachePersonalIfValid(userId, flightCts, result);
+            if (lease is null)
+            {
+                return null;
+            }
+
             var filtered = _discoveryService.FilterConsumedItems(userId, result);
             LogPersonalOutcome(userId, startedAt, candidates.Count, filtered.Recommendations.Count, "ok");
-            return filtered;
+            return new PersonalScoredResult(filtered, lease);
         }
 
         // Scoring returned nothing. This is ambiguous: it can mean every candidate was already owned, but also
@@ -1041,8 +1049,10 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         internal bool Succeeded => IsSuccessful(Status);
     }
 
+    private sealed record PersonalScoredResult(DiscoveryResult Response, TraktCacheService.PredictionLease Lease);
+
     // A personal single-flight slot: the shared fetch task plus the cancellation source that represents its
     // validity. Invalidation (switch-off or unlink on a concurrent call) cancels the source, so the surviving
     // fetch sees cancellation and skips its stale cache/backoff write without depending on slot-publish timing.
-    private sealed record PersonalFlight(CancellationTokenSource Cts, Task<DiscoveryResult?> Task);
+    private sealed record PersonalFlight(CancellationTokenSource Cts, Task<PersonalScoredResult?> Task);
 }

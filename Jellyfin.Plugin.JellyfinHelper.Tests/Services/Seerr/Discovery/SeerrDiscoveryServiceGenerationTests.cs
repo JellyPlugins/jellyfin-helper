@@ -1300,7 +1300,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         var type = typeof(SeerrDiscoveryService);
         var baseUri = new Uri("https://seerr.example.com/");
         var key = (string)type.GetMethod("MetadataCacheKey", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [baseUri, "test-api-key", "api/v1/movie/123"])!;
-        type.GetMethod("CacheDetail", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_sut, [key, new SeerrMediaDetailResponse { Id = 999 }, DateTime.UtcNow]);
+        type.GetMethod("CacheValidatedDetail", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_sut, [key, new SeerrMediaDetailResponse { Id = 999 }, DateTime.UtcNow, null]);
         var candidate = new TmdbDiscoverItem { Id = 123 };
         using var client = new HttpClient(_handler, disposeHandler: false);
         var enrich = type.GetMethod("EnrichCandidateWithMetadataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;

@@ -549,7 +549,6 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         bool wasWarm;
         lock (_syncRoot)
         {
-            _lastFinalCalibration = null;
             imputationMeans = CopyOptional(_imputationMeans);
             wasWarm = _hasTrainedWeights;
         }
@@ -566,6 +565,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
 
         lock (_syncRoot)
         {
+            _lastFinalCalibration = null;
             // Use a varying seed based on training generation to avoid always placing
             // the same examples in validation. Still deterministic per generation.
             var rng = new Random(42 + _trainingGeneration);

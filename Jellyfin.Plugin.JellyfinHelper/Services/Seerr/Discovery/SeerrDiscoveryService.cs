@@ -3239,7 +3239,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 {
                     var candidate = new TmdbDiscoverItem { Id = item.TmdbId, MediaType = item.MediaType };
                     var cached = CachedDetail(MetadataCacheKey(credentials.BaseUri, credentials.ApiKey, MetadataPath(candidate, language)));
-                    var status = cached is null ? default : SeerrTitleStatus.Parse(JsonSerializer.Serialize(cached.Detail), item.TmdbId, item.MediaType);
+                    var status = cached?.ValidatedStatus ?? default;
                     if (status.PosterPath is null)
                     {
                         status = await FetchTitleStatusAsync(client, credentials.BaseUri, credentials.ApiKey, item.TmdbId, item.MediaType, cancellationToken, budget.Token).ConfigureAwait(false);
@@ -4924,16 +4924,19 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             request.Options.Set(ProviderRequestCoordinator.CallerCancellationKey, CancellationToken.None);
             using var response = await input.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
-            var detail = await HttpResponseReader.ReadJsonAsync<SeerrMediaDetailResponse>(response.Content, JsonOptions, timeout.Token).ConfigureAwait(false);
+            using var document = await HttpResponseReader.ReadJsonAsync<JsonDocument>(response.Content, JsonOptions, timeout.Token).ConfigureAwait(false);
+            var detail = document?.RootElement.Deserialize<SeerrMediaDetailResponse>(JsonOptions);
             if (detail is null || detail.Id != input.ExpectedId)
             {
                 throw new JsonException("Provider detail does not identify the requested title.");
             }
 
             var acquired = DateTime.UtcNow;
+            var mediaType = input.MediaPath.StartsWith("api/v1/tv/", StringComparison.OrdinalIgnoreCase) ? "tv" : MediaTypeMovie;
+            var status = SeerrTitleStatus.Parse(document!.RootElement.GetRawText(), input.ExpectedId, mediaType);
             try
             {
-                CacheDetail(input.CacheKey, detail, acquired);
+                CacheValidatedDetail(input.CacheKey, detail, acquired, status);
             }
             catch (ResponseTooLargeException)
             {
@@ -5074,9 +5077,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
     }
 
-    private void CacheDetail(string key, SeerrMediaDetailResponse detail, DateTime acquiredAtUtc)
+    private void CacheValidatedDetail(string key, SeerrMediaDetailResponse detail, DateTime acquiredAtUtc, SeerrTitleStatus? status)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(detail, DetailCacheOptions).Length + Encoding.UTF8.GetByteCount(key);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(detail, DetailCacheOptions).Length
+            + (status is null ? 0 : JsonSerializer.SerializeToUtf8Bytes(status, DetailCacheOptions).Length) + Encoding.UTF8.GetByteCount(key);
         if (bytes > MaximumDetailEntryBytes)
         {
             throw new ResponseTooLargeException();
@@ -5098,7 +5102,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 _detailBytes.Remove(oldest);
             }
 
-            _metadataCache[key] = new CachedMediaDetail(detail, acquiredAtUtc.Add(SeerrUserCacheTtl));
+            _metadataCache[key] = new CachedMediaDetail(detail, acquiredAtUtc.Add(SeerrUserCacheTtl)) { ValidatedStatus = status };
             _detailBytes[key] = bytes;
             _detailCacheBytes = remainingBytes + bytes;
         }
@@ -5541,7 +5545,10 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private sealed record ExclusionCommitStamp(string ArrScope, string? SeerrScope, string? Language, bool TraktAvailable, long? LibraryEpoch, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Metadata, HashSet<(int TmdbId, string MediaType)> ArrExclusions);
 
-    private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc);
+    private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc)
+    {
+        internal SeerrTitleStatus? ValidatedStatus { get; init; }
+    }
 
     private sealed record MetadataRequestContext(string? Language, Func<bool> BeginRequest, Action ReleaseUndispatched, Action ClaimReservation, Action ReleaseReservation, Func<bool> BeginJoinedTransport);
 

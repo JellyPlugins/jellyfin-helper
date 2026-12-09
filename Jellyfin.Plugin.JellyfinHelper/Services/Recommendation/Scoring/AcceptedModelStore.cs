@@ -65,11 +65,21 @@ internal sealed class AcceptedModelStore
     /// <param name="superseded">Only a validated schema and reuse receipt, never an old predictor.</param>
     /// <returns>The current compatible bundle, or null when fresh parameters are required.</returns>
     internal AcceptedModelBundle? Read(out SupersededCheckpoint? superseded)
+        => Read(out superseded, out _);
+
+    /// <summary>Returns the validated identity-receipt revision independently of predictor compatibility.</summary>
+    /// <param name="superseded">An intact schema-replacement receipt, never serving permission.</param>
+    /// <param name="receiptRevision">The trusted revision, including unsupported operating policies.</param>
+    /// <returns>The compatible predictor, or null when only its protection receipts can be recovered.</returns>
+    internal AcceptedModelBundle? Read(out SupersededCheckpoint? superseded, out long receiptRevision)
     {
         superseded = null;
+        receiptRevision = 0;
         try
         {
             var bundle = ReadStoredBundle(out var intactPreviousSchema);
+            ValidateStoredReceipt(bundle);
+            receiptRevision = bundle?.Revision ?? 0;
             if (bundle is null || Valid(bundle))
             {
                 return bundle;

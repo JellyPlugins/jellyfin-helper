@@ -1636,6 +1636,26 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             e.Level == "INFO" && e.Message.Contains("source lost before shows fetch", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ColdPersonalSourceRevocationInvalidatesTheStoredLeaseRatherThanItsFilteredClone(bool replacement)
+    {
+        var user = Guid.NewGuid();
+        var original = Scored(user, (11, "movie", "Original"));
+        var newer = Scored(user, (22, "movie", "Replacement"));
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>())).ReturnsAsync(original);
+        _discovery.Setup(value => value.FilterConsumedItems(user, original)).Returns(() =>
+        {
+            _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns(new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken("changed-source", FarFuture));
+            if (replacement) _cache.SetPersonal(user, newer);
+            return original.Clone();
+        });
+        EnqueuePersonalPages();
+        Assert.Null(await CreateService().GetPersonalAsync(user, TestContext.Current.CancellationToken));
+        Assert.Same(replacement ? newer : null, _cache.GetPersonal(user, TimeSpan.FromHours(12)));
+    }
+
     [Fact]
     public async Task GetTrending_ScoringReturnsNull_LogsDebugAndServesNull()
     {
