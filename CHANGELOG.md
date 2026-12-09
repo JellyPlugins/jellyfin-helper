@@ -16,10 +16,11 @@ and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin
 ### Fixed
 
 - **Discovery tab changes keep responses and impressions tied to their original view.** Late responses cannot replace another tab's cards, and stale impression callbacks cannot refresh a different source. Delivery validation remains enforced.
+- **Model-state warnings keep personal file paths out of logs.** Oversized state files and load/save failures still report their warning category, size limit or numeric error code without exposing personal paths or raw exception payloads.
 
 ### Tests
 
-- Regression tests cover helpful and harmful fixed-mixture refreshes, trust and evidence boundaries, old snapshot compatibility, persistence and replay, plus tab/page response races and delivery renewal. Final verification results are reported separately; no live recommendation-quality improvement is claimed.
+- Regression tests cover helpful and harmful fixed-mixture refreshes, trust and evidence boundaries, old snapshot compatibility, persistence and replay, model-state log privacy, plus tab/page response races and delivery renewal. Final verification results are reported separately; no live recommendation-quality improvement is claimed.
 
 ## [3.1.1.3] - 2026-12-08
 

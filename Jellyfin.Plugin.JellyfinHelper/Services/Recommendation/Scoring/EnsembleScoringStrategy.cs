@@ -1496,9 +1496,8 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
         if (new FileInfo(_statePath).Length > MaxStateFileSizeBytes)
         {
             _logger?.LogWarning(
-                "EnsembleScoringStrategy: State file exceeds {LimitMB}MB ({Path}). Skipping load.",
-                MaxStateFileSizeBytes / (1024 * 1024),
-                _statePath);
+                "EnsembleScoringStrategy: State file exceeds {LimitMB}MB. Skipping load.",
+                MaxStateFileSizeBytes / (1024 * 1024));
             return;
         }
 
@@ -1533,18 +1532,24 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
         catch (IOException ex)
         {
             // Graceful fallback to defaults on I/O error - log for diagnostics
-            _logger?.LogWarning(ex, "EnsembleScoringStrategy: Failed to load state");
+            LogStateFailure("load state", "I/O", ex.HResult);
         }
         catch (UnauthorizedAccessException ex)
         {
             // Graceful fallback to defaults on access denied - log for diagnostics
-            _logger?.LogWarning(ex, "EnsembleScoringStrategy: Failed to load state (access denied)");
+            LogStateFailure("load state", "access denied", ex.HResult);
         }
         catch (JsonException ex)
         {
             // Graceful fallback to defaults on parse error - log for diagnostics
-            _logger?.LogWarning(ex, "EnsembleScoringStrategy: Failed to parse state");
+            LogStateFailure("parse state", "JSON", ex.HResult);
         }
+    }
+
+    private void LogStateFailure(string operation, string category, int errorCode)
+    {
+        // Exceptions can contain personal state paths or JSON field names; log only fixed categories and numeric error codes.
+        _logger?.LogWarning("EnsembleScoringStrategy: Failed to {Operation} ({Category}, error {ErrorCode})", operation, category, errorCode);
     }
 
     /// <summary>
@@ -1683,17 +1688,17 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
         catch (IOException ex)
         {
             // Non-critical - log for diagnostics but don't fail
-            _logger?.LogWarning(ex, "EnsembleScoringStrategy: Failed to save state");
+            LogStateFailure("save state", "I/O", ex.HResult);
         }
         catch (UnauthorizedAccessException ex)
         {
             // Non-critical - log for diagnostics but don't fail
-            _logger?.LogWarning(ex, "EnsembleScoringStrategy: Failed to save state (access denied)");
+            LogStateFailure("save state", "access denied", ex.HResult);
         }
         catch (JsonException ex)
         {
             // Non-critical - log for diagnostics but don't fail
-            _logger?.LogWarning(ex, "EnsembleScoringStrategy: Failed to serialize state");
+            LogStateFailure("serialize state", "JSON", ex.HResult);
         }
     }
 

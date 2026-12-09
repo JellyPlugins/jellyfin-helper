@@ -28,7 +28,7 @@
     // Remounts render instantly from the last good payload for the same user; mutations
     // and 403s clear it. A silent background refetch keeps it fresh, so there is no TTL.
     var _discoveryResultCache = null;
-    var _backgroundRefreshInFlight = false;
+    var _backgroundRefreshInFlight = null;
     // Bumped on every mutation and on user change; a fetch captures it at start
     // and its result is discarded if the generation moved on while it was away.
     var _discoveryGeneration = 0;
@@ -406,7 +406,7 @@
         _traktProbeResult = null;
         _trendingPreloadInFlight = false;
         _ownFetchPromise = null;
-        _backgroundRefreshInFlight = false;
+        _backgroundRefreshInFlight = null;
         // Any GET already in flight predates this invalidation and must not
         // commit its (now stale) result.
         _discoveryGeneration++;
@@ -486,7 +486,7 @@
             })
             .finally(function () {
                 if (_backgroundRefreshInFlight === request) {
-                    _backgroundRefreshInFlight = false;
+                    _backgroundRefreshInFlight = null;
                 }
             });
     }
@@ -1218,24 +1218,7 @@
                     deliveries.get(item.deliveryId).push(item);
                 }
                 for (const [deliveryId, items] of deliveries) {
-                    request.client.ajax({
-                        type: 'POST', url: request.client.getUrl(API_URL + '/Impressions'),
-                        contentType: 'application/json',
-                        data: JSON.stringify({ DeliveryId: deliveryId, Items: items.map(function (item) { return { TmdbId: item.id, MediaType: item.type }; }) })
-                    }).then(function (result) {
-                        if (result?.Success === false || !ownsObservation()) return;
-                        for (var item of items) {
-                            if (item.card._jfhDeliveryId === deliveryId) _reportedImpressions.set(item.card, deliveryId);
-                        }
-                    }, function (error) {
-                        if (error?.status !== 400 || !isSameDiscoverySession(request)) return;
-                        rememberInvalidDiscoveryDelivery(deliveryId);
-                        if (ownsObservation()
-                            && items.some(function (item) { return grid.contains(item.card) && item.card._jfhDeliveryId === deliveryId; })) {
-                            refreshDiscoveryDelivery(container, request);
-                        }
-                        // Failed feedback writes do not claim an impression; a later render can retry.
-                    });
+                    postDiscoveryImpressionBatch(container, grid, request, ownsObservation, deliveryId, items);
                 }
             }, 0);
         }, { threshold: 0.5 });
@@ -1253,6 +1236,27 @@
             if (owner) owners.add(owner);
         }
         for (const owner of owners) observeVisibleDiscoveryCards(owner);
+    }
+
+    function postDiscoveryImpressionBatch(container, grid, request, ownsObservation, deliveryId, items) {
+        request.client.ajax({
+            type: 'POST', url: request.client.getUrl(API_URL + '/Impressions'),
+            contentType: 'application/json',
+            data: JSON.stringify({ DeliveryId: deliveryId, Items: items.map(function (item) { return { TmdbId: item.id, MediaType: item.type }; }) })
+        }).then(function (result) {
+            if (result?.Success === false || !ownsObservation()) return;
+            for (var item of items) {
+                if (item.card._jfhDeliveryId === deliveryId) _reportedImpressions.set(item.card, deliveryId);
+            }
+        }, function (error) {
+            if (error?.status !== 400 || !isSameDiscoverySession(request)) return;
+            rememberInvalidDiscoveryDelivery(deliveryId);
+            if (ownsObservation()
+                && items.some(function (item) { return grid.contains(item.card) && item.card._jfhDeliveryId === deliveryId; })) {
+                refreshDiscoveryDelivery(container, request);
+            }
+            // Failed feedback writes do not claim an impression; a later render can retry.
+        });
     }
 
     function collectVisibleDiscoveryImpressions(grid, pending) {
@@ -2333,7 +2337,7 @@
         resetTraktState();
         _traktEnabled = null;
         selectDiscoverySource(TAB_OWN);
-        _backgroundRefreshInFlight = false;
+        _backgroundRefreshInFlight = null;
         _seerrBaseUrl = '';
         _strings = null;
         _permCache = {};
