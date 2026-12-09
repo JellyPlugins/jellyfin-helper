@@ -20,10 +20,22 @@ internal sealed record ProvisionalServingAssessment(
     [property: JsonRequired] EnsembleAdmissionEvaluator.ServingCalibration AttemptedCalibration,
     [property: JsonRequired] EnsembleAdmissionEvaluator.ServingCalibration SelectedCalibration)
 {
+    /// <summary>Gets the unchanged incumbent coefficients tested with fresh predictors, null when not evaluated.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AdmissionMixture? FrozenIncumbentMixture { get; init; }
+
+    /// <summary>Gets fresh-predictor calibration at the incumbent coefficients, never the retained model's loss.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public EnsembleAdmissionEvaluator.ServingCalibration? FrozenIncumbentCalibration { get; init; }
+
     internal bool Valid()
         => IndependentReason is "HomogeneousObservedOutcomes" or "InsufficientIndependentRankingEvidence"
             && ValidMixture(IndependentCandidate) && ValidMixture(MaturityTarget) && ValidMixture(AttemptedMixture)
-            && ValidCalibration(MaturityTargetCalibration) && ValidCalibration(AttemptedCalibration) && ValidCalibration(SelectedCalibration);
+            && ValidCalibration(MaturityTargetCalibration) && ValidCalibration(AttemptedCalibration) && ValidCalibration(SelectedCalibration)
+            && ((FrozenIncumbentMixture is null && FrozenIncumbentCalibration is null)
+                || (FrozenIncumbentMixture is { } mixture && ValidMixture(mixture) && ValidCalibration(FrozenIncumbentCalibration)
+                    && FrozenIncumbentCalibration!.Titles == AttemptedCalibration.Titles
+                    && FrozenIncumbentCalibration.IncumbentLoss.Equals(AttemptedCalibration.IncumbentLoss)));
 
     private static bool ValidMixture(AdmissionMixture mixture)
         => double.IsFinite(mixture.Learned) && mixture.Learned >= 0 && double.IsFinite(mixture.Neural) && mixture.Neural >= 0 && mixture.Alpha <= 1 + 1e-12;

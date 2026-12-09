@@ -18,6 +18,8 @@ public sealed partial class EnsembleScoringStrategy
     private const string CheckpointCommitFailure = "CheckpointCommitFailed";
     private const string AssessmentSuffix = ".assessment.json";
     private const int MaximumReservedOperatingInputs = 256;
+    private const double ProvisionalRefreshLossTolerance = 1e-12;
+    internal const int CurrentProvisionalOperatingPolicyVersion = 1;
     private static readonly JsonSerializerOptions AssessmentJsonOptions = new() { NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals };
     private readonly HashSet<Guid> _spentAcceptanceObservations = [];
     private readonly HashSet<string> _reservedOperatingInputs = new(StringComparer.Ordinal);
@@ -349,7 +351,7 @@ public sealed partial class EnsembleScoringStrategy
         using (var neuralChallenger = CreateNeuralChallenger(trainNeural, derivationVersion))
         {
             var context = PrepareChallengers(fit, neuralChallenger, now);
-            if (!context.Learned.Train(fit, calibration))
+            if (!context.Learned.TrainWithCalibration(fit, calibration))
             {
                 return false;
             }
@@ -464,9 +466,18 @@ public sealed partial class EnsembleScoringStrategy
         var digest = ComputeOperatingInputDigest(fit, calibration, bounds, _ownsNeural ? null : pinned?.Prediction);
         lock (_syncRoot)
         {
+            var reserved = _reservedOperatingInputs.Contains(digest) || _reservedOperatingInputs.Contains("*")
+                || _reservedOperatingInputs.Count >= MaximumReservedOperatingInputs;
             if (!ConfigurationIsCurrent(bounds.Configuration) || !ReferenceEquals(bundle, _acceptedBundle)
                 || !ReferenceEquals(pinned, _pinnedSharedNeuralPrior)
                 || (bundle?.OperatingInputDigest != digest && !_reservedOperatingInputs.Contains(digest)))
+            {
+                return false;
+            }
+
+            // Policy upgrades may revisit an accepted provisional input once, never
+            // a reserved input. Reservation digests remain unchanged across algorithms.
+            if (!reserved && NeedsProvisionalPolicyUpgrade(bundle))
             {
                 return false;
             }
@@ -510,12 +521,17 @@ public sealed partial class EnsembleScoringStrategy
         }
     }
 
+    private bool NeedsProvisionalPolicyUpgrade(AcceptedModelBundle? bundle)
+        => !_legacyModelSuppressed && !_requiresIndependentRecovery
+            && bundle is { IsProvisional: true, Retired: false }
+            && bundle.ProvisionalOperatingPolicyVersion < CurrentProvisionalOperatingPolicyVersion;
+
     private bool TryRebalanceProvisionalServing(ChallengerContext context, TrainedCandidates candidates, ValidationBatch batch, IReadOnlyList<TrainingExample> fit, AdmissionDecision independentDecision, CancellationToken cancellationToken)
     {
         var digest = ComputeOperatingInputDigest(fit, batch.Calibration, context.Bounds, _ownsNeural ? null : candidates.Neural);
         lock (_syncRoot)
         {
-            if (_acceptedBundle?.OperatingInputDigest == digest || _reservedOperatingInputs.Contains(digest)
+            if ((_acceptedBundle?.OperatingInputDigest == digest && !NeedsProvisionalPolicyUpgrade(_acceptedBundle)) || _reservedOperatingInputs.Contains(digest)
                 || _reservedOperatingInputs.Contains("*") || _reservedOperatingInputs.Count >= MaximumReservedOperatingInputs)
             {
                 return false;
@@ -551,39 +567,88 @@ public sealed partial class EnsembleScoringStrategy
 
         var attemptedMixture = mixture;
         var attemptedCalibration = measured;
-        var retained = false;
-        if (!UsableProvisionalCandidate(measured))
+        var selected = SelectProvisionalServing(context, candidates, batch, mixture, measured);
+        if (selected is null)
         {
-            var retention = TryCalibrateRetainedProvisional(context, candidates, batch);
-            if (retention is null)
-            {
-                return false;
-            }
-
-            (mixture, measured) = (retention.Mixture, retention.Calibration);
-            candidates = new TrainedCandidates(LearnedStrategy, retention.NeuralTrainer, context.Incumbent.Learned, retention.Neural);
-            retained = true;
+            return false;
         }
+
+        (mixture, measured, candidates) = (selected.Mixture, selected.Calibration, selected.Candidates);
 
         var decision = independentDecision with
         {
-            Reason = retained ? "ProvisionalParametersRetained" : "ProvisionalMaturityMix",
+            Reason = selected.Reason,
             Candidate = mixture,
             ProvisionalServing = new ProvisionalServingAssessment(independentDecision.Reason, independentDecision.Candidate, maturityTarget, maturityCalibration, attemptedMixture, attemptedCalibration, measured)
+            {
+                FrozenIncumbentMixture = selected.FrozenIncumbentMixture,
+                FrozenIncumbentCalibration = selected.FrozenIncumbentCalibration
+            }
         };
         var bounds = context.Bounds with { NeuralCap = context.Bounds.AlphaCap * NeuralMaxBetaFraction };
         var serving = candidates with { Neural = mixture.Neural > 0 ? candidates.Neural : context.Incumbent.Neural, NeuralTrainer = mixture.Neural > 0 ? candidates.NeuralTrainer : null };
         RecordAdmissionAttempt(decision, fit.Count, batch.EvaluatedAt);
-        return CommitAcceptedChallenger(serving, decision, [], bounds, cancellationToken, new ProvisionalCommit(measured, digest, retained)
+        return CommitAcceptedChallenger(serving, decision, [], bounds, cancellationToken, new ProvisionalCommit(measured, digest, selected.RetainedParameters)
         {
-            OwnedNeuralRefresh = retained && _ownsNeural && serving.NeuralTrainer is not null
+            OwnedNeuralRefresh = selected.RetainedParameters && _ownsNeural && serving.NeuralTrainer is not null
         });
+    }
+
+    private ProvisionalSelection? SelectProvisionalServing(ChallengerContext context, TrainedCandidates candidates, ValidationBatch batch, AdmissionMixture mixture, EnsembleAdmissionEvaluator.ServingCalibration measured)
+    {
+        if (UsableProvisionalCandidate(measured))
+        {
+            return new ProvisionalSelection(mixture, measured, candidates, false);
+        }
+
+        var (frozenMixture, frozenCalibration) = MeasureFrozenIncumbentMixture(context, candidates, batch);
+        if (frozenMixture is { } previous && frozenCalibration is { } refreshed && UsableProvisionalRefresh(refreshed))
+        {
+            return new ProvisionalSelection(previous, refreshed, candidates, false)
+            {
+                FrozenIncumbentMixture = previous,
+                FrozenIncumbentCalibration = refreshed
+            };
+        }
+
+        var retention = TryCalibrateRetainedProvisional(context, candidates, batch);
+        if (retention is null)
+        {
+            return null;
+        }
+
+        var retained = new TrainedCandidates(LearnedStrategy, retention.NeuralTrainer, context.Incumbent.Learned, retention.Neural);
+        return new ProvisionalSelection(retention.Mixture, retention.Calibration, retained, true)
+        {
+            FrozenIncumbentMixture = frozenMixture,
+            FrozenIncumbentCalibration = frozenCalibration
+        };
+    }
+
+    private (AdmissionMixture? Mixture, EnsembleAdmissionEvaluator.ServingCalibration? Calibration) MeasureFrozenIncumbentMixture(ChallengerContext context, TrainedCandidates candidates, ValidationBatch batch)
+    {
+        var previous = context.Incumbent.Resolve(context.Bounds.Configuration.Maximum);
+        if (_acceptedBundle is not { IsProvisional: true, Retired: false }
+            || !FeatureDerivationContract.IsCompatible(context.Bounds.FeatureDerivationVersion, context.Incumbent.FeatureDerivationVersion)
+            || previous.Alpha <= 0 || previous.Alpha > context.Bounds.AlphaCap
+            || previous.Neural > context.Bounds.AlphaCap * NeuralMaxBetaFraction
+            || (previous.Neural > 0 && candidates.Neural is null))
+        {
+            return default;
+        }
+
+        var measured = EnsembleAdmissionEvaluator.EvaluateServingCalibration(batch.Calibration, batch.Models, previous, batch.EvaluatedAt);
+        return measured is null ? default : (previous, measured);
     }
 
     private static bool UsableProvisionalCandidate(EnsembleAdmissionEvaluator.ServingCalibration measured)
         => measured.LearnedLoss <= ValidationLossCeiling && measured.MixtureLoss <= ValidationLossCeiling
             && measured.MixtureLoss <= measured.HeuristicLoss && measured.RankingSafe
             && (measured.IncumbentLoss is not double incumbent || measured.MixtureLoss <= incumbent);
+
+    private static bool UsableProvisionalRefresh(EnsembleAdmissionEvaluator.ServingCalibration measured)
+        => UsableProvisionalCandidate(measured) && measured.IncumbentLoss is double incumbent
+            && measured.MixtureLoss < incumbent - ProvisionalRefreshLossTolerance;
 
     private static bool HasUsableNeuralCalibration(EnsembleAdmissionEvaluator.ServingCalibration calibration)
         => calibration.NeuralLoss is double loss && double.IsFinite(loss) && loss <= ValidationLossThreshold;
@@ -956,6 +1021,7 @@ public sealed partial class EnsembleScoringStrategy
                 FeatureDerivationVersion = FeatureDerivationContract.PublicationVersion(bounds.FeatureDerivationVersion, provisional is { RetainedParameters: true }, _acceptedBundle?.FeatureDerivationVersion ?? 0),
                 NeuralFeatureDerivationVersion = candidates.Neural?.FeatureDerivationVersion ?? 0,
                 IsProvisional = provisional is not null,
+                ProvisionalOperatingPolicyVersion = provisional is null ? 0 : CurrentProvisionalOperatingPolicyVersion,
                 CalibrationLoss = provisional?.Calibration.MixtureLoss,
                 CalibrationTitleCount = provisional?.Calibration.Titles ?? 0,
                 OperatingInputDigest = provisional?.Digest ?? bounds.InputDigest,
@@ -1083,6 +1149,7 @@ public sealed partial class EnsembleScoringStrategy
                 FeatureDerivationVersion = previous.FeatureDerivationVersion,
                 NeuralFeatureDerivationVersion = previous.NeuralFeatureDerivationVersion,
                 IsProvisional = previous.IsProvisional,
+                ProvisionalOperatingPolicyVersion = previous.ProvisionalOperatingPolicyVersion,
                 CalibrationLoss = previous.CalibrationLoss,
                 CalibrationTitleCount = previous.CalibrationTitleCount,
                 OperatingInputDigest = previous.OperatingInputDigest,
@@ -1513,8 +1580,15 @@ public sealed partial class EnsembleScoringStrategy
         => assessment.MetricsHistory?.Any(snapshot => snapshot is null) != true
             && (assessment.Decision is null || assessment.Decision.Utility is not null)
             && (assessment.Decision?.ProvisionalServing is null || assessment.Decision.ProvisionalServing.Valid())
+            && ValidFixedMixtureRefreshProof(assessment.Decision)
             && assessment.ReservedOperatingInputDigests is { Length: <= MaximumReservedOperatingInputs }
             && !assessment.ReservedOperatingInputDigests.Any(digest => digest is null || (digest != "*" && (digest.Length != 64 || !digest.All(Uri.IsHexDigit))));
+
+    private static bool ValidFixedMixtureRefreshProof(AdmissionDecision? decision)
+        => decision?.Reason != "ProvisionalFixedMixtureRefresh"
+            || (decision is { Accepted: false, ProvisionalServing.FrozenIncumbentMixture: { } mixture, ProvisionalServing.FrozenIncumbentCalibration: { } measured }
+                && decision.Candidate == mixture && decision.ProvisionalServing.SelectedCalibration == measured
+                && decision.Utility == new AdmissionUtility(null, null, null, null, null) && UsableProvisionalRefresh(measured));
 
     private void ApplyAssessment(ModelTrainingAssessment assessment)
     {
@@ -1707,6 +1781,20 @@ public sealed partial class EnsembleScoringStrategy
     }
 
     private sealed record ProvisionalRetention(AdmissionMixture Mixture, EnsembleAdmissionEvaluator.ServingCalibration Calibration, NeuralScoringStrategy.PredictionSnapshot? Neural, NeuralScoringStrategy? NeuralTrainer);
+
+    private sealed record ProvisionalSelection(AdmissionMixture Mixture, EnsembleAdmissionEvaluator.ServingCalibration Calibration, TrainedCandidates Candidates, bool RetainedParameters)
+    {
+        public AdmissionMixture? FrozenIncumbentMixture { get; init; }
+
+        public EnsembleAdmissionEvaluator.ServingCalibration? FrozenIncumbentCalibration { get; init; }
+
+        public string Reason => (RetainedParameters, FrozenIncumbentMixture.HasValue) switch
+        {
+            (true, _) => "ProvisionalParametersRetained",
+            (false, true) => "ProvisionalFixedMixtureRefresh",
+            _ => "ProvisionalMaturityMix"
+        };
+    }
 
     private sealed record HistoricalCandidate(AcceptedModelBundle Bundle, AcceptedPrediction Prediction, double CalibrationLoss, IScoringStrategy? NoNeuralReference);
 

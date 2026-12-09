@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
@@ -61,6 +62,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     // Stable provider-title holdouts span library and discovery. Unsupported fits may have
     // learned an alias of a now-held-out title; discard weights, never media or watch history.
     internal const int CurrentWeightsVersion = 6;
+    private FinalCalibrationResult? _lastFinalCalibration;
 
     /// <summary>
     ///     Cached JSON serializer options for weight persistence. Compact (non-indented) output - the file is machine-read only and roughly halves in size (~1.5 KB vs ~3 KB) with no loss of information.
@@ -499,13 +501,42 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
 
     /// <inheritdoc />
     public bool Train(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics)
+        => TrainCore(examples, heldOutForMetrics, null, DateTime.UtcNow);
+
+    /// <summary>Selects final checkpoints using permanent calibration only; the public metrics-only contract is unchanged.</summary>
+    /// <param name="examples">Fitting observations, never calibration or acceptance gradients.</param>
+    /// <param name="calibration">The separately reserved permanent coefficient-calibration slice.</param>
+    /// <returns>Whether the fitting pass ran.</returns>
+    internal bool TrainWithCalibration(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? calibration)
+    {
+        ArgumentNullException.ThrowIfNull(examples);
+        var referenceTime = DateTime.UtcNow;
+        var captured = CapturePermanentCalibration(examples, calibration, referenceTime);
+        return TrainCore(examples, calibration is null ? null : captured ?? [], captured, referenceTime);
+    }
+
+    /// <summary>Returns this run's immutable calibration checkpoint measurements; parameter files remain unchanged.</summary>
+    /// <returns>Selection evidence, or null when no usable permanent calibration was available.</returns>
+    internal FinalCalibrationResult? GetFinalCalibrationResult()
+    {
+        lock (_syncRoot)
+        {
+            return _lastFinalCalibration;
+        }
+    }
+
+    private bool TrainCore(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTime)
     {
         ArgumentNullException.ThrowIfNull(examples);
 
-        var referenceTime = DateTime.UtcNow;
         examples = TrainingMath.FilterEffectiveExamples(examples, referenceTime, MinSampleWeight);
         if (examples.Count < MinTrainingExamples)
         {
+            lock (_syncRoot)
+            {
+                _lastFinalCalibration = null;
+            }
+
             return false;
         }
 
@@ -516,6 +547,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         bool wasWarm;
         lock (_syncRoot)
         {
+            _lastFinalCalibration = null;
             imputationMeans = CopyOptional(_imputationMeans);
             wasWarm = _hasTrainedWeights;
         }
@@ -568,20 +600,38 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
                 internalBaselineLoss = _lastBaselineValidationLoss;
             }
 
-            RunFinalTrainingPass(
+            var calibrated = RunFinalTrainingPass(
                 examples,
                 rawVectors,
                 effectiveWeights,
                 allIndices,
                 rng,
                 useStandardization,
-                kFoldLoss);
+                new FinalValidation(kFoldLoss, calibration, referenceTime));
+            if (calibration is not null && !calibrated)
+            {
+                heldOutForMetrics = [];
+            }
 
             LogFeatureImportance();
             _hasTrainedWeights = true;
         } // release _syncRoot before disk I/O and ranking metrics to avoid blocking concurrent Score() calls
 
-        // Compute ranking metrics OUTSIDE the lock - ComputeAll() calls Score() internally, which acquires _syncRoot.
+        PublishTrainingMetrics(examples, heldOutForMetrics, referenceTime, wasWarm, internalBaselineLoss);
+
+        // Persist outside the lock - TrySaveWeights() takes its own lock for a brief snapshot, then performs serialization and file I/O without holding the scoring lock.
+        var saved = TrySaveWeights();
+        lock (_syncRoot)
+        {
+            _lastWeightsSaveSucceeded = saved;
+        }
+
+        return true;
+    }
+
+    private void PublishTrainingMetrics(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics, DateTime referenceTime, bool wasWarm, double internalBaselineLoss)
+    {
+        // ComputeAll calls Score internally, so metric evaluation stays outside the training lock.
         var metricsSource = heldOutForMetrics is { Count: >= 2 } ? heldOutForMetrics : examples;
         var (pAtK, rAtK, nAtK) = RankingMetrics.ComputeAll(metricsSource, this);
         var validationLoss = TrainingMath.ValidationLoss(
@@ -600,16 +650,34 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             _lastRecallAtK = rAtK;
             _lastNdcgAtK = nAtK;
         }
+    }
 
-        // Persist outside the lock - TrySaveWeights() takes its own lock for a brief snapshot, then performs serialization and file I/O without holding the scoring lock.
-        var saved = TrySaveWeights();
-        lock (_syncRoot)
+    private static TrainingExample[]? CapturePermanentCalibration(IReadOnlyList<TrainingExample> fitting, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTime)
+    {
+        if (calibration is null)
         {
-            _lastWeightsSaveSucceeded = saved;
+            return null;
         }
 
-        return true;
+        var fittingIds = fitting.SelectMany(row => (row.ObservationAliases ?? []).Append(row.ObservationId)).ToHashSet();
+        if (calibration.Any(row => !IsReservedCalibration(row, fittingIds)))
+        {
+            return null;
+        }
+
+        var captured = calibration.Where(row => row.ComputeEffectiveWeight(referenceTime) >= MinSampleWeight)
+            .GroupBy(row => (row.UserId, row.ObservationId))
+            .Select(group => group.OrderByDescending(row => row.GeneratedAtUtc).First().Copy(null)).ToArray();
+        return captured.Length >= MinExamplesPerFold && FeatureDerivationContract.TryResolveUniformVersion(fitting.Concat(captured), out _)
+            ? captured
+            : null;
     }
+
+    private static bool IsReservedCalibration(TrainingExample row, HashSet<Guid> fittingIds)
+        => row is { IsObserved: true, IdentityQuarantined: false, Features: not null }
+            && row.IsPermanentHoldout && (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0
+            && AllFinite(row.Features.ToModelVector(null))
+            && !fittingIds.Contains(row.ObservationId) && !(row.ObservationAliases?.Any(fittingIds.Contains) ?? false);
 
     /// <summary>
     ///     Runs k-fold cross-validation for reliable loss estimation.
@@ -727,7 +795,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     }
 
     /// <summary>
-    ///     Runs the final warm-started training pass on ALL data (no validation holdout) and persists the resulting validation loss and standardization statistics.
+    ///     Refits on all fitting data with fitting-only statistics; eligible disjoint calibration selects the retained checkpoint.
     /// </summary>
     /// <param name="examples">Training examples with features and labels.</param>
     /// <param name="rawVectors">The pristine (unstandardized) feature vectors, never mutated here.</param>
@@ -735,15 +803,16 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     /// <param name="allIndices">The shuffled index array spanning all examples.</param>
     /// <param name="rng">The deterministic RNG used for per-epoch shuffling.</param>
     /// <param name="useStandardization">Whether Z-score standardization should be applied.</param>
-    /// <param name="kFoldLoss">The summed validation loss and contributing fold count from cross-validation.</param>
-    private void RunFinalTrainingPass(
+    /// <param name="validation">Internal fold evidence and optional independently reserved calibration.</param>
+    /// <returns>Whether permanent calibration selected the final checkpoint.</returns>
+    private bool RunFinalTrainingPass(
         IReadOnlyList<TrainingExample> examples,
         double[][] rawVectors,
         double[] effectiveWeights,
         int[] allIndices,
         Random rng,
         bool useStandardization,
-        (double Sum, int Count) kFoldLoss)
+        FinalValidation validation)
     {
         // Clone raw vectors for the final pass so standardization doesn't
         // mutate the originals (rawVectors stays pristine for ranking metrics).
@@ -761,28 +830,94 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         }
 
         WarmStartWeightsForNormalizationChange(featureMeans, featureStdDevs);
-
-        // Warm-start final pass: begin from the previously-learned weights (restored above from savedWeights) rather than resetting to defaults.
-        var finalLoss = TrainSingleSplit(
-            examples,
-            finalVectors,
-            effectiveWeights,
-            allIndices,
-            valIndices: [],
-            rng,
-            useEarlyStopping: false);
-
-        // Store validation loss for ensemble alpha gating
-        // K-fold average loss is more reliable; fall back to training loss if k-fold wasn't used
-        _lastValidationLoss = kFoldLoss.Count > 0
-            ? kFoldLoss.Sum / kFoldLoss.Count
-            : finalLoss;
-
-        // Persist Z-score statistics from the final (all-data) pass so scoring
-        // uses the same standardization that the final weights were trained on.
         _featureMeans = featureMeans;
         _featureStdDevs = featureStdDevs;
         _imputationMeans = finalImputationMeans;
+
+        var calibration = PrepareFinalCalibration(validation.Calibration, validation.ReferenceTime);
+
+        // Warm-start final pass: begin from the previously-learned weights (restored above from savedWeights) rather than resetting to defaults.
+        var finalLoss = calibration is null
+            ? TrainSingleSplit(examples, finalVectors, effectiveWeights, allIndices, valIndices: [], rng, useEarlyStopping: false)
+            : TrainCalibratedFinalPass(examples, finalVectors, effectiveWeights, allIndices, rng, calibration);
+
+        // Store validation loss for ensemble alpha gating
+        // K-fold average loss is more reliable; fall back to training loss if k-fold wasn't used
+        _lastValidationLoss = validation.KFoldLoss.Count > 0
+            ? validation.KFoldLoss.Sum / validation.KFoldLoss.Count
+            : finalLoss;
+
+        return calibration is not null;
+    }
+
+    private FinalCalibrationData? PrepareFinalCalibration(IReadOnlyList<TrainingExample>? rows, DateTime referenceTime)
+    {
+        if (rows is null)
+        {
+            return null;
+        }
+
+        var vectors = rows.Select(row => row.Features.ToModelVector(_imputationMeans)).ToArray();
+        if (_featureMeans is not null && _featureStdDevs is not null)
+        {
+            StandardizeVectors(vectors, _featureMeans, _featureStdDevs);
+        }
+
+        return vectors.All(AllFinite)
+            ? new FinalCalibrationData(vectors, rows.Select(row => row.Label).ToArray(), rows.Select(row => row.ComputeEffectiveWeight(referenceTime)).ToArray())
+            : null;
+    }
+
+    private double TrainCalibratedFinalPass(IReadOnlyList<TrainingExample> examples, double[][] vectors, double[] weights, int[] fitting, Random rng, FinalCalibrationData calibration)
+    {
+        fitting = (int[])fitting.Clone();
+        var bestWeights = (double[])_weights.Clone();
+        var bestBias = _bias;
+        var initialLoss = FinalCalibrationLoss(calibration);
+        var bestLoss = initialLoss;
+        var finalLoss = initialLoss;
+        var selectedEpoch = 0;
+        for (var epoch = 0; epoch < MaxEpochsWithoutEarlyStopping; epoch++)
+        {
+            var rate = DefaultLearningRate * .5 * (1 + Math.Cos(Math.PI * epoch / MaxEpochsWithoutEarlyStopping));
+            ApplyTrainingEpoch(examples, vectors, weights, fitting, rng, rate);
+            finalLoss = FinalCalibrationLoss(calibration);
+            if (double.IsFinite(finalLoss) && finalLoss < bestLoss)
+            {
+                bestLoss = finalLoss;
+                bestBias = _bias;
+                selectedEpoch = epoch + 1;
+                Array.Copy(_weights, bestWeights, _weights.Length);
+            }
+        }
+
+        _weights = bestWeights;
+        _bias = bestBias;
+        _lastFinalCalibration = new FinalCalibrationResult(selectedEpoch, initialLoss, bestLoss, finalLoss);
+        if (_logger?.IsEnabled(LogLevel.Debug) == true)
+        {
+            _logger.LogDebug("LearnedScoringStrategy: Selected calibration-only final epoch {Epoch} of {Budget}; initial loss {InitialLoss}, selected loss {BestLoss}, last-epoch loss {FinalLoss}", selectedEpoch, MaxEpochsWithoutEarlyStopping, initialLoss, bestLoss, finalLoss);
+        }
+
+        return bestLoss;
+    }
+
+    private double FinalCalibrationLoss(FinalCalibrationData data)
+    {
+        if (!AllFinite(_weights) || !double.IsFinite(_bias))
+        {
+            return double.PositiveInfinity;
+        }
+
+        var total = 0.0;
+        for (var index = 0; index < data.Vectors.Length; index++)
+        {
+            var score = Math.Clamp(ScoringHelper.ComputeRawScore(data.Vectors[index], _weights, _bias), 0, 1);
+            var error = score - data.Labels[index];
+            total += data.Weights[index] * error * error;
+        }
+
+        return total / data.Weights.Sum();
     }
 
     /// <summary>
@@ -968,17 +1103,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             // Cosine annealing learning rate decay
             var lr = DefaultLearningRate * 0.5 * (1.0 + Math.Cos(Math.PI * epoch / maxEpochs));
 
-            // Fisher-Yates shuffle training indices each epoch
-            for (var j = trainIndices.Length - 1; j > 0; j--)
-            {
-                var k = rng.Next(j + 1);
-                (trainIndices[j], trainIndices[k]) = (trainIndices[k], trainIndices[j]);
-            }
-
-            foreach (var idx in trainIndices)
-            {
-                ApplySgdUpdate(examples, precomputedVectors, effectiveWeights, idx, lr);
-            }
+            ApplyTrainingEpoch(examples, precomputedVectors, effectiveWeights, trainIndices, rng, lr);
 
             if (useEarlyStopping && valIndices.Length > 0 && CheckEarlyStopping(
                     examples,
@@ -995,6 +1120,20 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         return best.Loss < double.MaxValue
             ? best.Loss
             : ComputeTrainingLoss(examples, precomputedVectors, effectiveWeights, _weights, _bias);
+    }
+
+    private void ApplyTrainingEpoch(IReadOnlyList<TrainingExample> examples, double[][] vectors, double[] weights, int[] fitting, Random rng, double rate)
+    {
+        for (var index = fitting.Length - 1; index > 0; index--)
+        {
+            var shuffled = rng.Next(index + 1);
+            (fitting[index], fitting[shuffled]) = (fitting[shuffled], fitting[index]);
+        }
+
+        foreach (var index in fitting)
+        {
+            ApplySgdUpdate(examples, vectors, weights, index, rate);
+        }
     }
 
     /// <summary>
@@ -1393,6 +1532,17 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         // in-memory weights as durably saved.
         return false;
     }
+
+    /// <summary>Calibration-only checkpoint evidence for this fitting run, not independent ranking approval.</summary>
+    /// <param name="SelectedEpoch">The earliest minimum-loss checkpoint, including the rebased start at zero.</param>
+    /// <param name="InitialLoss">Loss before the first fitting update.</param>
+    /// <param name="BestLoss">Loss of the restored checkpoint.</param>
+    /// <param name="FinalLoss">Loss after the last budgeted update, before restoration.</param>
+    internal sealed record FinalCalibrationResult(int SelectedEpoch, double InitialLoss, double BestLoss, double FinalLoss);
+
+    private sealed record FinalValidation((double Sum, int Count) KFoldLoss, IReadOnlyList<TrainingExample>? Calibration, DateTime ReferenceTime);
+
+    private sealed record FinalCalibrationData(double[][] Vectors, double[] Labels, double[] Weights);
 
     /// <summary>Immutable inference state with no mutable optimizer or persistence ownership.</summary>
     internal sealed class PredictionSnapshot : IScoringStrategy

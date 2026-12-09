@@ -246,6 +246,8 @@ internal sealed class AcceptedModelStore
 
     private static bool ValidReceipt(AcceptedModelBundle bundle)
         => bundle.Version is 1 or 2 && bundle.Revision is > 0 and < long.MaxValue && bundle.Learned is not null
+            && bundle.ProvisionalOperatingPolicyVersion is >= 0 and <= EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion
+            && (bundle.IsProvisional || bundle.ProvisionalOperatingPolicyVersion == 0)
             && ValidMixture(bundle) && ValidState(bundle) && ValidCheckpointEvidence(bundle)
             && (!bundle.Retired || (bundle.RetirementUtility is not null && FinitePositive(bundle.RetirementUtility.LowerIncumbentImprovement)))
             && bundle.TrainedAtUtc.Kind == DateTimeKind.Utc;

@@ -1,4 +1,10 @@
 {
+  "recsCalibrationPrevious": "Tidigare modell",
+  "recsCalibrationJoint": "Nya parametrar och blandning",
+  "recsCalibrationFixed": "Nya parametrar, tidigare blandning",
+  "recsCalibrationSelected": "Vald modell",
+  "recsCalibrationHeading": "Kalibrerings-MSE — lägre är bättre; inte oberoende belägg för rankning",
+  "recsCalibrationDecision": "Träningsbeslut",
   "recsEnsembleModelPersonal": "Personlig modell",
   "recsEnsembleModelGlobal": "Global modell",
   "recsEnsembleModelPrior": "Globala modeller, personlig blandning",

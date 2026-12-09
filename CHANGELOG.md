@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin plugin ecosystem.
 
+## [Unreleased]
+
+### Changed
+
+- **Provisional learning separates parameter updates from mixture changes.** When a joint update fails its calibration checks, the same fresh predictors can be tested at the previous model's fixed mixture. A strictly better, safe result may refresh parameters without increasing model participation, claiming independent ranking approval, or consuming acceptance observations. Worse updates still retain the working model.
+- **The final Learned refit retains its best eligible calibration checkpoint.** Later epochs cannot overwrite a better measured intermediate result. Calibration labels stay out of gradient fitting and normalization, independent acceptance observations stay separate, and refits without usable calibration keep their existing bounded training behavior.
+- **Training diagnostics distinguish the compared alternatives.** Saved assessments and the dashboard show the attempted joint update, the optional fixed-mixture comparison and the selected calibration result. Missing measurements remain unavailable, and calibration error is not presented as independent ranking evidence.
+
+### Fixed
+
+- **Discovery tab changes keep responses and impressions tied to their original view.** Late responses cannot replace another tab's cards, and stale impression callbacks cannot refresh a different source. Delivery validation remains enforced.
+
+### Tests
+
+- Regression tests cover helpful and harmful fixed-mixture refreshes, trust and evidence boundaries, old snapshot compatibility, persistence and replay, plus tab/page response races and delivery renewal. Final verification results are reported separately; no live recommendation-quality improvement is claimed.
+
 ## [3.1.1.3] - 2026-12-08
 
 ### Changed

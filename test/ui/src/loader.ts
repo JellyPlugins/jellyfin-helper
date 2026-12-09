@@ -236,7 +236,7 @@ const DISCOVERY_EXPECTED = [
   'isEmptyTraktResult', 'traktCacheFresh', 'makeTraktCacheEntry', 'spinnerHtml',
   'renderTraktNotLinked', 'renderCards', 'consumeDiscoveryItem', 'esc', 'formatReason', 'formatRawReasonFallback',
   'insertSlashBreaks', 'tabButton', 'checkEmptyDiscoveryState', 'renderOwnError',
-  'renderTraktError', 'closeDiscoveryPopup',
+  'renderTraktError', 'closeDiscoveryPopup', 'rememberInvalidDiscoveryDelivery',
   // Added for behavioral tests: each name is a real top-level function in
   // discovery-sidebar.js and is driven by at least one spec below.
   'renderShell', 'renderOwnTab', 'renderTraktPersonal', 'renderTraktTrending',

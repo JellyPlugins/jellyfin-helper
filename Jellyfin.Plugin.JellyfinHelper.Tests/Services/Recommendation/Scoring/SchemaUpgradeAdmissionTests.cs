@@ -237,7 +237,7 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     }
 
     [Fact]
-    public void CalibrationFailureTraceSurvivesRetainedParametersAndReplayWithoutBecomingAcceptanceUtility()
+    public void CalibrationCheckpointProtectsAgainstHarmfulFittingWithoutBecomingAcceptanceUtility()
     {
         var statePath = Path.Join(_directory, "retained-trace.json");
         using var ensemble = Create(statePath);
@@ -247,15 +247,14 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         var worse = Rows(520, 4);
         foreach (var row in worse) row.Label = 0;
         Assert.True(ensemble.TrainValidated(worse, Holdout(), false, TestContext.Current.CancellationToken));
-        Assert.Equal("ProvisionalParametersRetained", ensemble.LastAdmission!.Reason);
+        Assert.Equal("ProvisionalMaturityMix", ensemble.LastAdmission!.Reason);
         var trace = Assert.IsType<ProvisionalServingAssessment>(ensemble.LastAdmission.ProvisionalServing);
-        Assert.True(trace.AttemptedCalibration.MixtureLoss > trace.AttemptedCalibration.IncumbentLoss);
-        Assert.True(trace.SelectedCalibration.LearnedLoss < trace.AttemptedCalibration.LearnedLoss);
+        Assert.True(trace.AttemptedCalibration.MixtureLoss <= trace.AttemptedCalibration.IncumbentLoss);
         Assert.Equal("HomogeneousObservedOutcomes", trace.IndependentReason);
         Assert.Equal(33, ensemble.LastAdmission.Evidence.AcceptanceTitles);
         var retained = new AcceptedModelStore(statePath).Read()!;
         Assert.Equal(before.Learned.Weights, retained.Learned.Weights);
-        Assert.Equal(before.TrainedAtUtc, retained.TrainedAtUtc);
+        Assert.Equal(before.Learned.Bias, retained.Learned.Bias);
         Assert.Null(retained.Utility);
         using var restarted = Create(statePath);
         Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
@@ -265,6 +264,522 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         Assert.Equal(trace, restarted.LastAdmission.ProvisionalServing);
         Assert.Null(restarted.LastAdmission.Utility.CandidateLoss);
         Assert.Empty(restarted.GetAcceptedObservationIds()!);
+    }
+
+    [Theory]
+    [InlineData(.85, true)]
+    [InlineData(.70, false)]
+    [InlineData(.84, false)]
+    public void ProvisionalFixedMixtureRefreshAdoptsOnlyHelpfulRefitsWithoutIndependentPromotion(double fittingLabel, bool helpfulRefit)
+    {
+        var statePath = Path.Join(_directory, "frozen-mixture.json");
+        using var ensemble = CreateFixedMixtureEnsemble(statePath);
+        var incumbent = new AcceptedModelStore(statePath).Read()!;
+        var neural = new NeuralScoringStrategy.PredictionSnapshot(incumbent.Neural!, incumbent.NeuralFeatureDerivationVersion);
+        ensemble.SetPinnedNeuralTrainingPrior(neural);
+        var frozenIncumbent = ensemble.CaptureAcceptedExplanationScore()!;
+        var fit = Rows(520, 4);
+        foreach (var row in fit)
+        {
+            row.Label = fittingLabel;
+            row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        }
+        var holdout = Holdout();
+        foreach (var row in holdout) row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        var calibration = holdout.Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        var challenger = ensemble.LearnedStrategy.CreateChallenger();
+        Assert.True(challenger.TrainWithCalibration(fit, calibration));
+        var learned = challenger.CapturePredictionSnapshot();
+        var models = new AdmissionModels(new HeuristicScoringStrategy(1), learned, neural, new FrozenScorer(frozenIncumbent));
+
+        // The diagnostic measures the same fitted predictors at the old coefficients;
+        // it neither uses acceptance labels nor publishes a different serving policy.
+        var frozenMix = EnsembleAdmissionEvaluator.EvaluateServingCalibration(calibration, models, incumbent.Mixture, ReferenceTime)!;
+        Assert.Equal(helpfulRefit, frozenMix.MixtureLoss < frozenMix.IncumbentLoss - 1e-12);
+        Assert.True(frozenMix.RankingSafe);
+        Assert.True(frozenMix.MixtureLoss < frozenMix.HeuristicLoss);
+        Assert.True(frozenMix.MixtureLoss < EnsembleScoringStrategy.ValidationLossCeiling);
+
+        Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal(helpfulRefit ? "ProvisionalFixedMixtureRefresh" : "ProvisionalParametersRetained", ensemble.LastAdmission!.Reason);
+        var trace = Assert.IsType<ProvisionalServingAssessment>(ensemble.LastAdmission.ProvisionalServing);
+        var attempted = EnsembleAdmissionEvaluator.EvaluateServingCalibration(calibration, models, trace.AttemptedMixture, ReferenceTime)!;
+        Assert.Equal(trace.AttemptedCalibration.MixtureLoss, attempted.MixtureLoss, precision: 12);
+        Assert.Equal(trace.AttemptedCalibration.LearnedLoss, frozenMix.LearnedLoss, precision: 12);
+        Assert.True(attempted.MixtureLoss > attempted.IncumbentLoss);
+        Assert.True(trace.AttemptedMixture.Neural > incumbent.Mixture.Neural);
+        Assert.Equal(incumbent.Mixture.Learned, (2 * trace.AttemptedMixture.Learned) - trace.MaturityTarget.Learned, precision: 12);
+        Assert.Equal(incumbent.Mixture.Neural, (2 * trace.AttemptedMixture.Neural) - trace.MaturityTarget.Neural, precision: 12);
+        var convexLowerBound = (2 * attempted.MixtureLoss) - trace.MaturityTargetCalibration.MixtureLoss;
+        Assert.True(frozenMix.MixtureLoss + 1e-12 >= convexLowerBound);
+        var step = trace.AttemptedMixture.Neural - incumbent.Mixture.Neural;
+        var componentDifference = neural.Score(calibration[0].Features) - learned.Score(calibration[0].Features);
+        Assert.Equal(frozenMix.MixtureLoss, convexLowerBound + (2 * step * step * componentDifference * componentDifference), precision: 12);
+        if (helpfulRefit)
+        {
+            Assert.Equal(frozenMix, trace.SelectedCalibration);
+            Assert.Equal(incumbent.Mixture, ensemble.LastAdmission.Candidate);
+        }
+        Assert.Equal(incumbent.Mixture, trace.FrozenIncumbentMixture);
+        Assert.Equal(frozenMix, trace.FrozenIncumbentCalibration);
+        var response = EnsembleDiagnosticsResponse.FromDiagnostics(ensemble.GetDiagnosticsSnapshot());
+        Assert.Equal(attempted.MixtureLoss, response.ProvisionalAttemptedCalibrationLoss);
+        Assert.Equal(trace.AttemptedMixture.Learned, response.ProvisionalAttemptedLearnedShare);
+        Assert.Equal(trace.AttemptedMixture.Neural, response.ProvisionalAttemptedNeuralShare);
+        Assert.Equal(frozenMix.MixtureLoss, response.ProvisionalFrozenMixtureCalibrationLoss);
+        Assert.Equal(incumbent.Mixture.Learned, response.ProvisionalFrozenMixtureLearnedShare);
+        Assert.Equal(incumbent.Mixture.Neural, response.ProvisionalFrozenMixtureNeuralShare);
+        Assert.Equal(trace.SelectedCalibration.MixtureLoss, response.ProvisionalCalibrationLoss);
+        Assert.Equal("Provisional", response.ValidationLevel);
+
+        var retained = new AcceptedModelStore(statePath).Read()!;
+        var expected = helpfulRefit ? learned.ExportParameters() : incumbent.Learned;
+        Assert.Equal(expected.Weights, retained.Learned.Weights);
+        Assert.Equal(expected.Bias, retained.Learned.Bias);
+        Assert.Equal(expected.TrainingGeneration, retained.Learned.TrainingGeneration);
+        Assert.Equal(helpfulRefit, retained.TrainedAtUtc != incumbent.TrainedAtUtc);
+        Assert.False(ensemble.LastAdmission.Accepted);
+        Assert.Null(retained.Utility);
+        Assert.Equal(incumbent.AcceptanceObservationIds.Order(), ensemble.GetAcceptedObservationIds()!.Order());
+        using var restarted = Create(statePath);
+        Assert.Equal(ensemble.Score(calibration[0].Features), restarted.Score(calibration[0].Features));
+        Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+        restarted.SetPinnedNeuralTrainingPrior(neural);
+        var persisted = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
+        Assert.False(restarted.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal("UnchangedOperatingInputs", restarted.LastAdmission!.Reason);
+        Assert.Equal(trace, restarted.LastAdmission.ProvisionalServing);
+        Assert.Equal(persisted, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
+        TestContext.Current.TestOutputHelper!.WriteLine($"Helpful={helpfulRefit}; incumbent={frozenMix.IncumbentLoss:R}; refreshed-at-old-mixture={frozenMix.MixtureLoss:R}; joint-attempt={attempted.MixtureLoss:R}");
+    }
+
+    [Fact]
+    public void LegacyRetainedAssessmentWithoutFrozenMixtureDiagnosticsStillLoads()
+    {
+        var statePath = Path.Join(_directory, "optional-frozen-diagnostics.json");
+        double before;
+        using (var ensemble = CreateFixedMixtureEnsemble(statePath))
+        {
+            var fit = CurrentRows(520, 4);
+            foreach (var row in fit) row.Label = .70;
+            Assert.True(ensemble.TrainValidated(fit, CurrentHoldout(), false, TestContext.Current.CancellationToken));
+            Assert.Equal("ProvisionalParametersRetained", ensemble.LastAdmission!.Reason);
+            Assert.NotNull(ensemble.LastAdmission.ProvisionalServing!.FrozenIncumbentCalibration);
+            before = ensemble.Score(fit[0].Features);
+        }
+
+        var path = statePath + ".assessment.json";
+        var assessment = JsonNode.Parse(File.ReadAllText(path))!;
+        var trace = assessment["Decision"]!["ProvisionalServing"]!.AsObject();
+        trace.Remove("FrozenIncumbentMixture");
+        trace.Remove("FrozenIncumbentCalibration");
+        File.WriteAllText(path, assessment.ToJsonString());
+        Assert.NotNull(EnsembleScoringStrategy.ReadAssessment(path, true));
+        using var restarted = Create(statePath);
+        Assert.Equal(before, restarted.Score(CurrentRows(1, 4)[0].Features));
+        Assert.Equal("ProvisionalParametersRetained", restarted.LastAdmission!.Reason);
+        Assert.Null(restarted.LastAdmission.ProvisionalServing!.FrozenIncumbentMixture);
+        Assert.Null(restarted.GetDiagnosticsSnapshot().ProvisionalFrozenMixtureCalibrationLoss);
+    }
+
+    [Theory]
+    [InlineData("missing-both")]
+    [InlineData("missing-mixture")]
+    [InlineData("missing-calibration")]
+    [InlineData("non-improvement")]
+    [InlineData("mismatching-candidate")]
+    [InlineData("mismatching-selected")]
+    [InlineData("unsafe-ranking")]
+    [InlineData("verified")]
+    [InlineData("fabricated-utility")]
+    [InlineData("mismatching-titles")]
+    [InlineData("mismatching-incumbent")]
+    public void FixedMixtureRefreshAssessmentRequiresCoherentImprovingProvisionalProof(string fault)
+    {
+        var statePath = Path.Join(_directory, "damaged-frozen-proof.json");
+        using (var ensemble = CreateFixedMixtureEnsemble(statePath))
+        {
+            Assert.True(ensemble.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken));
+            Assert.Equal("ProvisionalFixedMixtureRefresh", ensemble.LastAdmission!.Reason);
+        }
+
+        var path = statePath + ".assessment.json";
+        var assessment = JsonNode.Parse(File.ReadAllText(path))!;
+        var decision = assessment["Decision"]!;
+        var trace = decision["ProvisionalServing"]!;
+        switch (fault)
+        {
+            case "missing-both": trace.AsObject().Remove("FrozenIncumbentMixture"); trace.AsObject().Remove("FrozenIncumbentCalibration"); break;
+            case "missing-mixture": trace.AsObject().Remove("FrozenIncumbentMixture"); break;
+            case "missing-calibration": trace.AsObject().Remove("FrozenIncumbentCalibration"); break;
+            case "non-improvement": trace["FrozenIncumbentCalibration"]!["MixtureLoss"] = .5; trace["SelectedCalibration"]!["MixtureLoss"] = .5; break;
+            case "mismatching-candidate": decision["Candidate"]!["Learned"] = .65; break;
+            case "mismatching-selected": trace["SelectedCalibration"]!["MixtureLoss"] = .5; break;
+            case "unsafe-ranking": trace["FrozenIncumbentCalibration"]!["RankingSafe"] = false; trace["SelectedCalibration"]!["RankingSafe"] = false; break;
+            case "verified": decision["Accepted"] = true; break;
+            case "fabricated-utility": decision["Utility"]!["CandidateLoss"] = .01; break;
+            case "mismatching-titles": trace["FrozenIncumbentCalibration"]!["Titles"] = 23; break;
+            case "mismatching-incumbent": trace["FrozenIncumbentCalibration"]!["IncumbentLoss"] = .5; break;
+            default: throw new ArgumentException("Unknown injected fault.", nameof(fault));
+        }
+
+        File.WriteAllText(path, assessment.ToJsonString());
+        Assert.Null(EnsembleScoringStrategy.ReadAssessment(path, true));
+        var before = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
+        using var restarted = Create(statePath);
+        restarted.TrainValidated(CurrentRows(520, 5), CurrentHoldout(), false, TestContext.Current.CancellationToken);
+        Assert.NotEqual("ProvisionalFixedMixtureRefresh", restarted.LastAdmission?.Reason);
+        Assert.Equal(before, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
+    }
+
+    [Theory]
+    [InlineData(2, 24)]
+    [InlineData(520, 2)]
+    public void InsufficientFittingOrCalibrationCannotPublishFixedMixtureRefresh(int fittingCount, int calibrationCount)
+    {
+        var statePath = Path.Join(_directory, "insufficient-frozen-support.json");
+        using var ensemble = CreateFixedMixtureEnsemble(statePath);
+        var before = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
+        var calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).Take(calibrationCount).ToArray();
+        Assert.Equal(fittingCount >= LearnedScoringStrategy.MinTrainingExamples, ensemble.TrainValidated(CurrentRows(fittingCount, 4), calibration, false, TestContext.Current.CancellationToken));
+        Assert.Null(ensemble.LastAdmission?.ProvisionalServing?.FrozenIncumbentCalibration);
+        Assert.Equal(before, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
+    }
+
+    [Theory]
+    [InlineData("recovery-required")]
+    [InlineData("withdrawn")]
+    [InlineData("retired")]
+    [InlineData("missing-ledger")]
+    [InlineData("unknown-policy")]
+    public void FixedMixtureRefreshCannotBypassSuppressedOrDamagedTrustReceipts(string fault)
+    {
+        var statePath = Path.Join(_directory, "untrusted-frozen-refresh.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath))
+        {
+            Assert.Equal("Provisional", seed.GetDiagnosticsSnapshot().ValidationLevel);
+        }
+
+        DamageSnapshot(statePath, fault);
+        var before = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
+        using var ensemble = Create(statePath);
+        ensemble.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken);
+        Assert.NotEqual("ProvisionalFixedMixtureRefresh", ensemble.LastAdmission?.Reason);
+        Assert.Equal(before, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
+    }
+
+    [Fact]
+    public void MissingFreshNeuralPredictorCannotTestOrPublishAnIncumbentNeuralMixture()
+    {
+        var statePath = Path.Join(_directory, "missing-frozen-neural.json");
+        using var ensemble = CreateFixedMixtureEnsemble(statePath);
+        var before = new AcceptedModelStore(statePath).Read()!;
+        ensemble.SetPinnedNeuralTrainingPrior(null);
+        var fit = CurrentRows(520, 4);
+        foreach (var row in fit) row.Label = .70;
+        var holdout = CurrentHoldout();
+        foreach (var row in holdout) row.Label = .60;
+        Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal("ProvisionalParametersRetained", ensemble.LastAdmission!.Reason);
+        Assert.Null(ensemble.LastAdmission.ProvisionalServing!.FrozenIncumbentCalibration);
+        var after = new AcceptedModelStore(statePath).Read()!;
+        Assert.Equal(before.Learned.Weights, after.Learned.Weights);
+        Assert.Equal(before.Learned.TrainingGeneration, after.Learned.TrainingGeneration);
+    }
+
+    [Fact]
+    public void LearnedOnlyIncumbentCanRefreshAtFrozenCoefficientsWithoutForcingNeuralParticipation()
+    {
+        var statePath = Path.Join(_directory, "learned-only-frozen-refresh.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath))
+        {
+            Assert.Equal("Provisional", seed.GetDiagnosticsSnapshot().ValidationLevel);
+        }
+
+        var incumbent = new AcceptedModelStore(statePath).Read()!;
+        incumbent.Neural = null;
+        incumbent.Mixture = new AdmissionMixture(.66, 0);
+        incumbent.State.NeuralBeta = 0;
+        WritePreviousSnapshot(statePath, incumbent);
+        using var ensemble = Create(statePath);
+        ensemble.SetPinnedNeuralTrainingPrior(null);
+        var fit = CurrentRows(520, 4);
+        foreach (var row in fit) row.Label = .80;
+        var holdout = CurrentHoldout();
+        foreach (var row in holdout) row.Label = .55;
+        Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal("ProvisionalFixedMixtureRefresh", ensemble.LastAdmission!.Reason);
+        Assert.Equal(incumbent.Mixture, ensemble.LastAdmission.Candidate);
+        Assert.Null(ensemble.LastAdmission.ProvisionalServing!.FrozenIncumbentCalibration!.NeuralLoss);
+        var after = new AcceptedModelStore(statePath).Read()!;
+        Assert.Null(after.Neural);
+        Assert.Equal(0, after.Mixture.Neural);
+        Assert.Equal(incumbent.Learned.TrainingGeneration + 1, after.Learned.TrainingGeneration);
+        Assert.False(ensemble.LastAdmission.Accepted);
+    }
+
+    [Fact]
+    public void PermanentCalibrationRestoresBestFinalEpochWithoutChangingMetricOnlyTraining()
+    {
+        var fit = CurrentRows(LearnedScoringStrategy.MinTrainingExamples, 4);
+        var calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        foreach (var row in calibration) row.Label = .80;
+        Assert.Empty(fit.Select(row => row.ObservationId).Intersect(calibration.Select(row => row.ObservationId)));
+        Assert.True(fit.Length < LearnedScoringStrategy.MinExamplesForStandardization);
+        var indices = Enumerable.Range(0, fit.Length).ToArray();
+        var imputation = ModelInputFeatures.FitImputation(fit, indices, null);
+        var vectors = fit.Select(row => row.Features.ToModelVector(imputation)).ToArray();
+        ModelInputFeatures.ApplyMissing(fit, vectors, imputation);
+        foreach (var vector in vectors) Assert.Equal(vectors[0], vector);
+        var weights = fit.Select(row => row.ComputeEffectiveWeight(ReferenceTime)).ToArray();
+        var initial = new LearnedScoringStrategy.WeightsData
+        {
+            Version = LearnedScoringStrategy.CurrentWeightsVersion, TrainingGeneration = 1,
+            Weights = new double[CandidateFeatures.FeatureCount], Bias = .70, ImputationMeans = imputation
+        };
+        var tracked = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        var actual = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        var update = typeof(LearnedScoringStrategy).GetMethod("ApplySgdUpdate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var measurements = new List<(int Epoch, double FitLoss, double CalibrationLoss)>();
+        var checkpoints = new List<LearnedScoringStrategy.PredictionSnapshot> { tracked.CapturePredictionSnapshot() };
+        double Loss(IReadOnlyList<TrainingExample> rows) => TrainingMath.ValidationLoss(rows, tracked, ReferenceTime, LearnedScoringStrategy.MinSampleWeight, double.NaN);
+        measurements.Add((0, Loss(fit), Loss(calibration)));
+
+        // Identical rows make every shuffle order equivalent. The unchanged optimizer
+        // and its final-pass schedule can therefore be sampled without modifying production.
+        for (var epoch = 0; epoch < LearnedScoringStrategy.MaxEpochsWithoutEarlyStopping; epoch++)
+        {
+            var rate = LearnedScoringStrategy.DefaultLearningRate * .5 * (1 + Math.Cos(Math.PI * epoch / LearnedScoringStrategy.MaxEpochsWithoutEarlyStopping));
+            foreach (var index in indices) update.Invoke(tracked, [fit, vectors, weights, index, rate]);
+            measurements.Add((epoch + 1, Loss(fit), Loss(calibration)));
+            checkpoints.Add(tracked.CapturePredictionSnapshot());
+        }
+
+        Assert.True(actual.Train(fit, calibration));
+        var trackedParameters = tracked.CapturePredictionSnapshot().ExportParameters();
+        var actualParameters = actual.CapturePredictionSnapshot().ExportParameters();
+        Assert.Equal(trackedParameters.Weights, actualParameters.Weights);
+        Assert.Equal(trackedParameters.Bias, actualParameters.Bias);
+        Assert.Equal(initial.TrainingGeneration + 1, actualParameters.TrainingGeneration);
+        var earlier = measurements.Skip(1).SkipLast(1).MinBy(row => row.CalibrationLoss);
+        var final = measurements[^1];
+        Assert.True(final.FitLoss < measurements[0].FitLoss);
+        Assert.True(earlier.CalibrationLoss + 1e-12 < final.CalibrationLoss);
+        Assert.Equal(final.CalibrationLoss, actual.LastValidationLoss, precision: 12);
+        var selected = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        Assert.True(selected.TrainWithCalibration(fit, calibration));
+        var evidence = selected.GetFinalCalibrationResult()!;
+        Assert.Equal(2, evidence.SelectedEpoch);
+        Assert.Equal(earlier.Epoch, evidence.SelectedEpoch);
+        Assert.Equal(measurements[0].CalibrationLoss, evidence.InitialLoss, precision: 12);
+        Assert.Equal(earlier.CalibrationLoss, evidence.BestLoss, precision: 12);
+        Assert.Equal(final.CalibrationLoss, evidence.FinalLoss, precision: 12);
+        var best = checkpoints[earlier.Epoch].ExportParameters();
+        var selectedParameters = selected.CapturePredictionSnapshot().ExportParameters();
+        Assert.Equal(best.Weights, selectedParameters.Weights);
+        Assert.Equal(best.Bias, selectedParameters.Bias);
+        Assert.Equal(evidence.BestLoss, selected.LastValidationLoss, precision: 12);
+        foreach (var measurement in new[] { measurements[0], measurements[1], earlier, final })
+        {
+            TestContext.Current.TestOutputHelper!.WriteLine($"Epoch={measurement.Epoch}; fitting-MSE={measurement.FitLoss:R}; calibration-MSE={measurement.CalibrationLoss:R}");
+        }
+    }
+
+    [Fact]
+    public void FixedMixtureRefreshCommitFailureDoesNotPublishFittedParameters()
+    {
+        var statePath = Path.Join(_directory, "failed-frozen-refresh.json");
+        using var ensemble = CreateFixedMixtureEnsemble(statePath);
+        var probe = CurrentRows(1, 4)[0].Features;
+        var score = ensemble.Score(probe);
+        var generation = ensemble.LearnedStrategy.CapturePredictionSnapshot().ExportParameters().TrainingGeneration;
+        var path = AcceptedModelStore.GetBundlePath(statePath)!;
+        var backup = path + ".before";
+        File.Move(path, backup);
+        Directory.CreateDirectory(path);
+        var before = File.ReadAllBytes(backup);
+        Assert.True(ensemble.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken));
+        Assert.Equal("CheckpointCommitFailed", ensemble.LastAdmission!.Reason);
+        Assert.False(ensemble.LastAdmission.Accepted);
+        Assert.Equal(score, ensemble.Score(probe));
+        Assert.Equal(generation, ensemble.LearnedStrategy.CapturePredictionSnapshot().ExportParameters().TrainingGeneration);
+        Assert.Equal(before, File.ReadAllBytes(backup));
+        Assert.True(Directory.Exists(path));
+    }
+
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("empty")]
+    [InlineData("sparse")]
+    [InlineData("acceptance")]
+    [InlineData("mixed-acceptance")]
+    [InlineData("fitting-overlap")]
+    [InlineData("alias-overlap")]
+    [InlineData("nonfinite")]
+    [InlineData("duplicates")]
+    [InlineData("different-derivation")]
+    public void IneligibleCalibrationRetainsTheEstablishedFinalPassWithoutClaimingCheckpointEvidence(string fault)
+    {
+        var fit = CurrentRows(12, 4);
+        TrainingExample[]? calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        switch (fault)
+        {
+            case "absent": calibration = null; break;
+            case "empty": calibration = []; break;
+            case "sparse": calibration = calibration.Take(2).ToArray(); break;
+            case "acceptance": calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) != 0).ToArray(); break;
+            case "mixed-acceptance": calibration = calibration.Append(CurrentHoldout().First(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) != 0)).ToArray(); break;
+            case "fitting-overlap": calibration = calibration.Append(fit[0].Copy()).ToArray(); break;
+            case "alias-overlap": calibration[0] = calibration[0].WithObservationBinding(calibration[0].ObservationId, [fit[0].ObservationId], false); break;
+            case "nonfinite": typeof(CandidateFeatures).GetField("_genreSimilarity", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(calibration[0].Features, double.NaN); break;
+            case "duplicates": calibration = [calibration[0], calibration[0].Copy(), calibration[0].Copy()]; break;
+            case "different-derivation":
+                foreach (var row in calibration)
+                {
+                    row.Features.FeatureDerivationVersion--;
+                }
+
+                break;
+            default: throw new ArgumentException("Unknown calibration fault.", nameof(fault));
+        }
+
+        var initial = new LearnedScoringStrategy.WeightsData { Version = 6, TrainingGeneration = 1, Weights = new double[CandidateFeatures.FeatureCount], Bias = .70 };
+        var ordinary = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        var calibrated = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        Assert.True(ordinary.Train(fit));
+        Assert.True(calibrated.TrainWithCalibration(fit, calibration));
+        var expected = ordinary.CapturePredictionSnapshot().ExportParameters();
+        var actual = calibrated.CapturePredictionSnapshot().ExportParameters();
+        Assert.Equal(expected.Weights, actual.Weights);
+        Assert.Equal(expected.Bias, actual.Bias);
+        Assert.Equal(expected.FeatureMeans, actual.FeatureMeans);
+        Assert.Equal(expected.FeatureStdDevs, actual.FeatureStdDevs);
+        Assert.Equal(expected.ImputationMeans, actual.ImputationMeans);
+        Assert.Equal(expected.TrainingGeneration, actual.TrainingGeneration);
+        Assert.Null(calibrated.GetFinalCalibrationResult());
+        if (calibration is not null) Assert.True(double.IsNaN(calibrated.LastValidationLoss));
+    }
+
+    [Theory]
+    [InlineData(.70)]
+    [InlineData(.80)]
+    public void CalibrationCanRetainTheStartCheckpointWithoutChangingGradientsOrGenerationBudget(double calibrationLabel)
+    {
+        var fit = CurrentRows(12, 4);
+        foreach (var row in fit) row.Label = .70;
+        var calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        foreach (var row in calibration) row.Label = calibrationLabel;
+        var initial = new LearnedScoringStrategy.WeightsData { Version = 6, TrainingGeneration = 1, Weights = new double[CandidateFeatures.FeatureCount], Bias = .70 };
+        var strategy = LearnedScoringStrategy.FromAcceptedParameters(initial);
+        Assert.True(strategy.TrainWithCalibration(fit, calibration));
+        var evidence = strategy.GetFinalCalibrationResult()!;
+        Assert.Equal(0, evidence.SelectedEpoch);
+        Assert.Equal(evidence.InitialLoss, evidence.BestLoss);
+        Assert.Equal(evidence.BestLoss, evidence.FinalLoss);
+        var parameters = strategy.CapturePredictionSnapshot().ExportParameters();
+        Assert.Equal(initial.Weights, parameters.Weights);
+        Assert.Equal(initial.Bias, parameters.Bias);
+        Assert.Equal(2, parameters.TrainingGeneration);
+        Assert.False(strategy.TrainWithCalibration(CurrentRows(2, 5), calibration));
+        Assert.Null(strategy.GetFinalCalibrationResult());
+        Assert.Equal(parameters.Weights, strategy.GetCurrentWeights());
+    }
+
+    [Fact]
+    public void SelectedCalibrationCheckpointPersistsWithFittingOnlyNormalizationAndImputation()
+    {
+        var fit = CurrentRows(40, 4);
+        for (var index = 0; index < fit.Length; index++)
+        {
+            fit[index].Features.GenreSimilarity = index % 10 / 10d;
+            fit[index].Features.CombinedCriticScore = index % 7 / 7d;
+            fit[index].Features.HasRatingMetadata = true;
+        }
+
+        var calibration = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        foreach (var row in calibration)
+        {
+            row.Label = .80;
+            row.Features.HasRatingMetadata = false;
+            row.Features.CombinedCriticScore = .999;
+        }
+
+        var weights = new double[CandidateFeatures.FeatureCount];
+        weights[(int)FeatureIndex.GenreSimilarity] = .1;
+        var initial = new LearnedScoringStrategy.WeightsData { Version = 6, TrainingGeneration = 1, Weights = weights, Bias = .70 };
+        var path = Path.Join(_directory, "selected-epoch-weights.json");
+        File.WriteAllText(path, JsonSerializer.Serialize(initial));
+        var strategy = new LearnedScoringStrategy(path);
+        Assert.True(strategy.TrainWithCalibration(fit, calibration));
+        var parameters = strategy.CapturePredictionSnapshot().ExportParameters();
+        var fittingImputation = ModelInputFeatures.FitImputation(fit, Enumerable.Range(0, fit.Length).ToArray(), null);
+        var fittingVectors = fit.Select(row => row.Features.ToModelVector(fittingImputation)).ToArray();
+        var (means, deviations) = LearnedScoringStrategy.ComputeFeatureStatistics(fittingVectors);
+        Assert.Equal(fittingImputation, parameters.ImputationMeans);
+        Assert.Equal(means, parameters.FeatureMeans);
+        Assert.Equal(deviations, parameters.FeatureStdDevs);
+        var limits = TrainingMath.RebaseLimits((Enumerable.Repeat(2d, CandidateFeatures.FeatureCount).ToArray(), new[] { 1d }), null, null, means, deviations);
+        Assert.Equal(limits.Weights, parameters.WeightLimits);
+        Assert.Equal(limits.Biases[0], parameters.BiasLimit);
+        Assert.Equal(LearnedScoringStrategy.CurrentWeightsVersion, parameters.Version);
+        Assert.Equal(initial.TrainingGeneration + 1, parameters.TrainingGeneration);
+        var evidence = strategy.GetFinalCalibrationResult()!;
+        Assert.Equal(evidence.BestLoss, TrainingMath.ValidationLoss(calibration, strategy, ReferenceTime, LearnedScoringStrategy.MinSampleWeight, double.NaN), precision: 12);
+        var restarted = new LearnedScoringStrategy(path);
+        Assert.Equal(parameters.Weights, restarted.GetCurrentWeights());
+        Assert.Equal(parameters.Bias, restarted.CapturePredictionSnapshot().ExportParameters().Bias);
+        Assert.Equal(parameters.TrainingGeneration, restarted.CapturePredictionSnapshot().ExportParameters().TrainingGeneration);
+        Assert.Equal(calibration.Select(row => strategy.Score(row.Features)), calibration.Select(row => restarted.Score(row.Features)));
+        Assert.Null(restarted.GetFinalCalibrationResult());
+    }
+
+    [Theory]
+    [InlineData("upgrade")]
+    [InlineData("reserved-digest")]
+    [InlineData("reserved-wildcard")]
+    [InlineData("reserved-budget")]
+    public void UnchangedProvisionalInputsUpgradePolicyOnceWithoutBypassingAcceptanceReservations(string scenario)
+    {
+        var statePath = Path.Join(_directory, "provisional-policy-upgrade.json");
+        var fit = CurrentRows(520, 4);
+        var holdout = CurrentHoldout();
+        using (var original = CreateFixedMixtureEnsemble(statePath))
+        {
+            Assert.True(original.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        }
+
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var old = new AcceptedModelStore(statePath).Read()!;
+        var oldSpent = new AcceptedModelStore(statePath).ReadSpentAcceptanceIds(old);
+        var json = JsonNode.Parse(File.ReadAllText(bundlePath))!.AsObject();
+        json.Remove("ProvisionalOperatingPolicyVersion");
+        File.WriteAllText(bundlePath, json.ToJsonString());
+        var assessmentPath = statePath + ".assessment.json";
+        var assessment = JsonNode.Parse(File.ReadAllText(assessmentPath))!;
+        var reservations = new JsonArray();
+        if (scenario == "reserved-digest") reservations.Add(old.OperatingInputDigest);
+        if (scenario == "reserved-wildcard") reservations.Add("*");
+        if (scenario == "reserved-budget")
+        {
+            for (var index = 0; index < 256; index++) reservations.Add(index.ToString("X64", System.Globalization.CultureInfo.InvariantCulture));
+        }
+        assessment["ReservedOperatingInputDigests"] = reservations;
+        File.WriteAllText(assessmentPath, assessment.ToJsonString());
+        var before = File.ReadAllBytes(bundlePath);
+        var ledger = File.ReadAllBytes(AcceptedModelStore.GetLedgerPath(statePath)!);
+        using var upgraded = Create(statePath);
+        upgraded.SetPinnedNeuralTrainingPrior(new NeuralScoringStrategy.PredictionSnapshot(old.Neural!, old.NeuralFeatureDerivationVersion));
+        Assert.Equal(scenario == "upgrade", upgraded.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        var after = new AcceptedModelStore(statePath).Read()!;
+        Assert.Equal(old.OperatingInputDigest, after.OperatingInputDigest);
+        Assert.Equal(ledger, File.ReadAllBytes(AcceptedModelStore.GetLedgerPath(statePath)!));
+        Assert.Equal(oldSpent.Order(), upgraded.GetAcceptedObservationIds()!.Order());
+        Assert.Equal(scenario == "upgrade" ? EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion : 0, after.ProvisionalOperatingPolicyVersion);
+        if (scenario != "upgrade") Assert.Equal(before, File.ReadAllBytes(bundlePath));
+        var published = File.ReadAllBytes(bundlePath);
+        Assert.False(upgraded.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal(published, File.ReadAllBytes(bundlePath));
+        Assert.False(upgraded.LastAdmission!.Accepted);
     }
 
     [Theory]
@@ -506,6 +1021,7 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             case "invalid-digest": model["OperatingInputDigest"] = "bad"; break;
             case "retired": model["Retired"] = true; model["State"]!["QualityGateFrozen"] = true; model["RetirementUtility"] = JsonSerializer.SerializeToNode(new AdmissionUtility(.1, 1, .01, null, .01)); break;
             case "missing-ledger": File.Delete(AcceptedModelStore.GetLedgerPath(statePath)!); return;
+            case "unknown-policy": model["ProvisionalOperatingPolicyVersion"] = 99; break;
             case "corrupt-ledger": File.AppendAllText(AcceptedModelStore.GetLedgerPath(statePath)!, "corrupted\n"); return;
             case "missing-assessment": File.Delete(assessmentPath); return;
             case "malformed-assessment": File.WriteAllText(assessmentPath, "{broken"); return;
@@ -535,6 +1051,42 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 }, ownsNeural: false);
         ensemble.SetSharedPredictionProvider(() => null);
         return ensemble;
+    }
+
+    private static EnsembleScoringStrategy CreateFixedMixtureEnsemble(string statePath)
+    {
+        var incumbent = PreviousBundle(Rows(520, 1));
+        incumbent.FeatureDerivationVersion = incumbent.NeuralFeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        incumbent.Learned = new LearnedScoringStrategy.WeightsData
+        {
+            Version = LearnedScoringStrategy.CurrentWeightsVersion, TrainingGeneration = 1,
+            Weights = new double[CandidateFeatures.FeatureCount], Bias = .84
+        };
+        incumbent.Neural!.Version = NeuralScoringStrategy.CurrentWeightsVersion;
+        incumbent.Neural.WeightsIH = new double[CandidateFeatures.FeatureCount * NeuralScoringStrategy.Hidden1Size];
+        incumbent.Neural.BiasH1 = new double[NeuralScoringStrategy.Hidden1Size];
+        incumbent.Neural.WeightsH1H2 = new double[NeuralScoringStrategy.Hidden2Size * NeuralScoringStrategy.Hidden1Size];
+        incumbent.Neural.FeatureMeans = incumbent.Neural.FeatureStdDevs = incumbent.Neural.ImputationMeans = null;
+        Assert.True(NeuralScoringStrategy.IsValidParameters(incumbent.Neural));
+        WritePreviousSnapshot(statePath, incumbent);
+        Assert.NotNull(new AcceptedModelStore(statePath).Read());
+        var ensemble = Create(statePath);
+        ensemble.SetPinnedNeuralTrainingPrior(new NeuralScoringStrategy.PredictionSnapshot(incumbent.Neural, incumbent.NeuralFeatureDerivationVersion));
+        return ensemble;
+    }
+
+    private static TrainingExample[] CurrentRows(int count, int seed)
+    {
+        var rows = Rows(count, seed);
+        foreach (var row in rows) row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        return rows;
+    }
+
+    private static TrainingExample[] CurrentHoldout()
+    {
+        var rows = Holdout();
+        foreach (var row in rows) row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        return rows;
     }
 
     private static TrainingExample[] Rows(int count, int seed, bool permanentHoldout = false)
@@ -586,5 +1138,16 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             ObservedTrainingIds = bundle.State.ObservedTrainingIds!, TrainingExampleCount = bundle.State.TrainingExampleCount,
             Decision = AdmissionDecision.Unknown("ProvisionalParametersRetained", 24, 0)
         }));
+    }
+
+    private sealed class FrozenScorer(Func<CandidateFeatures, double> score) : IScoringStrategy
+    {
+        public string Name => "Frozen incumbent";
+
+        public string NameKey => "strategyEnsemble";
+
+        public double Score(CandidateFeatures features) => score(features);
+
+        public ScoreExplanation ScoreWithExplanation(CandidateFeatures features) => ScoringHelper.BuildMarginalExplanation(features, Score, Name);
     }
 }

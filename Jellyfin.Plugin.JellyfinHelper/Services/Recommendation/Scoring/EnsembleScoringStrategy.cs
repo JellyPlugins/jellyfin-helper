@@ -425,6 +425,12 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
                 ProvisionalNeuralCalibrationLoss = _lastAdmission?.ProvisionalServing?.SelectedCalibration.NeuralLoss,
                 ProvisionalHeuristicCalibrationLoss = _lastAdmission?.ProvisionalServing?.SelectedCalibration.HeuristicLoss,
                 ProvisionalIncumbentCalibrationLoss = _lastAdmission?.ProvisionalServing?.SelectedCalibration.IncumbentLoss,
+                ProvisionalAttemptedCalibrationLoss = _lastAdmission?.ProvisionalServing?.AttemptedCalibration.MixtureLoss,
+                ProvisionalAttemptedLearnedShare = _lastAdmission?.ProvisionalServing?.AttemptedMixture.Learned,
+                ProvisionalAttemptedNeuralShare = _lastAdmission?.ProvisionalServing?.AttemptedMixture.Neural,
+                ProvisionalFrozenMixtureCalibrationLoss = _lastAdmission?.ProvisionalServing?.FrozenIncumbentCalibration?.MixtureLoss,
+                ProvisionalFrozenMixtureLearnedShare = _lastAdmission?.ProvisionalServing?.FrozenIncumbentMixture?.Learned,
+                ProvisionalFrozenMixtureNeuralShare = _lastAdmission?.ProvisionalServing?.FrozenIncumbentMixture?.Neural,
                 CalibrationTitleCount = _lastAdmission?.Evidence.CalibrationTitles ?? 0,
                 AcceptanceTitleCount = _lastAdmission?.Evidence.AcceptanceTitles ?? 0,
                 CandidateValidationLoss = _lastAdmission?.Utility.CandidateLoss

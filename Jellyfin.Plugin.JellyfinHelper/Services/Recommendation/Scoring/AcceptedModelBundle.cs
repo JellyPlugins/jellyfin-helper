@@ -20,6 +20,10 @@ internal sealed class AcceptedModelBundle
     /// <summary>Gets or sets a value indicating whether the checkpoint is allowed for bounded serving but has no verified ranking approval.</summary>
     public bool IsProvisional { get; set; }
 
+    /// <summary>Gets or sets the completed provisional operating-policy revision; absent older snapshots remain upgradeable.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int ProvisionalOperatingPolicyVersion { get; set; }
+
     /// <summary>Gets or sets calibration-only loss for provisional serving; never substituted for acceptance utility.</summary>
     public double? CalibrationLoss { get; set; }
 
