@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -35,7 +36,10 @@ internal sealed record ProvisionalServingAssessment(
             && ((FrozenIncumbentMixture is null && FrozenIncumbentCalibration is null)
                 || (FrozenIncumbentMixture is { } mixture && ValidMixture(mixture) && ValidCalibration(FrozenIncumbentCalibration)
                     && FrozenIncumbentCalibration!.Titles == AttemptedCalibration.Titles
-                    && FrozenIncumbentCalibration.IncumbentLoss.Equals(AttemptedCalibration.IncumbentLoss)));
+                    && FrozenIncumbentCalibration.IncumbentLoss.Equals(AttemptedCalibration.IncumbentLoss)
+                    && EqualityComparer<double>.Default.Equals(FrozenIncumbentCalibration.LearnedLoss, AttemptedCalibration.LearnedLoss)
+                    && FrozenIncumbentCalibration.NeuralLoss.Equals(AttemptedCalibration.NeuralLoss)
+                    && EqualityComparer<double>.Default.Equals(FrozenIncumbentCalibration.HeuristicLoss, AttemptedCalibration.HeuristicLoss)));
 
     private static bool ValidMixture(AdmissionMixture mixture)
         => double.IsFinite(mixture.Learned) && mixture.Learned >= 0 && double.IsFinite(mixture.Neural) && mixture.Neural >= 0 && mixture.Alpha <= 1 + 1e-12;

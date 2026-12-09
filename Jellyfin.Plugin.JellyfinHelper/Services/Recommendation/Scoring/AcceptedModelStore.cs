@@ -116,7 +116,7 @@ internal sealed class AcceptedModelStore
 
             var bundle = document.RootElement.Deserialize<AcceptedModelBundle>(JsonOptions)
                 ?? throw new InvalidDataException("Accepted checkpoint contains no receipt.");
-            intactPreviousSchema = bundle.Learned?.Version == 5 && ValidReceipt(bundle) && SupersededModelSchema.IsIntact(bundle, document.RootElement);
+            intactPreviousSchema = bundle.Learned?.Version == 5 && ValidOperatingPolicy(bundle) && ValidReceipt(bundle) && SupersededModelSchema.IsIntact(bundle, document.RootElement);
             return bundle;
         }
         catch (JsonException exception)
@@ -241,13 +241,15 @@ internal sealed class AcceptedModelStore
     }
 
     private static bool Valid(AcceptedModelBundle bundle)
-        => ValidReceipt(bundle) && LearnedScoringStrategy.IsValidParameters(bundle.Learned)
+        => ValidOperatingPolicy(bundle) && ValidReceipt(bundle) && LearnedScoringStrategy.IsValidParameters(bundle.Learned)
             && (bundle.Neural is null || NeuralScoringStrategy.IsValidParameters(bundle.Neural));
+
+    private static bool ValidOperatingPolicy(AcceptedModelBundle bundle)
+        => bundle.ProvisionalOperatingPolicyVersion is >= 0 and <= EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion
+            && (bundle.IsProvisional || bundle.ProvisionalOperatingPolicyVersion == 0);
 
     private static bool ValidReceipt(AcceptedModelBundle bundle)
         => bundle.Version is 1 or 2 && bundle.Revision is > 0 and < long.MaxValue && bundle.Learned is not null
-            && bundle.ProvisionalOperatingPolicyVersion is >= 0 and <= EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion
-            && (bundle.IsProvisional || bundle.ProvisionalOperatingPolicyVersion == 0)
             && ValidMixture(bundle) && ValidState(bundle) && ValidCheckpointEvidence(bundle)
             && (!bundle.Retired || (bundle.RetirementUtility is not null && FinitePositive(bundle.RetirementUtility.LowerIncumbentImprovement)))
             && bundle.TrainedAtUtc.Kind == DateTimeKind.Utc;

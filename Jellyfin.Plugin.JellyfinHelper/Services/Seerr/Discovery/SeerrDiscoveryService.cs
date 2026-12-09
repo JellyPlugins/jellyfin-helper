@@ -3116,9 +3116,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
             foreach (var (item, status) in checks)
             {
-                // Only status flags are projected. Late metadata must not rewrite prediction features.
-                item.AvailabilityVerified = status.Verified;
-                if (status.AlreadyAvailable || status.AlreadyRequested || (context.RankBasedOrdering && !status.Verified))
+                if (ApplyVerifiedTitleStatus(item, status, context.RankBasedOrdering))
                 {
                     candidates.Remove(item);
                 }
@@ -3126,6 +3124,18 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
             // Re-select and check any replacements under the same bounded generation deadline.
         }
+    }
+
+    private static bool ApplyVerifiedTitleStatus(DiscoveryRecommendation item, SeerrTitleStatus status, bool rankBasedOrdering)
+    {
+        // Late display images may fill a blank card, but never rewrite prediction evidence.
+        item.AvailabilityVerified = status.Verified;
+        if (status.Verified && string.IsNullOrEmpty(item.PosterPath) && status.PosterPath is not null)
+        {
+            item.PosterPath = status.PosterPath;
+        }
+
+        return status.AlreadyAvailable || status.AlreadyRequested || (rankBasedOrdering && !status.Verified);
     }
 
     private static void ThrowIfStatusBudgetExpired(CancellationTokenSource budget, long deadline)
@@ -3190,6 +3200,68 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 _metadataSlots.Writer.TryWrite(0);
             }
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<DiscoveryResult> HydratePosterPathsAsync(Guid jellyfinUserId, DiscoveryResult result, CancellationToken cancellationToken)
+    {
+        var response = result.Clone();
+        var config = CaptureSeerrConfiguration(Plugin.Instance?.Configuration);
+        if (result.UserId != jellyfinUserId || config is null || string.IsNullOrWhiteSpace(config.SeerrUrl)
+            || string.IsNullOrWhiteSpace(config.SeerrApiKey) || TryResolveExternalSeerrCredentials(config) is not { } credentials)
+        {
+            return response;
+        }
+
+        var language = _serverConfiguration?.Configuration?.PreferredMetadataLanguage;
+        var scope = TitleMetadataCache.SeerrScope(config, language);
+        var own = new HashSet<(int TmdbId, string MediaType)>();
+        await AddOwnRecommendationExclusionsAsync(jellyfinUserId, own, cancellationToken).ConfigureAwait(false);
+        var eligible = FilterConsumedItems(jellyfinUserId, response).Recommendations
+            .Where(item => !own.Contains((item.TmdbId, item.MediaType))).Take(MaxVisiblePerUser)
+            .Where(item => string.IsNullOrEmpty(item.PosterPath)).ToList();
+        if (eligible.Count == 0)
+        {
+            return response;
+        }
+
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
+        using var semaphore = new SemaphoreSlim(MetadataEnrichmentParallelism, MetadataEnrichmentParallelism);
+        var client = GetSeerrClient(config.SeerrSkipCertificateValidation);
+        await Task.WhenAll(eligible.Select(async item =>
+        {
+            try
+            {
+                await semaphore.WaitAsync(budget.Token).ConfigureAwait(false);
+                try
+                {
+                    var candidate = new TmdbDiscoverItem { Id = item.TmdbId, MediaType = item.MediaType };
+                    var cached = CachedDetail(MetadataCacheKey(credentials.BaseUri, credentials.ApiKey, MetadataPath(candidate, language)));
+                    var status = cached is null ? default : SeerrTitleStatus.Parse(JsonSerializer.Serialize(cached.Detail), item.TmdbId, item.MediaType);
+                    if (status.PosterPath is null)
+                    {
+                        status = await FetchTitleStatusAsync(client, credentials.BaseUri, credentials.ApiKey, item.TmdbId, item.MediaType, cancellationToken, budget.Token).ConfigureAwait(false);
+                    }
+
+                    if (status.Verified && !status.AlreadyAvailable && !status.AlreadyRequested && status.PosterPath is not null)
+                    {
+                        item.PosterPath = status.PosterPath;
+                    }
+                }
+                finally
+                {
+                    semaphore.Release();
+                }
+            }
+            catch (Exception exception) when (!exception.IsFatal())
+            {
+                // Image recovery is optional; timeout or provider failure leaves the original prediction usable.
+            }
+        })).ConfigureAwait(false);
+
+        var current = CaptureSeerrConfiguration(Plugin.Instance?.Configuration);
+        return current is not null && TitleMetadataCache.SeerrScope(current, _serverConfiguration?.Configuration?.PreferredMetadataLanguage) == scope ? response : result.Clone();
     }
 
     private static bool HasPersonalPreferences(CandidateScoringContext context, ExternalCandidateFeatureBuilder.UserContext user)

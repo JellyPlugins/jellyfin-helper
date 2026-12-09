@@ -19,7 +19,7 @@ public sealed partial class EnsembleScoringStrategy
     private const string AssessmentSuffix = ".assessment.json";
     private const int MaximumReservedOperatingInputs = 256;
     private const double ProvisionalRefreshLossTolerance = 1e-12;
-    internal const int CurrentProvisionalOperatingPolicyVersion = 1;
+    internal const int CurrentProvisionalOperatingPolicyVersion = 2;
     private static readonly JsonSerializerOptions AssessmentJsonOptions = new() { NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals };
     private readonly HashSet<Guid> _spentAcceptanceObservations = [];
     private readonly HashSet<string> _reservedOperatingInputs = new(StringComparer.Ordinal);
@@ -351,7 +351,7 @@ public sealed partial class EnsembleScoringStrategy
         using (var neuralChallenger = CreateNeuralChallenger(trainNeural, derivationVersion))
         {
             var context = PrepareChallengers(fit, neuralChallenger, now);
-            if (!context.Learned.TrainWithCalibration(fit, calibration))
+            if (!context.Learned.TrainWithCalibration(fit, calibration, now))
             {
                 return false;
             }
@@ -477,7 +477,7 @@ public sealed partial class EnsembleScoringStrategy
 
             // Policy upgrades may revisit an accepted provisional input once, never
             // a reserved input. Reservation digests remain unchanged across algorithms.
-            if (!reserved && NeedsProvisionalPolicyUpgrade(bundle))
+            if (!reserved && NeedsProvisionalPolicyUpgrade(bundle) && EnsembleAdmissionEvaluator.HasServingCalibrationSupport(calibration, referenceTime))
             {
                 return false;
             }
@@ -947,10 +947,22 @@ public sealed partial class EnsembleScoringStrategy
                 return;
             }
 
-            _lastAdmission = decision;
+            _lastAdmission = AdmissionAttemptStatus(decision);
             RecordMetricsSnapshot(decision.Utility.CandidateLoss ?? double.NaN, fittingCount, decision.Utility);
             SaveAssessment(evaluatedAt);
         }
+    }
+
+    private static AdmissionDecision AdmissionAttemptStatus(AdmissionDecision decision)
+    {
+        if (!decision.Accepted && decision.ProvisionalServing is null)
+        {
+            return decision;
+        }
+
+        // Selected measurements describe publication, not a plan; the incumbent remains authoritative until commit.
+        var reason = decision.ProvisionalServing is null ? "AdmissionCommitPending" : "ProvisionalServingPending";
+        return decision with { Accepted = false, Reason = reason, ProvisionalServing = null };
     }
 
     private HistoricalRestoration TryRestoreAgainstChallenger(ChallengerContext context, TrainedCandidates candidates, AdmissionDecision decision, ValidationBatch batch, CancellationToken cancellationToken)
@@ -1048,7 +1060,7 @@ public sealed partial class EnsembleScoringStrategy
             };
             if (!new AcceptedModelStore(_statePath, _logger).Commit(bundle))
             {
-                _lastAdmission = decision with { Accepted = false, Reason = CheckpointCommitFailure };
+                _lastAdmission = AdmissionAttemptStatus(decision) with { Accepted = false, Reason = CheckpointCommitFailure };
                 SaveAssessment(DateTime.UtcNow);
                 return true;
             }
@@ -1056,6 +1068,7 @@ public sealed partial class EnsembleScoringStrategy
             // After the atomic disk commit, finish publication even if cancellation arrived meanwhile.
             _acceptedPrediction = new AcceptedPrediction(_heuristic, candidates.Learned, candidates.Neural, decision.Candidate, bounds.NeuralCap, bundle.FeatureDerivationVersion);
             _acceptedBundle = bundle;
+            _lastAdmission = decision;
             _lastKnownAcceptedRevision = bundle.Revision;
             _supersededCheckpoint = null;
             _usesInheritedPrior = false;
@@ -1452,24 +1465,29 @@ public sealed partial class EnsembleScoringStrategy
     }
 
     private ModelTrainingAssessment CreateAssessment(DateTime evaluatedAt)
-        => new()
+    {
+        var modelRevision = _acceptedBundle?.Revision ?? 0;
+        var seenRevision = Math.Max(modelRevision, _lastKnownAcceptedRevision);
+        var diagnosticsMatch = modelRevision == seenRevision;
+        return new ModelTrainingAssessment
         {
             EvaluatedAtUtc = evaluatedAt,
             ObservedTrainingIds = _observedTrainingIds.ToArray(),
             TrainingExampleCount = _trainingExampleCount,
-            Decision = _lastAdmission,
+            Decision = diagnosticsMatch ? _lastAdmission : null,
             ReservedOperatingInputDigests = _reservedOperatingInputs.Order(StringComparer.Ordinal).ToArray(),
             IndependentAdmissionEnabled = _independentAdmissionEnabled,
-            HeuristicFallbackRequired = _acceptedBundle is null && _acceptedPrediction?.Mixture.Alpha <= 0,
+            HeuristicFallbackRequired = _qualityGateFrozen || (_acceptedBundle is null && _acceptedPrediction?.Mixture.Alpha <= 0),
             IndependentRecoveryRequired = _requiresIndependentRecovery,
             AcceptanceLedgerRequired = _acceptanceLedgerRequired,
-            AcceptedModelRevision = _acceptedBundle?.Revision ?? _lastKnownAcceptedRevision,
+            AcceptedModelRevision = seenRevision,
             AcceptanceBlockCursor = _acceptanceBlockCursor,
             LegacyModelSuppressed = _legacyModelSuppressed,
             LegacyWithdrawalUtility = _legacyWithdrawalUtility,
             LegacyWithdrawalObservationIds = _legacyWithdrawalObservations,
-            MetricsHistory = _metricsHistory.ToList()
+            MetricsHistory = diagnosticsMatch ? _metricsHistory.ToList() : []
         };
+    }
 
     private void SaveAssessment(DateTime evaluatedAt) => WriteAssessment(CreateAssessment(evaluatedAt));
 
@@ -1592,6 +1610,35 @@ public sealed partial class EnsembleScoringStrategy
 
     private void ApplyAssessment(ModelTrainingAssessment assessment)
     {
+        MergeAssessmentReceipts(assessment);
+        if (!ApplyAssessmentFallback(assessment))
+        {
+            return;
+        }
+
+        ApplyLegacySuppression(assessment);
+        ApplyAssessmentWithdrawal(assessment);
+        if (assessment.IndependentAdmissionEnabled || assessment.Decision is not null || assessment.AcceptedModelRevision > 0)
+        {
+            EnableIndependentAdmission();
+        }
+
+        // Diagnostics belong to one exact model revision; cumulative protection receipts do not.
+        if (assessment.AcceptedModelRevision != (_acceptedBundle?.Revision ?? 0))
+        {
+            return;
+        }
+
+        _lastAdmission = assessment.Decision;
+        if (assessment.MetricsHistory is { Count: > 0 })
+        {
+            _metricsHistory.Clear();
+            _metricsHistory.AddRange(assessment.MetricsHistory.TakeLast(10));
+        }
+    }
+
+    private void MergeAssessmentReceipts(ModelTrainingAssessment assessment)
+    {
         _lastKnownAcceptedRevision = Math.Max(_lastKnownAcceptedRevision, assessment.AcceptedModelRevision);
         UpdateObservedMaturity(assessment.ObservedTrainingIds.Where(id => id != Guid.Empty).Take(MaxTrackedObservations).ToArray());
         // An interrupted post-commit journal write cannot erase earlier rejection or recovery receipts.
@@ -1605,30 +1652,33 @@ public sealed partial class EnsembleScoringStrategy
         _acceptanceLedgerRequired |= assessment.AcceptanceLedgerRequired;
         _requiresIndependentRecovery |= assessment.IndependentRecoveryRequired;
         _acceptanceBlockCursor = Math.Max(_acceptanceBlockCursor, assessment.AcceptanceBlockCursor);
-        if (_acceptedBundle is not null && assessment.AcceptedModelRevision < _acceptedBundle.Revision)
+        if (ValidLegacySuppression(assessment))
+        {
+            _spentAcceptanceObservations.UnionWith(assessment.LegacyWithdrawalObservationIds);
+        }
+    }
+
+    private void ApplyAssessmentWithdrawal(ModelTrainingAssessment assessment)
+    {
+        if (_acceptedBundle is not { } bundle)
         {
             return;
         }
 
-        _lastAdmission = assessment.Decision;
-        if (!ApplyAssessmentFallback(assessment))
+        var retirement = assessment.ModelRetired && assessment.RetiredAtUtc is { } retiredAt && retiredAt >= bundle.TrainedAtUtc;
+        var withdrawal = assessment.AcceptedModelRevision >= bundle.Revision
+            && (assessment.HeuristicFallbackRequired || ValidLegacySuppression(assessment)
+                || (assessment.Decision?.Reason == "IncumbentWithdrawnOnNewEvidence" && ValidLegacyWithdrawalUtility(assessment.Decision.Utility)));
+        if (!retirement && !withdrawal)
         {
             return;
         }
 
-        ApplyLegacySuppression(assessment);
-        if (assessment.IndependentAdmissionEnabled || assessment.Decision is not null || assessment.AcceptedModelRevision > 0)
-        {
-            EnableIndependentAdmission();
-        }
-
-        if (assessment.MetricsHistory is { Count: > 0 })
-        {
-            _metricsHistory.Clear();
-            _metricsHistory.AddRange(assessment.MetricsHistory.TakeLast(10));
-        }
-
-        // Assessment records deliberately cannot grant model trust or restore any coefficients.
+        var prediction = _acceptedPrediction!;
+        _acceptedPrediction = new AcceptedPrediction(_heuristic, prediction.Learned, prediction.Neural, default, prediction.NeuralCap, prediction.FeatureDerivationVersion);
+        _qualityGateFrozen = true;
+        _requiresIndependentRecovery = true;
+        _neuralBeta = 0;
     }
 
     private bool ApplyAssessmentFallback(ModelTrainingAssessment assessment)
@@ -1666,7 +1716,7 @@ public sealed partial class EnsembleScoringStrategy
 
     private void ApplyLegacySuppression(ModelTrainingAssessment assessment)
     {
-        if (_acceptedBundle is not null || !ValidLegacySuppression(assessment))
+        if (!ValidLegacySuppression(assessment) || (_acceptedBundle is not null && assessment.AcceptedModelRevision < _acceptedBundle.Revision))
         {
             return;
         }

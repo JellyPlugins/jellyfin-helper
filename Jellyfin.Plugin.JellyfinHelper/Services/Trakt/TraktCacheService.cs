@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
@@ -73,7 +75,7 @@ public sealed class TraktCacheService
     {
         if (_personal.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
         {
-            return entry.Result;
+            return entry.PosterResult ?? entry.Result;
         }
 
         return null;
@@ -231,7 +233,7 @@ public sealed class TraktCacheService
             if (!_trendingRefreshRequired && (_trending is null || !IsStale(_trending, ttl))
                 && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
             {
-                return entry.Result;
+                return entry.PosterResult ?? entry.Result;
             }
         }
 
@@ -245,7 +247,7 @@ public sealed class TraktCacheService
             if (ReferenceEquals(_trending?.Result, pool) && GetLastGoodTrendingPool(ttl) is not null
                 && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
             {
-                return entry.Result;
+                return entry.PosterResult ?? entry.Result;
             }
 
             return null;
@@ -309,7 +311,10 @@ public sealed class TraktCacheService
     {
         lock (_resultGate)
         {
-            _personal.TryRemove(userId, out _);
+            if (_personal.TryRemove(userId, out var entry))
+            {
+                entry.PosterCancellation?.Cancel();
+            }
 
             // Invalidation participates in the same capacity/eviction transaction.
             _personalBackoffUntil.TryRemove(userId, out _);
@@ -327,7 +332,13 @@ public sealed class TraktCacheService
             _trendingRevision++;
             lock (_resultGate)
             {
+                var invalidated = _trendingScored.Values.ToArray();
+                // Cancellation may run waiting continuations inline; revoke their cache entries first.
                 _trendingScored.Clear();
+                foreach (var entry in invalidated)
+                {
+                    entry.PosterCancellation?.Cancel();
+                }
             }
 
             _trendingRefreshRequired = false;
@@ -402,7 +413,121 @@ public sealed class TraktCacheService
 
     private bool IsStale<T>(CacheEntry<T> entry, TimeSpan ttl) => _utcNow() - entry.StoredAtUtc > ttl;
 
+    internal bool IsCurrentPrediction(Guid userId, bool personal, DiscoveryResult expected, TimeSpan ttl)
+    {
+        lock (_resultGate)
+        {
+            return (personal ? _personal : _trendingScored).TryGetValue(userId, out var entry)
+                && !IsStale(entry, ttl) && (ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected));
+        }
+    }
+
+    internal void InvalidatePrediction(Guid userId, bool personal, DiscoveryResult expected)
+    {
+        lock (_resultGate)
+        {
+            var cache = personal ? _personal : _trendingScored;
+            if (cache.TryGetValue(userId, out var entry) && (ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected)))
+            {
+                cache.TryRemove(userId, out _);
+                entry.PosterCancellation?.Cancel();
+            }
+        }
+    }
+
+    internal async Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, DiscoveryResult expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
+    {
+        var cache = personal ? _personal : _trendingScored;
+        Task<DiscoveryResult> flight;
+        lock (_resultGate)
+        {
+            if (!cache.TryGetValue(userId, out var entry) || (!ReferenceEquals(entry.Result, expected) && !ReferenceEquals(entry.PosterResult, expected)))
+            {
+                return expected.Clone();
+            }
+
+            if (entry.PosterFlight is { IsCompleted: false } active)
+            {
+                flight = active;
+            }
+            else if (entry.PosterRetryAtUtc > _utcNow())
+            {
+                return (entry.PosterResult ?? entry.Result).Clone();
+            }
+            else
+            {
+                entry.PosterCancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(SeerrDiscoveryService.MetadataEnrichmentTimeoutMs));
+                flight = HydrateEntryAsync(cache, userId, entry, hydrate, entry.PosterCancellation);
+                entry.PosterFlight = flight;
+            }
+        }
+
+        return (await flight.WaitAsync(cancellationToken).ConfigureAwait(false)).Clone();
+    }
+
+    private async Task<DiscoveryResult> HydrateEntryAsync(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, CacheEntry<DiscoveryResult> entry, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationTokenSource timeout)
+    {
+        await Task.Yield();
+        var original = (entry.PosterResult ?? entry.Result).Clone();
+        DiscoveryResult? hydrated = null;
+        try
+        {
+            hydrated = await hydrate(original.Clone(), timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            // Keep the prediction and retry only after the short image-recovery cooldown.
+        }
+
+        lock (_resultGate)
+        {
+            if (ReferenceEquals(entry.PosterCancellation, timeout))
+            {
+                entry.PosterCancellation = null;
+            }
+
+            timeout.Dispose();
+            if (!cache.TryGetValue(userId, out var current) || !ReferenceEquals(current, entry))
+            {
+                return original;
+            }
+
+            if (hydrated?.UserId == userId)
+            {
+                var images = hydrated.Recommendations.Where(item => !string.IsNullOrEmpty(item.PosterPath))
+                    .GroupBy(item => (item.TmdbId, item.MediaType)).ToDictionary(group => group.Key, group => group.First().PosterPath);
+                foreach (var item in original.Recommendations.Where(item => string.IsNullOrEmpty(item.PosterPath)))
+                {
+                    if (images.TryGetValue((item.TmdbId, item.MediaType), out var poster))
+                    {
+                        item.PosterPath = poster;
+                    }
+                }
+            }
+
+            entry.PosterResult = original;
+            entry.PosterFlight = null;
+            entry.PosterRetryAtUtc = _utcNow().AddSeconds(30);
+            return original;
+        }
+    }
+
     internal sealed record CacheStatistics(int PersonalEntries, int TrendingEntries, int BackoffEntries, int ActivePersonalReservations, int UserEntryCapacity, long CapacityDeferrals);
 
-    private sealed record CacheEntry<T>(T Result, DateTime StoredAtUtc);
+    private sealed record CacheEntry<T>(T Result, DateTime StoredAtUtc)
+    {
+        private DiscoveryResult? _posterResult;
+
+        internal DiscoveryResult? PosterResult
+        {
+            get => Volatile.Read(ref _posterResult);
+            set => Volatile.Write(ref _posterResult, value);
+        }
+
+        internal Task<DiscoveryResult>? PosterFlight { get; set; }
+
+        internal CancellationTokenSource? PosterCancellation { get; set; }
+
+        internal DateTime PosterRetryAtUtc { get; set; }
+    }
 }

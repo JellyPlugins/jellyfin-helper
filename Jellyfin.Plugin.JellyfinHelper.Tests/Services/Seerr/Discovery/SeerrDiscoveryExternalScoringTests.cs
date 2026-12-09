@@ -2905,6 +2905,140 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         Assert.Equal(8.5, rec.TmdbRating);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LateStatusPoster_FillsMissingImageAfterOptionalFailureOrCachedAbsence(bool optionalFailure)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        var candidate = RankedCandidate(101, 0);
+        candidate.PosterPath = null;
+        _detailById[101] = """{"id":101}""";
+        var baseline = Assert.Single((await service.ScoreExternalCandidatesAsync(user, [candidate], TestContext.Current.CancellationToken))!.Recommendations);
+        var before = _detailCalls;
+        if (optionalFailure) service = CreateService();
+        _onDetailFetch = () =>
+        {
+            _detailFailure = optionalFailure && _detailCalls == before + 1 ? new TaskCanceledException("optional detail timed out") : null;
+            _detailById[101] = """{"id":101,"posterPath":"/late.jpg","genres":[{"id":16,"name":"Animation"}],"voteAverage":1,"productionCompanies":[{"id":1,"name":"Late studio"}]}""";
+        };
+
+        var result = Assert.Single((await service.ScoreExternalCandidatesAsync(user, [candidate], TestContext.Current.CancellationToken))!.Recommendations);
+
+        Assert.Equal("/late.jpg", result.PosterPath);
+        Assert.Equal(optionalFailure ? 2 : 1, _detailCalls - before);
+        Assert.Equal(baseline.Score, result.Score);
+        Assert.Equal(baseline.ScoringFeatures!.ToVector(), result.ScoringFeatures!.ToVector());
+        if (!optionalFailure) Assert.Equal(baseline.TitleMetadata, result.TitleMetadata);
+        Assert.DoesNotContain("Animation", result.Genres);
+        Assert.Equal(baseline.CertificationScore, result.CertificationScore);
+        Assert.Equal(baseline.SourceRank, result.SourceRank);
+        Assert.Null(candidate.PosterPath);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WarmPosterHydration_UsesCachedDetailsOrValidatedLookupWithoutPredictionDrift(bool cachedDetails)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        var candidate = RankedCandidate(101, 0);
+        candidate.PosterPath = null;
+        _detailById[101] = cachedDetails ? """{"id":101,"posterPath":"/recovered.jpg"}""" : """{"id":101}""";
+        var prediction = (await service.ScoreExternalCandidatesAsync(user, [candidate], TestContext.Current.CancellationToken))!;
+        prediction.Recommendations[0].PosterPath = null;
+        var before = _detailCalls;
+        _detailById[101] = """{"id":101,"posterPath":"/recovered.jpg","genres":[{"id":16,"name":"Animation"}],"voteAverage":1}""";
+
+        var recovered = await service.HydratePosterPathsAsync(user, prediction, TestContext.Current.CancellationToken);
+
+        Assert.Equal("/recovered.jpg", recovered.Recommendations[0].PosterPath);
+        Assert.Equal(cachedDetails ? 0 : 1, _detailCalls - before);
+        Assert.Null(prediction.Recommendations[0].PosterPath);
+        Assert.Equal(prediction.GeneratedAt, recovered.GeneratedAt);
+        Assert.Equal(prediction.Recommendations[0].Score, recovered.Recommendations[0].Score);
+        Assert.Equal(prediction.Recommendations[0].ScoringFeatures!.ToVector(), recovered.Recommendations[0].ScoringFeatures!.ToVector());
+        Assert.Equal(prediction.Recommendations[0].TitleMetadata, recovered.Recommendations[0].TitleMetadata);
+        Assert.Equal(prediction.Recommendations[0].CertificationScore, recovered.Recommendations[0].CertificationScore);
+        Assert.Equal(prediction.Recommendations[0].SourceRank, recovered.Recommendations[0].SourceRank);
+    }
+
+    [Theory]
+    [InlineData("unconfigured")]
+    [InlineData("existing")]
+    [InlineData("failure")]
+    [InlineData("identity")]
+    [InlineData("configuration-changed")]
+    public async Task WarmPosterHydration_PreservesUsableCacheOnMissingOrUntrustedImages(string boundary)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        var prediction = new DiscoveryResult { UserId = user, Recommendations = [new DiscoveryRecommendation { TmdbId = 101, Score = 0.7, PosterPath = boundary == "existing" ? "/original.jpg" : null }] };
+        _detailById[101] = boundary == "identity" ? """{"id":102,"posterPath":"/image.jpg"}""" : """{"id":101,"posterPath":"/image.jpg"}""";
+        if (boundary == "unconfigured") Plugin.Instance!.Configuration.SeerrUrl = string.Empty;
+        if (boundary == "failure") _detailStatus = HttpStatusCode.ServiceUnavailable;
+        if (boundary == "configuration-changed") _onDetailFetch = () => Plugin.Instance!.Configuration.SeerrUrl = "https://changed.example.com";
+
+        var recovered = await service.HydratePosterPathsAsync(user, prediction, TestContext.Current.CancellationToken);
+
+        var expectedDetailCalls = boundary is "existing" or "unconfigured" ? 0 : 1;
+        Assert.Equal(expectedDetailCalls, _detailCalls);
+        Assert.Equal(prediction.Recommendations[0].PosterPath, recovered.Recommendations[0].PosterPath);
+        Assert.Equal(0.7, recovered.Recommendations[0].Score);
+        Assert.Equal(prediction.GeneratedAt, recovered.GeneratedAt);
+    }
+
+    [Fact]
+    public async Task WarmPosterHydration_IsBoundedToVisibleBackfillAfterCurrentOwnPoolExclusions()
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        Assert.True(_lastCache!.Save([new DiscoveryResult { UserId = user, Recommendations = [new DiscoveryRecommendation { TmdbId = 1000 }] }]));
+        var prediction = new DiscoveryResult
+        {
+            UserId = user,
+            Recommendations = Enumerable.Range(1000, 20).Select(id => new DiscoveryRecommendation { TmdbId = id, Score = 0.7 }).ToList()
+        };
+        foreach (var item in prediction.Recommendations) _detailById[item.TmdbId] = $$"""{"id":{{item.TmdbId}},"posterPath":"/image.jpg"}""";
+
+        var recovered = await service.HydratePosterPathsAsync(user, prediction, TestContext.Current.CancellationToken);
+
+        Assert.Equal(SeerrDiscoveryService.MaxVisiblePerUser, _detailCalls);
+        Assert.DoesNotContain(1000, _detailRequestedIds);
+        Assert.All(recovered.Recommendations.Skip(1).Take(SeerrDiscoveryService.MaxVisiblePerUser), item => Assert.Equal("/image.jpg", item.PosterPath));
+        Assert.All(recovered.Recommendations.Skip(SeerrDiscoveryService.MaxVisiblePerUser + 1), item => Assert.Null(item.PosterPath));
+        Assert.All(prediction.Recommendations, item => Assert.Null(item.PosterPath));
+        Assert.Equal(prediction.Recommendations.Select(item => item.TmdbId), recovered.Recommendations.Select(item => item.TmdbId));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("/original.jpg", "/original.jpg")]
+    public async Task LateStatusPoster_PreservesExistingImageAndAllowsMissingImage(string? existing, string? expected)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var candidate = RankedCandidate(101, 0);
+        candidate.PosterPath = existing;
+        _detailById[101] = """{"id":101}""";
+        _onDetailFetch = () =>
+        {
+            if (_detailCalls == 2 && existing is not null) _detailById[101] = """{"id":101,"posterPath":"/replacement.jpg"}""";
+        };
+
+        var result = Assert.Single((await CreateService().ScoreExternalCandidatesAsync(user, [candidate], TestContext.Current.CancellationToken))!.Recommendations);
+
+        Assert.Equal(expected, result.PosterPath);
+        Assert.True(result.AvailabilityVerified);
+        Assert.Equal(2, _detailCalls);
+    }
+
     [Fact]
     public async Task Enrichment_ReplacesSourceOverviewWithSeerrOverview()
     {
@@ -3225,12 +3359,12 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
 
         // Seed the user's own cached local discovery with tmdb 601, then feed Trakt both 601 and 602.
         // 601 must be dropped as a duplicate of what the "For you" tab already shows; 602 survives.
-        _lastCache!.Save([new DiscoveryResult
+        Assert.True(await _lastCache!.SaveAsync([new DiscoveryResult
         {
             UserId = userId,
             UserName = "tester",
             Recommendations = [Rec(601)],
-        }]);
+        }], TestContext.Current.CancellationToken));
 
         var result = await service.ScoreExternalCandidatesAsync(
             userId,

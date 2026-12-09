@@ -84,7 +84,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
         foreach (var invocation in logger.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log) && Equals(call.Arguments[0], LogLevel.Warning)))
         {
             Assert.Null(invocation.Arguments[3]);
-            var state = Assert.IsAssignableFrom<IReadOnlyList<KeyValuePair<string, object?>>>(invocation.Arguments[2]);
+            var state = Assert.IsType<IReadOnlyList<KeyValuePair<string, object?>>>(invocation.Arguments[2], exactMatch: false);
             Assert.DoesNotContain(state, property => property.Key == "Path");
             var message = invocation.Arguments[2]!.ToString()!;
             if (statePath is not null) Assert.DoesNotContain(statePath, message, StringComparison.Ordinal);
@@ -150,7 +150,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
         Assert.Equal(0, sut.TrainingExampleCount);
         VerifyWarningLogged(logger, statePath, userId);
         var warning = Assert.Single(logger.Invocations, call => call.Method.Name == nameof(ILogger.Log) && Equals(call.Arguments[0], LogLevel.Warning));
-        var properties = Assert.IsAssignableFrom<IReadOnlyList<KeyValuePair<string, object?>>>(warning.Arguments[2]);
+        var properties = Assert.IsType<IReadOnlyList<KeyValuePair<string, object?>>>(warning.Arguments[2], exactMatch: false);
         Assert.Contains(properties, property => property.Key == "LimitMB" && Equals(property.Value, 10L));
         Assert.Contains("Skipping load", warning.Arguments[2]!.ToString()!, StringComparison.Ordinal);
     }

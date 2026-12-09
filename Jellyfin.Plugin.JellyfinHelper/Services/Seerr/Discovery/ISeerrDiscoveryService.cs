@@ -55,6 +55,13 @@ public interface ISeerrDiscoveryService
     /// <returns>A new result with only unconsumed recommendations.</returns>
     DiscoveryResult FilterConsumedItems(Guid jellyfinUserId, DiscoveryResult result);
 
+    /// <summary>Returns a detached prediction with only missing visible posters hydrated under the existing provider deadline.</summary>
+    /// <param name="jellyfinUserId">The owning user.</param>
+    /// <param name="result">The original cached prediction, never rescored or mutated.</param>
+    /// <param name="cancellationToken">The bounded shared operation cancellation token.</param>
+    /// <returns>The unchanged prediction evidence with optional display-only images.</returns>
+    Task<DiscoveryResult> HydratePosterPathsAsync(Guid jellyfinUserId, DiscoveryResult result, CancellationToken cancellationToken);
+
     /// <summary>
     ///     Generates discovery recommendations for all users and persists results.
     ///     Called by the scheduled task.

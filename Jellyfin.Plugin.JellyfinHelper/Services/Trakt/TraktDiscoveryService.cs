@@ -119,9 +119,9 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         // Cheap link gate first (memory + file read, no network): unlinked users never fetch, and any
-        // leftover cache from before a disconnect is dropped instead of served stale. A full source
-        // resolution runs only on a cache miss, so a transient failure never drops a warm cache and cache
-        // hits never touch the network or the disk.
+        // leftover cache from before a disconnect is dropped instead of served stale. Warm responses also
+        // bind to the currently linked credential source; resolution reads official-plugin state without
+        // refreshing tokens or calling the Trakt network.
         // The resolution rules themselves live in ITraktPersonalSourceService; this method only orchestrates.
         if (!_personalSources.IsLinked(userId, config))
         {
@@ -131,10 +131,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
+        var expectedSource = await _personalSources.ResolveAsync(userId, config, cancellationToken).ConfigureAwait(false);
         var cached = _cache.GetPersonal(userId, CacheTtl);
         if (cached is not null)
         {
-            return _discoveryService.FilterConsumedItems(userId, cached);
+            return await ServeCachedPostersAsync(userId, cached, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false);
         }
 
         // Negative-cache gate: a recent failure or empty result backs off further live fetches, so a rate-limited
@@ -184,7 +185,14 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             }
         }
 
-        return await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var result = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (result is not null && !await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false))
+        {
+            _cache.InvalidatePrediction(userId, personal: true, result);
+            return null;
+        }
+
+        return result;
     }
 
     // Clears the flight's slot and disposes its cancellation source once the shared task settles, mirroring the
@@ -338,6 +346,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
+        if (showsSource != source)
+        {
+            return null;
+        }
+
         // Continue the ranking after the movies so personal shows rank below personal movies, matching
         // the fetch order.
         var showFetch = await FetchPersonalAsync("/recommendations/shows", MediaTypeTv, showsSource, TraktLimit, candidates.Count, userId, cancellationToken).ConfigureAwait(false);
@@ -361,6 +374,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         var result = await _discoveryService.ScoreExternalCandidatesAsync(userId, candidates, cancellationToken).ConfigureAwait(false);
         if (result is not null)
         {
+            if (!await IsCurrentSourceAsync(userId, config, source, personal: true, cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
             CachePersonalIfValid(userId, flightCts, result);
             var filtered = _discoveryService.FilterConsumedItems(userId, result);
             LogPersonalOutcome(userId, startedAt, candidates.Count, filtered.Recommendations.Count, "ok");
@@ -418,6 +436,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // needs only a client id (no bearer), so the official app id is used.
         if (config is null || !config.TraktSourcingEnabled || !_personalSources.IsAvailable(config))
         {
+            _cache.InvalidateTrendingPool();
             return null;
         }
 
@@ -426,7 +445,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         var cached = _cache.GetTrending(userId, CacheTtl);
         if (cached is not null)
         {
-            return _discoveryService.FilterConsumedItems(userId, cached);
+            return await ServeCachedPostersAsync(userId, cached, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
         }
 
         var pool = _cache.GetTrendingPool(CacheTtl);
@@ -444,7 +463,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
                 if (_cache.GetLastGoodTrending(userId, CacheTtl, pool) is { } recovered)
                 {
-                    return _discoveryService.FilterConsumedItems(userId, recovered);
+                    return await ServeCachedPostersAsync(userId, recovered, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
                 }
             }
             else
@@ -462,7 +481,56 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false))
+        {
+            _cache.InvalidatePrediction(userId, personal: false, scored);
+            return null;
+        }
+
         return _discoveryService.FilterConsumedItems(userId, scored);
+    }
+
+    private async Task<DiscoveryResult?> ServeCachedPostersAsync(Guid userId, DiscoveryResult cached, PluginConfiguration config, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
+    {
+        var original = cached;
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false))
+        {
+            _cache.InvalidatePrediction(userId, personal, original);
+            return null;
+        }
+
+        var visible = _discoveryService.FilterConsumedItems(userId, cached);
+        if (visible.Recommendations.Any(item => string.IsNullOrEmpty(item.PosterPath)))
+        {
+            cached = await _cache.HydratePostersAsync(userId, personal, cached, (prediction, token) => _discoveryService.HydratePosterPathsAsync(userId, prediction, token), cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false)
+            || !_cache.IsCurrentPrediction(userId, personal, original, CacheTtl))
+        {
+            _cache.InvalidatePrediction(userId, personal, original);
+            return null;
+        }
+
+        return _discoveryService.FilterConsumedItems(userId, cached);
+    }
+
+    private async Task<bool> IsCurrentSourceAsync(Guid userId, PluginConfiguration originalConfig, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
+    {
+        var current = GetConfig();
+        if (current is null || !ReferenceEquals(current, originalConfig) || !current.TraktSourcingEnabled || !_personalSources.IsAvailable(current)
+            || (personal && !_personalSources.IsLinked(userId, current)))
+        {
+            return false;
+        }
+
+        if (personal && (expectedSource is null || await _personalSources.ResolveAsync(userId, current, cancellationToken).ConfigureAwait(false) != expectedSource))
+        {
+            return false;
+        }
+
+        return ReferenceEquals(current, GetConfig()) && current.TraktSourcingEnabled && _personalSources.IsAvailable(current)
+            && (!personal || _personalSources.IsLinked(userId, current));
     }
 
     // Single-flights the per-user trending scoring, mirroring the personal single-flight: publish/clear the slot
@@ -515,12 +583,23 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     private async Task<DiscoveryResult?> ScoreAndCacheTrendingAsync(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool)
     {
         using var timeout = new CancellationTokenSource(PersonalFetchTimeout);
+        var config = GetConfig();
+        if (config is null)
+        {
+            return null;
+        }
+
         try
         {
             var scored = await _discoveryService.ScoreExternalCandidatesAsync(userId, pool, timeout.Token).ConfigureAwait(false);
             if (scored is null)
             {
                 _pluginLog.LogDebug(LogSource, $"Trending scoring produced no result for {DescribeUser(userId)}.", _logger);
+                return null;
+            }
+
+            if (!await IsCurrentSourceAsync(userId, config, expectedSource: null, personal: false, timeout.Token).ConfigureAwait(false))
+            {
                 return null;
             }
 

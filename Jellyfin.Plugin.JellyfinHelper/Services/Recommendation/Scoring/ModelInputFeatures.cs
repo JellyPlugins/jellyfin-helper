@@ -77,7 +77,9 @@ internal static class ModelInputFeatures
         var credits = CreditFeatureImputation.Fit(examples, fitting, language) ?? language;
         var means = new double[FeatureCount];
         var defaults = CreateImputationDefaults();
-        Array.Copy(credits ?? defaults, means, CandidateFeatures.FeatureCount);
+        Array.Copy(credits is { Length: FeatureCount } ? credits : defaults, means, CandidateFeatures.FeatureCount);
+
+        means[(int)FeatureIndex.CollaborativeScore] = FitCollaborativeMean(examples, fitting, prior, defaults[(int)FeatureIndex.CollaborativeScore]);
 
         if (fitting.Any(index => examples[index].Features.FeatureDerivationVersion >= 3))
         {
@@ -107,6 +109,20 @@ internal static class ModelInputFeatures
             // replacements and derived interactions before standardization.
             Write(examples[index].Features, vectors[index], means, FeatureCount);
         }
+    }
+
+    private static double FitCollaborativeMean(IReadOnlyList<TrainingExample> examples, IReadOnlyList<int> fitting, double[]? prior, double defaultValue)
+    {
+        var collaborativeIndex = (int)FeatureIndex.CollaborativeScore;
+        var collaborativeValues = fitting.Order().Select(index => examples[index].Features)
+            .Where(features => features.FeatureDerivationVersion >= 3
+                && (!features.IsExternalCandidate || features.IsExternalFeatureKnown(FeatureIndex.CollaborativeScore)))
+            .Select(features => features.CollaborativeScore).Where(double.IsFinite).ToArray();
+        // Local zero support is measured evidence; external placeholders must not preserve an arbitrary warm-start prior.
+        var collaborativePrior = prior is { Length: FeatureCount } && prior[collaborativeIndex] is >= 0 and <= 1
+            ? prior[collaborativeIndex]
+            : defaultValue;
+        return collaborativeValues.Length > 0 ? collaborativeValues.Average() : collaborativePrior;
     }
 
     private static double? Value(CandidateFeatures features, int index) => index switch

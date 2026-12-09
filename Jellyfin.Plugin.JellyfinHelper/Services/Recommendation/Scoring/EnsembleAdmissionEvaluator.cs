@@ -227,6 +227,22 @@ internal static class EnsembleAdmissionEvaluator
         };
     }
 
+    /// <summary>Checks calibration-only support without scoring predictors or examining acceptance outcomes.</summary>
+    /// <param name="calibration">The permanently reserved calibration slice.</param>
+    /// <param name="referenceTime">The same fixed clock used by fitting and admission.</param>
+    /// <returns>Whether limited serving calibration has enough effective observed titles.</returns>
+    internal static bool HasServingCalibrationSupport(IReadOnlyList<TrainingExample> calibration, DateTime referenceTime)
+    {
+        if (!FeatureDerivationContract.TryResolveUniformVersion(calibration, out _))
+        {
+            return false;
+        }
+
+        var rows = CaptureEvidence(calibration, referenceTime);
+        return rows.Length >= LearnedScoringStrategy.MinExamplesPerFold
+            && EffectiveTitles(rows) + MetricRoundingTolerance >= LearnedScoringStrategy.MinExamplesPerFold;
+    }
+
     /// <summary>Selects a deterministic, user-balanced block without inspecting outcomes or prediction quality.</summary>
     /// <param name="examples">One partition, already excluding spent acceptance identities where applicable.</param>
     /// <returns>A bounded block; unused new identities remain available for later independent rounds.</returns>

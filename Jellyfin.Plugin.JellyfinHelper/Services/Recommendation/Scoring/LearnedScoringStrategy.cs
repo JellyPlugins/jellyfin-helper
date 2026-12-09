@@ -506,11 +506,12 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     /// <summary>Selects final checkpoints using permanent calibration only; the public metrics-only contract is unchanged.</summary>
     /// <param name="examples">Fitting observations, never calibration or acceptance gradients.</param>
     /// <param name="calibration">The separately reserved permanent coefficient-calibration slice.</param>
+    /// <param name="referenceTimeUtc">The coordinator's fixed evaluation clock, or the current UTC time for standalone training.</param>
     /// <returns>Whether the fitting pass ran.</returns>
-    internal bool TrainWithCalibration(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? calibration)
+    internal bool TrainWithCalibration(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? calibration, DateTime? referenceTimeUtc = null)
     {
         ArgumentNullException.ThrowIfNull(examples);
-        var referenceTime = DateTime.UtcNow;
+        var referenceTime = DateTimeNormalization.ToUtc(referenceTimeUtc ?? DateTime.UtcNow);
         var captured = CapturePermanentCalibration(examples, calibration, referenceTime);
         return TrainCore(examples, calibration is null ? null : captured ?? [], captured, referenceTime);
     }

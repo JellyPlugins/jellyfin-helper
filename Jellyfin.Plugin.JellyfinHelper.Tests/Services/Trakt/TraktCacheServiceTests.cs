@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
 using Xunit;
@@ -35,6 +37,139 @@ public sealed class TraktCacheServiceTests
     private TraktCacheService Create() => new(() => _now);
 
     private static DiscoveryResult Result(Guid userId) => new() { UserId = userId };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PosterHydration_CoalescesWaitersWithoutMutatingOrRenewingThePrediction(bool personal)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var original = Result(user);
+        original.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, Score = 0.6 });
+        if (personal) cache.SetPersonal(user, original);
+        else cache.SetTrending(user, original);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        async Task<DiscoveryResult> Hydrate(DiscoveryResult copy, CancellationToken token)
+        {
+            Interlocked.Increment(ref calls);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            copy.GeneratedAt = copy.GeneratedAt.AddDays(1);
+            copy.Recommendations[0].Score = 0.1;
+            copy.Recommendations[0].PosterPath = "/image.jpg";
+            return copy;
+        }
+
+        using var cancelled = new CancellationTokenSource();
+        var first = cache.HydratePostersAsync(user, personal, original, Hydrate, cancelled.Token);
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        var second = cache.HydratePostersAsync(user, personal, original, Hydrate, TestContext.Current.CancellationToken);
+        await cancelled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        release.TrySetResult();
+        var recovered = await second;
+        Assert.Equal(1, calls);
+        Assert.Equal("/image.jpg", recovered.Recommendations[0].PosterPath);
+        Assert.Equal(0.6, recovered.Recommendations[0].Score);
+        Assert.Equal(original.GeneratedAt, recovered.GeneratedAt);
+        Assert.Null(original.Recommendations[0].PosterPath);
+        recovered.Recommendations[0].PosterPath = "/client.jpg";
+        var retained = personal ? cache.GetPersonal(user, _ttl) : cache.GetTrending(user, _ttl);
+        Assert.Equal("/image.jpg", retained!.Recommendations[0].PosterPath);
+        Assert.True(cache.IsCurrentPrediction(user, personal, original, _ttl));
+        _now = _now.Add(_ttl).AddSeconds(1);
+        Assert.False(cache.IsCurrentPrediction(user, personal, original, _ttl));
+        Assert.Null(personal ? cache.GetPersonal(user, _ttl) : cache.GetTrending(user, _ttl));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PosterHydration_FailurePreservesCacheAndRetriesAfterCooldown(bool throws)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var original = Result(user);
+        original.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, Score = 0.6 });
+        cache.SetPersonal(user, original);
+        var calls = 0;
+        Task<DiscoveryResult> Hydrate(DiscoveryResult copy, CancellationToken token)
+        {
+            calls++;
+            if (calls == 1 && throws) throw new System.Net.Http.HttpRequestException("provider unavailable");
+            if (calls > 1) copy.Recommendations[0].PosterPath = "/recovered.jpg";
+            return Task.FromResult(copy);
+        }
+
+        Assert.Null((await cache.HydratePostersAsync(user, true, original, Hydrate, TestContext.Current.CancellationToken)).Recommendations[0].PosterPath);
+        await cache.HydratePostersAsync(user, true, cache.GetPersonal(user, _ttl)!, Hydrate, TestContext.Current.CancellationToken);
+        Assert.Equal(1, calls);
+        _now = _now.AddSeconds(31);
+        var recovered = await cache.HydratePostersAsync(user, true, cache.GetPersonal(user, _ttl)!, Hydrate, TestContext.Current.CancellationToken);
+        Assert.Equal(2, calls);
+        Assert.Equal("/recovered.jpg", recovered.Recommendations[0].PosterPath);
+        Assert.Equal(0.6, recovered.Recommendations[0].Score);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PosterHydration_LateLookupCannotOverwriteAReplacementOrInvalidatedEntry(bool invalidate)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var original = Result(user);
+        original.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77 });
+        cache.SetPersonal(user, original);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = cache.HydratePostersAsync(user, true, original, async (copy, token) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            copy.Recommendations[0].PosterPath = "/old.jpg";
+            return copy;
+        }, TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        var newer = Result(user);
+        if (invalidate) cache.InvalidatePersonal(user);
+        else cache.SetPersonal(user, newer);
+        release.TrySetResult();
+        await pending;
+        Assert.Same(invalidate ? null : newer, cache.GetPersonal(user, _ttl));
+    }
+
+    [Fact]
+    public async Task PosterHydration_IsIsolatedByUserAndSourceAndRejectsForeignResults()
+    {
+        var cache = Create();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var personal = Result(first);
+        var trending = Result(first);
+        var other = Result(second);
+        foreach (var prediction in new[] { personal, trending, other }) prediction.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77 });
+        cache.SetPersonal(first, personal);
+        cache.SetTrending(first, trending);
+        cache.SetPersonal(second, other);
+        await cache.HydratePostersAsync(first, true, personal, (copy, token) =>
+        {
+            copy.Recommendations[0].PosterPath = "/personal.jpg";
+            return Task.FromResult(copy);
+        }, TestContext.Current.CancellationToken);
+        await cache.HydratePostersAsync(first, false, trending, (copy, token) =>
+        {
+            copy.Recommendations[0].PosterPath = "/trending.jpg";
+            return Task.FromResult(copy);
+        }, TestContext.Current.CancellationToken);
+        await cache.HydratePostersAsync(second, true, other, (copy, token) => Task.FromResult(cache.GetPersonal(first, _ttl)!), TestContext.Current.CancellationToken);
+        Assert.Equal("/personal.jpg", cache.GetPersonal(first, _ttl)!.Recommendations[0].PosterPath);
+        Assert.Equal("/trending.jpg", cache.GetTrending(first, _ttl)!.Recommendations[0].PosterPath);
+        Assert.Null(cache.GetPersonal(second, _ttl)!.Recommendations[0].PosterPath);
+    }
 
     [Fact]
     public void LateScoringCannotRenewOrOutliveTheSourcePoolsOwnTtl()

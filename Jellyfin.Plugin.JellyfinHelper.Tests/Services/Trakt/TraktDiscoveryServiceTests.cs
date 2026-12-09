@@ -89,6 +89,156 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     private TraktDiscoveryService CreateService(Func<DateTimeOffset> now)
         => CreateServiceWithFactory(_factory.Object, now);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WarmScoredPosters_RecoverWithoutRescoringAndSkipFurtherLookups(bool personal)
+    {
+        var user = Guid.NewGuid();
+        var prediction = Scored(user, (11, "movie", "Cached title"));
+        prediction.Recommendations[0].Score = 0.7;
+        if (personal) _cache.SetPersonal(user, prediction);
+        else _cache.SetTrending(user, prediction);
+        _discovery.Setup(value => value.MaxVisiblePerUser).Returns(10);
+        _discovery.Setup(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Guid owner, DiscoveryResult copy, CancellationToken token) =>
+            {
+                copy.Recommendations[0].PosterPath = "/recovered.jpg";
+                return copy;
+            });
+        var service = CreateService();
+        var first = personal ? await service.GetPersonalAsync(user, TestContext.Current.CancellationToken) : await service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        var second = personal ? await service.GetPersonalAsync(user, TestContext.Current.CancellationToken) : await service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        Assert.Equal("/recovered.jpg", first!.Recommendations[0].PosterPath);
+        Assert.Equal("/recovered.jpg", second!.Recommendations[0].PosterPath);
+        Assert.Equal(prediction.GeneratedAt, first.GeneratedAt);
+        Assert.Equal(0.7, first.Recommendations[0].Score);
+        Assert.Null(prediction.Recommendations[0].PosterPath);
+        _discovery.Verify(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()), Times.Once);
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Never);
+        _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true, "disabled")]
+    [InlineData(false, "disabled")]
+    [InlineData(true, "unlinked")]
+    [InlineData(true, "relinked")]
+    [InlineData(true, "newer-source")]
+    [InlineData(true, "plugin-removed")]
+    [InlineData(false, "plugin-removed")]
+    [InlineData(true, "invalidated")]
+    [InlineData(false, "invalidated")]
+    [InlineData(true, "configuration-generation")]
+    [InlineData(false, "configuration-generation")]
+    [InlineData(true, "expired")]
+    [InlineData(false, "expired")]
+    [InlineData(true, "expired-replaced")]
+    [InlineData(false, "expired-replaced")]
+    public async Task WarmPosterAwait_RechecksCurrentSourceAndNeverReturnsRevokedOrReplacedPredictions(bool personal, string boundary)
+    {
+        var user = Guid.NewGuid();
+        var old = Scored(user, (11, "movie", "Old source"));
+        if (personal) _cache.SetPersonal(user, old);
+        else _cache.SetTrending(user, old);
+        if (boundary is "expired" or "expired-replaced") _cacheNow = _cacheNow.AddHours(12).AddSeconds(-1);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _discovery.Setup(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()))
+            .Returns(async (Guid owner, DiscoveryResult copy, CancellationToken token) =>
+            {
+                entered.TrySetResult();
+                try
+                {
+                    await release.Task.WaitAsync(token);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    cancelled.TrySetResult();
+                    throw;
+                }
+
+                copy.Recommendations[0].PosterPath = "/old-source.jpg";
+                return copy;
+            });
+        var service = CreateService();
+        var pending = personal ? service.GetPersonalAsync(user, TestContext.Current.CancellationToken) : service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        var newer = Scored(user, (22, "movie", "New source"));
+        await ApplyWarmPosterBoundaryAsync(service, user, personal, boundary, newer, cancelled.Task);
+
+        release.TrySetResult();
+        Assert.Null(await pending);
+        Assert.Same(boundary is "newer-source" or "expired-replaced" ? newer : null, personal ? _cache.GetPersonal(user, TimeSpan.FromHours(12)) : _cache.GetTrending(user, TimeSpan.FromHours(12)));
+        Assert.Null(old.Recommendations[0].PosterPath);
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private async Task ApplyWarmPosterBoundaryAsync(TraktDiscoveryService service, Guid user, bool personal, string boundary, DiscoveryResult newer, Task cancelled)
+    {
+        switch (boundary)
+        {
+            case "disabled":
+                Plugin.Instance!.Configuration.TraktSourcingEnabled = false;
+                break;
+            case "unlinked":
+                _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null);
+                break;
+            case "relinked":
+            case "newer-source":
+                _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns(new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken("different-source-token", FarFuture));
+                if (boundary == "newer-source") _cache.SetPersonal(user, newer);
+                break;
+            case "plugin-removed":
+                _officialPlugin.Setup(value => value.IsPresent()).Returns(false);
+                break;
+            case "invalidated":
+                if (personal) service.InvalidatePersonal(user);
+                else _cache.InvalidateTrendingPool();
+                await cancelled.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                break;
+            case "configuration-generation":
+                ControllerTestFactory.ResetPluginConfiguration();
+                Plugin.Instance!.Configuration.TraktSourcingEnabled = true;
+                break;
+            case "expired":
+                _cacheNow = _cacheNow.AddSeconds(2);
+                break;
+            case "expired-replaced":
+                _cacheNow = _cacheNow.AddSeconds(2);
+                if (personal) _cache.SetPersonal(user, newer);
+                else _cache.SetTrending(user, newer);
+                break;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ColdScoringAwait_CannotPublishOrReturnAfterSourcingIsDisabled(bool personal)
+    {
+        var user = Guid.NewGuid();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(TestContext.Current.CancellationToken);
+                return Scored(user, (11, "movie", "Revoked"));
+            });
+        if (personal) EnqueuePersonalPages();
+        else _cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 11 }]);
+        var service = CreateService();
+        var pending = personal ? service.GetPersonalAsync(user, TestContext.Current.CancellationToken) : service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Plugin.Instance!.Configuration.TraktSourcingEnabled = false;
+        release.TrySetResult();
+        Assert.Null(await pending);
+        Assert.Null(personal ? _cache.GetPersonal(user, TimeSpan.FromHours(12)) : _cache.GetTrending(user, TimeSpan.FromHours(12)));
+    }
+
     private TraktDiscoveryService CreateServiceWithFactory(IHttpClientFactory factory)
         => CreateServiceWithFactory(factory, () => DateTimeOffset.Now);
 
@@ -1414,6 +1564,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         var userId = Guid.NewGuid();
         _officialPlugin.SetupSequence(p => p.TryGetToken(userId, It.IsAny<DateTimeOffset>()))
             .Returns(new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken("tok", FarFuture)) // IsLinked gate
+            .Returns(new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken("tok", FarFuture)) // Caller captures the credential source.
             .Returns(new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken("tok", FarFuture)) // movies resolve
             .Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null); // shows resolve lost
         _responses.Enqueue((HttpStatusCode.OK, MoviesJson));
