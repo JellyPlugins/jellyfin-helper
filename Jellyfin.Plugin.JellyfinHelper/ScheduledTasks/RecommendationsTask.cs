@@ -199,23 +199,16 @@ public class RecommendationsTask
             return;
         }
 
-        if (_recsCacheService is ICachePersistence<IReadOnlyList<RecommendationResult>> persistence)
+        if (!TrySaveResults(results))
         {
-            if (!persistence.TrySave(results))
+            _pluginLog.LogWarning(LogSource, "Recommendation cache persistence failed; no new playlists were published.", logger: _logger);
+
+            if (!config.SyncRecommendationsToPlaylist && _playlistService != null)
             {
-                _pluginLog.LogWarning(LogSource, "Recommendation cache persistence failed; no new playlists were published.", logger: _logger);
-
-                if (!config.SyncRecommendationsToPlaylist && _playlistService != null)
-                {
-                    await CleanupOldPlaylistsAsync(_playlistService, cancellationToken).ConfigureAwait(false);
-                }
-
-                return;
+                await CleanupOldPlaylistsAsync(_playlistService, cancellationToken).ConfigureAwait(false);
             }
-        }
-        else
-        {
-            _recsCacheService.SaveResults(results);
+
+            return;
         }
 
         // Sync recommendations to Jellyfin playlists if enabled
@@ -248,6 +241,17 @@ public class RecommendationsTask
             LogSource,
             $"Task finished (Active). Generated {totalRecs} recommendations for {results.Count} users. Saved to cache.",
             _logger);
+    }
+
+    private bool TrySaveResults(IReadOnlyList<RecommendationResult> results)
+    {
+        if (_recsCacheService is ICachePersistence<IReadOnlyList<RecommendationResult>> persistence)
+        {
+            return persistence.TrySave(results);
+        }
+
+        _recsCacheService.SaveResults(results);
+        return true;
     }
 
     /// <summary>
