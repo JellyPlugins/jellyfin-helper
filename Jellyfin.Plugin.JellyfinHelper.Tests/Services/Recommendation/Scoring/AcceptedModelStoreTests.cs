@@ -132,6 +132,8 @@ public sealed class AcceptedModelStoreTests : IDisposable
     [InlineData("invalid-state")]
     [InlineData("invalid-retirement")]
     [InlineData("non-utc")]
+    [InlineData("publication-non-utc")]
+    [InlineData("publication-before-fitting")]
     [InlineData("null-history-entry")]
     public void InvalidCandidateCannotOverwriteOrLoadAsAnAcceptedModel(string corruption)
     {
@@ -161,6 +163,8 @@ public sealed class AcceptedModelStoreTests : IDisposable
             case "invalid-state": candidate.State.SchemaVersion = 99; break;
             case "invalid-retirement": candidate.Retired = true; candidate.State.QualityGateFrozen = true; break;
             case "non-utc": candidate.TrainedAtUtc = DateTime.SpecifyKind(candidate.TrainedAtUtc, DateTimeKind.Unspecified); break;
+            case "publication-non-utc": candidate.PublishedAtUtc = DateTime.SpecifyKind(candidate.TrainedAtUtc.AddMinutes(1), DateTimeKind.Unspecified); break;
+            case "publication-before-fitting": candidate.PublishedAtUtc = candidate.TrainedAtUtc.AddTicks(-1); break;
             case "null-history-entry": candidate.State.MetricsHistory = [null!]; break;
         }
 

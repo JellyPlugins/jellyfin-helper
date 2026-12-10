@@ -3008,6 +3008,34 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PosterHydrationPropagatesCallerCancellationButNotOptionalProviderCancellation(bool callerCancelled)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        _detailById[101] = """{"id":101,"posterPath":"/image.jpg"}""";
+        if (callerCancelled) _onDetailFetch = caller.Cancel;
+        else _detailFailure = new OperationCanceledException("Optional provider timeout");
+        var prediction = new DiscoveryResult { UserId = user, Recommendations = [new DiscoveryRecommendation { TmdbId = 101, MediaType = "movie", Score = .7 }] };
+        if (callerCancelled)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.HydratePosterPathsAsync(user, prediction, caller.Token));
+        }
+        else
+        {
+            var recovered = await service.HydratePosterPathsAsync(user, prediction, caller.Token);
+            Assert.Null(recovered.Recommendations[0].PosterPath);
+            Assert.Equal(.7, recovered.Recommendations[0].Score);
+        }
+
+        Assert.Equal(1, _detailCalls);
+        Assert.Null(prediction.Recommendations[0].PosterPath);
+    }
+
+    [Theory]
     [InlineData("unconfigured")]
     [InlineData("existing")]
     [InlineData("failure")]

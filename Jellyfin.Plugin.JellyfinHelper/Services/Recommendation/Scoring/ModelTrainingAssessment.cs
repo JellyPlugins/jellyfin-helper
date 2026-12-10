@@ -24,6 +24,9 @@ internal sealed class ModelTrainingAssessment
     /// <summary>Gets or sets bounded reserved-input digests, durably recorded before acceptance utility is inspected.</summary>
     public string[] ReservedOperatingInputDigests { get; set; } = [];
 
+    /// <summary>Gets or sets bounded calibration-only no-selection receipts; these never reserve acceptance evidence.</summary>
+    public OperatingNoSelection[] OperatingNoSelections { get; set; } = [];
+
     /// <summary>Gets or sets the cumulative distinct observed fitting count.</summary>
     [JsonRequired]
     public int TrainingExampleCount { get; set; }
@@ -43,7 +46,7 @@ internal sealed class ModelTrainingAssessment
     [JsonRequired]
     public bool AcceptanceLedgerRequired { get; set; }
 
-    /// <summary>Gets or sets the accepted revision observed by this assessment, preventing an older journal from overriding a newer commit.</summary>
+    /// <summary>Gets or sets the actual checkpoint revision covered by diagnostics and fallback, not the highest observed revision.</summary>
     [JsonRequired]
     public long AcceptedModelRevision { get; set; }
 
@@ -51,10 +54,13 @@ internal sealed class ModelTrainingAssessment
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public long HighestSeenAcceptedModelRevision { get; set; }
 
+    /// <summary>Gets or sets the actual revision range withdrawn, independently of the highest observed publication.</summary>
+    public long WithdrawnThroughModelRevision { get; set; }
+
     /// <summary>Gets or sets a value indicating whether regular lifecycle retirement removed the personal checkpoint, not its trust receipts.</summary>
     public bool ModelRetired { get; set; }
 
-    /// <summary>Gets or sets the actual retirement time, separate from fitting/evaluation timestamps.</summary>
+    /// <summary>Gets or sets cumulative retirement time, retained after fresh approval to suppress copied-back older publications.</summary>
     public DateTime? RetiredAtUtc { get; set; }
 
     /// <summary>Gets or sets outcome-independent progress through bounded fresh acceptance blocks.</summary>
@@ -72,4 +78,7 @@ internal sealed class ModelTrainingAssessment
 
     /// <summary>Gets or sets at most ten actual mixture assessments, including explicitly unknown metrics.</summary>
     public List<EnsembleScoringStrategy.MetricsSnapshot> MetricsHistory { get; set; } = [];
+
+    /// <summary>A calibration-only result valid while its policy, model and effective input cohort remain unchanged.</summary>
+    internal sealed record OperatingNoSelection(string InputDigest, string EffectiveEvidenceDigest, int PolicyVersion, long ModelRevision, DateTime EvaluatedAtUtc);
 }

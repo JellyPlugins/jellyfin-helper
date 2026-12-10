@@ -3255,12 +3255,17 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     semaphore.Release();
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception exception) when (!exception.IsFatal())
             {
                 // Image recovery is optional; timeout or provider failure leaves the original prediction usable.
             }
         })).ConfigureAwait(false);
 
+        cancellationToken.ThrowIfCancellationRequested();
         var current = CaptureCurrentSeerrConfiguration();
         return current is not null && TitleMetadataCache.SeerrScope(current, _serverConfiguration?.Configuration?.PreferredMetadataLanguage) == scope ? response : result.Clone();
     }

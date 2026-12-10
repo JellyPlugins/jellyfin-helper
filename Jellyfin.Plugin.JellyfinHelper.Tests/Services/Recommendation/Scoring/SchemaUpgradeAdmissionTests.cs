@@ -207,7 +207,9 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             Assert.False(first.TrainValidated(Rows(2, 4), Holdout(), false, TestContext.Current.CancellationToken));
             Assert.Equal(0, first.GetDiagnosticsSnapshot().ModelRevision);
             Assert.Equal(before, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
-            Assert.Equal(8, EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!.AcceptedModelRevision);
+            var saved = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+            Assert.Equal(0, saved.AcceptedModelRevision);
+            Assert.Equal(8, saved.HighestSeenAcceptedModelRevision);
         }
 
         using var restarted = Create(statePath);
@@ -1236,7 +1238,8 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         Assert.Equal(recoveryRequired || layout == "no-model", typeof(EnsembleScoringStrategy).GetField("_requiresIndependentRecovery", flags)!.GetValue(restored));
         typeof(EnsembleScoringStrategy).GetMethod("SaveAssessment", flags)!.Invoke(restored, [ReferenceTime]);
         var saved = EnsembleScoringStrategy.ReadAssessment(assessmentPath, true)!;
-        Assert.Equal(Math.Max(activeRevision, seenRevision), saved.AcceptedModelRevision);
+        Assert.Equal(activeRevision, saved.AcceptedModelRevision);
+        Assert.Equal(Math.Max(activeRevision, seenRevision), saved.HighestSeenAcceptedModelRevision);
         Assert.Null(saved.Decision);
         Assert.Equal(reservations.Order(), saved.ReservedOperatingInputDigests.Order());
         Assert.Equal(recoveryRequired || layout == "no-model", saved.IndependentRecoveryRequired);
@@ -1245,10 +1248,13 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     }
 
     [Theory]
-    [InlineData("legacy")]
-    [InlineData("ordinary")]
-    [InlineData("retirement")]
-    public void RollbackCannotReviveAWithdrawnModelOrLoseSuppressionOnJournalRewrite(string withdrawal)
+    [InlineData("legacy", false)]
+    [InlineData("ordinary", false)]
+    [InlineData("retirement", false)]
+    [InlineData("legacy", true)]
+    [InlineData("ordinary", true)]
+    [InlineData("retirement", true)]
+    public void RollbackCannotReviveAWithdrawnModelOrLoseSuppressionOnJournalRewrite(string withdrawal, bool failedRewrite)
     {
         var statePath = Path.Join(_directory, "rollback-withdrawal.json");
         using var seed = CreateFixedMixtureEnsemble(statePath);
@@ -1287,6 +1293,14 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             Assert.Equal(0, rolledBack.GetDiagnosticsSnapshot().EffectiveAlpha);
             Assert.Null(rolledBack.GetDiagnosticsSnapshot().ProvisionalCalibrationLoss);
             var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            if (failedRewrite)
+            {
+                File.Delete(assessmentPath);
+                Directory.CreateDirectory(assessmentPath);
+                typeof(EnsembleScoringStrategy).GetMethod("SaveAssessment", flags)!.Invoke(rolledBack, [ReferenceTime]);
+                Directory.Delete(assessmentPath);
+            }
+
             typeof(EnsembleScoringStrategy).GetMethod("SaveAssessment", flags)!.Invoke(rolledBack, [ReferenceTime]);
         }
 
@@ -1490,6 +1504,215 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         Assert.False(loaded.TrainValidated(Rows(520, 1), Holdout(), false, TestContext.Current.CancellationToken));
         Assert.Equal(before, File.ReadAllBytes(modelPath));
         Assert.False(File.Exists(AcceptedModelStore.GetLedgerPath(statePath)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OldPolicyNoSelectionIsDurableWithoutPublishingAndFailedReceiptWritesRemainRetryable(bool failWrite)
+    {
+        var statePath = Path.Join(_directory, "no-selection-policy.json");
+        var fit = CurrentRows(520, 4);
+        var holdout = CurrentHoldout();
+        foreach (var row in fit) row.Label = 0;
+        foreach (var row in holdout) row.Label = 1;
+        using var seed = CreateFixedMixtureEnsemble(statePath);
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var now = DateTime.UtcNow;
+        var calibration = EnsembleAdmissionEvaluator.SelectEvaluationBlock(holdout.Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0), now);
+        var context = typeof(EnsembleScoringStrategy).GetMethod("PrepareChallengers", flags)!.Invoke(seed, [fit, null, now])!;
+        var bounds = context.GetType().GetProperty("Bounds")!.GetValue(context)!;
+        var bundle = new AcceptedModelStore(statePath).Read()!;
+        bundle.Learned.Bias = -10;
+        bundle.Neural!.BiasOutput = -10;
+        var prior = new NeuralScoringStrategy.PredictionSnapshot(bundle.Neural, bundle.NeuralFeatureDerivationVersion);
+        var digest = (string)typeof(EnsembleScoringStrategy).GetMethod("ComputeOperatingInputDigest", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [fit, calibration, bounds, prior])!;
+        bundle.ProvisionalOperatingPolicyVersion = 1;
+        bundle.OperatingInputDigest = digest;
+        bundle.State.ObservedTrainingIds = bundle.State.ObservedTrainingIds!.Concat(fit.Select(row => row.ObservationId)).Distinct().ToArray();
+        bundle.State.TrainingExampleCount = bundle.State.ObservedTrainingIds.Length;
+        WritePreviousSnapshot(statePath, bundle);
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var assessmentPath = statePath + ".assessment.json";
+        var before = File.ReadAllBytes(bundlePath);
+        var ledger = File.ReadAllBytes(AcceptedModelStore.GetLedgerPath(statePath)!);
+        using (var attempting = Create(statePath))
+        {
+            attempting.SetPinnedNeuralTrainingPrior(prior);
+            if (failWrite)
+            {
+                File.Delete(assessmentPath);
+                Directory.CreateDirectory(assessmentPath);
+            }
+
+            Assert.True(attempting.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+            Assert.Equal(before, File.ReadAllBytes(bundlePath));
+            if (failWrite)
+            {
+                Assert.True(attempting.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+                Directory.Delete(assessmentPath);
+                Assert.True(attempting.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+            }
+
+            var receipt = Assert.Single(EnsembleScoringStrategy.ReadAssessment(assessmentPath, true)!.OperatingNoSelections);
+            Assert.Equal(digest, receipt.InputDigest);
+            Assert.Equal(EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion, receipt.PolicyVersion);
+            Assert.False(attempting.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+            Assert.Equal("UnchangedOperatingInputs", attempting.LastAdmission!.Reason);
+            var hasReceipt = typeof(EnsembleScoringStrategy).GetMethod("HasOperatingNoSelection", flags)!;
+            Assert.True((bool)hasReceipt.Invoke(attempting, [digest, calibration, receipt.EvaluatedAtUtc])!);
+            Assert.True((bool)hasReceipt.Invoke(attempting, [digest, calibration, receipt.EvaluatedAtUtc.AddDays(30)])!);
+            Assert.False((bool)hasReceipt.Invoke(attempting, [digest, calibration, receipt.EvaluatedAtUtc.AddTicks(-1)])!);
+            Assert.False((bool)hasReceipt.Invoke(attempting, [new string('A', 64), calibration, receipt.EvaluatedAtUtc])!);
+            var changed = calibration.Select(row => row.Copy()).ToArray();
+            changed[0].SampleWeight = 0;
+            Assert.False((bool)hasReceipt.Invoke(attempting, [digest, changed, receipt.EvaluatedAtUtc])!);
+            changed[0].GeneratedAtUtc = receipt.EvaluatedAtUtc.AddDays(-1);
+            changed[0].SampleWeight = (LearnedScoringStrategy.MinSampleWeight + 1e-10) * Math.Exp(TrainingExample.TemporalDecayConstant);
+            var effectiveDigest = (string)typeof(EnsembleScoringStrategy).GetMethod("ComputeEffectiveOperatingEvidenceDigest", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [changed, receipt.EvaluatedAtUtc])!;
+            var receipts = (List<ModelTrainingAssessment.OperatingNoSelection>)typeof(EnsembleScoringStrategy).GetField("_operatingNoSelections", flags)!.GetValue(attempting)!;
+            receipts.Add(receipt with { EffectiveEvidenceDigest = effectiveDigest });
+            Assert.True((bool)hasReceipt.Invoke(attempting, [digest, changed, receipt.EvaluatedAtUtc])!);
+            Assert.False((bool)hasReceipt.Invoke(attempting, [digest, changed, receipt.EvaluatedAtUtc.AddHours(1)])!);
+            var uniformlyDecaying = calibration.Select(row => row.Copy()).ToArray();
+            for (var index = 0; index < uniformlyDecaying.Length; index++)
+            {
+                uniformlyDecaying[index].GeneratedAtUtc = receipt.EvaluatedAtUtc.AddDays(-10 - index);
+                uniformlyDecaying[index].SampleWeight = 1 + (index % 3);
+            }
+
+            effectiveDigest = (string)typeof(EnsembleScoringStrategy).GetMethod("ComputeEffectiveOperatingEvidenceDigest", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [uniformlyDecaying, receipt.EvaluatedAtUtc])!;
+            receipts.Add(receipt with { EffectiveEvidenceDigest = effectiveDigest });
+            Assert.True(uniformlyDecaying[0].ComputeEffectiveWeight(receipt.EvaluatedAtUtc.AddDays(30)) < uniformlyDecaying[0].ComputeEffectiveWeight(receipt.EvaluatedAtUtc));
+            Assert.True((bool)hasReceipt.Invoke(attempting, [digest, uniformlyDecaying, receipt.EvaluatedAtUtc.AddDays(30)])!);
+        }
+
+        using var restarted = Create(statePath);
+        restarted.SetPinnedNeuralTrainingPrior(prior);
+        Assert.False(restarted.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal(before, File.ReadAllBytes(bundlePath));
+        Assert.Equal(ledger, File.ReadAllBytes(AcceptedModelStore.GetLedgerPath(statePath)!));
+    }
+
+    [Theory]
+    [InlineData("configuration")]
+    [InlineData("model")]
+    [InlineData("incumbent")]
+    [InlineData("pinned-prior")]
+    [InlineData("provider")]
+    [InlineData("disposed")]
+    [InlineData("cancelled")]
+    public void NoSelectionPersistenceCannotAttachEvidenceToAChangedOrCancelledContext(string change)
+    {
+        var statePath = Path.Join(_directory, "stale-no-selection-context.json");
+        using var ensemble = CreateFixedMixtureEnsemble(statePath);
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var now = DateTime.UtcNow;
+        var context = typeof(EnsembleScoringStrategy).GetMethod("PrepareChallengers", flags)!.Invoke(ensemble, [CurrentRows(520, 4), null, now])!;
+        var before = File.ReadAllBytes(statePath + ".assessment.json");
+        switch (change)
+        {
+            case "configuration":
+                var revision = typeof(EnsembleScoringStrategy).GetField("_configurationRevision", flags)!;
+                revision.SetValue(ensemble, (long)revision.GetValue(ensemble)! + 1);
+                break;
+            case "model":
+                var bundle = new AcceptedModelStore(statePath).Read()!;
+                bundle.Revision++;
+                typeof(EnsembleScoringStrategy).GetField("_acceptedBundle", flags)!.SetValue(ensemble, bundle);
+                break;
+            case "incumbent": typeof(EnsembleScoringStrategy).GetField("_acceptedPrediction", flags)!.SetValue(ensemble, null); break;
+            case "pinned-prior": ensemble.SetPinnedNeuralTrainingPrior(ensemble.GetAcceptedNeuralPrediction()); break;
+            case "provider": ensemble.SetSharedPredictionProvider(() => null); break;
+            case "disposed": typeof(EnsembleScoringStrategy).GetField("_independentAdmissionDisposed", flags)!.SetValue(ensemble, true); break;
+        }
+
+        var persist = typeof(EnsembleScoringStrategy).GetMethod("PersistOperatingNoSelection", flags)!;
+        var arguments = new object[] { context, new string('B', 64), CurrentHoldout(), now, new CancellationToken(change == "cancelled") };
+        if (change == "cancelled")
+        {
+            var error = Assert.Throws<System.Reflection.TargetInvocationException>(() => persist.Invoke(ensemble, arguments));
+            Assert.IsType<OperationCanceledException>(error.InnerException);
+        }
+        else
+        {
+            persist.Invoke(ensemble, arguments);
+        }
+
+        Assert.Equal(before, File.ReadAllBytes(statePath + ".assessment.json"));
+        Assert.Empty((List<ModelTrainingAssessment.OperatingNoSelection>)typeof(EnsembleScoringStrategy).GetField("_operatingNoSelections", flags)!.GetValue(ensemble)!);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RestoredPublicationOutlivesRetirementEvenWhenFittingPredatesIt(bool staleJournal)
+    {
+        var statePath = Path.Join(_directory, "restoration-publication.json");
+        using var seed = CreateFixedMixtureEnsemble(statePath);
+        var bundle = new AcceptedModelStore(statePath).Read()!;
+        var retiredAt = DateTime.UtcNow.AddMinutes(-1);
+        bundle.TrainedAtUtc = retiredAt.AddDays(-1);
+        var preRetirement = JsonSerializer.SerializeToUtf8Bytes(bundle);
+        bundle.PublishedAtUtc = DateTime.UtcNow;
+        bundle.Revision++;
+        Assert.True(new AcceptedModelStore(statePath).Commit(bundle));
+        var assessmentPath = statePath + ".assessment.json";
+        var journal = JsonNode.Parse(File.ReadAllText(assessmentPath))!;
+        journal["ModelRetired"] = true;
+        journal["RetiredAtUtc"] = retiredAt;
+        journal["AcceptedModelRevision"] = 0;
+        journal["HeuristicFallbackRequired"] = true;
+        File.WriteAllText(assessmentPath, journal.ToJsonString());
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        using (var restored = Create(statePath))
+        {
+            Assert.True(restored.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+            if (!staleJournal) typeof(EnsembleScoringStrategy).GetMethod("SaveAssessment", flags)!.Invoke(restored, [DateTime.UtcNow]);
+        }
+
+        using (var restarted = Create(statePath)) Assert.True(restarted.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+        File.WriteAllBytes(AcceptedModelStore.GetBundlePath(statePath)!, preRetirement);
+        using var copiedBack = Create(statePath);
+        Assert.Equal(0, copiedBack.GetDiagnosticsSnapshot().EffectiveAlpha);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FrozenOlderBundleRewriteDoesNotWithdrawNewerGoodPublication(bool failedRewrite)
+    {
+        var statePath = Path.Join(_directory, "frozen-old-revision.json");
+        using var seed = CreateFixedMixtureEnsemble(statePath);
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var old = File.ReadAllBytes(bundlePath);
+        Assert.True(seed.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken));
+        var newer = File.ReadAllBytes(bundlePath);
+        var newerRevision = new AcceptedModelStore(statePath).Read()!.Revision;
+        File.WriteAllBytes(bundlePath, old);
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var assessmentPath = statePath + ".assessment.json";
+        using (var frozen = Create(statePath))
+        {
+            typeof(EnsembleScoringStrategy).GetField("_qualityGateFrozen", flags)!.SetValue(frozen, true);
+            if (failedRewrite)
+            {
+                File.Delete(assessmentPath);
+                Directory.CreateDirectory(assessmentPath);
+                typeof(EnsembleScoringStrategy).GetMethod("SaveAssessment", flags)!.Invoke(frozen, [DateTime.UtcNow]);
+                Directory.Delete(assessmentPath);
+            }
+
+            typeof(EnsembleScoringStrategy).GetMethod("SaveAssessment", flags)!.Invoke(frozen, [DateTime.UtcNow]);
+            var saved = EnsembleScoringStrategy.ReadAssessment(assessmentPath, true)!;
+            Assert.Equal(newerRevision - 1, saved.AcceptedModelRevision);
+            Assert.Equal(newerRevision, saved.HighestSeenAcceptedModelRevision);
+        }
+
+        File.WriteAllBytes(bundlePath, newer);
+        using var restored = Create(statePath);
+        Assert.True(restored.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+        Assert.Equal(newerRevision, restored.GetDiagnosticsSnapshot().ModelRevision);
     }
 
     private static TrainingExample[] MixedRows(int count, int seed, bool permanentHoldout = false)

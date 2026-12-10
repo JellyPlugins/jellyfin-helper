@@ -273,8 +273,10 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.Equal(0, ensemble.GetDiagnosticsSnapshot().NeuralShare);
     }
 
-    [Fact]
-    public void UsefulHistoricalNeuralRestoresItsExactParametersOnlyWithFreshIncrementalEvidence()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UsefulHistoricalNeuralRestoresItsExactParametersOnlyWithFreshIncrementalEvidence(bool retiredAfterFitting)
     {
         var statePath = Path.Join(_directory, "useful-neural-history-state.json");
         var store = new AcceptedModelStore(statePath);
@@ -286,6 +288,16 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
 
         var older = store.Read()!;
         Assert.True(store.Commit(LinearBundle(inverted: true, revision: 2, DateTime.UtcNow.AddSeconds(1))));
+        if (retiredAfterFitting)
+        {
+            var assessmentPath = statePath + ".assessment.json";
+            var assessment = EnsembleScoringStrategy.ReadAssessment(assessmentPath, false)!;
+            assessment.ModelRetired = true;
+            assessment.RetiredAtUtc = older.TrainedAtUtc.AddTicks(1);
+            assessment.AcceptedModelRevision = 0;
+            File.WriteAllText(assessmentPath, System.Text.Json.JsonSerializer.Serialize(assessment));
+        }
+
         using var ensemble = Create("useful-neural-history");
         Assert.True(ensemble.TrainValidated(Examples(600, 243), Examples(400, 244), false, TestContext.Current.CancellationToken));
         Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
@@ -293,7 +305,11 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.True(restored.Utility!.LowerNeuralImprovement > 0);
         Assert.Equal(older.Neural!.WeightsIH, restored.Neural!.WeightsIH);
         Assert.Equal(older.TrainedAtUtc, restored.TrainedAtUtc);
+        Assert.True(restored.PublishedAtUtc > older.TrainedAtUtc);
         Assert.True(ensemble.GetDiagnosticsSnapshot().NeuralShare > 0);
+        using var restarted = Create("useful-neural-history");
+        Assert.Equal(restored.Revision, restarted.GetDiagnosticsSnapshot().ModelRevision);
+        Assert.True(restarted.GetDiagnosticsSnapshot().NeuralShare > 0);
     }
 
     [Fact]

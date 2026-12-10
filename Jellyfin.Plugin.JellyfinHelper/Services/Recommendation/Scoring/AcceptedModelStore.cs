@@ -262,7 +262,8 @@ internal sealed class AcceptedModelStore
         => bundle.Version is 1 or 2 && bundle.Revision is > 0 and < long.MaxValue && bundle.Learned is not null
             && ValidMixture(bundle) && ValidState(bundle) && ValidCheckpointEvidence(bundle)
             && (!bundle.Retired || (bundle.RetirementUtility is not null && FinitePositive(bundle.RetirementUtility.LowerIncumbentImprovement)))
-            && bundle.TrainedAtUtc.Kind == DateTimeKind.Utc;
+            && bundle.TrainedAtUtc.Kind == DateTimeKind.Utc
+            && (bundle.PublishedAtUtc is null || (bundle.PublishedAtUtc.Value.Kind == DateTimeKind.Utc && bundle.PublishedAtUtc >= bundle.TrainedAtUtc));
 
     private static bool ValidCheckpointEvidence(AcceptedModelBundle bundle)
     {

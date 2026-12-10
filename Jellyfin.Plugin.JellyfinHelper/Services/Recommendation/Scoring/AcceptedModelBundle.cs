@@ -54,6 +54,9 @@ internal sealed class AcceptedModelBundle
     /// <summary>Gets or sets when these accepted weights were fitted.</summary>
     public DateTime TrainedAtUtc { get; set; }
 
+    /// <summary>Gets or sets fresh serving approval time, including restoration of historically fitted parameters.</summary>
+    public DateTime? PublishedAtUtc { get; set; }
+
     /// <summary>Gets or sets this version's evaluated title block, or the cumulative set in pre-ledger bundles.</summary>
     public Guid[] AcceptanceObservationIds { get; set; } = [];
 

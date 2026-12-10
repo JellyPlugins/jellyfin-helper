@@ -443,6 +443,7 @@ describe('Discovery delivery-bound impressions', () => {
     ui.observeVisibleDiscoveryCards(host);
     await show();
     expect(posts()).toHaveLength(1);
+    const pendingObserver = VisibilityObserver.instances.at(-1)!;
     pending[0].reject({ status: action === 'renew' ? 400 : 503 });
     await flush();
     if (action === 'renew') {
@@ -450,8 +451,11 @@ describe('Discovery delivery-bound impressions', () => {
       expect((host.querySelector('.jfh-discovery-card') as any)._jfhDeliveryId).toBe(SECOND);
     } else {
       expect(calls.filter(call => call.method === 'GET')).toHaveLength(0);
+      expect(VisibilityObserver.instances.at(-1)).not.toBe(pendingObserver);
+      expect(pendingObserver.active).toBe(false);
       await show();
       expect(posts()).toHaveLength(2);
+      expect(posts()[1].body).toEqual({ DeliveryId: FIRST, Items: [{ TmdbId: 1, MediaType: 'movie' }] });
       const observerCount = VisibilityObserver.instances.length;
       pending[1].reject({ status: 503 });
       await flush();
@@ -493,11 +497,14 @@ describe('Discovery delivery-bound impressions', () => {
     await show();
     ui.observeVisibleDiscoveryCards(host);
     await show();
+    const pendingObserver = VisibilityObserver.instances.at(-1)!;
     pending[0]({ status: 503 });
     await flush();
+    expect(VisibilityObserver.instances.at(-1)).not.toBe(pendingObserver);
+    expect(pendingObserver.active).toBe(false);
     await show();
     expect(posts()).toHaveLength(2);
-    expect((posts()[1].body as any).Items).toHaveLength(2);
+    expect(posts()[1].body).toEqual({ DeliveryId: FIRST, Items: [1, 2].map(TmdbId => ({ TmdbId, MediaType: 'movie' })) });
     ui.observeVisibleDiscoveryCards(host);
     await show();
     const observerCount = VisibilityObserver.instances.length;
@@ -1226,6 +1233,52 @@ describe('Discovery delivery-bound impressions', () => {
     expect(ui.getCachedDiscoveryResult().DeliveryId).toBe(SECOND);
   });
 
+  test.each(['own', 'trakt', 'trending'])('a surviving %s panel restarts its unfinished refill after a Home hash change', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    if (source !== 'own') switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My' + (source === 'own' ? '' : '/Trakt' + (source === 'trending' ? '/Trending' : ''));
+    const pending = deferGets(endpoint);
+    const button = gridHost.querySelector('[data-jfh-action="dismiss"]')!;
+    const id = Number((button as HTMLElement).dataset.tmdb);
+    ui.executeDismiss(id, 'movie', button);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(pending).toHaveLength(1);
+    expect(gridHost.querySelector('.jfh-discovery-card')).toBeNull();
+    expect(gridHost.querySelector('.jfh-discovery-spinner')).toBeNull();
+    window.location.hash = '#/home?tab=3';
+    ui.syncDiscoveryLifecycle();
+    expect(pending).toHaveLength(2);
+    const data = (tmdbId: number) => ({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: tmdbId }] });
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data(8) } : data(8));
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="8"]')).toBeNull();
+    pending[1].resolve(source === 'trakt' ? { Linked: true, Result: data(9) } : data(9));
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect((gridHost as any)._jfhDiscoverySource).toBe(source);
+  });
+
+  test.each(['source', 'session'])('an unfinished refill cannot transfer into another %s', async boundary => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.executeDismiss(1, 'movie', gridHost.querySelector('[data-jfh-action="dismiss"]'));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(pending).toHaveLength(1);
+    if (boundary === 'source') switchTab('trakt');
+    else (globalThis as any).ApiClient.getCurrentUserId = () => 'user-2';
+    window.location.hash = '#/home?tab=3';
+    ui.syncDiscoveryLifecycle();
+    expect(pending).toHaveLength(1);
+    pending[0].resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 8 }] });
+    await flush();
+    expect(host.querySelector('[data-tmdb="8"]')).toBeNull();
+  });
+
   test('reports only the visible delivery and deduplicates successful visibility callbacks', async () => {
     render(FIRST);
     await show();
@@ -1486,6 +1539,34 @@ describe('Discovery delivery-bound impressions', () => {
     reject({ status: 400, responseJSON: { Message: 'No matching recent discovery delivery for this action.' } });
     await flush();
     expect((host.querySelector('.jfh-discovery-card') as any)._jfhDeliveryId).toBe(SECOND);
+  });
+
+  test.each(['request', 'dismiss'])('a detached Trakt %s still invalidates the delivery sent with its action', async action => {
+    const gridHost = await mountTabs();
+    switchTab('trakt');
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let reject!: (error: unknown) => void;
+    client.ajax = (options: any) => {
+      const result = ajax(options);
+      return options.url.endsWith(action === 'request' ? '/Request' : '/Dismiss') ? new Promise((_resolve, fail) => { reject = fail; }) : result;
+    };
+    const button = gridHost.querySelector(`[data-jfh-action="${action}"]`)!;
+    if (action === 'request') ui.submitRequest(2, 'movie', null, null, null, button);
+    else ui.executeDismiss(2, 'movie', button);
+    switchTab('own');
+    await flush();
+    expect(button.isConnected).toBe(false);
+    const callCount = calls.length;
+    reject({ status: 400, responseJSON: { Message: 'No matching recent discovery delivery for this action.' } });
+    await flush();
+    expect(calls).toHaveLength(callCount);
+    const pending = deferGets('/JellyfinHelper/Discovery/My/Trakt');
+    switchTab('trakt');
+    expect(pending).toHaveLength(1);
+    expect(gridHost.querySelector('.jfh-discovery-spinner')).not.toBeNull();
+    expect(calls.filter(call => call.method === 'POST' && !call.url.endsWith('/Impressions'))).toHaveLength(1);
   });
 
   test('a failed renewal leaves the old token invalid even when a cache-first render repeats it', async () => {
