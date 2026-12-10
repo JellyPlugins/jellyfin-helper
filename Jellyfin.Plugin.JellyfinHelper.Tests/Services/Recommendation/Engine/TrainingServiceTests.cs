@@ -634,16 +634,19 @@ public class TrainingServiceTests
             };
             var harness = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.EngineTestFactory.Create();
             using var engine = harness.Engine;
-            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true }] }]);
+            var played = DateTime.UtcNow;
+            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true, LastPlayedDate = played, ConfirmedCompletedAtUtc = played }] }]);
             harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([new MediaBrowser.Controller.Entities.Movies.Movie { Id = item, Path = "/media/confirmed.mkv", ProviderIds = new() { ["Tmdb"] = "700" } }]);
             harness.FeedbackStore.Setup(store => store.LoadAll()).Returns(() => restored.LoadAll());
             harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(() => restored.LoadForUser(user));
             harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlySet<(int, string)> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
+            harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), DateTime>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlyDictionary<(int, string), DateTime> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
             var update = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("UpdateDiscoveryWatchedStatus", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Assert.False((bool)update.Invoke(engine, [TestContext.Current.CancellationToken])!);
             harness.FeedbackStore.Verify(store => store.LoadForUser(user), Times.Once);
             harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlySet<(int, string)>>(titles => titles.Contains(new ValueTuple<int, string>(700, "movie"))), It.IsAny<CancellationToken>()), Times.Once);
             Assert.True(Assert.Single(restored.LoadForUser(user)!.Entries).WasWatched);
+            Assert.Null(Assert.Single(restored.LoadForUser(user)!.Entries).ConfirmedPlaybackAtUtc);
             Assert.Throws<IOException>(() => restored.LoadAll());
         }
         finally

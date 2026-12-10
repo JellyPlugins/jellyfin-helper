@@ -292,11 +292,20 @@ describe('Discovery delivery-bound impressions', () => {
     expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
   });
 
-  test('navigation settles already consumed cards without allowing an old request timer to refill the new visit', async () => {
+  test('navigation takes over consumed-card refill without allowing the old request timer to repeat it', async () => {
     const root = '/JellyfinHelper/Discovery/My';
-    calls = ajaxRouter({ [root + '/Request']: { Success: true }, '/Impressions': undefined });
-    (globalThis as any).ApiClient.getCurrentUserId = () => 'user-1';
-    render(FIRST, [1, 2]);
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    calls.length = 0;
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      if (options.url.endsWith('/Request')) return Promise.resolve({ Success: true });
+      return options.url === root ? Promise.resolve({ ...freshDelivery(), Recommendations: [2, 3].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) }) : response;
+    };
+    ui.renderCards(gridHost, { DeliveryId: FIRST, Recommendations: [1, 2].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) });
     ui.submitRequest(1, 'movie', null, null, null, host.querySelector('[data-jfh-action="request"]'));
     await flush();
     window.location.hash = '#/details';
@@ -306,6 +315,7 @@ describe('Discovery delivery-bound impressions', () => {
     await flush();
     expect(host.querySelector('[data-tmdb="1"]')).toBeNull();
     const gets = calls.filter(call => call.method === 'GET').length;
+    expect(calls.filter(call => call.method === 'GET' && call.url === root)).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(5300);
     expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
     expect(host.querySelector('[data-tmdb="2"]')).not.toBeNull();
@@ -1259,6 +1269,196 @@ describe('Discovery delivery-bound impressions', () => {
     await flush();
     expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
     expect((gridHost as any)._jfhDiscoverySource).toBe(source);
+  });
+
+  test.each(['own', 'trakt', 'trending'].flatMap(source => ['request', 'dismiss'].map(action => [source, action])))('a surviving %s panel takes over %s refill before delayed removal completes', async (source, action) => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    if (source !== 'own') switchTab(source);
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    client.ajax = (options: any) => options.type === 'POST' ? Promise.resolve(ajax(options)).then(() => ({ Success: true })) : ajax(options);
+    const endpoint = '/JellyfinHelper/Discovery/My' + (source === 'own' ? '' : '/Trakt' + (source === 'trending' ? '/Trending' : ''));
+    const pending = deferGets(endpoint);
+    const card = gridHost.querySelector('.jfh-discovery-card')!;
+    const id = Number((card as HTMLElement).dataset.tmdb);
+    const button = card.querySelector(`[data-jfh-action="${action}"]`)!;
+    if (action === 'request') ui.submitRequest(id, 'movie', null, null, null, button);
+    else ui.executeDismiss(id, 'movie', button);
+    await flush();
+    expect(card.isConnected).toBe(true);
+    expect(pending).toHaveLength(0);
+    window.location.hash = '#/home?tab=3';
+    ui.syncDiscoveryLifecycle();
+    expect(card.isConnected).toBe(false);
+    expect(pending).toHaveLength(1);
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] };
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    await vi.advanceTimersByTimeAsync(5300);
+    expect(pending).toHaveLength(1);
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+  });
+
+  test.each(['trakt', 'trending'])('consuming the last %s cached card forces a new GET on a rapid Home return', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt' + (source === 'trending' ? '/Trending' : '');
+    const pending = deferGets(endpoint);
+    const card = gridHost.querySelector('.jfh-discovery-card')!;
+    ui.executeDismiss(Number((card as HTMLElement).dataset.tmdb), 'movie', card.querySelector('[data-jfh-action="dismiss"]'));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(pending).toHaveLength(1);
+    window.location.hash = '#/details?id=1';
+    ui.syncDiscoveryLifecycle();
+    window.location.hash = '#/home';
+    ui.syncDiscoveryLifecycle();
+    (source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, false);
+    expect(pending).toHaveLength(2);
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] };
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBeNull();
+    pending[1].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+  });
+
+  test.each(['before-close', 'during-exit'])('a new Home view takes over a protected removal after its dialog releases the card (%s)', async navigation => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let complete!: (value: unknown) => void;
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.type === 'POST' ? new Promise(resolve => { complete = resolve; }) : response;
+    };
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    const card = gridHost.querySelector('.jfh-discovery-card')!;
+    ui.executeDismiss(1, 'movie', card.querySelector('[data-jfh-action="dismiss"]'));
+    ui.showProfilePopup(1, 'movie', card.querySelector('[data-jfh-action="request"]'), [{ ServerId: 1, ProfileId: 1, ProfileName: 'Test' }]);
+    complete({ Success: true });
+    await flush();
+    if (navigation === 'before-close') {
+      window.location.hash = '#/home?tab=3';
+      ui.syncDiscoveryLifecycle();
+    }
+    expect(card.isConnected).toBe(true);
+    expect(pending).toHaveLength(0);
+    (document.querySelector('.jfh-discovery-popup-cancel') as HTMLButtonElement).click();
+    if (navigation === 'during-exit') {
+      window.location.hash = '#/home?tab=3';
+      ui.syncDiscoveryLifecycle();
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    expect(card.isConnected).toBe(false);
+    expect(pending).toHaveLength(1);
+    pending[0].resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] });
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+  });
+
+  test.each(['trakt', 'trending'].flatMap(source => ['request', 'dismiss'].map(action => [source, action])))('a partial %s cache cannot abandon a pending %s refill across Home leave and return', async (source, action) => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt' + (source === 'trending' ? '/Trending' : '');
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    const data = { ...freshDelivery(), Recommendations: [2, 4].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) };
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      if (options.type === 'POST') return Promise.resolve({ Success: true });
+      return options.url === endpoint ? Promise.resolve(source === 'trakt' ? { Linked: true, Result: data } : data) : response;
+    };
+    (source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, true);
+    await flush();
+    const pending = deferGets(endpoint);
+    const button = gridHost.querySelector(`[data-tmdb="2"] [data-jfh-action="${action}"]`)!;
+    if (action === 'request') ui.submitRequest(2, 'movie', null, null, null, button);
+    else ui.executeDismiss(2, 'movie', button);
+    await vi.advanceTimersByTimeAsync(action === 'request' ? 5300 : 300);
+    expect(pending).toHaveLength(1);
+    expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
+    window.location.hash = '#/details?id=2';
+    ui.syncDiscoveryLifecycle();
+    window.location.hash = '#/home';
+    ui.syncDiscoveryLifecycle();
+    expect(pending).toHaveLength(2);
+    const replacement = { ...data, Recommendations: [4, 9].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) };
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: replacement } : replacement);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBeNull();
+    pending[1].resolve(source === 'trakt' ? { Linked: true, Result: replacement } : replacement);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect(gridHost.querySelector('[data-tmdb="2"]')).toBeNull();
+  });
+
+  test.each(['source', 'session'])('a suspended partial refill cannot transfer into another %s', async boundary => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab('trakt');
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt';
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    const data = { ...freshDelivery(), Recommendations: [2, 4].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) };
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.url === endpoint ? Promise.resolve({ Linked: true, Result: data }) : response;
+    };
+    ui.renderTraktPersonal(gridHost, true);
+    await flush();
+    const pending = deferGets(endpoint);
+    ui.executeDismiss(2, 'movie', gridHost.querySelector('[data-tmdb="2"] [data-jfh-action="dismiss"]'));
+    await vi.advanceTimersByTimeAsync(300);
+    window.location.hash = '#/details?id=2';
+    ui.syncDiscoveryLifecycle();
+    expect((gridHost as any)._jfhSuspendedRefills).toHaveLength(1);
+    if (boundary === 'source') switchTab('own');
+    else client.getCurrentUserId = () => 'user-2';
+    window.location.hash = '#/home';
+    ui.syncDiscoveryLifecycle();
+    expect(pending).toHaveLength(1);
+    pending[0].resolve({ Linked: true, Result: { ...data, Recommendations: [{ ...data.Recommendations[0], TmdbId: 9 }] } });
+    await flush();
+    expect(host.querySelector('[data-tmdb="9"]')).toBeNull();
+  });
+
+  test('repeated off-Home navigation keeps one suspended intent per pending removal', async () => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.type === 'POST' ? Promise.resolve({ Success: true }) : response;
+    };
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.submitRequest(1, 'movie', null, null, null, gridHost.querySelector('[data-jfh-action="request"]'));
+    await flush();
+    for (let index = 0; index < 20; index++) {
+      window.location.hash = '#/details?id=' + index;
+      ui.syncDiscoveryLifecycle();
+      expect((gridHost as any)._jfhSuspendedRefills).toHaveLength(1);
+    }
+    expect(pending).toHaveLength(0);
+    window.location.hash = '#/home';
+    ui.syncDiscoveryLifecycle();
+    expect(pending).toHaveLength(1);
+    expect((gridHost as any)._jfhSuspendedRefills).toBeNull();
   });
 
   test.each(['source', 'session'])('an unfinished refill cannot transfer into another %s', async boundary => {

@@ -24,6 +24,7 @@ internal sealed class RecommendationChoiceHistory
     private readonly Dictionary<(Guid User, Guid Title), TrainingExample> _entries = [];
     private readonly IFileSystem? _fileSystem;
     private readonly string? _path;
+    private TrainingExample[] _unprovenCaptures = [];
     private Task<bool>? _pendingSave;
     private long _generation;
     private long _savedGeneration;
@@ -37,6 +38,9 @@ internal sealed class RecommendationChoiceHistory
 
     internal TimeProvider WaitTimeProvider { get; init; } = TimeProvider.System;
 
+    /// <summary>Gets the live, network-free native source qualifier supplied by DI; original captures are never stamped from it.</summary>
+    internal Func<Guid?>? CompletionSourceEpoch { get; init; }
+
     internal List<TrainingExample> Merge(
         IReadOnlyList<TrainingExample> current,
         IReadOnlySet<Guid> activeUsers,
@@ -49,9 +53,16 @@ internal sealed class RecommendationChoiceHistory
         var eligibleTitles = scope?.EligibleTitles;
         var canUseLibraryItem = scope?.CanUseLibraryItem;
         var canUseCapturedItem = scope?.CanUseCapturedItem;
+        var sourceEpoch = CompletionSourceEpoch?.Invoke();
+        var originalRows = originalCaptures ?? current;
+        bool UnknownSource(TrainingExample row) => CompletionSourceEpoch is not null && row.CompletionProofVersion == 1
+            && (!sourceEpoch.HasValue || row.CompletionEpoch != sourceEpoch);
+        TrainingExample Qualify(TrainingExample row) => UnknownSource(row) ? row.WithUncertifiedCompletion() : row;
+        var unqualifiedOriginals = originalRows.Where(UnknownSource).Select(row => row.Copy()).ToArray();
+        current = current.Select(Qualify).ToArray();
         var engaged = current.Where(row => row.IsObserved && row.HasStableObservationId).Select(Key).ToHashSet();
         engaged.UnionWith(engagedTitles ?? new HashSet<(Guid, Guid)>());
-        var captures = (originalCaptures ?? current).Select(row => PrepareStoredChoice(row, engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities)).ToArray();
+        var captures = originalRows.Select(row => PrepareStoredChoice(Qualify(row), engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities)).ToArray();
         // Withdraw comparisons from both fitting and admission. LastPlayedDate cannot
         // recover an alternative's first engagement, and a later watch must not revive
         // a prior unobserved comparison on the next publication or restart.
@@ -63,9 +74,20 @@ internal sealed class RecommendationChoiceHistory
         var replayed = new List<TrainingExample>();
         lock (_gate)
         {
+            var restored = _unprovenCaptures.Where(row => CompletionSourceEpoch is not null && sourceEpoch.HasValue
+                && row.CompletionEpoch == sourceEpoch && Valid(row, referenceTime)).ToArray();
+            foreach (var row in restored)
+            {
+                _entries.TryAdd(Key(row), row.Copy());
+            }
+
+            _unprovenCaptures = _unprovenCaptures.Except(restored).Concat(unqualifiedOriginals)
+                .Concat(_entries.Values.Where(UnknownSource).Select(row => row.Copy()))
+                .GroupBy(row => (row.UserId, row.ObservationId, PredictionTime(row), row.Choice?.ChosenAtUtc, row.CompletionEpoch))
+                .Select(group => group.First()).Take(MaximumEntries).ToArray();
             foreach (var key in _entries.Keys.Where(key => activeUsers.Contains(key.User)).ToArray())
             {
-                _entries[key] = PrepareStoredChoice(_entries[key], engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities);
+                _entries[key] = PrepareStoredChoice(Qualify(_entries[key]), engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities);
             }
 
             PruneInvalidChoices(activeUsers, observed, referenceTime, unavailableIdentities);
@@ -214,6 +236,16 @@ internal sealed class RecommendationChoiceHistory
 
     private static TrainingExample WithoutEngagedAlternatives(TrainingExample row, HashSet<(Guid User, Guid Title)> engaged, DateTime referenceTime, IReadOnlySet<(Guid User, Guid Title)>? eligibleTitles, Func<Guid, Guid, bool>? canUseLibraryItem, Func<Guid, Guid, Guid, bool>? canUseCapturedItem)
     {
+        if (row.Choice is not null && (row.CompletionProofVersion != 1 || !row.OutcomeAtUtc.HasValue))
+        {
+            return row.WithUncertifiedCompletion();
+        }
+
+        if (row.Choice is not null && (!row.HasRecommendationUtilityProof || row.ChoiceProofVersion != 1))
+        {
+            return row.WithoutUtilityProof();
+        }
+
         if (row.Choice is not { } choice || !choice.IsValid(row.ObservationId, referenceTime))
         {
             return row;
@@ -293,12 +325,12 @@ internal sealed class RecommendationChoiceHistory
         // Unshown frontier candidates and other users' recommendations do not establish
         // an independent rejection. Only this user's actual chronological choice can
         // authorize its bounded, explicitly unobserved relative comparisons for fitting.
-        result.RemoveAll(row => row.IsContrastSample && !qualified.Contains((row.UserId, row.GeneratedAtUtc, row.ObservationId)));
+        result.RemoveAll(row => row.IsContrastSample && !row.IsInferredPlaylistContrast && !qualified.Contains((row.UserId, PredictionTime(row), row.ObservationId)));
         foreach (var opportunity in opportunities)
         {
             var allowed = opportunity.SelectMany(row => row.Choice!.Alternatives).Select(alternative => alternative.ObservationId).ToHashSet();
             var existing = result.Where(row => row.IsContrastSample && row.UserId == opportunity.Key.UserId
-                && row.GeneratedAtUtc == opportunity.Key.RecommendedAtUtc && allowed.Contains(row.ObservationId)).ToArray();
+                && PredictionTime(row) == opportunity.Key.RecommendedAtUtc && allowed.Contains(row.ObservationId)).ToArray();
             var added = (replayed ?? []).Where(row => row.UserId == opportunity.Key.UserId && row.Choice!.RecommendedAtUtc == opportunity.Key.RecommendedAtUtc)
                 .OrderBy(row => row.ObservationId).SelectMany(row => row.Choice!.Alternatives);
             var alternatives = existing.Select(row => new RecommendationChoiceAlternative(row.ObservationId, row.Features)).Concat(added)
@@ -306,7 +338,7 @@ internal sealed class RecommendationChoiceHistory
                 .GroupBy(alternative => alternative.ObservationId).Select(group => group.First())
                 .OrderBy(alternative => alternative.ObservationId).ToArray();
             result.RemoveAll(row => row.IsContrastSample && row.UserId == opportunity.Key.UserId
-                && row.GeneratedAtUtc == opportunity.Key.RecommendedAtUtc && allowed.Contains(row.ObservationId));
+                && PredictionTime(row) == opportunity.Key.RecommendedAtUtc && allowed.Contains(row.ObservationId));
             var retained = alternatives.Take(RecommendationChoiceBuilder.FittingAlternativeLimit(opportunity.Key.RecommendedAtUtc, referenceTime)).ToArray();
             foreach (var alternative in retained)
             {
@@ -320,6 +352,8 @@ internal sealed class RecommendationChoiceHistory
                     Label = EngineConstants.ExposureLabel,
                     SampleWeight = RecommendationChoiceBuilder.ContrastWeightBudget / retained.Length,
                     GeneratedAtUtc = opportunity.Key.RecommendedAtUtc,
+                    PredictionAtUtc = opportunity.Key.RecommendedAtUtc,
+                    PredictionOrigin = PredictionOrigin.Library,
                     Features = alternative.Features.Copy()
                 });
             }
@@ -363,7 +397,7 @@ internal sealed class RecommendationChoiceHistory
                 long generation;
                 lock (_gate)
                 {
-                    rows = BalancedEntries().Select(row => row.Copy()).ToArray();
+                    rows = BalancedEntries().Concat(_unprovenCaptures).Take(MaximumEntries).Select(row => row.Copy()).ToArray();
                     generation = _generation;
                 }
 
@@ -446,6 +480,8 @@ internal sealed class RecommendationChoiceHistory
                 return;
             }
 
+            _unprovenCaptures = (saved.Examples ?? []).Where(row => row is not null && row.Choice is not null && (row.CompletionProofVersion != 1 || !row.HasRecommendationUtilityProof || row.ChoiceProofVersion != 1))
+                .Take(MaximumEntries).Select(row => row.Copy()).ToArray();
             foreach (var row in (saved.Examples ?? []).Where(row => row is not null && Valid(row, DateTime.UtcNow)).Take(MaximumEntries))
             {
                 _entries[Key(row)] = row.Copy();
@@ -459,11 +495,17 @@ internal sealed class RecommendationChoiceHistory
 
     private static bool Valid(TrainingExample row, DateTime referenceTime)
         => row.UserId != Guid.Empty && row.IsObserved && row.HasStableObservationId && row.Label > .5
+            && row.HasRecommendationUtilityProof
+            && row.ChoiceProofVersion == 1
+            && row.CompletionProofVersion == 1 && row.OutcomeAtUtc.HasValue
             && row.Features is not null && row.Choice?.IsValid(row.ObservationId, referenceTime) == true
-            && row.GeneratedAtUtc == row.Choice.RecommendedAtUtc
+            && PredictionTime(row).Kind == DateTimeKind.Utc && PredictionTime(row) == row.Choice.RecommendedAtUtc
+            && row.OutcomeAtUtc >= row.Choice.ChosenAtUtc && row.OutcomeAtUtc <= referenceTime
             && row.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight;
 
     private static (Guid User, Guid Title) Key(TrainingExample row) => (row.UserId, row.ObservationId);
+
+    private static DateTime PredictionTime(TrainingExample row) => row.PredictionAtUtc ?? row.GeneratedAtUtc;
 
     /// <summary>Current catalog eligibility and physical/typed permission checks travel together; the scope is never persisted as evidence.</summary>
     internal sealed record ReplayScope(IReadOnlySet<(Guid User, Guid Title)>? EligibleTitles = null, Func<Guid, Guid, bool>? CanUseLibraryItem = null, Func<Guid, Guid, Guid, bool>? CanUseCapturedItem = null);

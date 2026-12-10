@@ -13,6 +13,26 @@ public sealed class RecommendationChoiceBuilderTests
     private static readonly DateTime Prediction = DateTime.UtcNow.AddDays(-3);
 
     [Fact]
+    public void OldCompletionWithNewPartialReplayCannotCreateChoiceContrastOrInfluenceBoost()
+    {
+        var user = Guid.NewGuid();
+        var chosen = Title(user, false);
+        var alternative = Title(user, false);
+        var watch = Watch(chosen, Prediction.AddDays(-10), Prediction.AddDays(-1));
+        watch.LastPlayedDate = Prediction.AddDays(1);
+        watch.PlayCount = 2;
+        watch.PlaybackPositionTicks = 10;
+        var result = Result(user, Item(chosen, .2), Item(alternative, .9));
+        var examples = TrainingDataBuilder.BuildExamples([result], [Profile(user, watch)], TestContext.Current.CancellationToken).Examples;
+        Assert.DoesNotContain(examples, row => row.Choice is not null || row.IsContrastSample);
+        var positive = Assert.Single(examples, row => row.IsObserved);
+        Assert.NotEqual(EngineConstants.RecommendationInfluencedLabel, positive.Label);
+        Assert.Equal(Prediction.AddDays(-1), positive.OutcomeAtUtc);
+        Assert.Equal(Prediction.AddDays(-1), positive.GeneratedAtUtc);
+        Assert.Equal(.2, result.Recommendations[0].ScoringFeatures!.GenreSimilarity);
+    }
+
+    [Fact]
     public void AnOrphanEpisodeCannotShareAMovieProviderObservationOrWithdrawThatMoviesChoiceAlternative()
     {
         var user = Guid.NewGuid();
@@ -78,16 +98,18 @@ public sealed class RecommendationChoiceBuilderTests
         var second = Result(user, Item(chosen, .8, secondFeatures), Item(other, .9));
         var profile = Profile(user, Watch(chosen, Prediction.AddDays(-10), Prediction.AddDays(1)));
         var examples = TrainingDataBuilder.BuildExamples([first, second], [profile], TestContext.Current.CancellationToken).Examples;
-        var positives = examples.Where(row => row.IsObserved).OrderBy(row => row.GeneratedAtUtc).ToArray();
+        var positives = examples.Where(row => row.IsObserved).OrderBy(row => row.PredictionAtUtc).ToArray();
         Assert.Equal(2, positives.Length);
-        Assert.Equal(first.GeneratedAt, positives[0].GeneratedAtUtc);
-        Assert.Equal(second.GeneratedAt, positives[1].GeneratedAtUtc);
+        Assert.Equal(first.GeneratedAt, positives[0].PredictionAtUtc);
+        Assert.Equal(second.GeneratedAt, positives[1].PredictionAtUtc);
+        Assert.All(positives, row => Assert.Equal(Prediction.AddDays(1), row.OutcomeAtUtc));
         Assert.Equal(firstFeatures.ToVector(), positives[0].Features.ToVector());
         Assert.Equal(secondFeatures.ToVector(), positives[1].Features.ToVector());
         Assert.All(positives, row =>
         {
-            Assert.Equal(row.GeneratedAtUtc, row.Choice!.RecommendedAtUtc);
-            Assert.Equal(row.Features.ToVector(), row.Choice.ChosenFeatures.ToVector());
+            Assert.Null(row.Choice);
+            Assert.True(row.IsInferredRecommendationOutcome);
+            Assert.False(row.HasRecommendationUtilityProof);
         });
         Assert.Equal(.2, firstFeatures.GenreSimilarity);
         Assert.Equal(.8, secondFeatures.GenreSimilarity);
@@ -107,11 +129,13 @@ public sealed class RecommendationChoiceBuilderTests
         var contrast = Assert.Single(examples, example => !example.IsObserved);
         Assert.Equal(features.ToVector(), positive.Features.ToVector());
         Assert.NotSame(features, positive.Features);
-        Assert.NotNull(positive.Choice);
-        Assert.Single(positive.Choice.Alternatives);
+        Assert.Null(positive.Choice);
+        Assert.True(positive.IsInferredRecommendationOutcome);
+        Assert.False(positive.HasRecommendationUtilityProof);
         Assert.True(contrast.IsContrastSample);
         Assert.Equal(.25, contrast.SampleWeight);
-        Assert.Equal(.05, contrast.Label);
+        Assert.Equal(EngineConstants.ExposureLabel, contrast.Label);
+        Assert.True(contrast.IsInferredPlaylistContrast);
         Assert.True(positive.Label > .5);
     }
 
@@ -173,23 +197,20 @@ public sealed class RecommendationChoiceBuilderTests
         });
         Assert.Equal(expectedCount > 0 ? .25 : 0, contrasts.Sum(example => example.SampleWeight), 12);
         Assert.Equal(contrasts.Length, TrainingMath.FilterEffectiveExamples(contrasts, reference, LearnedScoringStrategy.MinSampleWeight).Count);
-        Assert.All(examples.Where(example => example.IsObserved), example => Assert.NotNull(example.Choice));
-        Assert.Equal(20, examples.Where(example => example.IsObserved).SelectMany(example => example.Choice!.Alternatives)
-            .Select(alternative => alternative.ObservationId).Distinct().Count());
+        Assert.All(examples.Where(example => example.IsObserved), example => { Assert.Null(example.Choice); Assert.True(example.IsInferredRecommendationOutcome); Assert.False(example.HasRecommendationUtilityProof); });
         var observedIds = examples.Where(example => example.IsObserved).Select(example => example.ObservationId).ToHashSet();
-        Assert.All(examples.Where(example => example.Choice is not null).SelectMany(example => example.Choice!.Alternatives),
-            alternative => Assert.DoesNotContain(alternative.ObservationId, observedIds));
+        Assert.All(contrasts, alternative => Assert.DoesNotContain(alternative.ObservationId, observedIds));
         Assert.All(examples.Where(example => !example.IsObserved && !example.IsContrastSample), example =>
             Assert.Empty(TrainingMath.FilterEffectiveExamples([example], reference, LearnedScoringStrategy.MinSampleWeight)));
     }
 
     [Theory]
-    [InlineData(-10, CandidateFeatures.CurrentFeatureDerivationVersion, true)]
-    [InlineData(-10, 0, false)]
-    [InlineData(-10, 1, false)]
-    [InlineData(-10, 2, false)]
-    [InlineData(0.5, CandidateFeatures.CurrentFeatureDerivationVersion, false)]
-    public void AnOrganicWatchComparesWithThePlaylistOnlyWhenItsMaterialAlreadyExisted(double addedDay, int alternativeVersion, bool comparison)
+    [InlineData(-10, CandidateFeatures.CurrentFeatureDerivationVersion)]
+    [InlineData(-10, 0)]
+    [InlineData(-10, 1)]
+    [InlineData(-10, 2)]
+    [InlineData(0.5, CandidateFeatures.CurrentFeatureDerivationVersion)]
+    public void OrganicWatchOutsideOfferedPlaylistSuppliesPreferencesButNeverRecommendationUtility(double addedDay, int alternativeVersion)
     {
         var user = Guid.NewGuid();
         var chosen = Title(user, heldout: false);
@@ -204,21 +225,18 @@ public sealed class RecommendationChoiceBuilderTests
         var positive = Assert.Single(examples, example => example.IsObserved && example.Choice is null);
         var choice = examples.SingleOrDefault(example => example.Choice is not null);
         var unpublished = Assert.Single(examples, example => !example.IsObserved);
-        Assert.Equal(comparison, choice is not null);
+        Assert.Null(choice);
+        Assert.False(positive.HasRecommendationUtilityProof);
         Assert.Equal(Prediction.AddDays(1), positive.GeneratedAtUtc);
         Assert.Equal(.7, examples.Where(example => example.IsObserved).Sum(example => example.SampleWeight), 12);
-        if (choice is not null)
-        {
-            Assert.Equal(Prediction, choice.GeneratedAtUtc);
-            Assert.NotSame(positive.Features, choice.Features);
-        }
-        Assert.Equal(comparison, unpublished.IsContrastSample);
+        Assert.False(unpublished.IsContrastSample);
+        Assert.False(unpublished.IsObserved);
         Assert.True(positive.Label > .5);
         Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, positive.Features.FeatureDerivationVersion);
         Assert.Equal(alternativeVersion, alternative.FeatureDerivationVersion);
         Assert.Equal(original, alternative.ToVector());
         Assert.Single(TrainingMath.FilterEffectiveExamples([positive], DateTime.UtcNow, .01));
-        if (!comparison) Assert.Empty(TrainingMath.FilterEffectiveExamples([unpublished], DateTime.UtcNow, .01));
+        Assert.Empty(TrainingMath.FilterEffectiveExamples([unpublished], DateTime.UtcNow, .01));
     }
 
     [Fact]
@@ -272,7 +290,8 @@ public sealed class RecommendationChoiceBuilderTests
         var examples = TrainingDataBuilder.BuildExamples([result], [Profile(user, Watch(chosen, Prediction.AddDays(-10), Prediction.AddDays(1)))], TestContext.Current.CancellationToken).Examples;
         var positive = Assert.Single(examples, example => example.IsObserved);
         Assert.True(positive.IsPermanentHoldout);
-        Assert.NotNull(positive.Choice);
+        Assert.Null(positive.Choice);
+        Assert.True(positive.IsInferredRecommendationOutcome);
         Assert.False(Assert.Single(examples, example => !example.IsObserved).IsContrastSample);
     }
 
@@ -289,8 +308,8 @@ public sealed class RecommendationChoiceBuilderTests
         profile.FavoriteSeriesIds.Add(favorite);
         var result = Result(user, favoriteItem, Item(other, .8), Item(chosen, .2));
         var examples = TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples;
-        var observation = Assert.Single(examples, example => example.Choice is not null);
-        Assert.Equal(TrainingExample.CreateTitleObservationId(user, other, 0, false), Assert.Single(observation.Choice!.Alternatives).ObservationId);
+        Assert.DoesNotContain(examples, example => example.Choice is not null);
+        Assert.Equal(TrainingExample.CreateTitleObservationId(user, other, 0, false), Assert.Single(examples, example => example.IsContrastSample).ObservationId);
         Assert.Equal(.25, Assert.Single(examples, example => example.IsContrastSample).SampleWeight);
         Assert.Equal(2, examples.Count(example => example.IsObserved));
     }
@@ -355,8 +374,7 @@ public sealed class RecommendationChoiceBuilderTests
         var profile = Profile(user, Watch(chosen, Prediction.AddDays(-10), Prediction.AddDays(1)), later);
         var examples = TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples;
         var unobservedId = TrainingExample.CreateTitleObservationId(user, unseen, 0, false);
-        Assert.All(examples.Where(example => example.IsObserved), example =>
-            Assert.Equal(unobservedId, Assert.Single(example.Choice!.Alternatives).ObservationId));
+        Assert.All(examples.Where(example => example.IsObserved), example => { Assert.Null(example.Choice); Assert.False(example.HasRecommendationUtilityProof); });
         Assert.Equal(unobservedId, Assert.Single(examples, example => example.IsContrastSample).ObservationId);
         Assert.Equal(2, examples.Count(example => example.IsObserved));
     }
@@ -395,7 +413,8 @@ public sealed class RecommendationChoiceBuilderTests
         => new() { UserId = user, GeneratedAt = Prediction, Recommendations = new(items.ToList()) };
 
     private static WatchedItemInfo Watch(Guid id, DateTime added, DateTime played)
-        => new() { ItemId = id, ItemType = "Movie", Played = true, PlayCount = 1, Genres = ["Drama"], Year = 2020, DateCreated = added, LastPlayedDate = played, RuntimeTicks = 100, PlaybackPositionTicks = 100 };
+        => new() { ItemId = id, ItemType = "Movie", Played = true, PlayCount = 1, Genres = ["Drama"], Year = 2020, DateCreated = added, LastPlayedDate = played,
+            ConfirmedCompletedAtUtc = played, CompletionEpoch = id, CompletionSequence = 1, RuntimeTicks = 100, PlaybackPositionTicks = 100 };
 
     private static UserWatchProfile Profile(Guid user, params WatchedItemInfo[] rows)
         => new() { UserId = user, WatchedItems = new(rows.ToList()) };

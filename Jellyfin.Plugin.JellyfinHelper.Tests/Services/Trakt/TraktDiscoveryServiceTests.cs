@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
@@ -85,6 +86,29 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
 
     private TraktDiscoveryService CreateService()
         => CreateService(() => DateTimeOffset.Now);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DroppedMovieRanksCannotCollideWithShowsInConcatenatedSourceOrder(bool trending)
+    {
+        var user = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        const string movies = "[{\"ids\":{}},{\"ids\":{}},{\"title\":\"Movie\",\"ids\":{\"tmdb\":10}}]";
+        const string shows = "[{\"title\":\"Show\",\"ids\":{\"tmdb\":20}}]";
+        _responses.Enqueue((HttpStatusCode.OK, trending ? "[{\"movie\":{\"ids\":{}}},{\"movie\":{\"ids\":{}}},{\"movie\":{\"ids\":{\"tmdb\":10}}}]" : movies));
+        _responses.Enqueue((HttpStatusCode.OK, trending ? "[{\"show\":{\"ids\":{\"tmdb\":20}}}]" : shows));
+        IReadOnlyList<ExternalDiscoveryCandidate>? captured = null;
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .Callback((Guid owner, IReadOnlyList<ExternalDiscoveryCandidate> candidates, CancellationToken token) => captured = candidates)
+            .ReturnsAsync(Scored(user, (10, "movie", "Movie"), (20, "tv", "Show")));
+        var service = CreateService();
+        if (trending) await service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        else await service.GetPersonalAsync(user, TestContext.Current.CancellationToken);
+        Assert.NotNull(captured);
+        Assert.Equal(new int?[] { 2, 3 }, captured.Select(candidate => candidate.SourceRank));
+        Assert.All(captured, candidate => Assert.Equal(trending ? PredictionOrigin.TraktTrending : PredictionOrigin.TraktPersonal, candidate.PredictionOrigin));
+        Assert.Equal(new[] { 10, 20 }, captured.OrderBy(candidate => candidate.SourceRank).Select(candidate => candidate.TmdbId));
+    }
 
     private TraktDiscoveryService CreateService(Func<DateTimeOffset> now)
         => CreateServiceWithFactory(_factory.Object, now);

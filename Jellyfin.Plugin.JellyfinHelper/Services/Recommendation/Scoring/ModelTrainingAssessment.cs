@@ -63,6 +63,12 @@ internal sealed class ModelTrainingAssessment
     /// <summary>Gets or sets cumulative retirement time, retained after fresh approval to suppress copied-back older publications.</summary>
     public DateTime? RetiredAtUtc { get; set; }
 
+    /// <summary>Gets or sets the durable retirement revision boundary; null preserves legacy timestamp receipts.</summary>
+    public long? RetiredThroughModelRevision { get; set; }
+
+    /// <summary>Gets or sets the original published serving trace reason, independent of the latest cycle outcome.</summary>
+    public string? ProvisionalServingReason { get; set; }
+
     /// <summary>Gets or sets outcome-independent progress through bounded fresh acceptance blocks.</summary>
     public long AcceptanceBlockCursor { get; set; }
 
@@ -80,5 +86,9 @@ internal sealed class ModelTrainingAssessment
     public List<EnsembleScoringStrategy.MetricsSnapshot> MetricsHistory { get; set; } = [];
 
     /// <summary>A calibration-only result valid while its policy, model and effective input cohort remain unchanged.</summary>
-    internal sealed record OperatingNoSelection(string InputDigest, string EffectiveEvidenceDigest, int PolicyVersion, long ModelRevision, DateTime EvaluatedAtUtc);
+    internal sealed record OperatingNoSelection(string InputDigest, string EffectiveEvidenceDigest, int PolicyVersion, long ModelRevision, DateTime EvaluatedAtUtc)
+    {
+        /// <summary>Gets the revision-zero Learned starting coordinates, separate from acceptance reservation digests.</summary>
+        public string? LearnedSeedDigest { get; init; }
+    }
 }

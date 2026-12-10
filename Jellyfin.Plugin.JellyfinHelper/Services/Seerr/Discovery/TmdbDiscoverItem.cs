@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Serialization;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 
@@ -15,6 +16,10 @@ internal sealed class TmdbDiscoverItem
     private IReadOnlyList<string>? _independentSourceGenres;
     private IReadOnlyList<string>? _projectedSourceGenres;
     private IReadOnlyList<string>? _sourceGenres;
+
+    /// <summary>Gets or sets the server-owned acquisition route; provider JSON cannot assert it.</summary>
+    [JsonIgnore]
+    public PredictionOrigin? PredictionOrigin { get; set; }
 
     /// <summary>
     ///     Gets or sets the TMDb ID.

@@ -8,6 +8,25 @@ using Jellyfin.Plugin.JellyfinHelper.Services;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 
+/// <summary>Server-owned acquisition route, independent of provider metadata and model coordinates.</summary>
+public enum PredictionOrigin
+{
+    /// <summary>Unrecorded legacy acquisition.</summary>
+    Unknown = 0,
+
+    /// <summary>A library prediction or organic library outcome.</summary>
+    Library = 1,
+
+    /// <summary>A personal Seerr discovery prediction.</summary>
+    SeerrPersonal = 2,
+
+    /// <summary>A personal Trakt prediction.</summary>
+    TraktPersonal = 3,
+
+    /// <summary>A non-personal Trakt trending prediction.</summary>
+    TraktTrending = 4
+}
+
 /// <summary>
 ///     A labelled training example for strategies that support learning.
 /// </summary>
@@ -51,7 +70,8 @@ public sealed class TrainingExample
     }
 
     /// <summary>
-    ///     Gets or sets the UTC timestamp when the recommendation that produced this example was generated.
+    ///     Gets or sets the compatibility aging clock: the supporting outcome date, or UnixEpoch for an undated observed opinion.
+    ///     Unobserved comparisons retain their prediction clock; original prediction time is kept separately in <see cref="PredictionAtUtc"/>.
     /// </summary>
     public DateTime GeneratedAtUtc
     {
@@ -62,6 +82,33 @@ public sealed class TrainingExample
     /// <summary>Gets or initializes current candidate acquisition for an undated opinion; never an outcome or decay timestamp.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTime? FeatureEvidenceAtUtc { get; init; }
+
+    /// <summary>Gets or sets the original prediction boundary, separate from the outcome aging clock.</summary>
+    public DateTime? PredictionAtUtc { get; set; }
+
+    /// <summary>Gets or initializes the dated supporting outcome; null cannot establish fresh chronology.</summary>
+    public DateTime? OutcomeAtUtc { get; init; }
+
+    /// <summary>Gets or initializes independently confirmed completion proof; absent legacy choice snapshots remain unproven.</summary>
+    public int CompletionProofVersion { get; init; }
+
+    /// <summary>Gets or initializes the completion source epoch so clock-fault epochs cannot replay as fresh completion proof.</summary>
+    public Guid? CompletionEpoch { get; init; }
+
+    /// <summary>Gets or initializes a value indicating whether recommendation utility has explicit proof; organic relevance is independent of this claim.</summary>
+    public bool HasRecommendationUtilityProof { get; init; }
+
+    /// <summary>Gets or initializes explicit choice-proof policy; older membership-based choice records cannot be grandfathered.</summary>
+    public int ChoiceProofVersion { get; init; }
+
+    /// <summary>Gets or initializes a value indicating whether offered-membership feedback after confirmed completion is inferred, not causal or explicit choice proof.</summary>
+    public bool IsInferredRecommendationOutcome { get; init; }
+
+    /// <summary>Gets or initializes a value indicating whether this is a weak unplayed-playlist fitting comparison, never an observed rejection or independent utility proof.</summary>
+    public bool IsInferredPlaylistContrast { get; init; }
+
+    /// <summary>Gets or sets the server-owned acquisition route; absent legacy values remain unknown.</summary>
+    public PredictionOrigin PredictionOrigin { get; set; }
 
     /// <summary>Gets or sets the owning user. Used to compute per-user ranking metrics.</summary>
     public Guid UserId { get; set; }
@@ -158,7 +205,7 @@ public sealed class TrainingExample
     internal TrainingExample Copy(RecommendationChoiceEvidence? choice)
         => Copy(choice, ObservationId, ObservationAliases, IdentityQuarantined);
 
-    private TrainingExample Copy(RecommendationChoiceEvidence? choice, Guid observation, IReadOnlyList<Guid>? aliases, bool quarantined)
+    private TrainingExample Copy(RecommendationChoiceEvidence? choice, Guid observation, IReadOnlyList<Guid>? aliases, bool quarantined, bool uncertifiedCompletion = false, bool uncertifiedUtility = false)
         => new()
         {
             UserId = UserId,
@@ -171,11 +218,30 @@ public sealed class TrainingExample
             IsPassiveSample = IsPassiveSample,
             Label = Label,
             SampleWeight = SampleWeight,
-            GeneratedAtUtc = GeneratedAtUtc,
+            GeneratedAtUtc = uncertifiedCompletion ? DateTime.UnixEpoch : GeneratedAtUtc,
             FeatureEvidenceAtUtc = FeatureEvidenceAtUtc,
+            PredictionAtUtc = uncertifiedCompletion ? PredictionAtUtc ?? Choice?.RecommendedAtUtc ?? GeneratedAtUtc : PredictionAtUtc,
+            OutcomeAtUtc = uncertifiedCompletion ? null : OutcomeAtUtc,
+            CompletionProofVersion = uncertifiedCompletion ? 0 : CompletionProofVersion,
+            CompletionEpoch = CompletionEpoch,
+            HasRecommendationUtilityProof = !uncertifiedCompletion && !uncertifiedUtility && HasRecommendationUtilityProof,
+            ChoiceProofVersion = uncertifiedCompletion || uncertifiedUtility ? 0 : ChoiceProofVersion,
+            IsInferredRecommendationOutcome = !uncertifiedCompletion && IsInferredRecommendationOutcome,
+            IsInferredPlaylistContrast = IsInferredPlaylistContrast,
+            PredictionOrigin = PredictionOrigin,
             Features = Features.Copy(),
             Choice = choice?.Copy()
         };
+
+    /// <summary>Creates an undated fitting view when the original completion source is unavailable or crossed a clock-fault epoch.</summary>
+    /// <returns>A detached unknown-age view, preserving original labels, features, acquisition and spent identities.</returns>
+    internal TrainingExample WithUncertifiedCompletion()
+        => Copy(null, ObservationId, ObservationAliases, IdentityQuarantined, uncertifiedCompletion: true);
+
+    /// <summary>Omits unsupported utility claims without discarding genuine observed relevance or its original date.</summary>
+    /// <returns>A detached preference-only view with unchanged completion, rating, label and identity evidence.</returns>
+    internal TrainingExample WithoutUtilityProof()
+        => Copy(null, ObservationId, ObservationAliases, IdentityQuarantined, uncertifiedUtility: true);
 
     /// <summary>Reconciles detached title identities without relabeling or rewriting prediction inputs.</summary>
     /// <param name="observation">The permanently bound root.</param>

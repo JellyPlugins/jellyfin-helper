@@ -433,6 +433,33 @@ public sealed class SeerrDiscoveryServiceHelperTests
         Assert.Contains("API key is required", inner.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ConsolidationRecoversCorrectedYearRegardlessOfInputOrder()
+    {
+        TmdbDiscoverItem Old() => new() { Id = 7, VoteAverage = 8, ReleaseDate = new DateTime(1980, 1, 1) };
+        TmdbDiscoverItem Corrected() => new() { Id = 7, VoteAverage = 8, ReleaseDate = new DateTime(2025, 1, 1) };
+        Assert.Equal(2025, Assert.Single(InvokeDeduplicateAndFilter([Old(), Corrected()], [], null, 5, 2025, false)).EffectiveReleaseDate!.Value.Year);
+        Assert.Equal(2025, Assert.Single(InvokeDeduplicateAndFilter([Corrected(), Old()], [], null, 5, 2025, false)).EffectiveReleaseDate!.Value.Year);
+    }
+
+    [Fact]
+    public void ConsolidationRecoversKnownCertificationButNeverWeakensAnActualRestriction()
+    {
+        TmdbDiscoverItem Unknown() => new() { Id = 7, VoteAverage = 8 };
+        TmdbDiscoverItem Rated(int rating) => new() { Id = 7, VoteAverage = 8, CertificationScore = rating };
+        Assert.Single(InvokeDeduplicateAndFilter([Unknown(), Rated(6)], [], 6, 5, 0, true));
+        Assert.Empty(InvokeDeduplicateAndFilter([Rated(6), Rated(18)], [], 6, 5, 0, true));
+        Assert.Empty(InvokeDeduplicateAndFilter([Rated(18), Rated(6)], [], 6, 5, 0, true));
+    }
+
+    [Fact]
+    public void MissingListRatingReachesVerificationButMeasuredZeroFailsQualityFloor()
+    {
+        var unknown = new TmdbDiscoverItem { Id = 7 };
+        var zero = new TmdbDiscoverItem { Id = 8, VoteAverage = 0 };
+        Assert.Same(unknown, Assert.Single(InvokeDeduplicateAndFilter([unknown, zero], [], null, 5, 0, false)));
+    }
+
     // Reflection glue
 
     private static void InvokeValidateSeerrConfig(string baseUrl, string apiKey)

@@ -62,6 +62,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     // Stable provider-title holdouts span library and discovery. Unsupported fits may have
     // learned an alias of a now-held-out title; discard weights, never media or watch history.
     internal const int CurrentWeightsVersion = 6;
+    private int _modelInputPolicyVersion;
     private FinalCalibrationResult? _lastFinalCalibration;
 
     /// <summary>
@@ -309,6 +310,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             _featureMeans = snapshot.FeatureMeans;
             _featureStdDevs = snapshot.FeatureStdDevs;
             _imputationMeans = snapshot.ImputationMeans;
+            _modelInputPolicyVersion = snapshot.ModelInputPolicyVersion;
             _weightLimits = snapshot.WeightLimits;
             _biasLimit = snapshot.BiasLimit;
             _hasTrainedWeights = snapshot.HasTrainedWeights;
@@ -320,7 +322,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     ///     Takes a consistent copy of the weights, bias, and standardization stats under one lock so a warm
     ///     start seeds from a single coherent model state rather than a mix of concurrent training states.
     /// </summary>
-    private (double[] Weights, double Bias, double[]? FeatureMeans, double[]? FeatureStdDevs, double[]? ImputationMeans, bool HasTrainedWeights, double[] WeightLimits, double BiasLimit) CaptureSeedSnapshot()
+    private (double[] Weights, double Bias, double[]? FeatureMeans, double[]? FeatureStdDevs, double[]? ImputationMeans, bool HasTrainedWeights, double[] WeightLimits, double BiasLimit, int ModelInputPolicyVersion) CaptureSeedSnapshot()
     {
         lock (_syncRoot)
         {
@@ -331,7 +333,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
                 _featureStdDevs is not null ? (double[])_featureStdDevs.Clone() : null,
                 _imputationMeans is not null ? (double[])_imputationMeans.Clone() : null,
                 _hasTrainedWeights,
-                (double[])_weightLimits.Clone(), _biasLimit);
+                (double[])_weightLimits.Clone(), _biasLimit, _modelInputPolicyVersion);
         }
     }
 
@@ -347,6 +349,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             challenger._featureMeans = CopyOptional(_featureMeans);
             challenger._featureStdDevs = CopyOptional(_featureStdDevs);
             challenger._imputationMeans = CopyOptional(_imputationMeans);
+            challenger._modelInputPolicyVersion = _modelInputPolicyVersion;
             challenger._weightLimits = (double[])_weightLimits.Clone();
             challenger._biasLimit = _biasLimit;
             challenger._trainingGeneration = _trainingGeneration;
@@ -374,6 +377,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
                 FeatureMeans = _featureMeans,
                 FeatureStdDevs = _featureStdDevs,
                 ImputationMeans = _imputationMeans,
+                ModelInputPolicyVersion = _modelInputPolicyVersion,
                 WeightLimits = _weightLimits,
                 BiasLimit = _biasLimit,
                 TrainingGeneration = _trainingGeneration,
@@ -420,6 +424,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             _featureMeans = copied.FeatureMeans,
             _featureStdDevs = copied.FeatureStdDevs,
             _imputationMeans = copied.ImputationMeans,
+            _modelInputPolicyVersion = copied.ModelInputPolicyVersion,
             _weightLimits = ValidWeightLimits(copied) ? copied.WeightLimits! : copied.Weights.Select(weight => Math.Max(2.0, Math.Abs(weight))).ToArray(),
             _biasLimit = ValidWeightLimits(copied) ? copied.BiasLimit!.Value : Math.Max(1.0, Math.Abs(copied.Bias)),
             _trainingGeneration = copied.TrainingGeneration,
@@ -432,7 +437,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     /// <param name="data">Parameters to validate before constructing a model.</param>
     /// <returns>Whether the complete model coordinates are usable.</returns>
     internal static bool IsValidParameters(WeightsData data)
-        => data.Version == CurrentWeightsVersion && data.Weights is { Length: CandidateFeatures.FeatureCount }
+        => data.Version == CurrentWeightsVersion && ModelInputFeatures.IsSupportedPolicy(data.ModelInputPolicyVersion) && data.Weights is { Length: CandidateFeatures.FeatureCount }
             && AllFinite(data.Weights) && double.IsFinite(data.Bias)
             && TrainingMath.ValidNormalization(data.FeatureMeans, data.FeatureStdDevs, CandidateFeatures.FeatureCount)
             && ValidOptionalCoordinates(data.ImputationMeans);
@@ -459,7 +464,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             Array.Clear(vector, 0, CandidateFeatures.FeatureCount);
             lock (_syncRoot)
             {
-                return ComputePrediction(features, vector, _weights, _bias, _featureMeans, _featureStdDevs, _imputationMeans);
+                return ComputePrediction(features, vector, _weights, _bias, _featureMeans, _featureStdDevs, _imputationMeans, _modelInputPolicyVersion);
             }
         }
         finally
@@ -471,9 +476,9 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     private static double[]? CopyOptional(double[]? values) => values is null ? null : (double[])values.Clone();
 
     private static double ComputePrediction(
-        CandidateFeatures features, double[] vector, double[] weights, double bias, double[]? means, double[]? standardDeviations, double[]? imputationMeans)
+        CandidateFeatures features, double[] vector, double[] weights, double bias, double[]? means, double[]? standardDeviations, double[]? imputationMeans, int modelInputPolicyVersion)
     {
-        features.WriteForModel(vector, imputationMeans);
+        features.WriteForModel(vector, imputationMeans, modelInputPolicyVersion);
         if (means is not null && standardDeviations is not null)
         {
             StandardizeSingleVector(vector, means, standardDeviations);
@@ -501,20 +506,21 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
 
     /// <inheritdoc />
     public bool Train(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics)
-        => TrainCore(examples, heldOutForMetrics, null, DateTime.UtcNow);
+        => TrainCore(examples, heldOutForMetrics, null, DateTime.UtcNow, 1);
 
     /// <summary>Selects final checkpoints using permanent calibration only; the public metrics-only contract is unchanged.</summary>
     /// <param name="examples">Fitting observations, never calibration or acceptance gradients.</param>
     /// <param name="calibration">The separately reserved permanent coefficient-calibration slice.</param>
     /// <param name="referenceTimeUtc">The coordinator's fixed evaluation clock, or the current UTC time for standalone training.</param>
+    /// <param name="genrePenaltyFloor">The coordinator's captured genre context for the member objective.</param>
     /// <returns>Whether the fitting pass ran.</returns>
-    internal bool TrainWithCalibration(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? calibration, DateTime? referenceTimeUtc = null)
+    internal bool TrainWithCalibration(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? calibration, DateTime? referenceTimeUtc = null, double genrePenaltyFloor = 1)
     {
         ArgumentNullException.ThrowIfNull(examples);
         var referenceTime = DateTimeNormalization.ToUtc(referenceTimeUtc ?? DateTime.UtcNow);
         examples = TrainingMath.FilterEffectiveExamples(examples, referenceTime, MinSampleWeight);
         var captured = CapturePermanentCalibration(examples, calibration, referenceTime);
-        return TrainCore(examples, calibration is null ? null : captured ?? [], captured, referenceTime);
+        return TrainCore(examples, calibration is null ? null : captured ?? [], captured, referenceTime, genrePenaltyFloor);
     }
 
     /// <summary>Returns this run's immutable calibration checkpoint measurements; parameter files remain unchanged.</summary>
@@ -527,7 +533,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         }
     }
 
-    private bool TrainCore(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTime)
+    private bool TrainCore(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTime, double genrePenaltyFloor)
     {
         ArgumentNullException.ThrowIfNull(examples);
 
@@ -555,7 +561,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
 
         for (var i = 0; i < examples.Count; i++)
         {
-            rawVectors[i] = examples[i].Features.ToModelVector(imputationMeans);
+            rawVectors[i] = examples[i].Features.ToModelVector(imputationMeans, ModelInputFeatures.CurrentPolicyVersion);
             effectiveWeights[i] = examples[i].ComputeEffectiveWeight(referenceTime);
         }
 
@@ -566,6 +572,8 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         lock (_syncRoot)
         {
             _lastFinalCalibration = null;
+            var initialPrediction = CapturePredictionSnapshot();
+            _modelInputPolicyVersion = ModelInputFeatures.CurrentPolicyVersion;
             // Use a varying seed based on training generation to avoid always placing
             // the same examples in validation. Still deterministic per generation.
             var rng = new Random(42 + _trainingGeneration);
@@ -609,7 +617,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
                 allIndices,
                 rng,
                 useStandardization,
-                new FinalValidation(kFoldLoss, calibration, referenceTime));
+                new FinalValidation(kFoldLoss, calibration, referenceTime, genrePenaltyFloor, initialPrediction));
             if (calibration is not null && !calibrated)
             {
                 heldOutForMetrics = [];
@@ -654,7 +662,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         }
     }
 
-    private static TrainingExample[]? CapturePermanentCalibration(IReadOnlyList<TrainingExample> fitting, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTime)
+    internal static TrainingExample[]? CapturePermanentCalibration(IReadOnlyList<TrainingExample> fitting, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTime)
     {
         if (calibration is null)
         {
@@ -740,8 +748,8 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             // Clone raw vectors into working copies so per-fold standardization
             // does not mutate the originals (needed for subsequent folds + final pass).
             var foldVectors = CloneVectors(rawVectors);
-            var foldImputationMeans = ModelInputFeatures.FitImputation(examples, foldTrainIndices, _imputationMeans);
-            ModelInputFeatures.ApplyMissing(examples, foldVectors, foldImputationMeans);
+            var foldImputationMeans = ModelInputFeatures.FitImputation(examples, foldTrainIndices, _imputationMeans, _modelInputPolicyVersion);
+            ModelInputFeatures.ApplyMissing(examples, foldVectors, foldImputationMeans, _modelInputPolicyVersion);
 
             // Per-fold standardization: compute statistics from TRAINING fold only, then apply to BOTH train and validation vectors using the same stats.
             if (useStandardization)
@@ -819,8 +827,8 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         // Clone raw vectors for the final pass so standardization doesn't
         // mutate the originals (rawVectors stays pristine for ranking metrics).
         var finalVectors = CloneVectors(rawVectors);
-        var finalImputationMeans = ModelInputFeatures.FitImputation(examples, allIndices, _imputationMeans);
-        ModelInputFeatures.ApplyMissing(examples, finalVectors, finalImputationMeans);
+        var finalImputationMeans = ModelInputFeatures.FitImputation(examples, allIndices, _imputationMeans, _modelInputPolicyVersion);
+        ModelInputFeatures.ApplyMissing(examples, finalVectors, finalImputationMeans, _modelInputPolicyVersion);
         double[]? featureMeans = null;
         double[]? featureStdDevs = null;
 
@@ -836,12 +844,12 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         _featureStdDevs = featureStdDevs;
         _imputationMeans = finalImputationMeans;
 
-        var calibration = PrepareFinalCalibration(validation.Calibration, validation.ReferenceTime);
+        var calibration = PrepareFinalCalibration(validation.Calibration, validation.ReferenceTime, validation.GenrePenaltyFloor);
 
         // Warm-start final pass: begin from the previously-learned weights (restored above from savedWeights) rather than resetting to defaults.
         var finalLoss = calibration is null
             ? TrainSingleSplit(examples, finalVectors, effectiveWeights, allIndices, valIndices: [], rng, useEarlyStopping: false)
-            : TrainCalibratedFinalPass(examples, finalVectors, effectiveWeights, allIndices, rng, calibration);
+            : TrainCalibratedFinalPass(examples, finalVectors, effectiveWeights, allIndices, rng, calibration, validation.InitialPrediction);
 
         // Store validation loss for ensemble alpha gating
         // K-fold average loss is more reliable; fall back to training loss if k-fold wasn't used
@@ -852,30 +860,31 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         return calibration is not null;
     }
 
-    private FinalCalibrationData? PrepareFinalCalibration(IReadOnlyList<TrainingExample>? rows, DateTime referenceTime)
+    private FinalCalibrationData? PrepareFinalCalibration(IReadOnlyList<TrainingExample>? rows, DateTime referenceTime, double genrePenaltyFloor)
     {
         if (rows is null)
         {
             return null;
         }
 
-        var vectors = rows.Select(row => row.Features.ToModelVector(_imputationMeans)).ToArray();
+        var vectors = rows.Select(row => row.Features.ToModelVector(_imputationMeans, _modelInputPolicyVersion)).ToArray();
         if (_featureMeans is not null && _featureStdDevs is not null)
         {
             StandardizeVectors(vectors, _featureMeans, _featureStdDevs);
         }
 
         return vectors.All(AllFinite)
-            ? new FinalCalibrationData(vectors, rows.Select(row => row.Label).ToArray(), rows.Select(row => row.ComputeEffectiveWeight(referenceTime)).ToArray())
+            ? new FinalCalibrationData(rows, referenceTime, genrePenaltyFloor)
             : null;
     }
 
-    private double TrainCalibratedFinalPass(IReadOnlyList<TrainingExample> examples, double[][] vectors, double[] weights, int[] fitting, Random rng, FinalCalibrationData calibration)
+    private double TrainCalibratedFinalPass(IReadOnlyList<TrainingExample> examples, double[][] vectors, double[] weights, int[] fitting, Random rng, FinalCalibrationData calibration, PredictionSnapshot baseline)
     {
         fitting = (int[])fitting.Clone();
         var bestWeights = (double[])_weights.Clone();
         var bestBias = _bias;
-        var initialLoss = FinalCalibrationLoss(calibration);
+        var initial = new ContextualMemberPredictor(baseline, calibration.GenrePenaltyFloor);
+        var initialLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration.Rows, initial, initial, calibration.ReferenceTime).Loss;
         var bestLoss = initialLoss;
         var finalLoss = initialLoss;
         var selectedEpoch = 0;
@@ -883,8 +892,9 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         {
             var rate = DefaultLearningRate * .5 * (1 + Math.Cos(Math.PI * epoch / MaxEpochsWithoutEarlyStopping));
             ApplyTrainingEpoch(examples, vectors, weights, fitting, rng, rate);
-            finalLoss = FinalCalibrationLoss(calibration);
-            if (double.IsFinite(finalLoss) && finalLoss < bestLoss)
+            var measured = FinalCalibrationMeasurement(calibration, baseline);
+            finalLoss = measured.Loss;
+            if (measured.RankingSafe && double.IsFinite(finalLoss) && finalLoss < bestLoss)
             {
                 bestLoss = finalLoss;
                 bestBias = _bias;
@@ -895,6 +905,19 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
 
         _weights = bestWeights;
         _bias = bestBias;
+        if (selectedEpoch == 0)
+        {
+            var retained = baseline.ExportParameters();
+            _weights = retained.Weights;
+            _bias = retained.Bias;
+            _featureMeans = retained.FeatureMeans;
+            _featureStdDevs = retained.FeatureStdDevs;
+            _imputationMeans = retained.ImputationMeans;
+            _modelInputPolicyVersion = retained.ModelInputPolicyVersion;
+            _weightLimits = ValidWeightLimits(retained) ? retained.WeightLimits! : retained.Weights.Select(weight => Math.Max(2, Math.Abs(weight))).ToArray();
+            _biasLimit = ValidWeightLimits(retained) ? retained.BiasLimit!.Value : Math.Max(1, Math.Abs(retained.Bias));
+        }
+
         _lastFinalCalibration = new FinalCalibrationResult(selectedEpoch, initialLoss, bestLoss, finalLoss);
         if (_logger?.IsEnabled(LogLevel.Debug) == true)
         {
@@ -904,22 +927,15 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         return bestLoss;
     }
 
-    private double FinalCalibrationLoss(FinalCalibrationData data)
+    private (double Loss, bool RankingSafe) FinalCalibrationMeasurement(FinalCalibrationData data, IScoringStrategy baseline)
     {
         if (!AllFinite(_weights) || !double.IsFinite(_bias))
         {
-            return double.PositiveInfinity;
+            return (double.PositiveInfinity, false);
         }
 
-        var total = 0.0;
-        for (var index = 0; index < data.Vectors.Length; index++)
-        {
-            var score = Math.Clamp(ScoringHelper.ComputeRawScore(data.Vectors[index], _weights, _bias), 0, 1);
-            var error = score - data.Labels[index];
-            total += data.Weights[index] * error * error;
-        }
-
-        return total / data.Weights.Sum();
+        var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(data.Rows, new ContextualMemberPredictor(CapturePredictionSnapshot(), data.GenrePenaltyFloor), new ContextualMemberPredictor(baseline, data.GenrePenaltyFloor), data.ReferenceTime);
+        return (measured.Loss, measured.RankingSafe);
     }
 
     /// <summary>
@@ -1396,7 +1412,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         }
 
         var weights = data.Weights;
-        if (weights is not { Length: CandidateFeatures.FeatureCount } || data.Version != CurrentWeightsVersion)
+        if (weights is not { Length: CandidateFeatures.FeatureCount } || data.Version != CurrentWeightsVersion || !ModelInputFeatures.IsSupportedPolicy(data.ModelInputPolicyVersion))
         {
             // Unsupported schemas are rejected without rewriting their files.
             _logger?.LogWarning(
@@ -1441,6 +1457,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             _featureMeans = data.FeatureMeans;
             _featureStdDevs = data.FeatureStdDevs;
             _imputationMeans = data.ImputationMeans;
+            _modelInputPolicyVersion = data.ModelInputPolicyVersion;
             _weightLimits = validLimits ? (double[])data.WeightLimits!.Clone() : weights.Select(weight => Math.Max(2.0, Math.Abs(weight))).ToArray();
             _biasLimit = validLimits ? data.BiasLimit!.Value : Math.Max(1.0, Math.Abs(data.Bias));
             _hasTrainedWeights = true;
@@ -1480,6 +1497,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
                     FeatureMeans = _featureMeans is not null ? (double[])_featureMeans.Clone() : null,
                     FeatureStdDevs = _featureStdDevs is not null ? (double[])_featureStdDevs.Clone() : null,
                     ImputationMeans = _imputationMeans is not null ? (double[])_imputationMeans.Clone() : null,
+                    ModelInputPolicyVersion = _modelInputPolicyVersion,
                     WeightLimits = (double[])_weightLimits.Clone(),
                     BiasLimit = _biasLimit,
                     TrainingGeneration = _trainingGeneration,
@@ -1542,9 +1560,20 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     /// <param name="FinalLoss">Loss after the last budgeted update, before restoration.</param>
     internal sealed record FinalCalibrationResult(int SelectedEpoch, double InitialLoss, double BestLoss, double FinalLoss);
 
-    private sealed record FinalValidation((double Sum, int Count) KFoldLoss, IReadOnlyList<TrainingExample>? Calibration, DateTime ReferenceTime);
+    private sealed record FinalValidation((double Sum, int Count) KFoldLoss, IReadOnlyList<TrainingExample>? Calibration, DateTime ReferenceTime, double GenrePenaltyFloor, PredictionSnapshot InitialPrediction);
 
-    private sealed record FinalCalibrationData(double[][] Vectors, double[] Labels, double[] Weights);
+    private sealed record FinalCalibrationData(IReadOnlyList<TrainingExample> Rows, DateTime ReferenceTime, double GenrePenaltyFloor);
+
+    internal sealed class ContextualMemberPredictor(IScoringStrategy source, double floor) : IScoringStrategy
+    {
+        public string Name => source.Name;
+
+        public string NameKey => source.NameKey;
+
+        public double Score(CandidateFeatures features) => ScoringHelper.ComputeContextualScore(source.Score(features), features, floor);
+
+        public ScoreExplanation ScoreWithExplanation(CandidateFeatures features) => ScoringHelper.BuildMarginalExplanation(features, Score, Name);
+    }
 
     /// <summary>Immutable inference state with no mutable optimizer or persistence ownership.</summary>
     internal sealed class PredictionSnapshot : IScoringStrategy
@@ -1561,6 +1590,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
                 FeatureMeans = CopyOptional(capturedData.FeatureMeans),
                 FeatureStdDevs = CopyOptional(capturedData.FeatureStdDevs),
                 ImputationMeans = CopyOptional(capturedData.ImputationMeans),
+                ModelInputPolicyVersion = capturedData.ModelInputPolicyVersion,
                 WeightLimits = CopyOptional(capturedData.WeightLimits),
                 BiasLimit = capturedData.BiasLimit,
                 TrainingGeneration = capturedData.TrainingGeneration,
@@ -1583,7 +1613,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             try
             {
                 Array.Clear(vector, 0, CandidateFeatures.FeatureCount);
-                return ComputePrediction(features, vector, _data.Weights, _data.Bias, _data.FeatureMeans, _data.FeatureStdDevs, _data.ImputationMeans);
+                return ComputePrediction(features, vector, _data.Weights, _data.Bias, _data.FeatureMeans, _data.FeatureStdDevs, _data.ImputationMeans, _data.ModelInputPolicyVersion);
             }
             finally
             {
@@ -1604,6 +1634,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             FeatureMeans = CopyOptional(_data.FeatureMeans),
             FeatureStdDevs = CopyOptional(_data.FeatureStdDevs),
             ImputationMeans = CopyOptional(_data.ImputationMeans),
+            ModelInputPolicyVersion = _data.ModelInputPolicyVersion,
             WeightLimits = CopyOptional(_data.WeightLimits),
             BiasLimit = _data.BiasLimit,
             TrainingGeneration = _data.TrainingGeneration,
@@ -1617,6 +1648,9 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     /// </summary>
     internal sealed class WeightsData
     {
+        /// <summary>Gets or sets the model-owned preprocessing policy; absent metadata preserves exact legacy inputs.</summary>
+        public int ModelInputPolicyVersion { get; set; }
+
         /// <summary>Gets or sets the feature weights array.</summary>
         public double[] Weights { get; set; } = [];
 

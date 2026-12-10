@@ -362,9 +362,11 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             return false;
         }
 
-        // This path reports eviction as attempted regardless of the delete outcome; the confirmed-removal
-        // signal only matters to the stale sweep, which counts it.
-        _ = EvictUser(userId);
+        if (!EvictUser(userId))
+        {
+            return false;
+        }
+
         _pluginLog.LogInfo(LogSource, $"Evicted per-user model for user {userId:N} (below the per-user threshold).", _logger);
         return true;
     }
@@ -606,7 +608,18 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         var weightsPath = GetLearnedWeightsPath(userId);
         var statePath = GetEnsembleStatePath(userId);
         var bundlePath = AcceptedModelStore.GetBundlePath(statePath);
-        var previous = new AcceptedModelStore(statePath, _logger).Read();
+        AcceptedModelBundle? previous;
+        try
+        {
+            previous = new AcceptedModelStore(statePath, _logger).ReadReceipt();
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            _pluginLog.LogWarning(LogSource, "Could not read the personal checkpoint's acceptance receipts; retaining it during retirement.", logger: _logger);
+            RemoveCachedEnsemble(userId);
+            return false;
+        }
+
         if (!PreserveAcceptanceBeforeRetirement(statePath, bundlePath, previous))
         {
             RemoveCachedEnsemble(userId);
@@ -691,6 +704,8 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             assessment.AcceptanceLedgerRequired |= previous?.AcceptanceLedgerRequired == true || previous?.AcceptanceObservationIds.Length > 0;
             _ = new AcceptedModelStore(statePath, _logger).ReadSpentAcceptanceIds(null, assessment.AcceptanceLedgerRequired);
             assessment.IndependentRecoveryRequired |= previous?.Retired == true;
+            assessment.HighestSeenAcceptedModelRevision = Math.Max(assessment.HighestSeenAcceptedModelRevision, Math.Max(assessment.AcceptedModelRevision, previous?.Revision ?? 0));
+            assessment.RetiredThroughModelRevision = Math.Max(assessment.RetiredThroughModelRevision ?? 0, assessment.HighestSeenAcceptedModelRevision);
             assessment.ModelRetired = true;
             assessment.RetiredAtUtc = DateTime.UtcNow;
             assessment.AcceptedModelRevision = 0;

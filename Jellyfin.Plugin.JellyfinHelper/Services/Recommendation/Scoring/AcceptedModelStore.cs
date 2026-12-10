@@ -57,6 +57,19 @@ internal sealed class AcceptedModelStore
         return new AcceptanceObservationLedger(_ledgerPath, _write).Read(receipt?.AcceptanceObservationIds ?? [], required || receipt?.AcceptanceLedgerRequired == true);
     }
 
+    /// <summary>Reads trusted retirement metadata without granting predictor or schema-restoration compatibility.</summary>
+    /// <returns>The receipt-bearing bundle, or null when absent; invalid receipts and required ledgers throw.</returns>
+    internal AcceptedModelBundle? ReadReceipt()
+    {
+        var receipt = ReadStoredBundle();
+        if (receipt is not null)
+        {
+            _ = ReadSpentAcceptanceIds(receipt);
+        }
+
+        return receipt;
+    }
+
     /// <summary>Reads only complete, finite, compatible versions. Invalid bundles never rewrite legacy checkpoints.</summary>
     /// <returns>The accepted version, or null when no usable compound checkpoint exists.</returns>
     internal AcceptedModelBundle? Read() => Read(out _);
@@ -126,7 +139,7 @@ internal sealed class AcceptedModelStore
 
             var bundle = document.RootElement.Deserialize<AcceptedModelBundle>(JsonOptions)
                 ?? throw new InvalidDataException("Accepted checkpoint contains no receipt.");
-            intactPreviousSchema = bundle.Learned?.Version == 5 && ValidOperatingPolicy(bundle) && ValidReceipt(bundle) && SupersededModelSchema.IsIntact(bundle, document.RootElement);
+            intactPreviousSchema = bundle.Learned?.Version == 5 && ValidOperatingPolicy(bundle) && ValidPublication(bundle) && ValidReceipt(bundle) && SupersededModelSchema.IsIntact(bundle, document.RootElement);
             return bundle;
         }
         catch (JsonException exception)
@@ -251,19 +264,25 @@ internal sealed class AcceptedModelStore
     }
 
     private static bool Valid(AcceptedModelBundle bundle)
-        => ValidOperatingPolicy(bundle) && ValidReceipt(bundle) && LearnedScoringStrategy.IsValidParameters(bundle.Learned)
+        => ValidOperatingPolicy(bundle) && ValidPublication(bundle) && ValidReceipt(bundle) && LearnedScoringStrategy.IsValidParameters(bundle.Learned)
             && (bundle.Neural is null || NeuralScoringStrategy.IsValidParameters(bundle.Neural));
 
     private static bool ValidOperatingPolicy(AcceptedModelBundle bundle)
         => bundle.ProvisionalOperatingPolicyVersion is >= 0 and <= EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion
             && (bundle.IsProvisional || bundle.ProvisionalOperatingPolicyVersion == 0);
 
+    private static bool ValidPublication(AcceptedModelBundle bundle)
+        => bundle.RestoredFromRevision is { } originalRevision
+            ? originalRevision > 0 && originalRevision < bundle.Revision && !bundle.IsProvisional
+                && bundle.PublishedAtUtc is { Kind: DateTimeKind.Utc } && ValidEvidence(bundle)
+                && FinitePositive(bundle.Utility?.LowerIncumbentImprovement)
+            : bundle.PublishedAtUtc is null || (bundle.PublishedAtUtc.Value.Kind == DateTimeKind.Utc && bundle.PublishedAtUtc >= bundle.TrainedAtUtc);
+
     private static bool ValidReceipt(AcceptedModelBundle bundle)
         => bundle.Version is 1 or 2 && bundle.Revision is > 0 and < long.MaxValue && bundle.Learned is not null
             && ValidMixture(bundle) && ValidState(bundle) && ValidCheckpointEvidence(bundle)
             && (!bundle.Retired || (bundle.RetirementUtility is not null && FinitePositive(bundle.RetirementUtility.LowerIncumbentImprovement)))
-            && bundle.TrainedAtUtc.Kind == DateTimeKind.Utc
-            && (bundle.PublishedAtUtc is null || (bundle.PublishedAtUtc.Value.Kind == DateTimeKind.Utc && bundle.PublishedAtUtc >= bundle.TrainedAtUtc));
+            && bundle.TrainedAtUtc.Kind == DateTimeKind.Utc;
 
     private static bool ValidCheckpointEvidence(AcceptedModelBundle bundle)
     {

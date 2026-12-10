@@ -79,7 +79,7 @@ internal static class DiscoveryFeedbackExampleBuilder
         foreach (var entry in userFeedback.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var status = entry.GetStatus();
+            var status = TrainingStatus(entry);
             if (IsCensored(entry, status))
             {
                 continue;
@@ -98,6 +98,11 @@ internal static class DiscoveryFeedbackExampleBuilder
                 Features = features,
                 Label = GetLabelForStatus(status),
                 GeneratedAtUtc = GetLatestInteractionUtc(entry),
+                PredictionAtUtc = entry.ShownAtUtc,
+                OutcomeAtUtc = passive ? null : GetLatestInteractionUtc(entry),
+                CompletionProofVersion = status == DiscoveryInteractionStatus.RequestedAndWatched ? 1 : 0,
+                CompletionEpoch = status == DiscoveryInteractionStatus.RequestedAndWatched ? entry.CompletionEpoch : null,
+                PredictionOrigin = entry.HasConfirmedPrediction ? entry.PredictionOrigin ?? PredictionOrigin.Unknown : PredictionOrigin.Unknown,
                 SampleWeight = FeedbackSampleWeight(passive, hasLegacyPopularity),
                 UserId = userFeedback.UserId,
                 ObservationId = observation,
@@ -303,14 +308,19 @@ internal static class DiscoveryFeedbackExampleBuilder
     ///     Ages the classified outcome from its own action, never from later passive visibility or publication.
     /// </summary>
     private static DateTime GetLatestInteractionUtc(DiscoveryFeedbackEntry entry)
-        => entry.GetStatus() switch
+        => TrainingStatus(entry) switch
         {
-            DiscoveryInteractionStatus.RequestedAndWatched => entry.WatchedAtUtc ?? entry.RequestedAtUtc.GetValueOrDefault(entry.ShownAtUtc),
+            DiscoveryInteractionStatus.RequestedAndWatched => entry.ConfirmedPlaybackAtUtc!.Value,
             DiscoveryInteractionStatus.Requested => entry.RequestedAtUtc.GetValueOrDefault(entry.ShownAtUtc),
             DiscoveryInteractionStatus.Dismissed => entry.DismissedAtUtc.GetValueOrDefault(entry.ShownAtUtc),
             DiscoveryInteractionStatus.Shown => entry.ImpressionAtUtc.GetValueOrDefault(entry.ShownAtUtc),
             _ => entry.ShownAtUtc
         };
+
+    private static DiscoveryInteractionStatus TrainingStatus(DiscoveryFeedbackEntry entry)
+        => entry.GetStatus() == DiscoveryInteractionStatus.RequestedAndWatched && !entry.HasCertifiedPostRequestPlayback
+            ? DiscoveryInteractionStatus.Requested
+            : entry.GetStatus();
 
     /// <summary>
     ///     Builds a CandidateFeatures vector from a discovery feedback entry.

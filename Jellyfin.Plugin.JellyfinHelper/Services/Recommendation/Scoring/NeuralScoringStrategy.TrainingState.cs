@@ -58,6 +58,7 @@ public sealed partial class NeuralScoringStrategy
         WeightsH2H3 = _weightsH2H3, BiasH3 = _biasH3, WeightsH3H4 = _weightsH3H4, BiasH4 = _biasH4,
         WeightsH4O = _weightsH4O, BiasOutput = _biasOutput, FeatureMeans = _featureMeans,
         FeatureStdDevs = _featureStdDevs, ImputationMeans = _imputationMeans,
+        ModelInputPolicyVersion = _modelInputPolicyVersion,
         TrainingGeneration = _trainingGeneration, Version = CurrentWeightsVersion
     }).ExportParameters();
 

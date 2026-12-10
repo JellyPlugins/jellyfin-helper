@@ -17,6 +17,12 @@ internal static class TraktMapper
 {
     private static readonly string ObservationScope = TitleMetadataCache.SourceDigest(new("trakt", "https://api.trakt.tv", "public-metadata"), null);
 
+    /// <summary>Continues the intentional movie-first order without colliding with ranks spanning dropped rows.</summary>
+    /// <param name="candidates">Already mapped preceding source rows.</param>
+    /// <returns>The first rank strictly after every surviving preceding rank, or zero for an empty list.</returns>
+    internal static int NextRankOffset(IEnumerable<ExternalDiscoveryCandidate> candidates)
+        => candidates.Select(candidate => candidate.SourceRank ?? -1).DefaultIfEmpty(-1).Max() + 1;
+
     /// <summary>
     ///     Maps a list of plain Trakt media items for a known media type, dropping any without a TMDb id.
     /// </summary>

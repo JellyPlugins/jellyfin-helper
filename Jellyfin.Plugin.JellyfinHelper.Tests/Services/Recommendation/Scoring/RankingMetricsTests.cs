@@ -9,6 +9,47 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
 /// </summary>
 public sealed class RankingMetricsTests
 {
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void EqualPredictionsReceiveExpectedGainNotIdentityOrderedDiscrimination(int k)
+    {
+        var expected = k == 1 ? .5 : (1 + (1 / Math.Log2(3))) / 2;
+        Assert.Equal(expected, RankingMetrics.ComputeNdcgAtK([.5, .5], [1, 0], k), 12);
+        Assert.Equal(expected, RankingMetrics.ComputeNdcgAtK([.5, .5], [0, 1], k), 12);
+        Assert.Equal(.5, RankingMetrics.ComputePrecisionAtK([.5, .5], [1, 0], k), 12);
+        Assert.Equal(k / 2.0, RankingMetrics.ComputeRecallAtK([.5, .5], [0, 1], k), 12);
+    }
+
+    [Fact]
+    public void BoundaryTieMetricsAreInvariantUnderEveryPermutation()
+    {
+        double[] scores = [.9, .5, .5, .5, .1];
+        double[] labels = [1, 0, .8, .3, 1];
+        var expected = RankingMetrics.ComputeAllFromArrays(scores, labels, 2);
+        Assert.Equal(2.0 / 3, expected.PrecisionAtK, 12);
+        Assert.Equal(4.0 / 9, expected.RecallAtK, 12);
+        var expectedDcg = 1 + (((Math.Pow(2, .8) - 1) + (Math.Pow(2, .3) - 1)) / 3 / Math.Log2(3));
+        Assert.Equal(expectedDcg / (1 + (1 / Math.Log2(3))), expected.NdcgAtK, 12);
+
+        foreach (var first in Enumerable.Range(0, 5))
+        foreach (var second in Enumerable.Range(0, 5).Where(index => index != first))
+        foreach (var third in Enumerable.Range(0, 5).Where(index => index != first && index != second))
+        foreach (var fourth in Enumerable.Range(0, 5).Where(index => index != first && index != second && index != third))
+        {
+            var order = new[] { first, second, third, fourth }.Concat(Enumerable.Range(0, 5).Where(index => index != first && index != second && index != third && index != fourth)).ToArray();
+            Assert.Equal(expected, RankingMetrics.ComputeAllFromArrays(order.Select(index => scores[index]).ToArray(), order.Select(index => labels[index]).ToArray(), 2));
+        }
+    }
+
+    [Fact]
+    public void BreakingPredictionTiesOnlyImprovesRankingWhenRelevantItemsMoveUp()
+    {
+        var tied = RankingMetrics.ComputeNdcgAtK([.5, .5], [1, 0], 2);
+        Assert.True(RankingMetrics.ComputeNdcgAtK([.6, .4], [1, 0], 2) > tied);
+        Assert.True(RankingMetrics.ComputeNdcgAtK([.4, .6], [1, 0], 2) < tied);
+    }
+
     [Fact]
     public void DefaultK_Is10() => Assert.Equal(10, RankingMetrics.DefaultK);
 

@@ -92,6 +92,30 @@ public interface IDiscoveryFeedbackStore
     /// <returns>Whether the update completed within the wait budget.</returns>
     Task<bool> MarkWatchedAsync(Guid userId, IReadOnlySet<(int TmdbId, string MediaType)> watchedItems, CancellationToken cancellationToken);
 
+    /// <summary>Reconciles actual dated confirmed playback, requiring request-before-playback chronology.</summary>
+    /// <param name="userId">The owning user.</param>
+    /// <param name="watchedItems">Actual Jellyfin played dates by typed title.</param>
+    void MarkWatched(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), DateTime> watchedItems);
+
+    /// <summary>Persists detached actual playback dates through the bounded writer without borrowing its clock.</summary>
+    /// <param name="userId">The owning user.</param>
+    /// <param name="watchedItems">Actual Jellyfin played dates by typed title.</param>
+    /// <param name="cancellationToken">Cancels the wait, not atomic persistence.</param>
+    /// <returns>Whether reconciliation persisted within the wait budget.</returns>
+    Task<bool> MarkWatchedAsync(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), DateTime> watchedItems, CancellationToken cancellationToken);
+
+    /// <summary>Reconciles original native completion proof against the request's durable source watermark.</summary>
+    /// <param name="userId">The owning user.</param>
+    /// <param name="watchedItems">Detached original completion events.</param>
+    void MarkWatched(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), (DateTime CompletedAtUtc, Guid Epoch, long Sequence)> watchedItems);
+
+    /// <summary>Persists stronger completion receipts; membership-only updates cannot acknowledge lost original events.</summary>
+    /// <param name="userId">The owning user.</param>
+    /// <param name="watchedItems">Detached original native events.</param>
+    /// <param name="cancellationToken">Cancels the wait, not admitted persistence.</param>
+    /// <returns>Whether the original completion evidence persisted.</returns>
+    Task<bool> MarkWatchedAsync(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), (DateTime CompletedAtUtc, Guid Epoch, long Sequence)> watchedItems, CancellationToken cancellationToken);
+
     /// <summary>
     ///     Loads all discovery feedback for all users.
     ///     Used by the training data builder.

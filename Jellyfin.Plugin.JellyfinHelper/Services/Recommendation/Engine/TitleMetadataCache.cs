@@ -291,11 +291,11 @@ public sealed class TitleMetadataCache
             || CompetingClaims(snapshots.Select(snapshot => TitleProviderIdentity.NormalizeImdb(snapshot.ImdbId)).OfType<string>());
     }
 
-    internal static TitleMetadataSnapshot? ReconcileSourceObservations(TitleMetadataSnapshot[] snapshots, DateTime now)
+    internal static TitleMetadataSnapshot? ReconcileSourceObservations(TitleMetadataSnapshot[] snapshots, DateTime now, DateTime? freshnessReferenceUtc = null)
     {
         if (snapshots.Length == 1)
         {
-            return FreshProjection(snapshots[0], now);
+            return FreshProjection(snapshots[0], now, freshnessReferenceUtc);
         }
 
         // These entries share the alias's configuration/language digest. A newer
@@ -316,7 +316,7 @@ public sealed class TitleMetadataCache
                 combined = null;
             }
 
-            combined = MergeFields(anchored, combined, now, preferNewerFields: true);
+            combined = MergeFields(anchored, combined, now, preferNewerFields: true, freshnessReferenceUtc: freshnessReferenceUtc);
         }
 
         if (combined is null)
@@ -353,8 +353,8 @@ public sealed class TitleMetadataCache
             : null;
     }
 
-    internal static TitleMetadataSnapshot? FreshProjection(TitleMetadataSnapshot snapshot, DateTime now)
-        => snapshot.At(now, now.AddDays(-MetadataFallbackDays));
+    internal static TitleMetadataSnapshot? FreshProjection(TitleMetadataSnapshot snapshot, DateTime now, DateTime? freshnessReferenceUtc = null)
+        => snapshot.At(now, (freshnessReferenceUtc ?? now).AddDays(-MetadataFallbackDays));
 
     /// <summary>Validates raw incoming aliases through the same active source/language and field-age boundary as cached metadata.</summary>
     /// <param name="config">The current configured provider population.</param>
@@ -757,8 +757,8 @@ public sealed class TitleMetadataCache
         return _attempts.TryGetValue(key, out var attempted) && attempted > fetched ? attempted : fetched;
     }
 
-    private static bool IsUsable(DateTime acquiredAt, DateTime now)
-        => acquiredAt <= now && acquiredAt > now.AddDays(-MetadataFallbackDays);
+    private static bool IsUsable(DateTime acquiredAt, DateTime now, DateTime? freshnessReferenceUtc = null)
+        => acquiredAt <= now && acquiredAt > (freshnessReferenceUtc ?? now).AddDays(-MetadataFallbackDays);
 
     private static bool HasRecentScoringFields(TitleMetadataSnapshot snapshot, DateTime now)
     {
@@ -772,7 +772,7 @@ public sealed class TitleMetadataCache
             && credits.Crew?.AcquiredAtUtc is { } crewAt && Recent(crewAt);
     }
 
-    private static TitleMetadataSnapshot MergeFields(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot? previous, DateTime now, bool preferNewerFields = false)
+    private static TitleMetadataSnapshot MergeFields(TitleMetadataSnapshot snapshot, TitleMetadataSnapshot? previous, DateTime now, bool preferNewerFields = false, DateTime? freshnessReferenceUtc = null)
     {
         var times = ImmutableDictionary.CreateBuilder<string, DateTime>(StringComparer.Ordinal);
         CopyTmdbAcquisition(snapshot, times);
@@ -789,7 +789,7 @@ public sealed class TitleMetadataCache
             }
 
             var time = source.FieldFetchedAtUtc?.GetValueOrDefault(name, source.FetchedAtUtc) ?? source.FetchedAtUtc;
-            if (!IsUsable(time, now))
+            if (!IsUsable(time, now, freshnessReferenceUtc))
             {
                 return default!;
             }

@@ -11,6 +11,14 @@ public sealed class PersonalDiscoveryRetrievalTests
     private static readonly DateTime Now = new(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
 
     [Fact]
+    public void CapturedClockCannotDispatchASeedSupportedOnlyByFuturePlayback()
+    {
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [Watch(90, "Movie", Now.AddDays(1)), Watch(91, "Movie", Now.AddDays(2))] };
+        Assert.Empty(PersonalDiscoveryRetrieval.Seeds(profile, Now));
+        Assert.Equal(91, PersonalDiscoveryRetrieval.Seeds(profile, Now.AddDays(2))["movie"]);
+    }
+
+    [Fact]
     public void Seeds_AreProviderTypedTitleBalancedAndPersonal_NotAnEpisodePopularityContest()
     {
         var profile = new UserWatchProfile { UserId = Guid.NewGuid() };

@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
@@ -356,7 +357,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
         // Continue the ranking after the movies so personal shows rank below personal movies, matching
         // the fetch order.
-        var showFetch = await FetchPersonalAsync("/recommendations/shows", MediaTypeTv, showsSource, TraktLimit, candidates.Count, userId, cancellationToken).ConfigureAwait(false);
+        var showFetch = await FetchPersonalAsync("/recommendations/shows", MediaTypeTv, showsSource, TraktLimit, TraktMapper.NextRankOffset(candidates), userId, cancellationToken).ConfigureAwait(false);
         if (!showFetch.Succeeded)
         {
             MarkPersonalFailedIfValid(userId, flightCts, showFetch.RetryAfter);
@@ -365,6 +366,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         candidates.AddRange(showFetch.Items);
+        foreach (var candidate in candidates)
+        {
+            candidate.PredictionOrigin = PredictionOrigin.TraktPersonal;
+        }
+
         if (candidates.Count == 0)
         {
             // Trakt itself returned nothing: a stable empty result, so a short dampener absorbs duplicate tab
@@ -836,8 +842,13 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
             // Continue the ranking after the movies so trending shows rank below trending movies, matching
             // the fetch order the user sees.
-            all.AddRange(TraktMapper.MapTrendingItems(shows, MediaTypeTv, out var droppedShows, all.Count, acquiredAtUtc));
+            all.AddRange(TraktMapper.MapTrendingItems(shows, MediaTypeTv, out var droppedShows, TraktMapper.NextRankOffset(all), acquiredAtUtc));
             LogDropped(droppedShows, MediaTypeTv, "trending");
+        }
+
+        foreach (var candidate in all)
+        {
+            candidate.PredictionOrigin = PredictionOrigin.TraktTrending;
         }
 
         if (all.Count == 0)

@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Xunit;
 
@@ -7,6 +10,521 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
 public sealed class EnsembleAdmissionEvaluatorTests
 {
     private static readonly DateTime ReferenceTime = new(2100, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public void AdmissionDecisionReceiptAndNestedDiagnosticGraphHaveDetachedJsonValueEquality()
+    {
+        var ids = new[] { Id(3), Id(1), Id(2) };
+        var original = RefreshDecision(RefreshCalibration()) with { ExaminedObservationIds = ids, FeatureDerivationVersion = 4 };
+        var clone = JsonSerializer.Deserialize<AdmissionDecision>(JsonSerializer.Serialize(original))!;
+        Assert.NotSame(original.ExaminedObservationIds, clone.ExaminedObservationIds);
+        Assert.NotSame(original.ProvisionalServing, clone.ProvisionalServing);
+        Assert.Equal(original, clone);
+        Assert.True(original == clone);
+        Assert.Equal(original.GetHashCode(), clone.GetHashCode());
+        Assert.Equal(ids.Order(), original.ExaminedObservationIds);
+        var reordered = original with { ExaminedObservationIds = ids.Reverse().ToList() };
+        Assert.Equal(original, reordered);
+        Assert.Equal(original.GetHashCode(), reordered.GetHashCode());
+        ids[0] = Id(4);
+        Assert.DoesNotContain(Id(4), original.ExaminedObservationIds);
+        Assert.NotEqual(original, original with { ExaminedObservationIds = ids });
+        Assert.Throws<NotSupportedException>(() => ((IList<Guid>)original.ExaminedObservationIds)[0] = Id(4));
+    }
+
+    [Fact]
+    public void AdmissionDecisionValueEqualityRetainsEveryScalarNestedTraceAndExaminedId()
+    {
+        var original = RefreshDecision(RefreshCalibration()) with { ExaminedObservationIds = [Id(1)], FeatureDerivationVersion = 4 };
+        AdmissionDecision[] changed =
+        [
+            original with { Accepted = true }, original with { Reason = "Changed" }, original with { Candidate = new AdmissionMixture(.4, 0) },
+            original with { Evidence = new AdmissionEvidence(1, 0, 0, 0) }, original with { Utility = original.Utility with { CandidateLoss = .01 } },
+            original with { FeatureDerivationVersion = 3 }, original with { ProvisionalServing = null },
+            original with { ProvisionalServing = original.ProvisionalServing! with { SelectedCalibration = original.ProvisionalServing!.SelectedCalibration with { MixtureLoss = .03 } } },
+            original with { ExaminedObservationIds = [] }, original with { ExaminedObservationIds = [Id(2)] }
+        ];
+        Assert.All(changed, value => Assert.NotEqual(original, value));
+    }
+
+    [Fact]
+    public void InvalidExaminedReceiptsAreRejectedWithoutSilentlyDeduplicatingOrDroppingIds()
+    {
+        var original = AdmissionDecision.Unknown("Unknown", 0, 0);
+        IReadOnlyList<Guid>[] invalid =
+        [
+            null!, [Guid.Empty], [Id(1), Id(1)],
+            Enumerable.Range(1, EnsembleAdmissionEvaluator.MaximumEvaluationTitles + 1).Select(Id).ToArray()
+        ];
+        foreach (var ids in invalid)
+        {
+            Assert.Throws<JsonException>(() => original with { ExaminedObservationIds = ids });
+            var document = JsonNode.Parse(JsonSerializer.Serialize(original))!.AsObject();
+            document[nameof(AdmissionDecision.ExaminedObservationIds)] = JsonSerializer.SerializeToNode(ids);
+            Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<AdmissionDecision>(document.ToJsonString()));
+        }
+
+        var maximum = original with { ExaminedObservationIds = Enumerable.Range(1, EnsembleAdmissionEvaluator.MaximumEvaluationTitles).Select(Id).ToArray() };
+        Assert.Equal(EnsembleAdmissionEvaluator.MaximumEvaluationTitles, maximum.ExaminedObservationIds.Count);
+    }
+
+    [Fact]
+    public void MissingLegacyExaminedReceiptRemainsEmptyAndValueEqualAfterReload()
+    {
+        var original = RefreshDecision(RefreshCalibration());
+        var document = JsonNode.Parse(JsonSerializer.Serialize(original))!.AsObject();
+        Assert.True(document.Remove(nameof(AdmissionDecision.ExaminedObservationIds)));
+        var restored = JsonSerializer.Deserialize<AdmissionDecision>(document.ToJsonString())!;
+        Assert.Empty(restored.ExaminedObservationIds);
+        Assert.Equal(original, restored);
+        Assert.Equal(original.GetHashCode(), restored.GetHashCode());
+    }
+
+    [Fact]
+    public void ServingCalibrationJsonCloneAndCanonicalSourceOrderHaveCompleteValueEquality()
+    {
+        var original = RefreshCalibration();
+        var clone = JsonSerializer.Deserialize<EnsembleAdmissionEvaluator.ServingCalibration>(JsonSerializer.Serialize(original))!;
+        Assert.NotSame(original.SupportedDomains, clone.SupportedDomains);
+        Assert.Equal(original, clone);
+        Assert.True(original == clone);
+        Assert.Equal(original.GetHashCode(), clone.GetHashCode());
+        var reversed = original with { SupportedDomains = original.SupportedDomains.Reverse().ToArray() };
+        Assert.Equal(original, reversed);
+        Assert.Equal(original.GetHashCode(), reversed.GetHashCode());
+        var sourceArray = original.SupportedDomains.ToArray();
+        var detached = original with { SupportedDomains = sourceArray };
+        sourceArray[0] = sourceArray[0] with { CandidateLoss = .03 };
+        Assert.Equal(original, detached);
+        Assert.NotEqual(original, original with { SupportedDomains = sourceArray });
+    }
+
+    [Fact]
+    public void ServingCalibrationEqualityIncludesEveryScalarAndSourceField()
+    {
+        var original = RefreshCalibration();
+        EnsembleAdmissionEvaluator.ServingCalibration[] changed =
+        [
+            original with { Titles = 41 }, original with { MixtureLoss = .03 }, original with { LearnedLoss = .02 },
+            original with { NeuralLoss = .01 }, original with { HeuristicLoss = .11 }, original with { IncumbentLoss = .09 },
+            original with { RankingSafe = false }, original with { UnknownOriginTitles = 1 }, original with { RankingPolicyVersion = 0 },
+            original with { SupportedDomains = original.SupportedDomains.Select(row => row with { CandidateLoss = .03 }).ToArray() },
+            original with { SupportedDomains = original.SupportedDomains.Select(row => row with { RankingEligible = false }).ToArray() }
+        ];
+        Assert.All(changed, value => Assert.NotEqual(original, value));
+    }
+
+    [Fact]
+    public void FixedRefreshProofSurvivesJsonRoundTripButNotChangedSourceLoss()
+    {
+        var original = RefreshDecision(RefreshCalibration());
+        var restored = JsonSerializer.Deserialize<AdmissionDecision>(JsonSerializer.Serialize(original))!;
+        Assert.True(restored.ProvisionalServing!.Valid());
+        Assert.True(RefreshProof(restored));
+        Assert.Equal(restored.ProvisionalServing.SelectedCalibration, restored.ProvisionalServing.FrozenIncumbentCalibration);
+        var changed = restored.ProvisionalServing.SelectedCalibration with
+        {
+            SupportedDomains = restored.ProvisionalServing.SelectedCalibration.SupportedDomains.Select(row => row with { CandidateLoss = .03 }).ToArray()
+        };
+        Assert.False(RefreshProof(restored with { ProvisionalServing = restored.ProvisionalServing with { SelectedCalibration = changed } }));
+    }
+
+    [Fact]
+    public void InvalidSourceTraceShapesCannotSatisfyFixedRefreshSafety()
+    {
+        var valid = RefreshCalibration();
+        var row = valid.SupportedDomains[0];
+        IReadOnlyList<EnsembleAdmissionEvaluator.DomainCalibration>[] invalidRows =
+        [
+            null!, [null!], [row, row], [row with { Domain = "Unknown" }], [row with { Titles = 5 }],
+            [row with { EffectiveTitles = double.NaN }], [row with { EffectiveTitles = 21 }],
+            [row with { CandidateLoss = -.01 }], [row with { CandidateLoss = double.PositiveInfinity }],
+            [row with { HeuristicLoss = 1.1 }], [row with { IncumbentLoss = double.NaN }], [row with { IncumbentLoss = null }],
+            [row with { Titles = 6, EffectiveTitles = 6, RankingEligible = true }]
+        ];
+        foreach (var rows in invalidRows)
+        {
+            var invalid = valid with { SupportedDomains = rows };
+            Assert.False(invalid.HasValidDomainEvidence());
+            Assert.False(invalid.RankingSafe);
+            Assert.False(RefreshProof(RefreshDecision(invalid)));
+        }
+
+        var nullJson = JsonSerializer.Serialize(valid).Replace("\"SupportedDomains\":" + JsonSerializer.Serialize(valid.SupportedDomains), "\"SupportedDomains\":null", StringComparison.Ordinal);
+        var restoredNull = JsonSerializer.Deserialize<EnsembleAdmissionEvaluator.ServingCalibration>(nullJson)!;
+        Assert.False(restoredNull.HasValidDomainEvidence());
+        Assert.False(RefreshProof(RefreshDecision(restoredNull)));
+        Assert.False((valid with { UnknownOriginTitles = 1 }).HasValidDomainEvidence());
+        Assert.False((valid with { RankingPolicyVersion = 0 }).HasValidDomainEvidence());
+        var contradicted = valid with { SupportedDomains = [row with { CandidateLoss = .2 }] };
+        Assert.True(contradicted.HasValidDomainEvidence());
+        Assert.False(contradicted.RankingSafe);
+        Assert.False(RefreshProof(RefreshDecision(contradicted)));
+    }
+
+    private static EnsembleAdmissionEvaluator.ServingCalibration RefreshCalibration()
+        => new(40, .02, .01, null)
+        {
+            HeuristicLoss = .1, IncumbentLoss = .08, RankingSafe = true, RankingPolicyVersion = RankingMetrics.PolicyVersion,
+            SupportedDomains =
+            [
+                new("Library", 20, 20, .02, .1, .08) { RankingEligible = true },
+                new("External", 20, 20, .02, .1, .08) { RankingEligible = true }
+            ]
+        };
+
+    private static AdmissionDecision RefreshDecision(EnsembleAdmissionEvaluator.ServingCalibration measured)
+    {
+        var mixture = new AdmissionMixture(.5, 0);
+        return new AdmissionDecision(false, "ProvisionalFixedMixtureRefresh", mixture, new AdmissionEvidence(0, 0, 0, 0), new AdmissionUtility(null, null, null, null, null))
+        {
+            ProvisionalServing = new ProvisionalServingAssessment("HomogeneousObservedOutcomes", default, mixture, measured, mixture, measured, measured)
+            {
+                FrozenIncumbentMixture = mixture, FrozenIncumbentCalibration = measured
+            }
+        };
+    }
+
+    private static bool RefreshProof(AdmissionDecision decision)
+        => (bool)typeof(EnsembleScoringStrategy).GetMethod("ValidFixedMixtureRefreshProof", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [decision, "ProvisionalFixedMixtureRefresh"])!;
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NeuralGateTreatsTiedReferencesAsExpectedRankingsIndependentOfObservationIdentity(bool positiveIdsFirst)
+    {
+        var cal = Examples(40, 530);
+        var test = Examples(40, 531);
+        foreach (var rows in new[] { cal, test })
+        {
+            for (var index = 0; index < rows.Count; index++)
+            {
+                rows[index].Label = (index < 20) == positiveIdsFirst ? .85 : 0;
+                rows[index].Features.CombinedCriticScore = rows[index].Label;
+            }
+        }
+
+        var oracle = Scorer(features => features.CombinedCriticScore);
+        var decision = Evaluate(cal, test, new AdmissionModels(Constant(.5), Constant(.425), oracle));
+        Assert.True(decision.Accepted);
+        Assert.True(decision.Candidate.Neural > 0);
+        Assert.True(EnsembleAdmissionEvaluator.EvaluateFixedNeuralIncrement(test, Constant(.5), oracle, Constant(.425), ReferenceTime) > 0);
+        Assert.Null(EnsembleAdmissionEvaluator.EvaluateFixedNeuralIncrement(test, Constant(.5), Constant(.425), Constant(.5), ReferenceTime));
+        Assert.Null(EnsembleAdmissionEvaluator.EvaluateFixedNeuralIncrement(test, Constant(.5), Constant(.425), Scorer(features => .7 + .1 * features.CombinedCriticScore), ReferenceTime));
+    }
+
+    [Fact]
+    public void ExplicitPinnedMixtureCheckpointDoesNotSilentlyUseItsMemberLoss()
+    {
+        var rows = Examples(40, 532);
+        var member = Scorer(features => features.CombinedCriticScore);
+        var pinnedMixture = Scorer(features => .8 * .5 + .2 * member.Score(features));
+        var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, pinnedMixture, Constant(.5), ReferenceTime);
+        Assert.Equal(.64 * (.35 * .35 + .5 * .5) / 2, measured.Loss, 12);
+        Assert.True(measured.Loss > 0);
+        Assert.Equal(0, EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, member, Constant(.5), ReferenceTime).Loss);
+    }
+
+    [Fact]
+    public void CheckpointLossIsMacroUserBalancedRatherThanPooledByUnequalExampleCounts()
+    {
+        var rows = Examples(200, 501).Concat(Examples(20, 502, user: 2)).ToArray();
+        foreach (var row in rows) row.Features.IsSeries = row.UserId == Id(2);
+        var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, Scorer(features => features.IsSeries ? 1 : features.CombinedCriticScore), Constant(.425), ReferenceTime);
+        Assert.Equal(.255625, result.Loss, 12);
+        Assert.Equal(.180625, result.BaselineLoss, 12);
+        Assert.True(result.RankingEligible);
+        Assert.True(result.RankingSafe);
+        Assert.True(result.Loss > result.BaselineLoss);
+        var pooledLoss = rows.Average(row => Math.Pow((row.Features.IsSeries ? 1 : row.Label) - row.Label, 2));
+        Assert.True(pooledLoss < result.BaselineLoss);
+    }
+
+    [Fact]
+    public void CheckpointUsesCapturedTemporalWeightsAndContextualScoresExactlyOnce()
+    {
+        var rows = Examples(2, 503);
+        rows[1].GeneratedAtUtc = ReferenceTime.AddDays(-90);
+        rows[1].SampleWeight = .5;
+        var candidateCalls = 0;
+        var baselineCalls = 0;
+        var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows,
+            Scorer(_ => { candidateCalls++; return .85; }), Scorer(_ => { baselineCalls++; return .425; }), ReferenceTime);
+        Assert.Equal(.7225 / 5, result.Loss, 12);
+        Assert.Equal(.180625, result.BaselineLoss, 12);
+        Assert.Equal(2, candidateCalls);
+        Assert.Equal(2, baselineCalls);
+
+        var rawWinner = Constant(.85);
+        var rawLoser = Constant(.425);
+        Assert.True(EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, rawWinner, rawLoser, ReferenceTime).Loss < result.BaselineLoss);
+        var contextualWinner = Constant(.85 * .1);
+        var contextualLoser = Constant(.425 * .8);
+        var contextual = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, contextualWinner, contextualLoser, ReferenceTime);
+        Assert.True(contextual.Loss > contextual.BaselineLoss);
+    }
+
+    [Fact]
+    public void CheckpointRequiresNonRegressionAgainstInitialMixedUserRankingNotOnlyLowerLoss()
+    {
+        var rows = Examples(40, 504);
+        var initial = Scorer(features => .6 + .1 * features.CombinedCriticScore);
+        var regressed = Scorer(features => .5 - .01 * features.CombinedCriticScore);
+        var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, regressed, initial, ReferenceTime);
+        Assert.True(result.Loss < result.BaselineLoss);
+        Assert.True(result.RankingEligible);
+        Assert.False(result.RankingSafe);
+    }
+
+    [Fact]
+    public void CheckpointHomogeneousOrInvalidEvidenceDoesNotInventRankingProof()
+    {
+        var rows = Examples(20, 505);
+        foreach (var row in rows) row.Label = .85;
+        var homogeneous = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, Constant(.85), Constant(.5), ReferenceTime);
+        Assert.Equal(0, homogeneous.Loss);
+        Assert.False(homogeneous.RankingEligible);
+        Assert.True(homogeneous.RankingSafe);
+        foreach (var invalid in new[] { double.NaN, double.PositiveInfinity, -.1, 1.1 })
+        {
+            var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, Constant(invalid), Constant(.5), ReferenceTime);
+            Assert.Equal(double.PositiveInfinity, result.Loss);
+            Assert.False(result.RankingSafe);
+        }
+
+        var empty = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration([], Constant(.5), Constant(.5), ReferenceTime);
+        Assert.Equal(double.PositiveInfinity, empty.Loss);
+        Assert.False(empty.RankingEligible);
+        var contrasts = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows.Select(Contrast).ToArray(), Constant(.5), Constant(.5), ReferenceTime);
+        Assert.Equal(double.PositiveInfinity, contrasts.Loss);
+    }
+
+    [Fact]
+    public void CalibrationLibraryImprovementCannotHideSupportedExternalCalibrationHarm()
+    {
+        var cal = DomainRows(511);
+        var test = DomainRows(512);
+        var models = DomainModels();
+        var decision = Evaluate(cal, test, models);
+        Assert.False(decision.Accepted);
+        Assert.Equal("CalibrationDomainRegression", decision.Reason);
+        var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(cal, models, decision.Candidate, ReferenceTime)!;
+        Assert.False(serving.RankingSafe);
+        Assert.True(serving.MixtureLoss < serving.HeuristicLoss);
+        var external = Assert.Single(serving.SupportedDomains, domain => domain.Domain == "External");
+        Assert.True(external.CandidateLoss > external.HeuristicLoss);
+        Assert.Equal(40, external.Titles);
+        Assert.Equal(0, serving.UnknownOriginTitles);
+        Assert.Equal(3, serving.RankingPolicyVersion);
+    }
+
+    [Fact]
+    public void AcceptanceExternalHarmCannotRetuneCalibrationOrHideBehindAggregateConfidence()
+    {
+        var cal = DomainRows(513);
+        var test = DomainRows(514);
+        foreach (var row in cal.Concat(test)) row.Features.RecencyScore = 1;
+        var models = new AdmissionModels(DomainModels().Heuristic,
+            Scorer(features => features.IsSeries && features.RecencyScore == 0 ? .15 + .6 * features.CombinedCriticScore : features.CombinedCriticScore));
+        var good = Evaluate(cal, test, models);
+        Assert.True(good.Accepted);
+        foreach (var row in test) row.Features.RecencyScore = 0;
+        var bad = Evaluate(cal, test, models);
+        Assert.Equal(good.Candidate, bad.Candidate);
+        Assert.False(bad.Accepted);
+        Assert.True(bad.Utility.LowerHeuristicImprovement > 0);
+        Assert.Equal(1, bad.Utility.CandidateNdcg);
+    }
+
+    [Theory]
+    [InlineData(PredictionOrigin.SeerrPersonal)]
+    [InlineData(PredictionOrigin.TraktPersonal)]
+    [InlineData(PredictionOrigin.TraktTrending)]
+    [InlineData(PredictionOrigin.Unknown)]
+    public void CoarseExternalGuardDoesNotNeedHistoricalFineRetrievalOrigin(PredictionOrigin externalOrigin)
+    {
+        var cal = DomainRows(515, externalOrigin: externalOrigin);
+        var test = DomainRows(516, externalOrigin: externalOrigin);
+        Assert.False(Evaluate(cal, test, DomainModels()).Accepted);
+        var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(cal, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
+        Assert.Contains(serving.SupportedDomains, domain => domain.Domain == "External");
+    }
+
+    [Fact]
+    public void LegacyUnknownOriginsRetainAggregateEvaluationWithoutClaimingLibrarySupport()
+    {
+        var rows = Examples(80, 517);
+        var models = new AdmissionModels(Constant(.5), Scorer(features => features.CombinedCriticScore));
+        Assert.True(Evaluate(rows, Examples(80, 518), models).Accepted);
+        var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(rows, models, new AdmissionMixture(.5, 0), ReferenceTime)!;
+        Assert.Empty(serving.SupportedDomains);
+        Assert.Equal(rows.Count, serving.UnknownOriginTitles);
+    }
+
+    [Theory]
+    [InlineData(5, false, false)]
+    [InlineData(6, true, false)]
+    [InlineData(19, true, false)]
+    [InlineData(20, true, true)]
+    public void SourceLossSupportIsSeparateFromMixedUserRankingProof(int count, bool lossSupported, bool rankingSupported)
+    {
+        var rows = DomainRows(519, externalCount: count);
+        var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(rows, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
+        var external = serving.SupportedDomains.SingleOrDefault(domain => domain.Domain == "External");
+        Assert.Equal(lossSupported, external is not null);
+        Assert.Equal(rankingSupported, external?.RankingEligible == true);
+        Assert.Equal(!lossSupported, serving.RankingSafe);
+    }
+
+    [Fact]
+    public void ReplayedOrUnequallyWeightedExternalTitlesDoNotManufactureSourceSupport()
+    {
+        var rows = DomainRows(521, externalCount: 20);
+        var external = rows.Where(row => row.Features.IsSeries).ToArray();
+        foreach (var row in external.Skip(2)) row.SampleWeight = .01;
+        var replayed = rows.Concat(Enumerable.Repeat(external, 10).SelectMany(copy => copy)).ToArray();
+        var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(replayed, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
+        Assert.Equal(rows.Length, serving.Titles);
+        Assert.DoesNotContain(serving.SupportedDomains, domain => domain.Domain == "External");
+        Assert.True(serving.RankingSafe);
+    }
+
+    [Fact]
+    public void HomogeneousExternalSourceDoesNotFabricateDiscriminationSupport()
+    {
+        var rows = DomainRows(520);
+        foreach (var row in rows.Where(row => row.Features.IsSeries))
+        {
+            row.Label = .85;
+            row.Features.CombinedCriticScore = .85;
+        }
+        var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(rows, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
+        var external = Assert.Single(serving.SupportedDomains, domain => domain.Domain == "External");
+        Assert.False(external.RankingEligible);
+        Assert.True(external.CandidateLoss > external.HeuristicLoss);
+        Assert.False(serving.RankingSafe);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void PositiveOnlyExternalCalibrationLossCannotBeHiddenByMixedLibraryUsers(int externalUser)
+    {
+        var cal = PositiveSourceRows(550, externalUser);
+        var test = PositiveSourceRows(551, externalUser);
+        var decision = Evaluate(cal, test, DomainModels());
+        Assert.False(decision.Accepted);
+        Assert.Equal("CalibrationDomainRegression", decision.Reason);
+        var external = cal.Where(row => row.Features.IsSeries).ToArray();
+        var checkpoint = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(external, Constant(.1), Constant(.85), ReferenceTime);
+        Assert.False(checkpoint.RankingEligible);
+        Assert.False(checkpoint.RankingSafe);
+        Assert.True(checkpoint.Loss > checkpoint.BaselineLoss);
+        var noRanking = Evaluate(external, test.Where(row => row.Features.IsSeries).ToArray(), DomainModels());
+        Assert.False(noRanking.Accepted);
+        Assert.Null(noRanking.Utility.CandidateNdcg);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void PositiveOnlyExternalAcceptanceLossUsesReservedSourceIdsEvenForExcludedUsers(int externalUser)
+    {
+        var cal = PositiveSourceRows(552, externalUser);
+        var test = PositiveSourceRows(553, externalUser);
+        foreach (var row in cal.Concat(test)) row.Features.RecencyScore = 1;
+        var reserved = new HashSet<Guid>();
+        var model = Scorer(features =>
+        {
+            if (features.RecencyScore == 0)
+            {
+                if (features.IsSeries && externalUser == 2) Assert.NotEmpty(reserved);
+                return features.IsSeries ? .15 + .6 * features.CombinedCriticScore : features.CombinedCriticScore;
+            }
+
+            return features.CombinedCriticScore;
+        });
+        var models = new AdmissionModels(DomainModels().Heuristic, model);
+        var good = Evaluate(cal, test, models);
+        Assert.True(good.Accepted);
+        foreach (var row in test) row.Features.RecencyScore = 0;
+        var bad = EnsembleAdmissionEvaluator.Evaluate(cal, test, models, ReferenceTime, .75, 0,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.False(bad.Accepted);
+        Assert.True(bad.Utility.LowerHeuristicImprovement > 0);
+        Assert.Equal(good.Candidate, bad.Candidate);
+        Assert.Equal(test.Select(row => row.ObservationId).Order(), reserved.Order());
+        Assert.Equal(reserved.Order(), bad.ExaminedObservationIds.Order());
+        Assert.All(test.Where(row => row.Features.IsSeries), row => Assert.Contains(row.ObservationId, reserved));
+    }
+
+    [Fact]
+    public void SourceLossReservationFailureStopsExtraSourceScoringAndLeavesNoExaminedReceipt()
+    {
+        var cal = PositiveSourceRows(554, 2);
+        var test = PositiveSourceRows(555, 2);
+        foreach (var row in test) row.Features.RecencyScore = 1;
+        var predictor = Scorer(features =>
+        {
+            if (features.IsSeries) Assert.Equal(0, features.RecencyScore);
+            return features.CombinedCriticScore;
+        });
+        var requested = new HashSet<Guid>();
+        var decision = EnsembleAdmissionEvaluator.Evaluate(cal, test, new AdmissionModels(DomainModels().Heuristic, predictor), ReferenceTime, .75, 0,
+            ids => { requested.UnionWith(ids); return "AcceptanceLedgerUnavailable"; });
+        Assert.False(decision.Accepted);
+        Assert.Equal("AcceptanceLedgerUnavailable", decision.Reason);
+        Assert.Null(decision.Utility.CandidateLoss);
+        Assert.Empty(decision.ExaminedObservationIds);
+        Assert.Equal(test.Select(row => row.ObservationId).Order(), requested.Order());
+    }
+
+    [Fact]
+    public void HistoricalFixedVersionSafetyRetainsAndReservesPositiveOnlyExternalUsers()
+    {
+        var rows = PositiveSourceRows(556, 2);
+        var baseline = DomainModels().Heuristic;
+        var candidate = DomainModels().Learned;
+        var reserved = new HashSet<Guid>();
+        var selected = EnsembleAdmissionEvaluator.SelectOrdinaryAcceptanceEvidence(Examples(320, 557), rows, ReferenceTime);
+        Assert.Equal(rows.Select(row => row.ObservationId).Order(), selected.Select(row => row.ObservationId).Order());
+        var assessment = EnsembleAdmissionEvaluator.EvaluateFixedVersion(selected, baseline, candidate, Constant(.5), ReferenceTime,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.Null(assessment);
+        Assert.Equal(rows.Select(row => row.ObservationId).Order(), reserved.Order());
+        Assert.Null(EnsembleAdmissionEvaluator.EvaluateFixedNeuralIncrement(rows, baseline, candidate, baseline, ReferenceTime));
+    }
+
+    private static TrainingExample[] PositiveSourceRows(int seed, int externalUser)
+    {
+        var external = Examples(6, seed + 100, user: externalUser, origin: PredictionOrigin.SeerrPersonal);
+        foreach (var row in external)
+        {
+            row.Label = .85;
+            row.Features.CombinedCriticScore = .85;
+            row.Features.IsSeries = true;
+            row.Features.IsExternalCandidate = true;
+        }
+
+        return Examples(320, seed, origin: PredictionOrigin.Library).Concat(external).ToArray();
+    }
+
+    private static TrainingExample[] DomainRows(int seed, int externalCount = 40, PredictionOrigin externalOrigin = PredictionOrigin.SeerrPersonal)
+    {
+        var library = Examples(320, seed, origin: PredictionOrigin.Library);
+        var external = Examples(externalCount, seed + 100, origin: externalOrigin);
+        foreach (var row in external)
+        {
+            row.Features.IsSeries = true;
+            row.Features.IsExternalCandidate = true;
+        }
+
+        return library.Concat(external).ToArray();
+    }
+
+    private static AdmissionModels DomainModels()
+        => new(Scorer(features => features.IsSeries ? .02 + .95 * features.CombinedCriticScore : .5),
+            Scorer(features => features.IsSeries ? .15 + .6 * features.CombinedCriticScore : features.CombinedCriticScore));
 
     [Fact]
     public void OutcomeIndependentRotationReachesMixedEvidenceAfterAHomogeneousBoundedPrefix()
@@ -418,7 +936,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         Assert.All(unrelated, row => Assert.DoesNotContain(row.ObservationId, reserved));
     }
 
-    private static List<TrainingExample> Examples(int count, int seed, int user = 1)
+    private static List<TrainingExample> Examples(int count, int seed, int user = 1, PredictionOrigin origin = PredictionOrigin.Unknown)
         => Enumerable.Range(0, count).Select(index => new TrainingExample
         {
             Features = new CandidateFeatures { CombinedCriticScore = index % 2 == 0 ? .85 : 0 },
@@ -426,6 +944,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
             ObservationId = Id(seed * 1000 + index),
             UserId = Id(user),
             HasStableObservationId = true,
+            PredictionOrigin = origin,
             GeneratedAtUtc = ReferenceTime
         }).ToList();
 

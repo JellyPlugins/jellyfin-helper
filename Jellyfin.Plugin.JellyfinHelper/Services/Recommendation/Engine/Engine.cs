@@ -26,6 +26,8 @@ using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using Microsoft.Extensions.Logging;
 
+using ConfirmedCompletionEvidence = (System.DateTime CompletedAtUtc, System.Guid Epoch, long Sequence);
+
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 
 /// <summary>
@@ -3004,10 +3006,10 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             }
 
             // For each user in the feedback store, resolve which (TmdbId, MediaType) they've watched
-            foreach (var feedback in allFeedback.Where(f => f.Entries.Any(e => e.RequestedAtUtc.HasValue && !e.WasWatched)))
+            foreach (var feedback in allFeedback.Where(f => f.Entries.Any(e => e.RequestedAtUtc.HasValue && !e.HasCertifiedPostRequestPlayback)))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var requested = feedback.Entries.Where(entry => entry.RequestedAtUtc.HasValue && !entry.WasWatched)
+                var requested = feedback.Entries.Where(entry => entry.RequestedAtUtc.HasValue && !entry.HasCertifiedPostRequestPlayback)
                     .Select(entry => (entry.TmdbId, MediaType: string.Equals(entry.MediaType, "tv", StringComparison.OrdinalIgnoreCase) ? "tv" : TmdbLibraryMapper.MovieMediaType)).ToHashSet();
                 if (!UpdateWatchedStatusForUser(feedback.UserId, profileById, tmdbIdByItemId, mediaTypeByItemId, requested, cancellationToken))
                 {
@@ -3075,7 +3077,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         Dictionary<Guid, UserWatchProfile> profileById,
         Dictionary<Guid, int> tmdbIdByItemId,
         Dictionary<Guid, string> mediaTypeByItemId,
-        IReadOnlySet<(int TmdbId, string MediaType)> requestedItems,
+        HashSet<(int TmdbId, string MediaType)> requestedItems,
         CancellationToken cancellationToken)
     {
         try
@@ -3088,15 +3090,23 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
 
             // Collect composite (TmdbId, MediaType) keys of items this user has watched.
             // MediaType resolved from library item type (Movie -> "movie", Series -> "tv").
+            var referenceTime = DateTime.UtcNow;
             var watchedItems = CollectWatchedTmdbKeys(userProfile, tmdbIdByItemId, mediaTypeByItemId);
             // No-op watches are not lost discovery outcomes. Restrict receipts to
             // this user's requested titles so large libraries cannot saturate the
             // bounded rejection ledger with unrelated played movie/TV identities.
-            watchedItems.IntersectWith(requestedItems);
+            watchedItems = watchedItems.Where(item => requestedItems.Contains(item.Key)).ToDictionary(item => item.Key, item => item.Value);
 
             if (watchedItems.Count > 0)
             {
-                var saved = _discoveryFeedbackStore.MarkWatchedAsync(userId, watchedItems, cancellationToken).GetAwaiter().GetResult();
+                // Snapshot membership preserves consumed-title exclusions, but only a separate completion event can certify chronology.
+                var saved = _discoveryFeedbackStore.MarkWatchedAsync(userId, watchedItems.Keys.ToHashSet(), cancellationToken).GetAwaiter().GetResult();
+                var completed = watchedItems.Where(item => item.Value is { } completion && completion.CompletedAtUtc <= referenceTime).ToDictionary(item => item.Key, item => item.Value!.Value);
+                if (completed.Count > 0)
+                {
+                    saved &= _discoveryFeedbackStore.MarkWatchedAsync(userId, completed, cancellationToken).GetAwaiter().GetResult();
+                }
+
                 if (!saved)
                 {
                     _pluginLog.LogWarning(LogCategory, $"Discovery watched-state reconciliation for user '{userId}' is incomplete; fitting deferred.", null, _logger);
@@ -3122,26 +3132,35 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     }
 
     /// <summary>
-    ///     Builds composite keys only from Jellyfin-confirmed played items; a favorite or partial playback is not watched.
+    ///     Retains actual dates for Jellyfin-confirmed played titles; undated membership, favorites and partial episodes cannot certify chronology.
     /// </summary>
-    private static HashSet<(int TmdbId, string MediaType)> CollectWatchedTmdbKeys(
+    private static Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?> CollectWatchedTmdbKeys(
         UserWatchProfile userProfile,
         Dictionary<Guid, int> tmdbIdByItemId,
         Dictionary<Guid, string> mediaTypeByItemId)
     {
-        var watchedItems = new HashSet<(int TmdbId, string MediaType)>();
+        var watchedItems = new Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?>();
         foreach (var w in userProfile.WatchedItems.Where(w => w.Played))
         {
+            var played = w.ConfirmedCompletion;
             if (tmdbIdByItemId.TryGetValue(w.ItemId, out var tmdbId))
             {
                 var mt = mediaTypeByItemId.TryGetValue(w.ItemId, out var resolved) ? resolved : TmdbLibraryMapper.MovieMediaType;
-                watchedItems.Add((tmdbId, mt));
+                var key = (tmdbId, mt);
+                if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || played.Value.Sequence > previous.Value.Sequence)))
+                {
+                    watchedItems[key] = played;
+                }
             }
 
             // Also check series-level TMDb IDs (for TV shows)
             if (w.SeriesId.HasValue && tmdbIdByItemId.TryGetValue(w.SeriesId.Value, out var seriesTmdbId))
             {
-                watchedItems.Add((seriesTmdbId, "tv"));
+                var key = (seriesTmdbId, "tv");
+                if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || played.Value.Sequence > previous.Value.Sequence)))
+                {
+                    watchedItems[key] = played;
+                }
             }
         }
 

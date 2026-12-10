@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 
@@ -11,6 +12,9 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 /// </summary>
 public sealed class ExternalDiscoveryCandidate
 {
+    /// <summary>Gets or sets the server-owned acquisition route, independent of provider metadata.</summary>
+    public PredictionOrigin? PredictionOrigin { get; set; }
+
     /// <summary>Gets or sets the TMDb id. Required; candidates without one are dropped by the source.</summary>
     public int TmdbId { get; set; }
 

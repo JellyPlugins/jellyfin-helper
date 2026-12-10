@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -11,6 +12,136 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
 /// <summary>Exact v6 dimensions, fitting-only context means and detached known-versus-missing model inputs.</summary>
 public sealed class ModelInputFeaturesTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VersionedPopularityProjectionPreservesLegacyVectorsAndRawSnapshots(bool external)
+    {
+        var legacy = new CandidateFeatures { FeatureDerivationVersion = 4, IsExternalCandidate = external, PopularityScore = .9, HasPopularityMetadata = true, GenreSimilarity = .7, HasRatingMetadata = false };
+        var current = legacy.Copy();
+        var means = Enumerable.Repeat(.2, 41).ToArray();
+        var captured = JsonSerializer.Serialize(current);
+        var legacyVector = legacy.ToModelVector(means);
+        Assert.Equal(legacyVector, current.ToModelVector(means, 0));
+        Assert.Equal(legacyVector, ModelInputFeatures.Vector(current, means, 41, 0));
+        var projected = current.ToModelVector(means, 1);
+        Assert.Equal(external ? .2 : .9, projected[16]);
+        Assert.Equal(projected, legacy.ToModelVector(means, 1));
+        Assert.Equal(legacy.ToVector(), current.ToVector());
+        Assert.Equal(captured, JsonSerializer.Serialize(current));
+        Assert.Equal(legacyVector.Where((_, index) => index != 16), projected.Where((_, index) => index != 16));
+    }
+
+    [Fact]
+    public void CurrentExternalModelPopularityIgnoresPublicPopularityWhileLegacyUsesItsCapturedValue()
+    {
+        var features = new CandidateFeatures { FeatureDerivationVersion = 4, IsExternalCandidate = true, HasPopularityMetadata = true, PopularityScore = .1 };
+        features.MarkExternalFeatureKnown(FeatureIndex.PopularityScore);
+        var means = Enumerable.Repeat(.3, 41).ToArray();
+        var before = features.ToModelVector(means, 1);
+        features.PopularityScore = .9;
+        Assert.Equal(before, features.ToModelVector(means, 1));
+        Assert.Equal(.9, features.ToModelVector(means, 0)[16]);
+        Assert.Equal(0, features.ToModelVector(null, 1)[16]);
+        Assert.Equal(.9, features.ToVector()[16]);
+    }
+
+    [Fact]
+    public void PopularityMeanUsesOnlyFiniteAvailableLocalFittingValuesIncludingMeasuredZero()
+    {
+        var corrupt = new CandidateFeatures { FeatureDerivationVersion = 4, HasPopularityMetadata = true };
+        typeof(CandidateFeatures).GetField("_popularityScore", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(corrupt, double.NaN);
+        TrainingExample[] examples =
+        [
+            new() { Features = new() { FeatureDerivationVersion = 4, HasPopularityMetadata = true, PopularityScore = 0 } },
+            new() { Features = new() { FeatureDerivationVersion = 4, HasPopularityMetadata = true, PopularityScore = .4 } },
+            new() { Features = new() { FeatureDerivationVersion = 4, HasPopularityMetadata = true, PopularityScore = 1, IsExternalCandidate = true } },
+            new() { Features = new() { FeatureDerivationVersion = 4, HasPopularityMetadata = false, PopularityScore = 1 } },
+            new() { Features = corrupt },
+            new() { Features = new() { FeatureDerivationVersion = 4, HasPopularityMetadata = true, PopularityScore = 1 } }
+        ];
+        var prior = Enumerable.Repeat(.8, 41).ToArray();
+        var means = ModelInputFeatures.FitImputation(examples, [0, 1, 2, 3, 4], prior, 1);
+        Assert.Equal(.2, means[16]);
+        Assert.Equal(.8, ModelInputFeatures.FitImputation(examples, [0, 1, 2, 3, 4], prior, 0)[16]);
+        Assert.Equal(.2, examples[2].Features.ToModelVector(means, 1)[16]);
+        Assert.Equal(.2, examples[3].Features.ToModelVector(means, 1)[16]);
+        Assert.Equal(0, examples[0].Features.ToModelVector(means, 1)[16]);
+        var vectors = examples.Select(row => row.Features.ToVector()).ToArray();
+        ModelInputFeatures.ApplyMissing(examples, vectors, means, 1);
+        for (var index = 0; index < examples.Length; index++)
+        {
+            Assert.Equal(examples[index].Features.ToModelVector(means, 1), vectors[index]);
+        }
+
+        Assert.Equal(.8, ModelInputFeatures.FitImputation(examples, [2, 3, 4], prior, 1)[16]);
+        Assert.Equal(0, ModelInputFeatures.FitImputation(examples, [2, 3, 4], null, 1)[16]);
+        examples[0].Label = 1;
+        examples[1].Label = 0;
+        Assert.Equal(means, ModelInputFeatures.FitImputation(examples, [4, 3, 2, 1, 0], prior, 1));
+        Assert.All(prior, value => Assert.Equal(.8, value));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LoadedLegacyPredictorKeepsExactScoreForCurrentRawSnapshot(bool external)
+    {
+        var weights = new double[41];
+        weights[16] = .7;
+        var source = LearnedScoringStrategy.FromAcceptedParameters(new()
+        {
+            Version = 6, TrainingGeneration = 1, Weights = weights, Bias = .1,
+            FeatureMeans = Enumerable.Repeat(.2, 41).ToArray(), FeatureStdDevs = Enumerable.Repeat(.8, 41).ToArray(),
+            ImputationMeans = Enumerable.Repeat(.3, 41).ToArray()
+        });
+        var legacy = new CandidateFeatures { FeatureDerivationVersion = 4, IsExternalCandidate = external, HasPopularityMetadata = true, PopularityScore = .9 };
+        var current = legacy.Copy();
+        var frozen = source.CapturePredictionSnapshot();
+        var before = frozen.Score(legacy);
+        var originalVector = legacy.ToModelVector(Enumerable.Repeat(.3, 41).ToArray(), 0);
+        for (var index = 0; index < originalVector.Length; index++)
+        {
+            originalVector[index] = (originalVector[index] - .2) / .8;
+        }
+
+        Assert.Equal(ScoringHelper.ComputeRawScore(originalVector, weights, .1), before);
+        var legacyDocument = JsonNode.Parse(JsonSerializer.Serialize(frozen.ExportParameters()))!.AsObject();
+        legacyDocument.Remove(nameof(LearnedScoringStrategy.WeightsData.ModelInputPolicyVersion));
+        var reloaded = LearnedScoringStrategy.FromAcceptedParameters(legacyDocument.Deserialize<LearnedScoringStrategy.WeightsData>()!);
+        Assert.Equal(before, frozen.Score(current));
+        Assert.Equal(before, reloaded.Score(current));
+        Assert.Equal(.9, current.PopularityScore);
+        Assert.Equal(4, current.FeatureDerivationVersion);
+        Assert.Equal(0, reloaded.CapturePredictionSnapshot().ExportParameters().ModelInputPolicyVersion);
+
+        var newParameters = frozen.ExportParameters();
+        newParameters.ModelInputPolicyVersion = 1;
+        var newModel = LearnedScoringStrategy.FromAcceptedParameters(JsonSerializer.Deserialize<LearnedScoringStrategy.WeightsData>(JsonSerializer.Serialize(newParameters))!);
+        var newScore = newModel.Score(current);
+        if (external)
+        {
+            current.PopularityScore = .1;
+            Assert.Equal(newScore, newModel.Score(current));
+            Assert.NotEqual(before, newScore);
+        }
+
+        Assert.Equal(1, newModel.CapturePredictionSnapshot().ExportParameters().ModelInputPolicyVersion);
+        Assert.Equal(0, frozen.ExportParameters().ModelInputPolicyVersion);
+        Assert.Equal(before, frozen.Score(legacy));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2)]
+    [InlineData(99)]
+    public void UnsupportedInputPolicyCannotSilentlyUseLegacyOrCurrentPreprocessing(int policy)
+    {
+        var features = new CandidateFeatures();
+        Assert.Throws<ArgumentException>(() => features.ToModelVector(null, policy));
+        Assert.Throws<ArgumentException>(() => ModelInputFeatures.FitImputation([], [], null, policy));
+    }
+
     [Fact]
     public void CollaborativeMeanUsesOnlyMeasuredFittingCoordinatesIncludingKnownZeroRegardlessOfLabel()
     {

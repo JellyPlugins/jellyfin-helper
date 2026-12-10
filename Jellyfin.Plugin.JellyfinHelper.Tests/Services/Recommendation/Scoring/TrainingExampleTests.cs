@@ -9,6 +9,39 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
 public sealed class TrainingExampleTests
 {
     [Theory]
+    [InlineData(PredictionOrigin.Unknown)]
+    [InlineData(PredictionOrigin.Library)]
+    [InlineData(PredictionOrigin.SeerrPersonal)]
+    [InlineData(PredictionOrigin.TraktPersonal)]
+    [InlineData(PredictionOrigin.TraktTrending)]
+    public void DetachedCopiesAndIdentityBindingsPreserveOriginAndIndependentClocks(PredictionOrigin origin)
+    {
+        var outcome = DateTime.UtcNow.AddDays(-30);
+        var prediction = outcome.AddDays(-1);
+        var original = new TrainingExample { Features = new CandidateFeatures { GenreSimilarity = .7 }, Label = .9,
+            GeneratedAtUtc = outcome, PredictionAtUtc = prediction, OutcomeAtUtc = outcome, PredictionOrigin = origin };
+        var copy = original.Copy();
+        var bound = original.WithObservationBinding(Guid.NewGuid(), [original.ObservationId], false);
+        foreach (var detached in new[] { copy, bound })
+        {
+            Assert.Equal(origin, detached.PredictionOrigin);
+            Assert.Equal(prediction, detached.PredictionAtUtc);
+            Assert.Equal(outcome, detached.OutcomeAtUtc);
+            Assert.Equal(outcome, detached.GeneratedAtUtc);
+            Assert.NotSame(original.Features, detached.Features);
+        }
+
+        copy.PredictionOrigin = PredictionOrigin.Unknown;
+        copy.Features.GenreSimilarity = .1;
+        Assert.Equal(origin, original.PredictionOrigin);
+        Assert.Equal(.7, original.Features.GenreSimilarity);
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<TrainingExample>("{\"Features\":{}}")!;
+        Assert.Equal(PredictionOrigin.Unknown, legacy.PredictionOrigin);
+        Assert.Null(legacy.OutcomeAtUtc);
+        Assert.Null(legacy.PredictionAtUtc);
+    }
+
+    [Theory]
     [InlineData(0, false)]
     [InlineData(0, true)]
     [InlineData(-1, false)]

@@ -110,6 +110,8 @@ internal static class EngineTestFactory
 
         var feedbackStore = new Mock<IDiscoveryFeedbackStore>();
         feedbackStore.Setup(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        feedbackStore.Setup(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), DateTime>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        feedbackStore.Setup(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), (DateTime CompletedAtUtc, Guid Epoch, long Sequence)>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         feedbackStore.Setup(f => f.LoadAll())
                      .Returns(new List<DiscoveryFeedbackResult>());
 

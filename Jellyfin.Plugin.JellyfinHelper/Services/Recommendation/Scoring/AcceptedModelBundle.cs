@@ -57,6 +57,10 @@ internal sealed class AcceptedModelBundle
     /// <summary>Gets or sets fresh serving approval time, including restoration of historically fitted parameters.</summary>
     public DateTime? PublishedAtUtc { get; set; }
 
+    /// <summary>Gets or sets the trusted historical parameter revision republished after fresh independent approval.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? RestoredFromRevision { get; set; }
+
     /// <summary>Gets or sets this version's evaluated title block, or the cumulative set in pre-ledger bundles.</summary>
     public Guid[] AcceptanceObservationIds { get; set; } = [];
 

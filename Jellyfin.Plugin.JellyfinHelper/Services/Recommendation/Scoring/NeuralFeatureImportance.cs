@@ -69,7 +69,7 @@ internal static class NeuralFeatureImportance
         for (var i = 0; i < actualSampleSize; i++)
         {
             var example = examples[indices[i]];
-            samples[i] = new ImportanceSample(ModelInputFeatures.Vector(example.Features, imputationMeans, featureCount), example.Label, example.ComputeEffectiveWeight(referenceTime));
+            samples[i] = new ImportanceSample(ModelInputFeatures.Vector(example.Features, imputationMeans, featureCount, predictor.ModelInputPolicyVersion), example.Label, example.ComputeEffectiveWeight(referenceTime));
         }
 
         var baselineLoss = ComputeBaselineLoss(predictor, samples);

@@ -11,12 +11,13 @@ internal static class PersonalDiscoveryRetrieval
 {
     /// <summary>Chooses one positively evidenced provider title per media type, without counting every episode as a vote.</summary>
     /// <param name="profile">Only the current user's own history.</param>
+    /// <param name="referenceTimeUtc">Optional captured serving clock, independent of historical metadata cutoffs.</param>
     /// <returns>At most one movie/TV theme seed and two independently supported content-family seeds.</returns>
-    internal static IReadOnlyDictionary<string, int> Seeds(UserWatchProfile profile)
+    internal static IReadOnlyDictionary<string, int> Seeds(UserWatchProfile profile, DateTime? referenceTimeUtc = null)
     {
         var sourceCache = new ContentFitProfile.SourceCache();
         var result = new Dictionary<string, int>(StringComparer.Ordinal);
-        var titles = OrderedSeedTitles(profile).ToArray();
+        var titles = OrderedSeedTitles(profile, referenceTimeUtc).ToArray();
         foreach (var title in titles)
         {
             if (result.ContainsKey(title.Type))
@@ -24,7 +25,7 @@ internal static class PersonalDiscoveryRetrieval
                 continue;
             }
 
-            if (!HasIndependentTheme(profile, title.Rows, sourceCache))
+            if (!HasIndependentTheme(profile, title.Rows, sourceCache, referenceTimeUtc))
             {
                 continue;
             }
@@ -68,8 +69,9 @@ internal static class PersonalDiscoveryRetrieval
         return descriptor.Representation ?? descriptor.ProbableRepresentation ?? descriptor.Narrative;
     }
 
-    private static IEnumerable<(string Type, int Id, WatchedItemInfo[] Rows)> OrderedSeedTitles(UserWatchProfile profile)
+    private static IEnumerable<(string Type, int Id, WatchedItemInfo[] Rows)> OrderedSeedTitles(UserWatchProfile profile, DateTime? referenceTimeUtc)
         => profile.WatchedItems.Where(row => row.HasMeaningfulInteraction())
+            .Where(row => !referenceTimeUtc.HasValue || !row.LastPlayedDate.HasValue || row.LastPlayedDate.Value <= referenceTimeUtc.Value || row.IsFavorite || row.UserRating is > 5)
             .Select(row => (Row: row, Type: MediaType(row), Id: HasSeriesParent(row) ? row.SeriesTmdbId : row.TmdbId))
             .Where(item => item.Type is not null && item.Id > 0)
             .GroupBy(item => (Type: item.Type!, item.Id))
@@ -77,10 +79,10 @@ internal static class PersonalDiscoveryRetrieval
                 && group.Where(item => item.Row.UserRating is > 0 && double.IsFinite(item.Row.UserRating.Value))
                     .Select(item => item.Row.UserRating!.Value).DefaultIfEmpty(10).Average() > 5)
             .Select(group => new { group.Key, Rows = group.Select(item => item.Row).ToArray(), Favorite = group.Any(item => item.Row.IsFavorite), LastPlay = group.Max(item => item.Row.LastPlayedDate) })
-            .OrderByDescending(title => title.Favorite).ThenByDescending(title => title.LastPlay).ThenBy(title => title.Key.Id)
+            .OrderByDescending(title => title.Favorite).ThenByDescending(title => title.LastPlay).ThenBy(title => title.Key.Type, StringComparer.Ordinal).ThenBy(title => title.Key.Id)
             .Select(title => (title.Key.Type, title.Key.Id, title.Rows));
 
-    private static bool HasIndependentTheme(UserWatchProfile profile, WatchedItemInfo[] rows, ContentFitProfile.SourceCache sourceCache)
+    private static bool HasIndependentTheme(UserWatchProfile profile, WatchedItemInfo[] rows, ContentFitProfile.SourceCache sourceCache, DateTime? referenceTimeUtc)
     {
         var excluded = new HashSet<Guid>();
         foreach (var row in rows)
@@ -93,7 +95,7 @@ internal static class PersonalDiscoveryRetrieval
         }
 
         // Share only metadata normalization; each prospective seed excludes all of its own copies/episodes.
-        var content = ContentFitProfile.Create(profile, excluded: excluded, sourceCache: sourceCache);
+        var content = ContentFitProfile.Create(profile, excluded: excluded, sourceCache: sourceCache, referenceTimeUtc: referenceTimeUtc);
         return rows.Any(row => content.ScoreTags(HasSeriesParent(row) ? row.SeriesTags ?? row.Tags : row.OwnTags ?? row.Tags) > 0);
     }
 

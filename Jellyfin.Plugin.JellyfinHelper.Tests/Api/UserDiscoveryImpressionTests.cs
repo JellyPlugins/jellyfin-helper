@@ -58,13 +58,13 @@ public sealed class UserDiscoveryImpressionTests : IDisposable
     {
         var user = Guid.NewGuid();
         var generation = DateTime.UtcNow.AddDays(-1);
-        Assert.True(_cache.Save([new DiscoveryResult { UserId = user, GeneratedAt = generation, Recommendations = [new DiscoveryRecommendation { TmdbId = 1, MediaType = "movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = 0.3 } }] }]));
+        Assert.True(_cache.Save([new DiscoveryResult { UserId = user, GeneratedAt = generation, Recommendations = [new DiscoveryRecommendation { TmdbId = 1, MediaType = "movie", PredictionOrigin = PredictionOrigin.TraktPersonal, ScoringFeatures = new CandidateFeatures { GenreSimilarity = 0.3 } }] }]));
         var controller = Controller(user);
         var response = await Deliver(controller);
         Assert.IsType<NoContentResult>(controller.RecordImpressions(Payload(1, response.DeliveryId)));
 
         _feedback.Verify(store => store.RecordImpressions(user,
-            It.Is<IReadOnlyList<DiscoveryRecommendation>>(items => items.Count == 1 && items[0].TmdbId == 1 && BitConverter.DoubleToInt64Bits(items[0].ScoringFeatures!.GenreSimilarity) == BitConverter.DoubleToInt64Bits(0.3)), generation), Times.Once);
+            It.Is<IReadOnlyList<DiscoveryRecommendation>>(items => items.Count == 1 && items[0].TmdbId == 1 && items[0].PredictionOrigin == PredictionOrigin.TraktPersonal && BitConverter.DoubleToInt64Bits(items[0].ScoringFeatures!.GenreSimilarity) == BitConverter.DoubleToInt64Bits(0.3)), generation), Times.Once);
     }
 
     [Fact]

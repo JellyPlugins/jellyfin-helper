@@ -11,6 +11,9 @@ internal static class EnsembleAdmissionEvaluator
     /// <summary>Minimum effective independent titles in each coefficient-selection and acceptance slice.</summary>
     internal const int MinimumEffectiveTitles = 20;
 
+    /// <summary>Minimum effective observed titles for descriptive source loss safety, not ranking proof.</summary>
+    internal const int MinimumEffectiveSourceLossTitles = 6;
+
     /// <summary>Deterministic paired resamples; predictions are never recomputed inside this loop.</summary>
     internal const int BootstrapReplicates = 2048;
 
@@ -21,6 +24,13 @@ internal static class EnsembleAdmissionEvaluator
     private const int BootstrapTailDivisor = 60;
     private const int FullListRankingK = 20;
     private const double MetricRoundingTolerance = 1e-12;
+
+    private enum EvidenceDomain
+    {
+        Unknown,
+        Library,
+        External
+    }
 
     /// <summary>Evaluates one preselected mixture; rejection never reselects coefficients using acceptance labels.</summary>
     /// <param name="calibration">Independent coefficient-selection observations.</param>
@@ -60,6 +70,7 @@ internal static class EnsembleAdmissionEvaluator
         }
 
         var availableAcceptanceTitles = test.Length;
+        var sourceRows = SupportedLossSlices(test).SelectMany(slice => slice).ToArray();
         var testUsers = MixedUsers(test).ToHashSet();
         test = test.Where(row => plan.Users.Contains(row.UserId) && testUsers.Contains(row.UserId)).ToArray();
         if (!HasSupport(test))
@@ -70,19 +81,32 @@ internal static class EnsembleAdmissionEvaluator
             return AdmissionDecision.Unknown(reason, plan.Rows.Length, availableAcceptanceTitles) with { Candidate = plan.Selected };
         }
 
+        var rankingIds = test.Select(row => (row.UserId, row.ObservationId)).ToHashSet();
         test = ScoreEvidence(test, models, neuralCap > 0);
         if (!ValidScores(test))
         {
             return AdmissionDecision.Unknown("InvalidPrediction", plan.Rows.Length, test.Length) with { Candidate = plan.Selected };
         }
 
-        var reservationFailure = ReserveEvidence(test, reserveEvidence);
+        var examined = test.Concat(sourceRows).DistinctBy(row => (row.UserId, row.ObservationId)).ToArray();
+        var reservationFailure = ReserveEvidence(examined, reserveEvidence);
         if (reservationFailure is not null)
         {
             return AdmissionDecision.Unknown(reservationFailure, plan.Rows.Length, test.Length) with { Candidate = plan.Selected };
         }
 
-        return AssessSelectedMixture(plan, test, models.Incumbent is not null) with { FeatureDerivationVersion = derivationVersion };
+        examined = test.Concat(ScoreEvidence(sourceRows.Where(row => !rankingIds.Contains((row.UserId, row.ObservationId))).ToArray(), models, neuralCap > 0)).ToArray();
+        if (!ValidScores(examined))
+        {
+            return AdmissionDecision.Unknown("InvalidPrediction", plan.Rows.Length, test.Length) with { Candidate = plan.Selected, ExaminedObservationIds = examined.Select(row => row.ObservationId).Distinct().ToArray() };
+        }
+
+        test = examined.Where(row => rankingIds.Contains((row.UserId, row.ObservationId))).ToArray();
+        return AssessSelectedMixture(plan, test, models.Incumbent is not null, examined) with
+        {
+            FeatureDerivationVersion = derivationVersion,
+            ExaminedObservationIds = examined.Select(row => row.ObservationId).Distinct().ToArray()
+        };
     }
 
     private static AdmissionDecision ResolveChoiceLimitation(AdmissionDecision limitation, IReadOnlyList<TrainingExample> calibration, IReadOnlyList<TrainingExample> acceptance, AdmissionModels models, DateTime referenceTime, (double Alpha, double Neural) caps, Func<IReadOnlyCollection<Guid>, string?>? reserve)
@@ -115,6 +139,7 @@ internal static class EnsembleAdmissionEvaluator
 
     private static CalibrationPlan PrepareCalibration(EvidenceRow[] cal, int acceptanceTitles, AdmissionModels models, double alphaCap, double neuralCap)
     {
+        var sourceRows = SupportedLossSlices(cal).SelectMany(slice => slice).ToArray();
         // A cross-user positive/negative difference is not evidence that either user's own ranking is useful.
         var eligibleUsers = MixedUsers(cal).ToHashSet();
         if (eligibleUsers.Count == 0)
@@ -129,17 +154,24 @@ internal static class EnsembleAdmissionEvaluator
         }
 
         // Selection depends exclusively on calibration, including its user eligibility and prediction checks.
-        cal = ScoreEvidence(cal, models, neuralCap > 0);
-        if (!ValidScores(cal))
+        var rankingIds = cal.Select(row => (row.UserId, row.ObservationId)).ToHashSet();
+        var scored = ScoreEvidence(cal.Concat(sourceRows).DistinctBy(row => (row.UserId, row.ObservationId)).ToArray(), models, neuralCap > 0);
+        if (!ValidScores(scored))
         {
             return new CalibrationPlan(cal, eligibleUsers, default, default, AdmissionDecision.Unknown("InvalidPrediction", cal.Length, acceptanceTitles));
         }
 
+        cal = scored.Where(row => rankingIds.Contains((row.UserId, row.ObservationId))).ToArray();
         var noNeural = Calibrate(cal, alphaCap, 0);
         var selected = Calibrate(cal, alphaCap, models.Neural is null ? 0 : neuralCap);
         if (selected.Neural > 0 && !HasNeuralIncrement(cal, selected, noNeural))
         {
             selected = noNeural;
+        }
+
+        if (!SupportedDomainsSafe(scored, row => selected.Score(row.Scores), row => row.Scores.Heuristic))
+        {
+            return new CalibrationPlan(cal, eligibleUsers, selected, noNeural, AdmissionDecision.Unknown("CalibrationDomainRegression", cal.Length, acceptanceTitles) with { Candidate = selected });
         }
 
         return new CalibrationPlan(cal, eligibleUsers, selected, noNeural, null);
@@ -149,7 +181,7 @@ internal static class EnsembleAdmissionEvaluator
         => rows.All(row => ValidPrediction(row.Scores.Heuristic) && ValidPrediction(row.Scores.Learned)
             && ValidPrediction(row.Scores.Neural) && ValidPrediction(row.Scores.Incumbent));
 
-    private static AdmissionDecision AssessSelectedMixture(CalibrationPlan plan, EvidenceRow[] test, bool hasIncumbent)
+    private static AdmissionDecision AssessSelectedMixture(CalibrationPlan plan, EvidenceRow[] test, bool hasIncumbent, EvidenceRow[] sourceRows)
     {
         var selected = plan.Selected;
         AdmissionMixture heuristic = default;
@@ -163,8 +195,10 @@ internal static class EnsembleAdmissionEvaluator
             ? ImprovementLowerBound(test, row => row.Scores.Incumbent, row => selected.Score(row.Scores), weights, groups)
             : (double?)null;
         var accepted = lowerH > 0 && RankSafe(test, selected, heuristic)
+            && SupportedDomainsSafe(sourceRows, row => selected.Score(row.Scores), row => row.Scores.Heuristic)
             && (selected.Neural <= 0 || (lowerN > 0 && HasNeuralRankingIncrement(test, selected, plan.NoNeural)))
-            && (!hasIncumbent || (lowerIncumbent > 0 && RankSafeAgainstIncumbent(test, selected)));
+            && (!hasIncumbent || (lowerIncumbent > 0 && RankSafeAgainstIncumbent(test, selected)
+                && SupportedDomainsSafe(sourceRows, row => selected.Score(row.Scores), row => row.Scores.Incumbent)));
 
         return new AdmissionDecision(
             accepted,
@@ -185,6 +219,40 @@ internal static class EnsembleAdmissionEvaluator
     }
 
     private static bool ValidPrediction(double score) => double.IsFinite(score) && score is >= 0 and <= 1;
+
+    /// <summary>Measures checkpoint selection on calibration only, using already contextualized fixed predictors.</summary>
+    /// <param name="examples">Calibration observations, never independent acceptance labels.</param>
+    /// <param name="candidate">The member or explicitly pinned mixture, contextualized exactly once by the caller.</param>
+    /// <param name="baseline">The initial member checkpoint or explicitly pinned baseline mixture, with the same context.</param>
+    /// <param name="referenceTime">Captured eligibility and temporal-weighting clock.</param>
+    /// <returns>Macro-user loss and within-user ranking non-regression; invalid or absent evidence has infinite loss.</returns>
+    internal static CheckpointCalibration EvaluateCheckpointCalibration(IReadOnlyList<TrainingExample> examples, IScoringStrategy candidate, IScoringStrategy baseline, DateTime referenceTime)
+    {
+        ArgumentNullException.ThrowIfNull(examples);
+        ArgumentNullException.ThrowIfNull(candidate);
+        ArgumentNullException.ThrowIfNull(baseline);
+        if (!FeatureDerivationContract.TryResolveUniformVersion(examples, out _))
+        {
+            return new CheckpointCalibration(double.PositiveInfinity, double.PositiveInfinity, false, false);
+        }
+
+        var rows = CaptureEvidence(examples, referenceTime);
+        if (rows.Length == 0)
+        {
+            return new CheckpointCalibration(double.PositiveInfinity, double.PositiveInfinity, false, false);
+        }
+
+        rows = rows.Select(row => row with { Scores = new AdmissionScores(baseline.Score(row.Features), candidate.Score(row.Features), 0, 0) }).ToArray();
+        if (!ValidScores(rows))
+        {
+            return new CheckpointCalibration(double.PositiveInfinity, double.PositiveInfinity, false, false);
+        }
+
+        var mixedUsers = MixedUsers(rows).ToHashSet();
+        var rankingRows = rows.Where(row => mixedUsers.Contains(row.UserId)).ToArray();
+        return new CheckpointCalibration(Loss(rows, row => row.Scores.Learned), Loss(rows, row => row.Scores.Heuristic), rankingRows.Length > 0, RankSafe(rankingRows, row => row.Scores.Learned, row => row.Scores.Heuristic)
+            && SupportedDomainsSafe(rows, row => row.Scores.Learned, row => row.Scores.Heuristic));
+    }
 
     /// <summary>Measures calibration-only serving quality without claiming independently verified discrimination.</summary>
     /// <param name="calibration">Permanent calibration observations, never acceptance labels.</param>
@@ -223,7 +291,12 @@ internal static class EnsembleAdmissionEvaluator
             HeuristicLoss = Loss(rows, row => row.Scores.Heuristic),
             IncumbentLoss = models.Incumbent is null ? null : Loss(rows, row => row.Scores.Incumbent),
             RankingSafe = RankSafe(rankingRows, row => mixture.Score(row.Scores), row => row.Scores.Heuristic)
-                && (models.Incumbent is null || RankSafeAgainstIncumbent(rankingRows, mixture))
+                && SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Heuristic)
+                && (models.Incumbent is null || (RankSafeAgainstIncumbent(rankingRows, mixture)
+                    && SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Incumbent))),
+            SupportedDomains = MeasureSupportedDomains(rows, row => mixture.Score(row.Scores), models.Incumbent is not null),
+            UnknownOriginTitles = rows.Count(row => row.Domain == EvidenceDomain.Unknown),
+            RankingPolicyVersion = RankingMetrics.PolicyVersion
         };
     }
 
@@ -322,7 +395,8 @@ internal static class EnsembleAdmissionEvaluator
     internal static TrainingExample[] SelectOrdinaryAcceptanceEvidence(IReadOnlyList<TrainingExample> calibration, IReadOnlyList<TrainingExample> acceptance, DateTime referenceTime)
     {
         var users = MixedUsers(CaptureEvidence(calibration, referenceTime)).ToHashSet();
-        return acceptance.Where(row => users.Contains(row.UserId)).ToArray();
+        var sourceIds = SelectDomainSafetyObservationIds(acceptance, referenceTime).ToHashSet();
+        return acceptance.Where(row => users.Contains(row.UserId) || sourceIds.Contains(row.ObservationId)).ToArray();
     }
 
     private static long AdvanceEvaluationCursor(long offset, int advance, bool truncated)
@@ -394,6 +468,7 @@ internal static class EnsembleAdmissionEvaluator
     internal static AdmissionUtility? EvaluateFixedVersion(IReadOnlyList<TrainingExample> examples, IScoringStrategy heuristic, IScoringStrategy candidate, IScoringStrategy incumbent, DateTime referenceTime, Func<IReadOnlyCollection<Guid>, string?>? reserveEvidence = null)
     {
         var rows = CaptureEvidence(examples, referenceTime);
+        var sourceRows = SupportedLossSlices(rows).SelectMany(slice => slice).ToArray();
         var users = MixedUsers(rows).ToHashSet();
         rows = rows.Where(row => users.Contains(row.UserId)).ToArray();
         if (!HasSupport(rows))
@@ -401,21 +476,26 @@ internal static class EnsembleAdmissionEvaluator
             return null;
         }
 
-        rows = ScoreEvidence(rows, new AdmissionModels(heuristic, candidate, Incumbent: incumbent), false);
-        if (rows.Any(row => !ValidPrediction(row.Scores.Heuristic) || !ValidPrediction(row.Scores.Learned) || !ValidPrediction(row.Scores.Incumbent)))
+        var rankingIds = rows.Select(row => (row.UserId, row.ObservationId)).ToHashSet();
+        var examined = rows.Concat(sourceRows).DistinctBy(row => (row.UserId, row.ObservationId)).ToArray();
+        if (ReserveEvidence(examined, reserveEvidence) is not null)
         {
             return null;
         }
 
-        if (ReserveEvidence(rows, reserveEvidence) is not null)
+        examined = ScoreEvidence(examined, new AdmissionModels(heuristic, candidate, Incumbent: incumbent), false);
+        if (!ValidScores(examined))
         {
             return null;
         }
 
+        rows = examined.Where(row => rankingIds.Contains((row.UserId, row.ObservationId))).ToArray();
         var lowerH = ImprovementLowerBound(rows, row => row.Scores.Heuristic, row => row.Scores.Learned);
         var lowerCurrent = ImprovementLowerBound(rows, row => row.Scores.Incumbent, row => row.Scores.Learned);
         if (!RankSafe(rows, row => row.Scores.Learned, row => row.Scores.Heuristic)
-            || !RankSafe(rows, row => row.Scores.Learned, row => row.Scores.Incumbent))
+            || !RankSafe(rows, row => row.Scores.Learned, row => row.Scores.Incumbent)
+            || !SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Heuristic)
+            || !SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Incumbent))
         {
             return null;
         }
@@ -473,6 +553,7 @@ internal static class EnsembleAdmissionEvaluator
     internal static double? EvaluateFixedNeuralIncrement(IReadOnlyList<TrainingExample> examples, IScoringStrategy heuristic, IScoringStrategy candidate, IScoringStrategy noNeural, DateTime referenceTime, Func<IReadOnlyCollection<Guid>, string?>? reserveEvidence = null)
     {
         var rows = CaptureEvidence(examples, referenceTime);
+        var sourceRows = SupportedLossSlices(rows).SelectMany(slice => slice).ToArray();
         var users = MixedUsers(rows).ToHashSet();
         rows = rows.Where(row => users.Contains(row.UserId)).ToArray();
         if (!HasSupport(rows))
@@ -480,19 +561,23 @@ internal static class EnsembleAdmissionEvaluator
             return null;
         }
 
-        rows = ScoreEvidence(rows, new AdmissionModels(heuristic, candidate, Incumbent: noNeural), false);
-        if (rows.Any(row => !ValidPrediction(row.Scores.Learned) || !ValidPrediction(row.Scores.Incumbent)))
+        var rankingIds = rows.Select(row => (row.UserId, row.ObservationId)).ToHashSet();
+        var examined = rows.Concat(sourceRows).DistinctBy(row => (row.UserId, row.ObservationId)).ToArray();
+        if (ReserveEvidence(examined, reserveEvidence) is not null)
         {
             return null;
         }
 
-        if (ReserveEvidence(rows, reserveEvidence) is not null)
+        examined = ScoreEvidence(examined, new AdmissionModels(heuristic, candidate, Incumbent: noNeural), false);
+        if (!ValidScores(examined))
         {
             return null;
         }
 
+        rows = examined.Where(row => rankingIds.Contains((row.UserId, row.ObservationId))).ToArray();
         var lower = ImprovementLowerBound(rows, row => row.Scores.Incumbent, row => row.Scores.Learned);
         if (lower > 0 && RankSafe(rows, row => row.Scores.Learned, row => row.Scores.Incumbent)
+            && SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Incumbent)
             && MeanNdcg(rows, row => row.Scores.Learned, FullListRankingK) > MeanNdcg(rows, row => row.Scores.Incumbent, FullListRankingK) + MetricRoundingTolerance)
         {
             return lower;
@@ -513,7 +598,8 @@ internal static class EnsembleAdmissionEvaluator
                 example.Label,
                 example.ComputeEffectiveWeight(referenceTime),
                 example.Features,
-                default))
+                default,
+                ResolveDomain(example)))
             .ToArray();
 
     private static string? ReserveEvidence(EvidenceRow[] rows, Func<IReadOnlyCollection<Guid>, string?>? reserve)
@@ -535,6 +621,59 @@ internal static class EnsembleAdmissionEvaluator
 
     private static bool HasSupport(EvidenceRow[] rows)
         => rows.Length >= MinimumEffectiveTitles && EffectiveTitles(rows) + MetricRoundingTolerance >= MinimumEffectiveTitles;
+
+    private static EvidenceDomain ResolveDomain(TrainingExample example)
+        => example.PredictionOrigin switch
+        {
+            PredictionOrigin.Library => EvidenceDomain.Library,
+            PredictionOrigin.SeerrPersonal or PredictionOrigin.TraktPersonal or PredictionOrigin.TraktTrending => EvidenceDomain.External,
+            PredictionOrigin.Unknown when example.Features.IsExternalCandidate => EvidenceDomain.External,
+            _ => EvidenceDomain.Unknown
+        };
+
+    private static EvidenceRow[][] SupportedDomainSlices(EvidenceRow[] rows)
+        => rows.Where(row => row.Domain != EvidenceDomain.Unknown).GroupBy(row => row.Domain)
+            .Select(domain => domain.GroupBy(row => row.UserId)
+                .Select(user => user.ToArray())
+                .Where(user => MixedUsers(user).Any() && HasSupport(user))
+                .SelectMany(user => user).ToArray())
+            .Where(HasSupport).ToArray();
+
+    private static EvidenceRow[][] SupportedLossSlices(EvidenceRow[] rows)
+        => rows.Where(row => row.Domain != EvidenceDomain.Unknown).GroupBy(row => row.Domain).Select(domain => domain.ToArray())
+            .Where(slice => slice.Length >= MinimumEffectiveSourceLossTitles && EffectiveTitles(slice) + MetricRoundingTolerance >= MinimumEffectiveSourceLossTitles).ToArray();
+
+    private static bool SupportedDomainsSafe(EvidenceRow[] rows, Func<EvidenceRow, double> candidate, Func<EvidenceRow, double> reference)
+        => SupportedLossSlices(rows).All(slice => Loss(slice, candidate) <= Loss(slice, reference) + MetricRoundingTolerance)
+            && SupportedDomainSlices(rows).All(slice => RankSafe(slice, candidate, reference));
+
+    /// <summary>Identifies observed source loss evidence without reading prediction utility or inventing alternative labels.</summary>
+    /// <param name="examples">Observed examples in one evidence partition.</param>
+    /// <param name="referenceTime">Captured effective-weight clock.</param>
+    /// <returns>The supported source-safety title identities, including homogeneous users.</returns>
+    internal static Guid[] SelectDomainSafetyObservationIds(IReadOnlyList<TrainingExample> examples, DateTime referenceTime)
+        => SupportedLossSlices(CaptureEvidence(examples, referenceTime)).SelectMany(slice => slice).Select(row => row.ObservationId).Distinct().ToArray();
+
+    /// <summary>Checks a fixed mixture on observed source losses; callers reserve acceptance identities before invoking this.</summary>
+    /// <param name="examples">Calibration or already reserved acceptance observations.</param>
+    /// <param name="models">Already contextualized prediction snapshots.</param>
+    /// <param name="mixture">The fixed calibration-selected mixture.</param>
+    /// <param name="referenceTime">Captured effective-weight clock.</param>
+    /// <param name="againstIncumbent">Whether the incumbent is also a loss-safety reference.</param>
+    /// <returns>Whether supported observed sources avoid loss and eligible ranking regressions.</returns>
+    internal static bool EvaluateDomainSafety(IReadOnlyList<TrainingExample> examples, AdmissionModels models, AdmissionMixture mixture, DateTime referenceTime, bool againstIncumbent = false)
+    {
+        var rows = SupportedLossSlices(CaptureEvidence(examples, referenceTime)).SelectMany(slice => slice).ToArray();
+        rows = ScoreEvidence(rows, models, mixture.Neural > 0);
+        return ValidScores(rows) && SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Heuristic)
+            && (!againstIncumbent || SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Incumbent));
+    }
+
+    private static DomainCalibration[] MeasureSupportedDomains(EvidenceRow[] rows, Func<EvidenceRow, double> candidate, bool hasIncumbent)
+        => SupportedLossSlices(rows).Select(slice => new DomainCalibration(slice[0].Domain.ToString(), slice.Length, EffectiveTitles(slice), Loss(slice, candidate), Loss(slice, row => row.Scores.Heuristic), hasIncumbent ? Loss(slice, row => row.Scores.Incumbent) : null)
+        {
+            RankingEligible = SupportedDomainSlices(slice).Length > 0
+        }).ToArray();
 
     private static double[] MacroWeights(EvidenceRow[] rows)
     {
@@ -589,6 +728,7 @@ internal static class EnsembleAdmissionEvaluator
 
     private static bool HasNeuralRankingIncrement(EvidenceRow[] rows, AdmissionMixture candidate, AdmissionMixture reference)
         => RankSafe(rows, candidate, reference)
+            && SupportedDomainsSafe(rows, row => candidate.Score(row.Scores), row => reference.Score(row.Scores))
             && MeanNdcg(rows, row => candidate.Score(row.Scores), FullListRankingK)
                 > MeanNdcg(rows, row => reference.Score(row.Scores), FullListRankingK) + MetricRoundingTolerance;
 
@@ -651,7 +791,7 @@ internal static class EnsembleAdmissionEvaluator
         return Math.Min(standardErrorBound, samples[samples.Length / BootstrapTailDivisor]);
     }
 
-    private readonly record struct EvidenceRow(Guid UserId, Guid ObservationId, double Label, double Weight, CandidateFeatures Features, AdmissionScores Scores);
+    private readonly record struct EvidenceRow(Guid UserId, Guid ObservationId, double Label, double Weight, CandidateFeatures Features, AdmissionScores Scores, EvidenceDomain Domain);
 
     private readonly record struct QuadraticForm(double AA, double AB, double BB, double AY, double BY)
     {
@@ -700,6 +840,13 @@ internal static class EnsembleAdmissionEvaluator
         }
     }
 
+    /// <summary>Calibration-only checkpoint objective; ranking availability is not independent admission evidence.</summary>
+    /// <param name="Loss">Candidate macro-user temporal-weighted squared loss.</param>
+    /// <param name="BaselineLoss">Initial checkpoint loss using identical captured evidence and context.</param>
+    /// <param name="RankingEligible">Whether at least one user has both observed relevant and non-relevant outcomes.</param>
+    /// <param name="RankingSafe">Whether evaluable rankings and supported domains avoid measured regressions.</param>
+    internal sealed record CheckpointCalibration(double Loss, double BaselineLoss, bool RankingEligible, bool RankingSafe);
+
     /// <summary>Explicitly calibration-only metrics; not a replacement for the independent acceptance utility.</summary>
     /// <param name="Titles">Observed unique calibration titles.</param>
     /// <param name="MixtureLoss">Measured bounded operational loss.</param>
@@ -707,6 +854,9 @@ internal static class EnsembleAdmissionEvaluator
     /// <param name="NeuralLoss">Neural calibration loss, absent without a trained predictor.</param>
     internal sealed record ServingCalibration([property: JsonRequired] int Titles, [property: JsonRequired] double MixtureLoss, [property: JsonRequired] double LearnedLoss, [property: JsonRequired] double? NeuralLoss)
     {
+        private IReadOnlyList<DomainCalibration>? _supportedDomains = Array.Empty<DomainCalibration>();
+        private bool _rankingSafe;
+
         /// <summary>Gets the actual heuristic calibration loss.</summary>
         [JsonRequired]
         public double HeuristicLoss { get; init; }
@@ -715,9 +865,88 @@ internal static class EnsembleAdmissionEvaluator
         [JsonRequired]
         public double? IncumbentLoss { get; init; }
 
-        /// <summary>Gets a value indicating whether evaluable per-user rankings avoid observed regressions.</summary>
+        /// <summary>Gets a value indicating whether evaluable rankings and supported source losses avoid regressions with valid provenance.</summary>
         [JsonRequired]
-        public bool RankingSafe { get; init; }
+        public bool RankingSafe
+        {
+            get => _rankingSafe && HasValidDomainEvidence() && _supportedDomains!.All(row => row.CandidateLoss <= row.HeuristicLoss + MetricRoundingTolerance && (row.IncumbentLoss is null || row.CandidateLoss <= row.IncumbentLoss.Value + MetricRoundingTolerance));
+            init => _rankingSafe = value;
+        }
+
+        /// <summary>Gets calibration measurements for supported coarse domains; an empty list proves no source guard.</summary>
+        public IReadOnlyList<DomainCalibration> SupportedDomains
+        {
+            get => _supportedDomains!;
+            init => _supportedDomains = value is null ? null : Array.AsReadOnly(value.OrderBy(row => row?.Domain, StringComparer.Ordinal).ToArray());
+        }
+
+        /// <summary>Gets the observed titles whose legacy provenance does not certify Library or External.</summary>
+        public int UnknownOriginTitles { get; init; }
+
+        /// <summary>Gets the ranking/domain evaluation policy; absent legacy measurements retain version zero.</summary>
+        public int RankingPolicyVersion { get; init; }
+
+        /// <summary>Compares every scalar and detached source measurement by value, including persisted refresh proofs.</summary>
+        /// <param name="other">The independently captured or deserialized measurement.</param>
+        /// <returns>Whether the complete measured traces are identical.</returns>
+        public bool Equals(ServingCalibration? other)
+            => other is not null && Titles == other.Titles && MixtureLoss.Equals(other.MixtureLoss) && LearnedLoss.Equals(other.LearnedLoss)
+                && NeuralLoss.Equals(other.NeuralLoss) && HeuristicLoss.Equals(other.HeuristicLoss) && IncumbentLoss.Equals(other.IncumbentLoss)
+                && _rankingSafe == other._rankingSafe && UnknownOriginTitles == other.UnknownOriginTitles && RankingPolicyVersion == other.RankingPolicyVersion
+                && (_supportedDomains is null ? other._supportedDomains is null : other._supportedDomains is not null && _supportedDomains.SequenceEqual(other._supportedDomains));
+
+        /// <inheritdoc />
+        public override int GetHashCode()
+        {
+            HashCode hash = default;
+            hash.Add(Titles);
+            hash.Add(MixtureLoss);
+            hash.Add(LearnedLoss);
+            hash.Add(NeuralLoss);
+            hash.Add(HeuristicLoss);
+            hash.Add(IncumbentLoss);
+            hash.Add(_rankingSafe);
+            hash.Add(UnknownOriginTitles);
+            hash.Add(RankingPolicyVersion);
+            hash.Add(_supportedDomains is null);
+            if (_supportedDomains is not null)
+            {
+                foreach (var row in _supportedDomains)
+                {
+                    hash.Add(row);
+                }
+            }
+
+            return hash.ToHashCode();
+        }
+
+        /// <summary>Validates optional source traces; malformed evidence cannot satisfy existing serving proof gates.</summary>
+        /// <returns>Whether source losses, support, identities and provenance are bounded and coherent.</returns>
+        internal bool HasValidDomainEvidence()
+            => _supportedDomains is { Count: <= 2 } && Titles >= 0 && UnknownOriginTitles >= 0 && UnknownOriginTitles <= Titles
+                && RankingPolicyVersion is 0 or RankingMetrics.PolicyVersion
+                && (RankingPolicyVersion == RankingMetrics.PolicyVersion || (_supportedDomains.Count == 0 && UnknownOriginTitles == 0))
+                && _supportedDomains.All(row => row is not null && (row.Domain is "Library" or "External")
+                    && row.Titles >= MinimumEffectiveSourceLossTitles && row.Titles <= Titles && double.IsFinite(row.EffectiveTitles)
+                    && row.EffectiveTitles + MetricRoundingTolerance >= MinimumEffectiveSourceLossTitles && row.EffectiveTitles <= row.Titles + (MetricRoundingTolerance * row.Titles)
+                    && ValidPrediction(row.CandidateLoss) && ValidPrediction(row.HeuristicLoss) && (row.IncumbentLoss is null || ValidPrediction(row.IncumbentLoss.Value))
+                    && (IncumbentLoss is null) == (row.IncumbentLoss is null)
+                    && (!row.RankingEligible || row.EffectiveTitles + MetricRoundingTolerance >= MinimumEffectiveTitles))
+                && _supportedDomains.Select(row => row.Domain).Distinct(StringComparer.Ordinal).Count() == _supportedDomains.Count
+                && _supportedDomains.Sum(row => (long)row.Titles) + UnknownOriginTitles <= Titles;
+    }
+
+    /// <summary>Calibration-only measurements for a supported coarse domain; no fine retrieval origin is inferred.</summary>
+    /// <param name="Domain">Library or External.</param>
+    /// <param name="Titles">Supported observed unique titles.</param>
+    /// <param name="EffectiveTitles">Macro-user temporal-weighted effective support.</param>
+    /// <param name="CandidateLoss">Candidate calibration loss.</param>
+    /// <param name="HeuristicLoss">Actual heuristic calibration loss.</param>
+    /// <param name="IncumbentLoss">Pinned incumbent calibration loss when present.</param>
+    internal sealed record DomainCalibration(string Domain, int Titles, double EffectiveTitles, double CandidateLoss, double HeuristicLoss, double? IncumbentLoss)
+    {
+        /// <summary>Gets a value indicating whether this source also has supported within-user mixed outcomes for ranking.</summary>
+        public bool RankingEligible { get; init; }
     }
 
     private sealed record CalibrationPlan(EvidenceRow[] Rows, HashSet<Guid> Users, AdmissionMixture Selected, AdmissionMixture NoNeural, AdmissionDecision? Limitation);

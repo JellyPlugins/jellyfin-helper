@@ -1228,9 +1228,10 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         personal.InitializeOperatingPrior(global.GetOperatingPrior()!);
         var fit = Examples(200, 503);
         var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var context = typeof(EnsembleScoringStrategy).GetMethod("PrepareChallengers", flags)!.Invoke(personal, [fit, null, DateTime.UtcNow])!;
+        var referenceTime = DateTime.UtcNow;
+        var context = typeof(EnsembleScoringStrategy).GetMethod("PrepareChallengers", flags)!.Invoke(personal, [fit, null, referenceTime])!;
         if (replaceProviderAfterPreparation) personal.SetSharedPredictionProvider(global.GetAcceptedNeuralPrediction);
-        var candidates = typeof(EnsembleScoringStrategy).GetMethod("CaptureFittedCandidates", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [context, fit, Array.Empty<TrainingExample>(), TestContext.Current.CancellationToken])!;
+        var candidates = typeof(EnsembleScoringStrategy).GetMethod("CaptureFittedCandidates", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [context, fit, Array.Empty<TrainingExample>(), referenceTime, TestContext.Current.CancellationToken])!;
         Assert.Null(candidates.GetType().GetProperty("Neural")!.GetValue(candidates));
         Assert.Equal(1, pinnedCalls);
     }
@@ -1326,13 +1327,28 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
     [InlineData("withdrawal")]
     [InlineData("legacy-withdrawal")]
     [InlineData("history")]
-    public void PublicationSpendsOnlyTheAcceptanceIdentitiesActuallyExamined(string operation)
+    [InlineData("history", true)]
+    [InlineData("promotion", true)]
+    public void PublicationSpendsOnlyTheAcceptanceIdentitiesActuallyExamined(string operation, bool domainLossEvidence = false)
     {
         var scope = "examined-identities-" + operation;
         var statePath = Path.Join(_directory, scope + "-state.json");
         var store = new AcceptedModelStore(statePath);
-        if (operation == "history") Assert.True(store.Commit(LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2))));
-        if (operation is "withdrawal" or "history") Assert.True(store.Commit(LinearBundle(true, 2, DateTime.UtcNow.AddHours(-1))));
+        var derivationVersion = operation == "legacy-withdrawal" ? 0 : CandidateFeatures.CurrentFeatureDerivationVersion;
+        if (operation == "history")
+        {
+            var historical = LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2));
+            historical.FeatureDerivationVersion = derivationVersion;
+            Assert.True(store.Commit(historical));
+        }
+
+        if (operation is "withdrawal" or "history")
+        {
+            var incumbent = LinearBundle(true, 2, DateTime.UtcNow.AddHours(-1));
+            incumbent.FeatureDerivationVersion = derivationVersion;
+            Assert.True(store.Commit(incumbent));
+        }
+
         if (operation == "legacy-withdrawal")
         {
             var legacy = LinearBundle(true, 1, DateTime.UtcNow);
@@ -1347,6 +1363,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         foreach (var row in fit.Concat(holdout))
         {
             row.UserId = mixedUser;
+            row.Features.FeatureDerivationVersion = derivationVersion;
             row.Features.CombinedCriticScore = row.Label;
         }
 
@@ -1355,7 +1372,13 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         foreach (var row in excluded)
         {
             row.UserId = excludedUser;
+            row.Features.FeatureDerivationVersion = derivationVersion;
             row.Label = .85;
+            if (domainLossEvidence)
+            {
+                row.Features.CombinedCriticScore = .85;
+                row.PredictionOrigin = PredictionOrigin.SeerrPersonal;
+            }
         }
 
         using var ensemble = Create(scope);
@@ -1368,7 +1391,9 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
             _ => "IncumbentWithdrawnOnNewEvidence"
         };
         Assert.Equal(expectedReason, ensemble.LastAdmission!.Reason);
-        var examined = holdout.Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) != 0).Select(row => row.ObservationId).ToArray();
+        var examined = holdout.Concat(domainLossEvidence ? excluded : []).Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) != 0).Select(row => row.ObservationId).ToArray();
+        Assert.Equal(examined.Order(), ensemble.LastAdmission.ExaminedObservationIds.Order());
+        Assert.Equal(derivationVersion, ensemble.LastAdmission.FeatureDerivationVersion);
         if (operation == "legacy-withdrawal")
         {
             var journal = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(statePath + ".assessment.json"))!.AsObject();
@@ -1382,7 +1407,11 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
 
         var spent = ensemble.GetAcceptedObservationIds()!;
         Assert.All(examined, id => Assert.Contains(id, spent));
-        Assert.Empty(excluded.Select(row => row.ObservationId).Intersect(spent));
+        if (!domainLossEvidence) Assert.Empty(excluded.Select(row => row.ObservationId).Intersect(spent));
+        var assessment = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.Equal(ensemble.LastAdmission, assessment.Decision);
+        using var restarted = Create(scope);
+        Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
     }
 
     [Fact]
@@ -1663,15 +1692,29 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
     [Theory]
     [InlineData(20)]
     [InlineData(1000)]
-    public void HistoricalModelIsRestoredOnlyAfterFreshIndependentEvidenceAndKeepsOldTrainingDate(int spentTitles)
+    [InlineData(20, "revision")]
+    [InlineData(20, "legacy")]
+    public void HistoricalModelIsRestoredOnlyAfterFreshIndependentEvidenceAndKeepsOldTrainingDate(int spentTitles, string? rollbackRetirement = null)
     {
         var statePath = Path.Join(_directory, "history-state.json");
         var store = new AcceptedModelStore(statePath);
-        var older = LinearBundle(inverted: false, revision: 1, DateTime.UtcNow.AddHours(-2));
+        var older = LinearBundle(inverted: false, revision: rollbackRetirement is null ? 1 : 40, rollbackRetirement is null ? DateTime.UtcNow.AddHours(-2) : DateTime.UtcNow.AddDays(2));
         var newer = LinearBundle(inverted: true, revision: 2, DateTime.UtcNow.AddHours(-1));
         newer.AcceptanceObservationIds = Enumerable.Range(1, spentTitles).Select(value => new Guid(value, 12, 0, new byte[8])).ToArray();
         Assert.True(store.Commit(older));
+        var oldBytes = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
         Assert.True(store.Commit(newer));
+        if (rollbackRetirement is not null)
+        {
+            File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath) + ".history.1.json", System.Text.Json.JsonSerializer.Serialize(LinearBundle(true, 60, DateTime.UtcNow.AddDays(3))));
+            File.WriteAllText(statePath + ".assessment.json", System.Text.Json.JsonSerializer.Serialize(new ModelTrainingAssessment
+            {
+                ModelRetired = true, RetiredAtUtc = DateTime.UtcNow.AddDays(4),
+                RetiredThroughModelRevision = rollbackRetirement == "revision" ? 60 : null,
+                HighestSeenAcceptedModelRevision = 2, IndependentAdmissionEnabled = true, AcceptanceLedgerRequired = true
+            }));
+        }
+
         using var ensemble = Create("history");
         var fit = Examples(600, 71);
         var holdout = Examples(400, 72);
@@ -1684,11 +1727,28 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
         Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
         var restored = store.Read()!;
-        Assert.Equal(3, restored.Revision);
+        Assert.Equal(rollbackRetirement is null ? 3 : 61, restored.Revision);
+        Assert.Equal(older.Revision, restored.RestoredFromRevision);
         Assert.Equal(older.TrainedAtUtc, restored.TrainedAtUtc);
         Assert.Equal(older.Learned.Weights, restored.Learned.Weights);
         Assert.True(restored.Utility!.LowerIncumbentImprovement > 0);
         Assert.True(store.ReadSpentAcceptanceIds(restored).Count > spentTitles);
+        Assert.Equal(restored.AcceptanceObservationIds.Order(), ensemble.LastAdmission.ExaminedObservationIds.Order());
+        using (var restarted = Create("history"))
+        {
+            Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+            Assert.True(restarted.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+            Assert.Equal(older.TrainedAtUtc, store.Read()!.TrainedAtUtc);
+        }
+
+        if (rollbackRetirement is not null)
+        {
+            Assert.True(restored.PublishedAtUtc < restored.TrainedAtUtc);
+            Assert.Equal(60, EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!.RetiredThroughModelRevision);
+            File.WriteAllBytes(AcceptedModelStore.GetBundlePath(statePath)!, oldBytes);
+            using var copiedBack = Create("history");
+            Assert.Equal(0, copiedBack.GetDiagnosticsSnapshot().EffectiveAlpha);
+        }
     }
 
     [Theory]

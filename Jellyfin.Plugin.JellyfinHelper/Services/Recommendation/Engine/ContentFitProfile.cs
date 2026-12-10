@@ -99,15 +99,16 @@ internal sealed class ContentFitProfile
     /// <param name="excluded">Optional target-title exclusion, including parent/episode identities in direct training helpers.</param>
     /// <param name="sourceCache">Optional metadata-only memo shared across historical views of one feature-building cycle.</param>
     /// <param name="metadataCutoff">Optional historical acquisition cutoff; later provider observations remain unavailable.</param>
+    /// <param name="referenceTimeUtc">Optional captured scoring clock for interest age, independent of the historical metadata cutoff.</param>
     /// <returns>Detached semantic inputs, without retaining the caller's rows or collections.</returns>
-    internal static ContentFitProfile Create(UserWatchProfile? profile, Func<Guid, IReadOnlyList<string>?>? lookup = null, IReadOnlySet<Guid>? excluded = null, SourceCache? sourceCache = null, DateTime? metadataCutoff = null)
+    internal static ContentFitProfile Create(UserWatchProfile? profile, Func<Guid, IReadOnlyList<string>?>? lookup = null, IReadOnlySet<Guid>? excluded = null, SourceCache? sourceCache = null, DateTime? metadataCutoff = null, DateTime? referenceTimeUtc = null)
     {
         if (profile is null)
         {
             return Empty;
         }
 
-        var titles = BuildTitleKeywords(profile, lookup ?? (_ => null), excluded, sourceCache ?? new SourceCache(), metadataCutoff);
+        var titles = BuildTitleKeywords(profile, lookup ?? (_ => null), excluded, sourceCache ?? new SourceCache(), metadataCutoff, referenceTimeUtc);
         var positiveTitles = titles.Values.Where(title => title.HasPositiveInteraction && (title.Ratings.Count == 0 || title.Ratings.Order().Average() > 5)).ToArray();
         var documents = positiveTitles.Where(title => title.Terms.Count > 0).Select(title => title.Terms).ToArray();
         var weights = BuildTermWeights(documents);
@@ -219,10 +220,10 @@ internal sealed class ContentFitProfile
         return terms;
     }
 
-    private static Dictionary<Guid, TitleKeywords> BuildTitleKeywords(UserWatchProfile profile, Func<Guid, IReadOnlyList<string>?> lookup, IReadOnlySet<Guid>? excluded, SourceCache cache, DateTime? metadataCutoff)
+    private static Dictionary<Guid, TitleKeywords> BuildTitleKeywords(UserWatchProfile profile, Func<Guid, IReadOnlyList<string>?> lookup, IReadOnlySet<Guid>? excluded, SourceCache cache, DateTime? metadataCutoff, DateTime? referenceTimeUtc)
     {
         var titles = new Dictionary<Guid, TitleKeywords>();
-        var referenceTime = metadataCutoff ?? DateTime.UtcNow;
+        var referenceTime = DateTimeNormalization.ToUtc(referenceTimeUtc ?? metadataCutoff ?? DateTime.UtcNow);
         foreach (var row in profile.WatchedItems.Where(PreferenceBuilder.IsEligibleForPreferenceWeighting))
         {
             if (IsExcludedTitle(row, excluded))
@@ -244,7 +245,7 @@ internal sealed class ContentFitProfile
 
             var historicalRow = metadataCutoff.HasValue ? row.AtMetadataCutoff(metadataCutoff.Value) : row;
             title.Genres.UnionWith(GenreNormalizer.Set(historicalRow.Genres));
-            CapturePositiveInteraction(title, row);
+            CapturePositiveInteraction(title, row, referenceTimeUtc.HasValue ? referenceTime : null);
 
             CaptureRating(title, row.UserRating);
 
@@ -269,15 +270,16 @@ internal sealed class ContentFitProfile
     private static bool IsExcludedTitle(WatchedItemInfo row, IReadOnlySet<Guid>? excluded)
         => excluded is not null && (excluded.Contains(row.ItemId) || (row.SeriesId is { } parent && excluded.Contains(parent)));
 
-    private static void CapturePositiveInteraction(TitleKeywords title, WatchedItemInfo row)
+    private static void CapturePositiveInteraction(TitleKeywords title, WatchedItemInfo row, DateTime? referenceTimeUtc)
     {
-        title.HasPositiveInteraction |= row.Played || row.IsFavorite || (row.UserRating is > 5 && double.IsFinite(row.UserRating.Value));
+        var observedPlayback = row.Played && (!referenceTimeUtc.HasValue || !row.LastPlayedDate.HasValue || DateTimeNormalization.ToUtc(row.LastPlayedDate.Value) <= referenceTimeUtc.Value);
+        title.HasPositiveInteraction |= observedPlayback || row.IsFavorite || (row.UserRating is > 5 && double.IsFinite(row.UserRating.Value));
         title.HasFavorite |= row.IsFavorite;
-        title.HasUndatedPositivePlayback |= row.Played && !row.LastPlayedDate.HasValue;
-        if ((row.Played || row.IsFavorite) && row.LastPlayedDate is { } playedAt
+        title.HasUndatedPositivePlayback |= observedPlayback && !row.LastPlayedDate.HasValue;
+        if (observedPlayback && row.LastPlayedDate is { } playedAt
             && (!title.LatestPositiveAtUtc.HasValue || playedAt > title.LatestPositiveAtUtc.Value))
         {
-            title.LatestPositiveAtUtc = playedAt;
+            title.LatestPositiveAtUtc = DateTimeNormalization.ToUtc(playedAt);
         }
     }
 

@@ -40,7 +40,11 @@ internal static class RecommendationChoiceBuilder
                 continue;
             }
 
-            choices[group.Key] = captured.Evidence;
+            if (captured.HasUtilityProof)
+            {
+                choices[group.Key] = captured.Evidence;
+            }
+
             if (captured.ForFitting)
             {
                 fitting.UnionWith(captured.Evidence.Alternatives.Select(alternative => alternative.ObservationId));
@@ -85,7 +89,13 @@ internal static class RecommendationChoiceBuilder
         var context = prepared.Context;
         var recorded = prepared.Recorded;
         recorded.TryGetValue(group.Key, out var prediction);
-        var selected = group.OrderBy(item => item.LastPlayedDate).FirstOrDefault(item => AvailableAt(item, recommendedAt, prediction is not null).HasValue);
+        if (prediction is null)
+        {
+            // A title watched outside the offered playlist supplies preferences, not evidence that this prediction helped.
+            return null;
+        }
+
+        var selected = group.OrderBy(item => item.ConfirmedCompletedAtUtc).FirstOrDefault(item => AvailableAt(item, recommendedAt, prediction is not null).HasValue);
         if (selected is null)
         {
             return null;
@@ -109,12 +119,12 @@ internal static class RecommendationChoiceBuilder
         }
 
         var evidence = CaptureChoice(selected, example, recorded, recommendedAt, alternatives);
-        return evidence.IsValid(group.Key, context.ReferenceTime) ? new CapturedChoice(evidence, !example.IsPermanentHoldout) : null;
+        return evidence.IsValid(group.Key, context.ReferenceTime) ? new CapturedChoice(evidence, !example.IsPermanentHoldout, example.HasRecommendationUtilityProof && example.ChoiceProofVersion == 1) : null;
     }
 
     private static RecommendationChoiceEvidence CaptureChoice(WatchedItemInfo selected, TrainingExample example, Dictionary<Guid, RecommendedItem> recorded, DateTime recommendedAt, ImmutableArray<RecommendationChoiceAlternative> alternatives)
     {
-        var chosenAt = DateTimeNormalization.ToUtc(selected.LastPlayedDate!.Value);
+        var chosenAt = selected.ConfirmedCompletion!.Value.CompletedAtUtc;
         return new RecommendationChoiceEvidence
         {
             ChosenObservationId = example.ObservationId,
@@ -129,12 +139,12 @@ internal static class RecommendationChoiceBuilder
 
     private static bool IsCompletedChoice(WatchedItemInfo item, DateTime recommendationAt, DateTime referenceTime)
     {
-        if (!item.Played || !item.LastPlayedDate.HasValue || (string.Equals(item.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) && item.SeriesId.GetValueOrDefault() == Guid.Empty))
+        if (item.ConfirmedCompletion is not { } completion || (string.Equals(item.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) && item.SeriesId.GetValueOrDefault() == Guid.Empty))
         {
             return false;
         }
 
-        var playedAt = DateTimeNormalization.ToUtc(item.LastPlayedDate.Value);
+        var playedAt = completion.CompletedAtUtc;
         return playedAt > recommendationAt && playedAt <= referenceTime
             && (playedAt - recommendationAt).TotalDays <= EngineConstants.RecommendationInfluenceWindowDays;
     }
@@ -159,7 +169,7 @@ internal static class RecommendationChoiceBuilder
         internal static Plan Empty => new([], []);
     }
 
-    private sealed record CapturedChoice(RecommendationChoiceEvidence Evidence, bool ForFitting);
+    private sealed record CapturedChoice(RecommendationChoiceEvidence Evidence, bool ForFitting, bool HasUtilityProof);
 
     private sealed record Prepared(Context Context, Dictionary<Guid, RecommendedItem> Recorded, HashSet<Guid> Engaged);
 

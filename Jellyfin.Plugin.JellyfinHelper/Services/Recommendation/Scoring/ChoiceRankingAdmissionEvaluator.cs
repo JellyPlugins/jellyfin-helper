@@ -34,6 +34,11 @@ internal static class ChoiceRankingAdmissionEvaluator
             selected = noNeural;
         }
 
+        if (!EnsembleAdmissionEvaluator.EvaluateDomainSafety(SourceViews(calibration, referenceTime), models, selected, referenceTime))
+        {
+            return AdmissionDecision.Unknown("CalibrationDomainRegression", cal.Length, acceptance.Count) with { Candidate = selected };
+        }
+
         // As in ordinary admission, acceptance can assess/withhold only this fixed
         // calibration candidate. Its support and predictions cannot change selection.
         var users = cal.Select(row => row.UserId).ToHashSet();
@@ -49,13 +54,23 @@ internal static class ChoiceRankingAdmissionEvaluator
             return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected };
         }
 
-        var failure = reserve?.Invoke(test.Select(row => row.ObservationId).ToArray());
+        var sourceViews = SourceViews(acceptance, referenceTime);
+        var examined = test.Select(row => row.ObservationId)
+            .Concat(EnsembleAdmissionEvaluator.SelectDomainSafetyObservationIds(sourceViews, referenceTime)).Distinct().ToArray();
+        var failure = reserve?.Invoke(examined);
         if (failure is not null)
         {
             return AdmissionDecision.Unknown(failure, cal.Length, test.Length) with { Candidate = selected };
         }
 
-        return Assess(cal, test, selected, noNeural, models.Incumbent is not null);
+        var sourceSafe = EnsembleAdmissionEvaluator.EvaluateDomainSafety(sourceViews, models, selected, referenceTime, models.Incumbent is not null);
+        var decision = Assess(cal, test, selected, noNeural, models.Incumbent is not null);
+        return decision with
+        {
+            Accepted = decision.Accepted && sourceSafe,
+            Reason = sourceSafe ? decision.Reason : "RejectedChoiceDomainRegression",
+            ExaminedObservationIds = examined
+        };
     }
 
     private static AdmissionDecision Assess(ChoiceRow[] calibration, ChoiceRow[] test, AdmissionMixture selected, AdmissionMixture noNeural, bool incumbent)
@@ -112,6 +127,22 @@ internal static class ChoiceRankingAdmissionEvaluator
                 example.Label,
                 default,
                 []) { Evidence = example.Choice.Copy() }).ToArray();
+
+    private static TrainingExample[] SourceViews(IReadOnlyList<TrainingExample> examples, DateTime referenceTime)
+        => examples.GroupBy(example => (example.UserId, example.ObservationId))
+            .Select(group => EnsembleAdmissionEvaluator.SelectObservationView(group, referenceTime)).Select(example =>
+            {
+                var copy = example.Copy();
+                if (copy.Label > .5 && copy.Choice is { } choice && choice.IsValid(copy.ObservationId, referenceTime)
+                    && choice.HasCompatibleDerivation(copy.Features.FeatureDerivationVersion))
+                {
+                    // A revealed choice uses its actual captured prediction inputs. Alternatives
+                    // have no observed absolute label and never enter source loss safety.
+                    copy.Features = choice.ChosenFeatures.Copy();
+                }
+
+                return copy;
+            }).ToArray();
 
     private static bool Supported(ChoiceRow[] rows)
         => rows.Length >= EnsembleAdmissionEvaluator.MinimumEffectiveTitles

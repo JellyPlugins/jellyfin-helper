@@ -764,6 +764,40 @@ public class TrainingFeatureComputerTests
         return Assert.Single(examples);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NewPartialEpisodeCannotRenewAnOldCompletedOrRatedSeriesOutcome(bool rated)
+    {
+        var (series, profile, episodes) = BuildSeriesEpisodes(totalEpisodes: 2, playedEpisodes: 1);
+        var old = DateTime.UtcNow.AddDays(-365);
+        var recent = DateTime.UtcNow.AddDays(-1);
+        episodes[0].LastPlayedDate = old;
+        episodes[0].ConfirmedCompletedAtUtc = old;
+        episodes[0].UserRating = rated ? 9 : null;
+        episodes[1].LastPlayedDate = recent;
+        episodes[1].PlaybackPositionTicks = 10;
+        episodes[1].RuntimeTicks = 100;
+        var context = ContentScoring.BuildSeriesAffinityContext(profile, new Dictionary<Guid, int> { [series] = 2 });
+        var example = RunAggregatedSeriesExample(episodes, series, profile, context);
+        Assert.Equal(rated ? DateTime.UnixEpoch : old, example.GeneratedAtUtc);
+        Assert.Equal(rated ? (DateTime?)null : old, example.OutcomeAtUtc);
+        Assert.Equal(rated ? recent : old, example.PredictionAtUtc);
+        Assert.Equal(PredictionOrigin.Library, example.PredictionOrigin);
+    }
+
+    [Fact]
+    public void UndatedParentRatingCannotBorrowTheLatestEpisodeClock()
+    {
+        var (series, profile, episodes) = BuildSeriesEpisodes(totalEpisodes: 2, playedEpisodes: 2);
+        var context = ContentScoring.BuildSeriesAffinityContext(profile, new Dictionary<Guid, int> { [series] = 2 });
+        var example = RunAggregatedSeriesExample(episodes, series, profile, context, parentRating: 9);
+        Assert.Equal(.9, example.Label);
+        Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
+        Assert.Null(example.OutcomeAtUtc);
+        Assert.Equal(episodes.Max(episode => episode.LastPlayedDate), example.PredictionAtUtc);
+    }
+
     private static PreferenceBuilder.GenreExposureAnalysis BuildExposure(
         Dictionary<string, double> genrePreferences,
         UserWatchProfile profile)
@@ -788,6 +822,9 @@ public class TrainingFeatureComputerTests
                 Played = i < playedEpisodes,
                 PlayCount = i < playedEpisodes ? 1 : 0,
                 LastPlayedDate = baseDay.AddDays(i),
+                ConfirmedCompletedAtUtc = i < playedEpisodes ? baseDay.AddDays(i) : null,
+                CompletionEpoch = seriesId,
+                CompletionSequence = i + 1,
                 Genres = DramaGenre,
                 Year = 2020,
                 CommunityRating = 8.0f,
@@ -1097,6 +1134,9 @@ public class TrainingFeatureComputerTests
                 Played = true,
                 PlayCount = 1,
                 LastPlayedDate = i switch { 0 => oldest, 1 => oldest.AddMonths(1), _ => newest },
+                ConfirmedCompletedAtUtc = i switch { 0 => oldest, 1 => oldest.AddMonths(1), _ => newest },
+                CompletionEpoch = seriesId,
+                CompletionSequence = i + 1,
                 Genres = DramaGenre
             };
             episodes.Add(w);

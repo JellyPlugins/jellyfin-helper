@@ -16,6 +16,9 @@ public sealed class DiscoveryFeedbackEntry
     /// <summary>Gets or sets the immutable-by-copy prediction-time features, absent on legacy feedback.</summary>
     public CandidateFeatures? ScoringFeatures { get; set; }
 
+    /// <summary>Gets or sets the acquisition route captured from the server-owned delivered prediction.</summary>
+    public PredictionOrigin? PredictionOrigin { get; set; }
+
     /// <summary>Gets or sets immutable underlying metadata from the confirmed prediction, never a later provider refresh.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataSnapshot? TitleMetadata { get; set; }
@@ -130,9 +133,65 @@ public sealed class DiscoveryFeedbackEntry
     public bool WasWatched { get; set; }
 
     /// <summary>
-    ///     Gets or sets the UTC timestamp when the item was confirmed watched. Null if not yet watched.
+    ///     Gets or sets the compatible watched timestamp. Legacy values are reconciliation clocks, not certified playback chronology.
+    ///     Newly dated receipts retain actual playback here and separately in <see cref="ConfirmedPlaybackAtUtc"/>.
     /// </summary>
     public DateTime? WatchedAtUtc { get; set; }
+
+    /// <summary>Gets or sets actual dated Jellyfin playback evidence; legacy reconciliation times never populate it.</summary>
+    public DateTime? ConfirmedPlaybackAtUtc { get; set; }
+
+    /// <summary>Gets or sets the reconciliation instant, separate from actual playback chronology.</summary>
+    public DateTime? WatchedConfirmedAtUtc { get; set; }
+
+    /// <summary>Gets or sets original received completion evidence even when request chronology cannot be certified.</summary>
+    public DateTime? ObservedCompletionAtUtc { get; set; }
+
+    /// <summary>Gets or sets the source epoch of the durably retained original completion receipt.</summary>
+    public Guid? ObservedCompletionEpoch { get; set; }
+
+    /// <summary>Gets or sets the source order of that original receipt, not the request's classified outcome.</summary>
+    public long? ObservedCompletionSequence { get; set; }
+
+    /// <summary>Gets or sets the completion source watermark captured before the owning request.</summary>
+    public Guid? RequestCompletionEpoch { get; set; }
+
+    /// <summary>Gets or sets the durable completion sequence captured before the owning request.</summary>
+    public long? RequestCompletionSequence { get; set; }
+
+    /// <summary>Gets or sets the detached watermark without serializing value-tuple fields as an empty JSON object.</summary>
+    internal (Guid Epoch, long Sequence)? RequestCompletionBaseline
+    {
+        get
+        {
+            return RequestCompletionEpoch is { } epoch && RequestCompletionSequence is { } sequence ? (epoch, sequence) : null;
+        }
+
+        set
+        {
+            RequestCompletionEpoch = value?.Epoch;
+            RequestCompletionSequence = value?.Sequence;
+        }
+    }
+
+    /// <summary>Gets or sets the durable completion source epoch, absent on legacy receipts.</summary>
+    public Guid? CompletionEpoch { get; set; }
+
+    /// <summary>Gets or sets the actual completion event order, never a cumulative play count.</summary>
+    public long? CompletionSequence { get; set; }
+
+    /// <summary>Gets a value indicating whether playback is proven to follow the request and precede confirmation.</summary>
+    internal bool HasCertifiedPostRequestPlayback => CompletionSourceCurrent && HasProvenPostRequestPlayback;
+
+    /// <summary>Gets or sets a value indicating whether the detached read snapshot has current source qualification, never persisted as original proof.</summary>
+    internal bool CompletionSourceCurrent { get; set; }
+
+    /// <summary>Gets a value indicating whether original durable source order and timestamps prove post-request completion.</summary>
+    internal bool HasProvenPostRequestPlayback => WasWatched && RequestedAtUtc is { } request
+        && ConfirmedPlaybackAtUtc is { } played && WatchedConfirmedAtUtc is { } confirmed
+        && request < played && played <= confirmed && confirmed <= DateTime.UtcNow
+        && RequestCompletionBaseline is { } baseline && baseline.Epoch != Guid.Empty
+        && CompletionEpoch == baseline.Epoch && CompletionSequence > baseline.Sequence;
 
     /// <summary>
     ///     Gets or sets the known people (actors/directors) associated with this item

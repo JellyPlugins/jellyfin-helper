@@ -161,6 +161,8 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
     private double[]? _mWIH;
     private int _trainingGeneration;
     private volatile bool _hasTrainedWeights;
+    private int _modelInputPolicyVersion;
+    private LearnedScoringStrategy.FinalCalibrationResult? _lastFinalCalibration;
 
     private double[]? _vBH1;
     private double[]? _vBH2;
@@ -448,7 +450,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         try
         {
             var vector = GetThreadLocalInputBuffer();
-            ModelInputFeatures.Write(features, vector, _imputationMeans, _inputSize);
+            ModelInputFeatures.Write(features, vector, _imputationMeans, _inputSize, _modelInputPolicyVersion);
             return ComputeLockedVectorScore(vector);
         }
         finally
@@ -577,6 +579,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
                     FeatureMeans = _featureMeans,
                     FeatureStdDevs = _featureStdDevs,
                     ImputationMeans = _imputationMeans,
+                    ModelInputPolicyVersion = _modelInputPolicyVersion,
                     TrainingGeneration = _trainingGeneration,
                     Version = CurrentWeightsVersion
                 },
@@ -628,6 +631,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         target._featureMeans = CopyOptional(_featureMeans);
         target._featureStdDevs = CopyOptional(_featureStdDevs);
         target._imputationMeans = CopyOptional(_imputationMeans);
+        target._modelInputPolicyVersion = _modelInputPolicyVersion;
     }
 
     private void CopyAdamFieldsTo(NeuralScoringStrategy target)
@@ -767,7 +771,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             var h4Act = new double[Hidden4Size];
             double ScorePinned(CandidateFeatures candidate)
             {
-                ModelInputFeatures.Write(candidate, vector, _imputationMeans, _inputSize);
+                ModelInputFeatures.Write(candidate, vector, _imputationMeans, _inputSize, _modelInputPolicyVersion);
                 if (_featureMeans is not null && _featureStdDevs is not null)
                 {
                     LearnedScoringStrategy.StandardizeSingleVector(vector, _featureMeans, _featureStdDevs);
@@ -824,13 +828,63 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
     /// <inheritdoc />
     public bool Train(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics)
+        => TrainCore(examples, heldOutForMetrics, null, DateTime.UtcNow, 1);
+
+    /// <summary>Selects member checkpoints using permanent calibration, never using those rows for Adam or normalization.</summary>
+    /// <param name="examples">The fitting rows.</param>
+    /// <param name="calibration">Reserved permanent calibration observations, not acceptance observations.</param>
+    /// <param name="referenceTimeUtc">The coordinator's fixed evidence clock.</param>
+    /// <param name="genrePenaltyFloor">The coordinator's captured genre context.</param>
+    /// <returns>Whether fitting was performed.</returns>
+    internal bool TrainWithCalibration(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTimeUtc, double genrePenaltyFloor = 1)
+    {
+        ArgumentNullException.ThrowIfNull(examples);
+        var referenceTime = DateTimeNormalization.ToUtc(referenceTimeUtc);
+        examples = TrainingMath.FilterEffectiveExamples(examples, referenceTime, MinSampleWeight);
+        var captured = LearnedScoringStrategy.CapturePermanentCalibration(examples, calibration, referenceTime);
+        return TrainCore(examples, calibration is null ? null : captured ?? [], captured, referenceTime, genrePenaltyFloor);
+    }
+
+    internal LearnedScoringStrategy.FinalCalibrationResult? GetFinalCalibrationResult()
+    {
+        try
+        {
+            _rwLock.EnterReadLock();
+            return _lastFinalCalibration;
+        }
+        finally
+        {
+            if (_rwLock.IsReadLockHeld)
+            {
+                _rwLock.ExitReadLock();
+            }
+        }
+    }
+
+    private bool TrainCore(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample>? heldOutForMetrics, IReadOnlyList<TrainingExample>? calibration, DateTime referenceTime, double genrePenaltyFloor)
     {
         ArgumentNullException.ThrowIfNull(examples);
 
-        var referenceTime = DateTime.UtcNow;
         examples = TrainingMath.FilterEffectiveExamples(examples, referenceTime, MinSampleWeight);
         if (examples.Count < MinTrainingExamples)
         {
+            try
+            {
+                _rwLock.EnterWriteLock();
+                _lastFinalCalibration = null;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (_rwLock.IsWriteLockHeld)
+                {
+                    _rwLock.ExitWriteLock();
+                }
+            }
+
             return false;
         }
 
@@ -847,7 +901,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
         for (var i = 0; i < examples.Count; i++)
         {
-            rawVectors[i] = ModelInputFeatures.Vector(examples[i].Features, imputationMeans, inputSize);
+            rawVectors[i] = ModelInputFeatures.Vector(examples[i].Features, imputationMeans, inputSize, ModelInputFeatures.CurrentPolicyVersion);
             weights[i] = examples[i].ComputeEffectiveWeight(referenceTime);
         }
 
@@ -864,6 +918,10 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             _rwLock.EnterWriteLock();
 
             EnsureAdamState(inputSize);
+            _lastFinalCalibration = null;
+            var initialParameters = CaptureParametersLocked();
+            initialParameters.TrainingState = CaptureOptimizerState();
+            _modelInputPolicyVersion = ModelInputFeatures.CurrentPolicyVersion;
 
             var gen = _trainingGeneration;
             _trainingGeneration++;
@@ -882,10 +940,10 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             // Clone raw vectors into working copies so standardization doesn't mutate originals.
             // Compute stats from TRAINING split only to prevent validation data leakage.
             var vectors = LearnedScoringStrategy.CloneVectors(rawVectors);
-            imputationMeans = ModelInputFeatures.FitImputation(examples, trainIdx, imputationMeans);
+            imputationMeans = ModelInputFeatures.FitImputation(examples, trainIdx, imputationMeans, _modelInputPolicyVersion);
             for (var index = 0; index < examples.Count; index++)
             {
-                ModelInputFeatures.Write(examples[index].Features, vectors[index], imputationMeans, inputSize);
+                ModelInputFeatures.Write(examples[index].Features, vectors[index], imputationMeans, inputSize, _modelInputPolicyVersion);
             }
 
             double[]? featureMeans = null;
@@ -900,6 +958,9 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             }
 
             RebaseWarmInputNormalization(featureMeans, featureStdDevs, inputSize);
+            _featureMeans = featureMeans;
+            _featureStdDevs = featureStdDevs;
+            _imputationMeans = imputationMeans;
 
             var bestWIH = (double[])_weightsIH.Clone();
             var bestBH1 = (double[])_biasH1.Clone();
@@ -981,10 +1042,14 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
                 bestWeights,
                 rng,
                 dropoutRng,
-                ref bestBO);
+                ref bestBO,
+                calibration,
+                referenceTime,
+                genrePenaltyFloor,
+                initialParameters);
 
             // Restore the best weights whenever early stopping observed an improvement, otherwise the reported _lastValidationLoss won't match the persisted model.
-            if (useEarlyStopping && bestLoss < double.MaxValue)
+            if (calibration is not null || (useEarlyStopping && bestLoss < double.MaxValue))
             {
                 RestoreBestWeights(bestWeights);
                 _biasOutput = bestBO;
@@ -993,6 +1058,12 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             _featureMeans = featureMeans;
             _featureStdDevs = featureStdDevs;
             _imputationMeans = imputationMeans;
+            if (_lastFinalCalibration is { SelectedEpoch: 0 })
+            {
+                var generation = _trainingGeneration;
+                ApplyLoadedWeights(initialParameters);
+                _trainingGeneration = generation;
+            }
 
             // A warm-started model may already have seen the internal validation members in an earlier round.
             canUseInternalValidation = useEarlyStopping && !_hasTrainedWeights;
@@ -1189,6 +1260,10 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
     /// <param name="rng">The shuffle RNG.</param>
     /// <param name="dropoutRng">The dropout draw RNG.</param>
     /// <param name="bestBO">Best-so-far output bias (updated in place).</param>
+    /// <param name="calibration">Permanent checkpoint-selection observations, or null for the public metrics-only path.</param>
+    /// <param name="referenceTime">The captured evidence eligibility clock.</param>
+    /// <param name="genrePenaltyFloor">The captured member scoring context.</param>
+    /// <param name="initialParameters">Original preprocessing coordinates and optimizer before fitting policy migration.</param>
     /// <returns>The best validation loss observed (<see cref="double.MaxValue"/> if none improved).</returns>
     private double RunTrainingEpochs(
         EpochLoopConfig config,
@@ -1201,10 +1276,24 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         WeightSnapshot bestWeights,
         Random rng,
         Random dropoutRng,
-        ref double bestBO)
+        ref double bestBO,
+        IReadOnlyList<TrainingExample>? calibration,
+        DateTime referenceTime,
+        double genrePenaltyFloor,
+        NeuralWeightsData initialParameters)
     {
         var bestLoss = double.MaxValue;
         var patience = 0;
+        IScoringStrategy? baseline = null;
+        if (calibration is not null)
+        {
+            baseline = new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(initialParameters), genrePenaltyFloor);
+            bestLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, baseline, baseline, referenceTime).Loss;
+        }
+
+        var initialLoss = bestLoss;
+        var finalLoss = bestLoss;
+        var selectedEpoch = 0;
 
         for (var epoch = 0; epoch < config.MaxEpochs; epoch++)
         {
@@ -1219,11 +1308,29 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
                 TrainOnExample(idx, config, examples, vectors, weights, buffers, dropoutRng);
             }
 
-            if (config.UseEarlyStopping && valIdx.Length > 0
+            if (calibration is not null && baseline is not null)
+            {
+                var candidate = new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(CaptureParametersLocked()), genrePenaltyFloor);
+                var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, candidate, baseline, referenceTime);
+                finalLoss = measured.Loss;
+                if (measured.RankingSafe && double.IsFinite(measured.Loss) && measured.Loss < bestLoss)
+                {
+                    bestLoss = measured.Loss;
+                    selectedEpoch = epoch + 1;
+                    SnapshotBestWeights(bestWeights);
+                    bestBO = _biasOutput;
+                }
+            }
+            else if (config.UseEarlyStopping && valIdx.Length > 0
                 && UpdateEarlyStopping(examples, vectors, weights, valIdx, bestWeights, ref bestLoss, ref patience, ref bestBO))
             {
                 break;
             }
+        }
+
+        if (calibration is not null)
+        {
+            _lastFinalCalibration = new LearnedScoringStrategy.FinalCalibrationResult(selectedEpoch, initialLoss, bestLoss, finalLoss);
         }
 
         return bestLoss;
@@ -2072,6 +2179,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
     {
         var inputSize = CandidateFeatures.FeatureCount;
         return data.Version == CurrentWeightsVersion
+            && ModelInputFeatures.IsSupportedPolicy(data.ModelInputPolicyVersion)
             && TrainingMath.ValidNormalization(data.FeatureMeans, data.FeatureStdDevs, inputSize)
             && (data.ImputationMeans is null || data.ImputationMeans.Length == inputSize)
             && data.WeightsIH is { } && data.WeightsIH.Length == Hidden1Size * inputSize
@@ -2120,6 +2228,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         _featureMeans = data.FeatureMeans;
         _featureStdDevs = data.FeatureStdDevs;
         _imputationMeans = data.ImputationMeans;
+        _modelInputPolicyVersion = data.ModelInputPolicyVersion;
         _trainingGeneration = data.TrainingGeneration;
         RestoreTrainingState(data.TrainingState);
         _hasTrainedWeights = true;
@@ -2431,12 +2540,14 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
         internal double[]? ImputationMeans => CopyOptional(_data.ImputationMeans);
 
+        internal int ModelInputPolicyVersion => _data.ModelInputPolicyVersion;
+
         /// <inheritdoc />
         public double Score(CandidateFeatures features)
         {
             ArgumentNullException.ThrowIfNull(features);
             var vector = GetThreadLocalInputBuffer();
-            ModelInputFeatures.Write(features, vector, _data.ImputationMeans, InputCount);
+            ModelInputFeatures.Write(features, vector, _data.ImputationMeans, InputCount, _data.ModelInputPolicyVersion);
             return ScoreVector(vector);
         }
 
@@ -2498,6 +2609,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             FeatureMeans = CopyOptional(source.FeatureMeans),
             FeatureStdDevs = CopyOptional(source.FeatureStdDevs),
             ImputationMeans = CopyOptional(source.ImputationMeans),
+            ModelInputPolicyVersion = source.ModelInputPolicyVersion,
             TrainingGeneration = source.TrainingGeneration,
             UpdatedAt = source.UpdatedAt,
             Version = source.Version
@@ -2507,6 +2619,9 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
     /// <summary>Serializable container for persisted neural network weights.</summary>
     internal sealed class NeuralWeightsData
     {
+        /// <summary>Gets or sets the model-owned preprocessing policy; absent metadata preserves exact legacy inputs.</summary>
+        public int ModelInputPolicyVersion { get; set; }
+
         /// <summary>Gets or sets the input->hidden1 weights [Hidden1Size × InputSize].</summary>
         public double[] WeightsIH { get; set; } = [];
 

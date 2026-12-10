@@ -137,7 +137,8 @@ internal static class TrainingFeatureComputer
         var mostRecent = episodes
             .OrderByDescending(e => e.LastPlayedDate)
             .FirstOrDefault();
-        var predictionTime = DateTimeNormalization.ToUtc(mostRecent?.LastPlayedDate ?? organicFallbackTimestamp);
+        var outcomeAt = SeriesOutcomeAtUtc(episodes, parentSeriesRating);
+        var predictionTime = DateTimeNormalization.ToUtc(outcomeAt ?? mostRecent?.LastPlayedDate ?? organicFallbackTimestamp);
         episodes = episodes.Select(episode => episode.AtMetadataCutoff(predictionTime)).ToList();
         mostRecent = mostRecent?.AtMetadataCutoff(predictionTime);
 
@@ -259,7 +260,7 @@ internal static class TrainingFeatureComputer
         features.ContentNearestNeighborScore = ComputeContentNearestNeighborFromCache(
             genreList, credits.Keys(candidateCredits).ToArray(), producerKeys ?? [], neighbors.Genres, neighbors.People, neighbors.Studios);
 
-        var contentFit = preparedContentFit ?? ContentFitProfile.Create(languageProfile, itemTagsLookup.GetValueOrDefault, episodeIds, metadataCutoff: predictionTime);
+        var contentFit = preparedContentFit ?? ContentFitProfile.Create(languageProfile, itemTagsLookup.GetValueOrDefault, episodeIds, metadataCutoff: predictionTime, referenceTimeUtc: predictionTime);
         var metadataAtPrediction = mostRecent?.TitleMetadata is { } metadata && metadata.FetchedAtUtc <= predictionTime ? metadata : null;
         contentFit.Apply(features, genreList, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags ?? [], mostRecent?.OfficialRating, genrePreferences, metadataAtPrediction);
 
@@ -271,7 +272,12 @@ internal static class TrainingFeatureComputer
             {
                 Features = features,
                 Label = label,
-                GeneratedAtUtc = predictionTime,
+                GeneratedAtUtc = outcomeAt ?? DateTime.UnixEpoch,
+                PredictionAtUtc = predictionTime,
+                OutcomeAtUtc = outcomeAt,
+                CompletionProofVersion = outcomeAt.HasValue ? 1 : 0,
+                CompletionEpoch = outcomeAt.HasValue ? episodes.Select(episode => episode.ConfirmedCompletion?.Epoch).FirstOrDefault(epoch => epoch.HasValue) : null,
+                PredictionOrigin = PredictionOrigin.Library,
                 SampleWeight = 0.7,
                 UserId = userProfile.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, seriesId, seriesTmdbId, isSeries: true),
@@ -311,6 +317,48 @@ internal static class TrainingFeatureComputer
         }
 
         return Math.Clamp(value / 10.0, 0.0, 1.0);
+    }
+
+    /// <summary>Dates an outcome only from its own reliable row, never an unrelated partial play or acquisition.</summary>
+    /// <param name="row">The row supporting the selected outcome.</param>
+    /// <returns>The supporting event date, or null for undated opinion or invalid chronology.</returns>
+    internal static DateTime? SupportingOutcomeAtUtc(WatchedItemInfo? row)
+    {
+        if (row?.ConfirmedCompletion is not { } completion || NormalizeExplicitRating(row.UserRating).HasValue)
+        {
+            return null;
+        }
+
+        var utc = completion.CompletedAtUtc;
+        return utc > DateTime.UnixEpoch && utc <= DateTime.UtcNow ? utc : null;
+    }
+
+    /// <summary>Dates the selected series label from supporting episodes; an undated parent opinion has no episode clock.</summary>
+    /// <param name="episodes">Current episode outcomes.</param>
+    /// <param name="parentRating">The undated parent-series rating that overrides episode outcomes.</param>
+    /// <returns>The latest supporting date, or null when selected evidence is undated.</returns>
+    internal static DateTime? SeriesOutcomeAtUtc(IEnumerable<WatchedItemInfo> episodes, double? parentRating)
+    {
+        if (NormalizeExplicitRating(parentRating).HasValue)
+        {
+            return null;
+        }
+
+        var rows = episodes.ToArray();
+        var rated = rows.Where(row => NormalizeExplicitRating(row.UserRating).HasValue).ToArray();
+        if (rated.Length > 0)
+        {
+            return null;
+        }
+
+        var supporting = rows.Where(row => row.Played).ToArray();
+        if (supporting.Length == 0)
+        {
+            supporting = rows.Where(row => row.IsFavorite).ToArray();
+        }
+
+        var dates = supporting.Select(SupportingOutcomeAtUtc).ToArray();
+        return dates.Length > 0 && dates.All(date => date.HasValue) ? dates.Max() : null;
     }
 
     /// <summary>Computes the explicit series feedback from finite rated episodes, ignoring unrated partial plays.</summary>

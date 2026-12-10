@@ -9,7 +9,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Microsoft.Extensions.Logging;
+using CompletionBaseline = (System.Guid Epoch, long Sequence);
+using ConfirmedCompletionEvidence = (System.DateTime CompletedAtUtc, System.Guid Epoch, long Sequence);
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 
@@ -146,6 +149,8 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         Request,
         Dismissal,
         Watched,
+        DatedWatch,
+        ConfirmedWatch,
         Impression,
         RequestIntent,
     }
@@ -203,6 +208,9 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
     /// <summary>Gets the test synchronization hook immediately before atomic training-view selection.</summary>
     internal Action? BeforeTrainingSnapshotSelection { get; init; }
+
+    /// <summary>Gets the durable native completion source used to capture request-time watermarks.</summary>
+    internal IWatchHistoryService? CompletionHistory { get; init; }
 
     /// <summary>Gets the test handoff hook before coherent serving snapshot selection.</summary>
     internal Action? BeforeDismissalSnapshotSelection { get; init; }
@@ -839,12 +847,12 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 // A bounded identity ledger cannot prove recovery after losing identities.
                 // Keep training fail-closed rather than clearing on mere queue drainage.
                 _untrackedRejection = true;
-                _untrackedWatchOrdering |= receipt.Key.Kind == ReceiptKind.Watched;
+                _untrackedWatchOrdering |= receipt.Key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch;
                 continue;
             }
 
             _rejectedReceipts[receipt.Key] = RetainedReceiptTime(receipt);
-            if (receipt.Key.Kind == ReceiptKind.Watched)
+            if (receipt.Key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
             {
                 RetainRejectedWatchTime(receipt);
             }
@@ -924,7 +932,8 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             ObjectDisposedException.ThrowIf(_disposed, this);
         }
 
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new PredictionPayload(item, generatedAt, item.KnownPeople?.ToArray()), JsonOptions);
+        var baseline = key.Kind is ReceiptKind.Request or ReceiptKind.RequestIntent ? CompletionHistory?.CaptureCompletionBaseline(key.Title.User) : null;
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new PredictionPayload(item, generatedAt, item.KnownPeople?.ToArray(), baseline is { } watermark ? new(watermark.Epoch, watermark.Sequence) : null), JsonOptions);
         var hash = Convert.ToHexString(SHA256.HashData(bytes));
         lock (_writerGate)
         {
@@ -949,7 +958,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 Interlocked.Increment(ref _servingRevision);
             }
 
-            return new Receipt(key, acquired, bytes, hash, ticket, key.Kind == ReceiptKind.Impression ? new ReceiptProcessing() : null) { Journal = journal };
+            return new Receipt(key, acquired, bytes, hash, ticket, key.Kind == ReceiptKind.Impression ? new ReceiptProcessing() : null) { Journal = journal, Baseline = baseline };
         }
         catch
         {
@@ -1083,7 +1092,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         payload.Item.KnownPeople = payload.KnownPeople?.ToArray();
         return receipt.Key.Kind == ReceiptKind.Impression
             ? RecordImpressionsCore(receipt.Key.Title.User, [payload.Item], payload.GeneratedAt, receipt.Acquired, [receipt])
-            : RecordReceiptActionCore(receipt, payload.Item, payload.GeneratedAt);
+            : RecordReceiptActionCore(receipt with { Baseline = payload.Baseline is { } baseline ? (baseline.Epoch, baseline.Sequence) : null }, payload.Item, payload.GeneratedAt);
     }
 
     private bool RecordReceiptActionCore(Receipt receipt, DiscoveryRecommendation? item, DateTime? generatedAt)
@@ -1098,7 +1107,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             }
         }
 
-        return RecordActionCore(receipt.Key.Title.User, receipt.Key.Title.TmdbId, receipt.Key.Title.MediaType, receipt.Key.Kind == ReceiptKind.Request, item, generatedAt, new ActionTiming(receipt.Acquired, outcomeAt, receipt.RecoveryTicket?.AdmissionEpoch ?? Guid.Empty, receipt.RecoveryTicket?.AdmissionOrder ?? 0));
+        return RecordActionCore(receipt.Key.Title.User, receipt.Key.Title.TmdbId, receipt.Key.Title.MediaType, receipt.Key.Kind == ReceiptKind.Request, item, generatedAt, new ActionTiming(receipt.Acquired, outcomeAt, receipt.RecoveryTicket?.AdmissionEpoch ?? Guid.Empty, receipt.RecoveryTicket?.AdmissionOrder ?? 0, receipt.Baseline));
     }
 
     private DateTime RetainedReceiptTime(Receipt receipt)
@@ -1123,7 +1132,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         foreach (var receipt in receipts)
         {
             var key = receipt.Key;
-            if (key.Kind == ReceiptKind.Watched)
+            if (key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
             {
                 if (!_pendingWatchTimes.TryGetValue(key.Title, out var times))
                 {
@@ -1145,7 +1154,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         => _pendingRequests.ContainsKey(title) || _rejectedReceipts.ContainsKey(new ReceiptKey(title, ReceiptKind.Request));
 
     private TitleKey[] PendingRequestDependencies(Receipt[] receipts)
-        => receipts.Where(receipt => receipt.Key.Kind == ReceiptKind.Watched)
+        => receipts.Where(receipt => receipt.Key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
             .Select(receipt => receipt.Key.Title).Where(HasPendingRequest).Distinct().ToArray();
 
     private bool HasUndurableDependency(PendingWrite write)
@@ -1274,6 +1283,14 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         {
             if (saved)
             {
+                foreach (var receipt in write.Receipts)
+                {
+                    if (receipt.Processing is { } processing && receipt.Key.Kind is ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
+                    {
+                        processing.CompletionProcessed = true;
+                    }
+                }
+
                 if (ReferenceEquals(_priorityRecoveryOwner, write))
                 {
                     // The owner survives dequeue and failed writes. Only the
@@ -1417,7 +1434,9 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         }
 
         _rejectedReceipts.Remove(receipt.Key);
-        if (receipt.Key.Kind == ReceiptKind.Watched && _rejectedWatchTimes.Remove(receipt.Key.Title, out var watchTimes))
+        if (receipt.Key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch
+            && !_rejectedReceipts.Keys.Any(key => key.Title == receipt.Key.Title && key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
+            && _rejectedWatchTimes.Remove(receipt.Key.Title, out var watchTimes))
         {
             _rejectedWatchTimeCount -= watchTimes.Count;
         }
@@ -1431,7 +1450,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     private void RetirePendingAction(Receipt receipt)
     {
         var key = receipt.Key;
-        if (key.Kind == ReceiptKind.Watched && _pendingWatchTimes.TryGetValue(key.Title, out var times))
+        if (key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch && _pendingWatchTimes.TryGetValue(key.Title, out var times))
         {
             var remaining = times.GetValueOrDefault(receipt.Acquired) - 1;
             if (remaining <= 0)
@@ -1471,6 +1490,18 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         var title = receipt.Key.Title;
         var entry = Volatile.Read(ref _memoryCache)?.FirstOrDefault(user => user.UserId == title.User)?.Entries
             .FirstOrDefault(entry => entry.TmdbId == title.TmdbId && entry.MediaType == title.MediaType);
+        if (receipt.Key.Kind == ReceiptKind.ConfirmedWatch)
+        {
+            return receipt.Processing?.CompletionProcessed == true || (receipt.Completion is { } completion && entry is not null
+                && ((entry.ObservedCompletionAtUtc == completion.CompletedAtUtc && entry.ObservedCompletionEpoch == completion.Epoch && entry.ObservedCompletionSequence == completion.Sequence)
+                    || (entry.HasProvenPostRequestPlayback && entry.CompletionEpoch == completion.Epoch && entry.CompletionSequence <= completion.Sequence)));
+        }
+
+        if (receipt.Key.Kind == ReceiptKind.DatedWatch)
+        {
+            return receipt.Processing?.CompletionProcessed == true || (receipt.Key.PlaybackAt.HasValue && entry?.ObservedCompletionAtUtc == receipt.Key.PlaybackAt);
+        }
+
         if (CoversDurableDismissal(receipt.Key, entry, rejectedAt))
         {
             // Permanent dismissal is an idempotent outcome. Its covering durable
@@ -1534,13 +1565,13 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
     private void PromoteDependentWrites(PendingWrite completed)
     {
-        if (_disposed || !completed.Receipts.Any(receipt => receipt.Key.Kind is ReceiptKind.Request or ReceiptKind.Watched))
+        if (_disposed || !completed.Receipts.Any(receipt => receipt.Key.Kind is ReceiptKind.Request or ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch))
         {
             return;
         }
 
         var requests = completed.Receipts.Where(receipt => receipt.Key.Kind == ReceiptKind.Request).Select(receipt => receipt.Key.Title).ToHashSet();
-        var watches = completed.Receipts.Where(receipt => receipt.Key.Kind == ReceiptKind.Watched).Select(receipt => receipt.Key.Title).ToHashSet();
+        var watches = completed.Receipts.Where(receipt => receipt.Key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch).Select(receipt => receipt.Key.Title).ToHashSet();
         var count = _retryWrites.Count;
         for (var index = 0; index < count; index++)
         {
@@ -1599,6 +1630,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                     {
                         existing.ScoringFeatures = null;
                         existing.TitleMetadata = null;
+                        existing.PredictionOrigin = item.PredictionOrigin;
                         existing.ShownAtUtc = now;
                         modified = true;
                     }
@@ -1622,6 +1654,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                     // Exact card features already live in the recommendation cache and delivery evidence.
                     // An unseen generation is not training evidence and need not duplicate those features here.
                     ScoringFeatures = null,
+                    PredictionOrigin = item.PredictionOrigin,
                     ShownAtUtc = now,
                     KnownPeople = item.KnownPeople?.ToList()
                 };
@@ -1870,8 +1903,8 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         mediaType = NormalizeMediaType(mediaType);
         var key = new ReceiptKey(new TitleKey(userId, tmdbId, mediaType), ReceiptKind.Request);
         acquired = FirstRequestTime(key, acquired);
-        var receipt = new Receipt(key, acquired);
-        return RunWriteAsync(() => RecordActionCore(userId, tmdbId, mediaType, requested: true, item: null, generatedAtUtc: null, acquired), [receipt], observed: true, cancellationToken, canAdmit);
+        var receipt = new Receipt(key, acquired) { Baseline = CompletionHistory?.CaptureCompletionBaseline(userId) };
+        return RunWriteAsync(() => RecordReceiptActionCore(receipt, null, null), [receipt], observed: true, cancellationToken, canAdmit);
     }
 
     private DateTime FirstRequestTime(ReceiptKey key, DateTime acquired)
@@ -1898,7 +1931,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             acquired = FirstRequestTime(key, acquired);
         }
 
-        var receipt = snapshot is not null && generatedAtUtc.HasValue ? CapturePredictionReceipt(key, acquired, snapshot, generatedAtUtc.Value) : new Receipt(key, acquired);
+        var receipt = snapshot is not null && generatedAtUtc.HasValue ? CapturePredictionReceipt(key, acquired, snapshot, generatedAtUtc.Value) : new Receipt(key, acquired) { Baseline = requested ? CompletionHistory?.CaptureCompletionBaseline(userId) : null };
         var write = new PendingWrite(
             () => RecordReceiptActionCore(receipt, snapshot, generatedAtUtc),
             true,
@@ -2030,8 +2063,13 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             var userResult = GetOrCreateUserResult(data, userId, userName: null);
             var normalizedType = NormalizeMediaType(mediaType);
             var entry = GetOrCreateEntry(userResult, tmdbId, normalizedType);
+            var previousRequest = entry.RequestedAtUtc;
             UpdateActionPrediction(entry, item, generatedAtUtc, timing, requested);
             RecordActionTimestamp(entry, requested, timing.OutcomeAt);
+            if (requested && entry.RequestedAtUtc != previousRequest)
+            {
+                entry.RequestCompletionBaseline = timing.Baseline;
+            }
 
             return SaveInternal(data);
         }
@@ -2047,6 +2085,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         {
             entry.ScoringFeatures = null;
             entry.TitleMetadata = null;
+            entry.PredictionOrigin = null;
             if (!entry.RequestedAtUtc.HasValue && !entry.DismissedAtUtc.HasValue)
             {
                 entry.ShownAtUtc = timing.PredictionAt;
@@ -2105,6 +2144,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         entry.HasPopularityMetadata = item.HasPopularityMetadata;
         entry.Score = item.Score;
         entry.ScoringFeatures = item.ScoringFeatures?.Copy();
+        entry.PredictionOrigin = item.PredictionOrigin;
         entry.TitleMetadata = item.TitleMetadata;
         entry.ShownAtUtc = DateTimeNormalization.ToUtc(generatedAtUtc);
         entry.PredictionEvidenceAtUtc = acquired;
@@ -2208,11 +2248,170 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             {
                 entry.WasWatched = true;
                 entry.WatchedAtUtc = acquired;
+                // Membership-only compatibility receipts retain exclusion history, but cannot certify when playback occurred.
+                entry.WatchedConfirmedAtUtc = acquired;
                 modified = true;
             }
 
             return !modified || SaveInternal(data);
         }
+    }
+
+    /// <inheritdoc />
+    public void MarkWatched(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), DateTime> watchedItems)
+    {
+        ArgumentNullException.ThrowIfNull(watchedItems);
+        var acquired = ReceiptTimeProvider.GetUtcNow().UtcDateTime;
+        var snapshot = NormalizePlayback(watchedItems, acquired);
+        if (snapshot.Count == 0)
+        {
+            return;
+        }
+
+        var receipts = snapshot.Select(title => new Receipt(new ReceiptKey(new TitleKey(userId, title.Key.TmdbId, title.Key.MediaType), ReceiptKind.DatedWatch, title.Value), acquired) { Processing = new ReceiptProcessing() }).ToArray();
+        var write = new PendingWrite(() => MarkDatedWatchedCore(userId, snapshot, acquired), true, new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously), receipts, []);
+        if (!ExecuteSynchronousWrite(write))
+        {
+            throw new IOException("Could not persist watched feedback; its original operation remains pending.");
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<bool> MarkWatchedAsync(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), DateTime> watchedItems, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(watchedItems);
+        cancellationToken.ThrowIfCancellationRequested();
+        var acquired = ReceiptTimeProvider.GetUtcNow().UtcDateTime;
+        var snapshot = NormalizePlayback(watchedItems, acquired);
+        if (snapshot.Count == 0)
+        {
+            return Task.FromResult(true);
+        }
+
+        var receipts = snapshot.Select(title => new Receipt(new ReceiptKey(new TitleKey(userId, title.Key.TmdbId, title.Key.MediaType), ReceiptKind.DatedWatch, title.Value), acquired) { Processing = new ReceiptProcessing() }).ToArray();
+        return RunWriteAsync(() => MarkDatedWatchedCore(userId, snapshot, acquired), receipts, observed: true, cancellationToken);
+    }
+
+    private Dictionary<(int TmdbId, string MediaType), DateTime> NormalizePlayback(IReadOnlyDictionary<(int TmdbId, string MediaType), DateTime> items, DateTime reference)
+    {
+        var result = new Dictionary<(int TmdbId, string MediaType), DateTime>();
+        foreach (var (title, date) in items)
+        {
+            var played = DateTimeNormalization.ToUtc(date);
+            var key = (title.TmdbId, NormalizeMediaType(title.MediaType));
+            if (title.TmdbId > 0 && played > DateTime.UnixEpoch && played <= reference
+                && (!result.TryGetValue(key, out var previous) || played > previous))
+            {
+                result[key] = played;
+            }
+        }
+
+        return result;
+    }
+
+    private bool MarkDatedWatchedCore(Guid userId, Dictionary<(int TmdbId, string MediaType), DateTime> watchedItems, DateTime acquired, Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence>? evidence = null)
+    {
+        lock (_fileLock)
+        {
+            var data = LoadInternal();
+            if (_recoveryBlocked)
+            {
+                return false;
+            }
+
+            var user = data.FirstOrDefault(result => result.UserId == userId);
+            if (user is null)
+            {
+                return true;
+            }
+
+            var modified = false;
+            foreach (var entry in user.Entries)
+            {
+                if (entry.RequestedAtUtc is not { } request || !watchedItems.TryGetValue((entry.TmdbId, entry.MediaType), out var played)
+                    || played > acquired)
+                {
+                    continue;
+                }
+
+                var completion = evidence?.GetValueOrDefault((entry.TmdbId, entry.MediaType));
+                if (entry.ObservedCompletionAtUtc != played || entry.ObservedCompletionEpoch != completion?.Epoch || entry.ObservedCompletionSequence != completion?.Sequence)
+                {
+                    entry.ObservedCompletionAtUtc = played;
+                    entry.ObservedCompletionEpoch = completion?.Epoch;
+                    entry.ObservedCompletionSequence = completion?.Sequence;
+                    modified = true;
+                }
+
+                if (played <= request)
+                {
+                    continue;
+                }
+
+                if (evidence is not null && (completion is null || entry.RequestCompletionBaseline is not { } baseline
+                    || completion?.Epoch != baseline.Epoch || completion?.Sequence <= baseline.Sequence))
+                {
+                    continue;
+                }
+
+                if (entry.HasProvenPostRequestPlayback && (completion is null || completion?.Sequence >= entry.CompletionSequence))
+                {
+                    continue;
+                }
+
+                // Repair legacy chronology only from actual post-request playback; never clear exclusion history or receipt identities.
+                entry.WasWatched = true;
+                entry.WatchedAtUtc = played;
+                entry.ConfirmedPlaybackAtUtc = played;
+                entry.WatchedConfirmedAtUtc = acquired;
+                entry.CompletionEpoch = completion?.Epoch;
+                entry.CompletionSequence = completion?.Sequence;
+                modified = true;
+            }
+
+            return !modified || SaveInternal(data);
+        }
+    }
+
+    /// <inheritdoc />
+    public void MarkWatched(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence> watchedItems)
+    {
+        var acquired = ReceiptTimeProvider.GetUtcNow().UtcDateTime;
+        var evidence = NormalizeCompletions(watchedItems, acquired);
+        var dates = evidence.ToDictionary(pair => pair.Key, pair => pair.Value.CompletedAtUtc);
+        var receipts = evidence.Select(pair => new Receipt(new ReceiptKey(new TitleKey(userId, pair.Key.TmdbId, pair.Key.MediaType), ReceiptKind.ConfirmedWatch, pair.Value.CompletedAtUtc, pair.Value.Epoch, pair.Value.Sequence), acquired) { Completion = pair.Value, Processing = new ReceiptProcessing() }).ToArray();
+        var write = new PendingWrite(() => MarkDatedWatchedCore(userId, dates, acquired, evidence), true, new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously), receipts, []);
+        if (!ExecuteSynchronousWrite(write))
+        {
+            throw new IOException("Could not persist original completion evidence; fitting remains deferred.");
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<bool> MarkWatchedAsync(Guid userId, IReadOnlyDictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence> watchedItems, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var acquired = ReceiptTimeProvider.GetUtcNow().UtcDateTime;
+        var evidence = NormalizeCompletions(watchedItems, acquired);
+        var dates = evidence.ToDictionary(pair => pair.Key, pair => pair.Value.CompletedAtUtc);
+        var receipts = evidence.Select(pair => new Receipt(new ReceiptKey(new TitleKey(userId, pair.Key.TmdbId, pair.Key.MediaType), ReceiptKind.ConfirmedWatch, pair.Value.CompletedAtUtc, pair.Value.Epoch, pair.Value.Sequence), acquired) { Completion = pair.Value, Processing = new ReceiptProcessing() }).ToArray();
+        return RunWriteAsync(() => MarkDatedWatchedCore(userId, dates, acquired, evidence), receipts, observed: true, cancellationToken);
+    }
+
+    private Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence> NormalizeCompletions(IReadOnlyDictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence> items, DateTime reference)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        var result = new Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence>();
+        foreach (var (title, completion) in items)
+        {
+            if (title.TmdbId > 0 && completion.Epoch != Guid.Empty && completion.Sequence > 0
+                && completion.CompletedAtUtc.Kind == DateTimeKind.Utc && completion.CompletedAtUtc > DateTime.UnixEpoch && completion.CompletedAtUtc <= reference)
+            {
+                result[(title.TmdbId, NormalizeMediaType(title.MediaType))] = completion;
+            }
+        }
+
+        return result;
     }
 
     /// <inheritdoc />
@@ -2242,7 +2441,9 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         }
         while (snapshot is null);
 
-        return snapshot.Select(CloneResult).ToList().AsReadOnly();
+        var copies = snapshot.Select(CloneResult).ToList();
+        QualifyCompletionSource(copies);
+        return copies.AsReadOnly();
     }
 
     /// <inheritdoc />
@@ -2259,6 +2460,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         var identities = (copy.DismissedItems ?? []).OfType<DiscoveryDismissedItem>()
             .Concat(permanent.Keys.Select(key => new DiscoveryDismissedItem(key.TmdbId, key.MediaType))).Distinct().ToArray();
         copy.DismissedItems = identities.Length == 0 ? null : identities;
+        QualifyCompletionSource([copy]);
         return copy;
     }
 
@@ -2355,6 +2557,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 Score = e.Score,
                 ScoringFeatures = e.ScoringFeatures?.Copy(),
                 TitleMetadata = e.TitleMetadata,
+                PredictionOrigin = e.PredictionOrigin,
                 ImpressionAtUtc = e.ImpressionAtUtc,
                 PredictionEvidenceAtUtc = e.PredictionEvidenceAtUtc,
                 PredictionActionAtUtc = e.PredictionActionAtUtc,
@@ -2367,9 +2570,30 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 DismissedAtUtc = e.DismissedAtUtc,
                 RequestedAtUtc = e.RequestedAtUtc,
                 WasWatched = e.WasWatched,
-                WatchedAtUtc = e.WatchedAtUtc
+                WatchedAtUtc = e.WatchedAtUtc,
+                ConfirmedPlaybackAtUtc = e.ConfirmedPlaybackAtUtc,
+                WatchedConfirmedAtUtc = e.WatchedConfirmedAtUtc,
+                ObservedCompletionAtUtc = e.ObservedCompletionAtUtc,
+                ObservedCompletionEpoch = e.ObservedCompletionEpoch,
+                ObservedCompletionSequence = e.ObservedCompletionSequence,
+                RequestCompletionBaseline = e.RequestCompletionBaseline,
+                CompletionEpoch = e.CompletionEpoch,
+                CompletionSequence = e.CompletionSequence,
+                CompletionSourceCurrent = e.CompletionSourceCurrent
             }).ToList()
         };
+    }
+
+    private void QualifyCompletionSource(IReadOnlyList<DiscoveryFeedbackResult> results)
+    {
+        var epoch = CompletionHistory?.GetCompletionSourceEpoch();
+        foreach (var result in results)
+        {
+            foreach (var entry in result.Entries)
+            {
+                entry.CompletionSourceCurrent = epoch.HasValue && entry.CompletionEpoch == epoch;
+            }
+        }
     }
 
     /// <summary>
@@ -2725,18 +2949,24 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
     private readonly record struct TitleKey(Guid User, int TmdbId, string MediaType);
 
-    private readonly record struct ReceiptKey(TitleKey Title, ReceiptKind Kind);
+    private readonly record struct ReceiptKey(TitleKey Title, ReceiptKind Kind, DateTime? PlaybackAt = null, Guid? CompletionEpoch = null, long? CompletionSequence = null);
 
     private readonly record struct Receipt(ReceiptKey Key, DateTime Acquired, byte[]? Prediction = null, string? PredictionHash = null, DiscoveryFeedbackRecoveryJournal.Ticket? RecoveryTicket = null, ReceiptProcessing? Processing = null)
     {
         internal DiscoveryFeedbackRecoveryJournal? Journal { get; init; }
+
+        internal CompletionBaseline? Baseline { get; init; }
+
+        internal ConfirmedCompletionEvidence? Completion { get; init; }
     }
 
-    private readonly record struct ActionTiming(DateTime PredictionAt, DateTime OutcomeAt, Guid Epoch = default, long Order = 0);
+    private readonly record struct ActionTiming(DateTime PredictionAt, DateTime OutcomeAt, Guid Epoch = default, long Order = 0, CompletionBaseline? Baseline = null);
 
     private readonly record struct PredictionConfirmation(DateTime Acquired, bool Action, bool Requested, Guid Epoch, long Order);
 
-    private sealed record PredictionPayload(DiscoveryRecommendation Item, DateTime GeneratedAt, IReadOnlyList<string>? KnownPeople);
+    private sealed record PredictionPayload(DiscoveryRecommendation Item, DateTime GeneratedAt, IReadOnlyList<string>? KnownPeople, StoredCompletionBaseline? Baseline = null);
+
+    private sealed record StoredCompletionBaseline(Guid Epoch, long Sequence);
 
     private sealed record PredictionReplay(string Hash, DateTime Acquired, byte[]? Payload)
     {
@@ -2750,6 +2980,8 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     private sealed class ReceiptProcessing
     {
         internal bool OmittedByRetention { get; set; }
+
+        internal bool CompletionProcessed { get; set; }
     }
 
     internal sealed record PreparedRequest(Guid Id, bool PreviouslyUncertain, Guid Attempt = default);

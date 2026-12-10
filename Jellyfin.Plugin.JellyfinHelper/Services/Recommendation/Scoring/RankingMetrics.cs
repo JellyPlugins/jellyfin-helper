@@ -15,6 +15,9 @@ internal static class RankingMetrics
     /// <summary>Default relevance threshold. Training labels > this are considered "relevant" (user liked/watched).</summary>
     internal const double DefaultRelevanceThreshold = 0.5;
 
+    /// <summary>Tie-aware ranking policy, separate from feature derivation and acceptance reservation identities.</summary>
+    internal const int PolicyVersion = 3;
+
     /// <summary>
     ///     Computes Precision@K: the fraction of the top-K predicted items that are actually relevant.
     /// </summary>
@@ -37,11 +40,9 @@ internal static class RankingMetrics
         ValidateArrayLengths(predictedScores, labels);
 
         var effectiveK = Math.Min(k, predictedScores.Length);
-        var topKIndices = GetTopKIndices(predictedScores, effectiveK);
+        var relevantInTopK = ExpectedRelevantAtK(predictedScores, labels, effectiveK, relevanceThreshold);
 
-        var relevantInTopK = topKIndices.Count(idx => labels[idx] > relevanceThreshold);
-
-        return (double)relevantInTopK / effectiveK;
+        return relevantInTopK / effectiveK;
     }
 
     /// <summary>
@@ -80,11 +81,9 @@ internal static class RankingMetrics
         }
 
         var effectiveK = Math.Min(k, predictedScores.Length);
-        var topKIndices = GetTopKIndices(predictedScores, effectiveK);
+        var relevantInTopK = ExpectedRelevantAtK(predictedScores, labels, effectiveK, relevanceThreshold);
 
-        var relevantInTopK = topKIndices.Count(idx => labels[idx] > relevanceThreshold);
-
-        return (double)relevantInTopK / totalRelevant;
+        return relevantInTopK / totalRelevant;
     }
 
     /// <summary>
@@ -108,13 +107,22 @@ internal static class RankingMetrics
 
         var effectiveK = Math.Min(k, predictedScores.Length);
 
-        // DCG@K: sum of gains discounted by log position for the predicted ranking
-        var topKIndices = GetTopKIndices(predictedScores, effectiveK);
         var dcg = 0.0;
-        for (var rank = 0; rank < topKIndices.Length; rank++)
+        foreach (var (start, indices) in ScoreTieGroups(predictedScores))
         {
-            var gain = Math.Pow(2.0, labels[topKIndices[rank]]) - 1.0;
-            dcg += gain / Math.Log2(rank + 2.0); // rank+2 because rank is 0-based, log₂(1) = 0
+            if (start >= effectiveK)
+            {
+                break;
+            }
+
+            // Every item in a tied block has the same probability of occupying each slot,
+            // including when the block crosses K. Identity order is not discrimination.
+            var gains = indices.Select(index => Math.Pow(2.0, labels[index]) - 1.0).OrderBy(gain => gain).ToArray();
+            var meanGain = gains[0] + (gains.Sum(gain => gain - gains[0]) / gains.Length);
+            for (var rank = start; rank < Math.Min(start + indices.Length, effectiveK); rank++)
+            {
+                dcg += meanGain / Math.Log2(rank + 2.0);
+            }
         }
 
         // IDCG@K: ideal DCG with labels sorted descending (best possible ranking)
@@ -216,27 +224,31 @@ internal static class RankingMetrics
         }
     }
 
-    /// <summary>
-    ///     Returns the indices of the top-K elements by descending value. Uses a full sort of all indices (O(N log N)); sufficient for typical training set sizes.
-    /// </summary>
-    /// <param name="scores">The scores to rank.</param>
-    /// <param name="k">Number of top indices to return.</param>
-    /// <returns>Array of indices into <paramref name="scores"/> for the top-K elements, sorted by score descending.</returns>
-    private static int[] GetTopKIndices(double[] scores, int k)
+    private static double ExpectedRelevantAtK(double[] scores, double[] labels, int k, double threshold)
     {
-        // For small arrays or large K relative to N, full sort is fine
-        var indices = new int[scores.Length];
-        for (var i = 0; i < indices.Length; i++)
+        var relevant = 0.0;
+        foreach (var (start, indices) in ScoreTieGroups(scores))
         {
-            indices[i] = i;
+            if (start >= k)
+            {
+                break;
+            }
+
+            var slots = Math.Min(indices.Length, k - start);
+            relevant += (double)slots * indices.Count(index => labels[index] > threshold) / indices.Length;
         }
 
-        // Sort indices by score descending
-        Array.Sort(indices, (a, b) => scores[b].CompareTo(scores[a]));
+        return relevant;
+    }
 
-        // Return only top K
-        var topK = new int[k];
-        Array.Copy(indices, topK, k);
-        return topK;
+    private static IEnumerable<(int Start, int[] Indices)> ScoreTieGroups(double[] scores)
+    {
+        var start = 0;
+        foreach (var group in Enumerable.Range(0, scores.Length).GroupBy(index => scores[index]).OrderByDescending(group => group.Key))
+        {
+            var indices = group.ToArray();
+            yield return (start, indices);
+            start += indices.Length;
+        }
     }
 }

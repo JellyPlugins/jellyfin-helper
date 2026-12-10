@@ -516,7 +516,7 @@ internal static class TrainingDataBuilder
 
         return (profile, artifacts, new WatchedContentSets(sets.Genre, sets.People, sets.Studio, boxes)
         {
-            ContentFit = ContentFitProfile.Create(profile, ctx.Lookups.ItemTagsLookup.GetValueOrDefault, sourceCache: ctx.Lookups.ContentSources, metadataCutoff: beforeUtc),
+            ContentFit = ContentFitProfile.Create(profile, ctx.Lookups.ItemTagsLookup.GetValueOrDefault, sourceCache: ctx.Lookups.ContentSources, metadataCutoff: beforeUtc, referenceTimeUtc: predictionTime),
             CreditPreferences = credits,
             ProducerPreferences = ProducerPreferenceProfile.Create(profile, ctx.Lookups.ItemStudiosLookup, predictionTime),
             TypedPeopleLookup = ctx.Lookups.Credits.ToDictionary(pair => pair.Key, pair => credits.Keys(pair.Value.At(predictionTime))),
@@ -645,7 +645,7 @@ internal static class TrainingDataBuilder
         for (var index = 0; index < ctx.Examples.Count; index++)
         {
             var example = ctx.Examples[index];
-            if (example.IsObserved && example.Label > .5 && ctx.Choices.TryGetValue((example.UserId, example.ObservationId, example.GeneratedAtUtc), out var choice))
+            if (example.IsObserved && example.Label > .5 && ctx.Choices.TryGetValue((example.UserId, example.ObservationId, example.PredictionAtUtc ?? example.GeneratedAtUtc), out var choice))
             {
                 var attached = WithChoiceSource(example, choice, sources);
                 attached.Choice = choice.Copy();
@@ -670,7 +670,7 @@ internal static class TrainingDataBuilder
 
             var view = WithChoiceSource(observed, choice, sources);
             view.Features = choice.ChosenFeatures.Copy();
-            view.GeneratedAtUtc = choice.RecommendedAtUtc;
+            view.PredictionAtUtc = choice.RecommendedAtUtc;
             view.Choice = choice.Copy();
             RecommendationChoiceHistory.AddChoiceView(ctx.Examples, view, referenceTime);
         }
@@ -861,6 +861,8 @@ internal static class TrainingDataBuilder
         var predictionTime = DateTimeNormalization.ToUtc(prevResult.GeneratedAt);
         var isSeries = string.Equals(rec.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase);
         var outcome = ResolveRecommendationOutcome(rec.ItemId, isSeries, prevResult, userCtx);
+        var utilityProof = outcome.IsObserved && outcome.AtUtc > predictionTime && outcome.AtUtc <= predictionTime.AddDays(EngineConstants.RecommendationInfluenceWindowDays)
+            && prevResult.Recommendations.Any(offered => offered.ItemId == rec.ItemId);
         var observationId = TrainingExample.CreateTitleObservationId(prevResult.UserId, rec.ItemId, lookups.TmdbIds.GetValueOrDefault(rec.ItemId), isSeries);
         var isChoiceContrast = outcome.IsContrast && userCtx.FittingChoiceAlternatives?.Contains(observationId) == true;
         var sampleWeight = isChoiceContrast ? RecommendationChoiceBuilder.ContrastWeightBudget / userCtx.FittingChoiceAlternatives!.Count : 1.0;
@@ -871,13 +873,20 @@ internal static class TrainingDataBuilder
             {
                 Features = rec.ScoringFeatures.Copy(),
                 Label = outcome.Label,
-                GeneratedAtUtc = prevResult.GeneratedAt,
+                GeneratedAtUtc = outcome.IsObserved ? outcome.AtUtc ?? DateTime.UnixEpoch : predictionTime,
+                PredictionAtUtc = predictionTime,
+                OutcomeAtUtc = outcome.AtUtc,
+                CompletionProofVersion = outcome.AtUtc.HasValue ? 1 : 0,
+                CompletionEpoch = outcome.CompletionEpoch,
+                IsInferredRecommendationOutcome = utilityProof,
+                PredictionOrigin = PredictionOrigin.Library,
                 UserId = prevResult.UserId,
                 ObservationId = observationId,
                 ObservationAliases = [TrainingExample.CreateLibraryObservationId(prevResult.UserId, rec.ItemId)],
                 HasStableObservationId = true,
                 IsObserved = outcome.IsObserved,
                 IsContrastSample = isChoiceContrast,
+                IsInferredPlaylistContrast = isChoiceContrast,
                 SampleWeight = sampleWeight
             };
         }
@@ -984,13 +993,20 @@ internal static class TrainingDataBuilder
         {
             Features = features,
             Label = outcome.Label,
-            GeneratedAtUtc = prevResult.GeneratedAt,
+            GeneratedAtUtc = outcome.IsObserved ? outcome.AtUtc ?? DateTime.UnixEpoch : predictionTime,
+            PredictionAtUtc = predictionTime,
+            OutcomeAtUtc = outcome.AtUtc,
+            CompletionProofVersion = outcome.AtUtc.HasValue ? 1 : 0,
+            CompletionEpoch = outcome.CompletionEpoch,
+            IsInferredRecommendationOutcome = utilityProof,
+            PredictionOrigin = PredictionOrigin.Library,
             UserId = userProfile.UserId,
             ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, rec.ItemId, lookups.TmdbIds.GetValueOrDefault(rec.ItemId), isSeries),
             ObservationAliases = [TrainingExample.CreateLibraryObservationId(userProfile.UserId, rec.ItemId)],
             HasStableObservationId = true,
             IsObserved = outcome.IsObserved,
             IsContrastSample = isChoiceContrast,
+            IsInferredPlaylistContrast = isChoiceContrast,
             SampleWeight = sampleWeight
         };
     }
@@ -1028,10 +1044,10 @@ internal static class TrainingDataBuilder
             }
 
             var isRecommendationInfluenced = baseLabel > EngineConstants.AbandonedLabel
-                && watchedItemForRec?.LastPlayedDate is not null
-                && (watchedItemForRec.LastPlayedDate.Value - prevResult.GeneratedAt).TotalDays
+                && watchedItemForRec?.ConfirmedCompletion is { } completion
+                && (completion.CompletedAtUtc - prevResult.GeneratedAt).TotalDays
                     <= EngineConstants.RecommendationInfluenceWindowDays
-                && watchedItemForRec.LastPlayedDate.Value >= prevResult.GeneratedAt;
+                && completion.CompletedAtUtc > prevResult.GeneratedAt;
 
             return isRecommendationInfluenced
                 ? Math.Max(baseLabel, EngineConstants.RecommendationInfluencedLabel)
@@ -1048,13 +1064,17 @@ internal static class TrainingDataBuilder
         => rating is > 0 && double.IsFinite(rating.Value) ? Math.Clamp(rating.Value / 10.0, 0.0, 1.0) : null;
 
     /// <summary>Explicit title ratings win; episode ratings are averaged consistently with organic series feedback.</summary>
-    private static (double Label, bool IsObserved, bool IsContrast) ResolveRecommendationOutcome(Guid itemId, bool isSeries, RecommendationResult result, Phase1UserContext context)
+    private static (double Label, bool IsObserved, bool IsContrast, DateTime? AtUtc, Guid? CompletionEpoch) ResolveRecommendationOutcome(Guid itemId, bool isSeries, RecommendationResult result, Phase1UserContext context)
     {
         var wasWatched = context.WatchedIds.Contains(itemId) || (context.WatchedSeriesIds?.Contains(itemId) ?? false);
         context.WatchedItemLookup.TryGetValue(itemId, out var representative);
         var rating = NormalizeExplicitRating(representative?.UserRating);
+        var outcomeAt = TrainingFeatureComputer.SupportingOutcomeAtUtc(representative);
+        var epoch = representative?.ConfirmedCompletion?.Epoch;
         if (isSeries && context.SeriesEpisodeLookup.TryGetValue(itemId, out var episodes))
         {
+            outcomeAt = rating.HasValue ? outcomeAt : TrainingFeatureComputer.SeriesOutcomeAtUtc(episodes, null);
+            epoch = rating.HasValue ? epoch : episodes.Select(episode => episode.ConfirmedCompletion?.Epoch).FirstOrDefault(value => value.HasValue);
             rating ??= TrainingFeatureComputer.AverageExplicitRatings(episodes);
             // A newer partial play is not a completed or explicit outcome. It must not replace one.
             representative = episodes.Where(episode => HasReliableOutcome(episode, isSeries: false))
@@ -1065,7 +1085,7 @@ internal static class TrainingDataBuilder
 
         var observed = wasWatched && HasReliableOutcome(representative, isSeries);
         var label = ComputeRecommendationFeedbackLabel(wasWatched, isSeries, representative, result, ContentScoring.ComputeCompletionRatio(representative), rating);
-        return (label, observed, !wasWatched);
+        return (label, observed, !wasWatched, observed ? outcomeAt : null, observed && outcomeAt.HasValue ? epoch : null);
     }
 
     /// <summary>
@@ -1234,7 +1254,8 @@ internal static class TrainingDataBuilder
             return 0;
         }
 
-        var before = episodes.Select(episode => episode.LastPlayedDate).Max() ?? ctx.OrganicFallbackTimestamp;
+        var parentRating = userCtx.UserProfile.WatchedItems.FirstOrDefault(row => row.ItemId == seriesId)?.UserRating;
+        var before = TrainingFeatureComputer.SeriesOutcomeAtUtc(episodes, parentRating) ?? episodes.Select(episode => episode.LastPlayedDate).Max() ?? ctx.OrganicFallbackTimestamp;
         var history = HistoricalInputs(ctx, userCtx.UserProfile.UserId, before, ContentScoring.BuildSeriesExcludeSet(seriesId, userCtx.UserProfile));
         var artifacts = history.Artifacts;
         TrainingFeatureComputer.AddAggregatedSeriesExample(
@@ -1261,7 +1282,7 @@ internal static class TrainingDataBuilder
                 GenreStudioIdf = ctx.Lookups.GenreStudioIdf,
                 OrganicFallbackTimestamp = ctx.OrganicFallbackTimestamp,
                 SeriesAffinityContext = ctx.SeriesEpisodeCounts is not null ? ContentScoring.BuildSeriesAffinityContext(history.Profile, ctx.SeriesEpisodeCounts) : null,
-                ParentSeriesRating = userCtx.UserProfile.WatchedItems.FirstOrDefault(row => row.ItemId == seriesId)?.UserRating,
+                ParentSeriesRating = parentRating,
                 SeriesTmdbId = ctx.Lookups.TmdbIds.GetValueOrDefault(seriesId),
                 CollectionProgressionBoost = ComputeCollectionProgressionBoostWithCounts(ctx.Lookups.ItemBoxSetIdsLookup.GetValueOrDefault(seriesId) ?? [], history.Content.WatchedBoxSetCounts),
                 SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(
@@ -1286,7 +1307,7 @@ internal static class TrainingDataBuilder
         bool isSeries)
     {
         var excluded = isSeries ? ContentScoring.BuildSeriesExcludeSet(w.ItemId, userCtx.UserProfile) : new HashSet<Guid> { w.ItemId };
-        var predictionTime = DateTimeNormalization.ToUtc(w.LastPlayedDate ?? ctx.OrganicFallbackTimestamp);
+        var predictionTime = DateTimeNormalization.ToUtc(TrainingFeatureComputer.SupportingOutcomeAtUtc(w) ?? w.LastPlayedDate ?? ctx.OrganicFallbackTimestamp);
         // An undated current opinion has no historical prediction. Its candidate
         // metadata can be observed now without inventing an earlier favorite/watch
         // time or borrowing current personal history into the epoch context.
@@ -1407,7 +1428,12 @@ internal static class TrainingDataBuilder
         {
             Features = features,
             Label = label,
-            GeneratedAtUtc = w.LastPlayedDate ?? organicFallbackTimestamp,
+            GeneratedAtUtc = TrainingFeatureComputer.SupportingOutcomeAtUtc(w) ?? organicFallbackTimestamp,
+            PredictionAtUtc = predictionTime,
+            OutcomeAtUtc = TrainingFeatureComputer.SupportingOutcomeAtUtc(w),
+            CompletionProofVersion = TrainingFeatureComputer.SupportingOutcomeAtUtc(w).HasValue ? 1 : 0,
+            CompletionEpoch = w.ConfirmedCompletion?.Epoch,
+            PredictionOrigin = PredictionOrigin.Library,
             FeatureEvidenceAtUtc = metadataTime != predictionTime ? metadataTime : null,
             SampleWeight = 0.7,
             UserId = userProfile.UserId,
@@ -1549,6 +1575,8 @@ internal static class TrainingDataBuilder
                 Features = item.ScoringFeatures.Copy(),
                 Label = 0.0,
                 GeneratedAtUtc = result.GeneratedAt,
+                PredictionAtUtc = result.GeneratedAt,
+                PredictionOrigin = PredictionOrigin.Library,
                 SampleWeight = 0.5,
                 UserId = result.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(result.UserId, item.ItemId, ctx.Lookups.TmdbIds.GetValueOrDefault(item.ItemId), string.Equals(item.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase)),
@@ -1670,6 +1698,8 @@ internal static class TrainingDataBuilder
             Features = features,
             Label = 0.0,
             GeneratedAtUtc = predictionTime,
+            PredictionAtUtc = predictionTime,
+            PredictionOrigin = PredictionOrigin.Library,
             SampleWeight = 0.5,
             UserId = userProfile.UserId,
             ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, neg.ItemId, lookups.TmdbIds.GetValueOrDefault(neg.ItemId), isSeries),

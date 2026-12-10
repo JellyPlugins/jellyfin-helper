@@ -40,16 +40,21 @@ internal static class ExternalCandidateFeatureBuilder
         PreferenceBuilder.GenreExposureAnalysis genreExposure,
         UserWatchProfile? profile = null,
         IReadOnlyList<double>? featureMeans = null)
-        => Build(candidate, new Context
+    {
+        var referenceTimeUtc = profile?.CreditMetadataCutoffUtc ?? DateTime.UtcNow;
+        return Build(candidate, new Context
         {
             GenrePreferences = genrePreferences,
             PreferredPeople = preferredPeople,
             AverageYear = avgYear,
             GenreExposure = genreExposure,
-            User = PrepareUserContext(profile),
-            IsWeekend = TemporalFeatures.ResolveIsWeekend(profile ?? new UserWatchProfile()),
+            User = PrepareUserContext(profile, referenceTimeUtc),
+            ReferenceTimeUtc = referenceTimeUtc,
+            MetadataCutoffUtc = profile?.CreditMetadataCutoffUtc,
+            IsWeekend = TemporalFeatures.ResolveIsWeekend(profile ?? new UserWatchProfile(), referenceTimeUtc),
             FeatureMeans = featureMeans
         });
+    }
 
     /// <summary>Builds one vector from user metadata prepared once for the scoring pass.</summary>
     /// <param name="candidate">The actual external candidate metadata.</param>
@@ -96,7 +101,7 @@ internal static class ExternalCandidateFeatureBuilder
             CombinedCriticScore = candidate.HasRatingMetadata ? Math.Clamp(candidate.VoteAverage / 10.0, 0.0, 1.0) : 0.5,
             HasRatingMetadata = candidate.HasRatingMetadata,
             RecencyScore = !candidate.ReleaseDateFromYear && candidate.EffectiveReleaseDate is { } releaseDate && releaseDate != default
-                ? ContentScoring.ComputeRecencyScore(releaseDate)
+                ? ContentScoring.ComputeRecencyScore(releaseDate, context.ReferenceTimeUtc)
                 : .5,
             HasRecencyMetadata = !candidate.ReleaseDateFromYear && candidate.EffectiveReleaseDate is { } date && date != default,
             HasYearMetadata = (candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear) is >= 1 and <= 9999,
@@ -140,19 +145,19 @@ internal static class ExternalCandidateFeatureBuilder
         features.GenreDominanceRatio = dominanceRatio;
         features.GenreAffinityGap = affinityGap;
 
-        ApplyAvailableMetadata(features, candidate, userContext, context.WatchedCollections);
-        ApplyCreditMetadata(features, candidate, userContext, preferredPeople, genres);
-        userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences, candidate.TitleMetadata);
+        ApplyAvailableMetadata(features, candidate, userContext, context.WatchedCollections, context);
+        ApplyCreditMetadata(features, candidate, userContext, preferredPeople, genres, context.ReferenceTimeUtc);
+        userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences, CurrentMetadata(candidate, context));
         return features;
     }
 
-    private static void ApplyCreditMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlySet<string> preferredPeople, IReadOnlyList<string> genres)
+    private static void ApplyCreditMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlySet<string> preferredPeople, IReadOnlyList<string> genres, DateTime referenceTimeUtc)
     {
         if (candidate.Credits is { } credits)
         {
             var profile = userContext.CreditProfile;
             var preferences = profile is not null && profile.WatchedItems.Any(row => row.Credits is not null || row.SeriesCredits is not null)
-                ? CreditPreferenceProfile.Create(profile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits })
+                ? CreditPreferenceProfile.Create(profile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits }, referenceTimeUtc)
                 : CreditPreferenceProfile.Legacy(preferredPeople, credits);
             preferences.Apply(features, credits, genres, candidate.TitleMetadata, candidate.KnownKeywords);
         }
@@ -260,26 +265,28 @@ internal static class ExternalCandidateFeatureBuilder
 
     /// <summary>Prepares personal metadata once, using the same eligible rows and own tags as local training.</summary>
     /// <param name="profile">The current user's watch profile, or null for metadata-only scoring.</param>
+    /// <param name="referenceTimeUtc">One captured scoring-pass instant, or null to capture it here.</param>
     /// <returns>Detached lookup sets and cached engagement measurements.</returns>
-    internal static UserContext PrepareUserContext(UserWatchProfile? profile)
+    internal static UserContext PrepareUserContext(UserWatchProfile? profile, DateTime? referenceTimeUtc = null)
     {
-        var credits = profile is null ? null : CreditPreferenceProfile.Create(profile);
+        var reference = referenceTimeUtc ?? profile?.CreditMetadataCutoffUtc ?? DateTime.UtcNow;
+        var credits = profile is null ? null : CreditPreferenceProfile.Create(profile, referenceTimeUtc: reference);
         return new UserContext(
             profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildFranchisePreferenceVector(profile),
             profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : PreferenceBuilder.BuildTagPreferenceSet(profile, []),
-            profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : PreferenceBuilder.BuildStudioPreferenceSet(profile, []),
+            profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : ProducerEvidence.Preferences(profile, atUtc: profile.CreditMetadataCutoffUtc ?? reference, freshnessReferenceUtc: reference),
             profile is null ? null : ContentScoring.BuildGenreEngagementContext(profile))
         {
-            ContentFit = ContentFitProfile.Create(profile),
+            ContentFit = ContentFitProfile.Create(profile, referenceTimeUtc: reference),
             CreditProfile = profile,
             HasPeoplePreferences = credits?.HasPeoplePreferences == true,
             HasWriterPreferences = credits?.HasWriterPreferences == true,
-            Countries = profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildProductionCountryPreferenceVector(profile),
-            ProducerPreferences = profile is null ? ProducerPreferenceProfile.Empty : ProducerPreferenceProfile.Create(profile, null, profile.CreditMetadataCutoffUtc ?? DateTime.UtcNow)
+            Countries = profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildProductionCountryPreferenceVector(profile, reference),
+            ProducerPreferences = profile is null ? ProducerPreferenceProfile.Empty : ProducerPreferenceProfile.Create(profile, null, reference, profile.CreditMetadataCutoffUtc)
         };
     }
 
-    private static void ApplyAvailableMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlyDictionary<int, int>? watchedCollections)
+    private static void ApplyAvailableMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlyDictionary<int, int>? watchedCollections, Context context)
     {
         if (candidate.HasRatingMetadata)
         {
@@ -314,12 +321,12 @@ internal static class ExternalCandidateFeatureBuilder
             features.MarkExternalFeatureKnown(FeatureIndex.TagSimilarity);
         }
 
-        var producerMetadata = CurrentMetadata(candidate, DateTime.UtcNow);
+        var producerMetadata = CurrentMetadata(candidate, context);
         features.HasProducerMetadata = false;
-        if (ProducerEvidence.Keys(producerMetadata) is { } producers)
+        if (ProducerEvidence.Keys(producerMetadata, MetadataBoundary(context), context.ReferenceTimeUtc) is { } producers)
         {
             features.StudioMatch = producers.Any(userContext.Studios.Contains);
-            features.ProducerAffinity = userContext.ProducerPreferences.Affinity(producerMetadata, DateTime.UtcNow, ResolveGenres(candidate), candidate.KnownKeywords);
+            features.ProducerAffinity = userContext.ProducerPreferences.Affinity(producerMetadata, MetadataBoundary(context), ResolveGenres(candidate), candidate.KnownKeywords, context.ReferenceTimeUtc);
             features.HasProducerMetadata = features.ProducerAffinity.HasValue;
             if (features.HasProducerMetadata == true)
             {
@@ -327,35 +334,72 @@ internal static class ExternalCandidateFeatureBuilder
             }
         }
 
-        ApplySeriesLifecycle(features, candidate);
+        ApplySeriesLifecycle(features, candidate, context);
 
-        if (ProductionCountries(candidate) is { } countries)
+        if (ProductionCountries(candidate, context) is { } countries)
         {
             features.ProductionLocationAffinity = SimilarityComputer.ComputeProductionLocationAffinity(countries, userContext.Countries);
             features.MarkExternalFeatureKnown(FeatureIndex.ProductionLocationAffinity);
         }
     }
 
-    private static void ApplySeriesLifecycle(CandidateFeatures features, TmdbDiscoverItem candidate)
+    private static void ApplySeriesLifecycle(CandidateFeatures features, TmdbDiscoverItem candidate, Context context)
     {
-        if (features.IsSeries && ContentAffinityResolver.NormalizeSeriesLifecycle(CurrentMetadata(candidate, DateTime.UtcNow)?.SeriesLifecycle) is { } status)
+        if (features.IsSeries && ContentAffinityResolver.NormalizeSeriesLifecycle(CurrentMetadata(candidate, context)?.SeriesLifecycle) is { } status)
         {
             features.SeriesCompletability = EngineConstants.ComputeSeriesCompletability(true, status, hasEndDate: false);
             features.MarkExternalFeatureKnown(FeatureIndex.SeriesCompletability);
         }
     }
 
-    private static TitleMetadataSnapshot? CurrentMetadata(TmdbDiscoverItem candidate, DateTime now)
-        => candidate.TitleMetadata is { } supplied && supplied.TmdbId == candidate.Id && supplied.MediaType == candidate.MediaType
-            ? supplied.At(now, now.AddDays(-30))
-            : null;
-
-    private static string[]? ProductionCountries(TmdbDiscoverItem candidate)
+    internal static DateTime MetadataBoundary(Context context)
     {
-        var now = DateTime.UtcNow;
-        var metadata = CurrentMetadata(candidate, now);
+        var boundary = context.MetadataObservedThroughUtc ?? context.ReferenceTimeUtc;
+        if (context.MetadataCutoffUtc is { } cutoff && cutoff < boundary)
+        {
+            boundary = cutoff;
+        }
+
+        return context.User.CreditProfile?.CreditMetadataCutoffUtc is { } historical && historical < boundary ? historical : boundary;
+    }
+
+    internal static TitleMetadataSnapshot? CurrentMetadata(TmdbDiscoverItem candidate, Context context)
+    {
+        var supplied = candidate.TitleMetadata;
+        if (supplied is not null && (supplied.TmdbId != candidate.Id || supplied.MediaType != candidate.MediaType))
+        {
+            return null;
+        }
+
+        var oldest = context.ReferenceTimeUtc.AddDays(-30);
+        var boundary = MetadataBoundary(context);
+        var cutoff = boundary < context.ReferenceTimeUtc ? boundary : context.ReferenceTimeUtc;
+        var captured = context.MetadataAtReference is null ? supplied : context.MetadataAtReference.GetValueOrDefault((candidate.Id, candidate.MediaType));
+        var allowed = captured?.At(cutoff, oldest);
+        foreach (var observation in context.MetadataAcquisitions?.AsEnumerable() ?? Enumerable.Empty<TitleMetadataSnapshot>())
+        {
+            if (context.MetadataObservationScope is null || observation.ObservationScope != context.MetadataObservationScope
+                || observation.Source != "seerr" || observation.TmdbId != candidate.Id || observation.MediaType != candidate.MediaType
+                || observation.At(boundary, oldest) is not { } witnessed)
+            {
+                continue;
+            }
+
+            // Reconciliation creates detached projections with different field-time
+            // maps. Admit the original witnessed fields, not equality with that cache projection.
+            allowed = TitleMetadataMerger.WithSeerrObservation(witnessed, allowed, boundary, context.ReferenceTimeUtc);
+        }
+
+        return allowed;
+    }
+
+    private static string[]? ProductionCountries(TmdbDiscoverItem candidate, Context context)
+    {
+        var boundary = MetadataBoundary(context);
+        var now = boundary < context.ReferenceTimeUtc ? boundary : context.ReferenceTimeUtc;
+        var metadata = CurrentMetadata(candidate, context);
         var credits = candidate.Credits is { } captured && captured.TmdbId == candidate.Id && captured.MediaType == candidate.MediaType
-            ? captured.At(now, now.AddDays(-30))
+            ? captured.At(now, context.ReferenceTimeUtc.AddDays(-30))
             : null;
         var values = metadata?.ProductionCountries ?? credits?.ProductionCountries;
         // Malformed/non-country tokens cannot establish a confirmed nonmatch.
@@ -445,6 +489,24 @@ internal static class ExternalCandidateFeatureBuilder
     /// <summary>Inputs shared between pre-scoring and final scoring; only genre-derived values change after alias updates.</summary>
     internal sealed record Context
     {
+        /// <summary>Gets the captured UTC instant shared by every phase and replay of this scoring pass.</summary>
+        public DateTime ReferenceTimeUtc { get; init; } = DateTime.UtcNow;
+
+        /// <summary>Gets the bounded acquisition instant; absent proof retains the scoring-reference boundary.</summary>
+        public DateTime? MetadataObservedThroughUtc { get; init; }
+
+        /// <summary>Gets an authoritative historical cutoff, independent of both live clocks.</summary>
+        public DateTime? MetadataCutoffUtc { get; init; }
+
+        /// <summary>Gets the captured provider scope for witnessed same-pass observations.</summary>
+        public string? MetadataObservationScope { get; init; }
+
+        /// <summary>Gets immutable server-acquisition witnesses; cached timestamps cannot create these receipts.</summary>
+        public IReadOnlySet<TitleMetadataSnapshot>? MetadataAcquisitions { get; init; }
+
+        /// <summary>Gets the pass's detached initial metadata, before enrichment can replace or expire retained fields.</summary>
+        public IReadOnlyDictionary<(int TmdbId, string MediaType), TitleMetadataSnapshot?>? MetadataAtReference { get; init; }
+
         /// <summary>Gets canonical personal genre weights.</summary>
         public required Dictionary<string, double> GenrePreferences { get; init; }
 

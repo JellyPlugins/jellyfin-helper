@@ -2,7 +2,9 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using Jellyfin.Data;
 using Jellyfin.Data.Enums;
@@ -18,8 +20,10 @@ using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
+using CompletionBaseline = (System.Guid Epoch, long Sequence);
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 
@@ -39,6 +43,13 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
     private readonly IUserManager _userManager;
     private readonly ILinkedChildrenService? _linkedChildren;
     private readonly ConcurrentDictionary<Guid, MediaTargetSnapshot> _mediaTargets = new();
+    private readonly Lock _completionGate = new();
+    private readonly ISessionManager? _sessions;
+    private readonly string? _completionPath;
+    private readonly Dictionary<(Guid User, Guid Item, string Session), DateTime> _activeCompletions = [];
+    private CompletionState _completions = new(2, Guid.NewGuid(), 0, DateTime.UnixEpoch, []);
+    private CompletionState? _pendingCompletions;
+    private bool _completionCorrupt;
     private long _mediaTargetEpoch;
     private long _policyEpoch;
     private long _libraryEpoch;
@@ -54,6 +65,8 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
     /// <param name="pluginLog">The plugin log service.</param>
     /// <param name="logger">The logger instance.</param>
     /// <param name="linkedChildren">Optional authoritative Jellyfin collection membership service.</param>
+    /// <param name="sessionManager">Optional authenticated native playback-stop source.</param>
+    /// <param name="completionPath">Bounded completion journal, independent of metadata caches.</param>
     public WatchHistoryService(
         ILibraryManager libraryManager,
         IPluginConfigurationService configService,
@@ -61,7 +74,9 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         IUserDataManager userDataManager,
         IPluginLogService pluginLog,
         ILogger<WatchHistoryService> logger,
-        ILinkedChildrenService? linkedChildren = null)
+        ILinkedChildrenService? linkedChildren = null,
+        ISessionManager? sessionManager = null,
+        string? completionPath = null)
     {
         _libraryManager = libraryManager;
         _configService = configService;
@@ -70,6 +85,15 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         _pluginLog = pluginLog;
         _logger = logger;
         _linkedChildren = linkedChildren;
+        _sessions = sessionManager;
+        _completionPath = completionPath;
+        LoadCompletions();
+        if (_sessions is not null)
+        {
+            _sessions.PlaybackStart += OnCompletionPlaybackStart;
+            _sessions.PlaybackStopped += OnPlaybackStopped;
+        }
+
         _userDataManager.UserDataSaved += OnUserDataSaved;
         _userManager.OnUserUpdated += OnUserUpdated;
         _libraryManager.ItemAdded += OnLibraryChanged;
@@ -91,6 +115,239 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
 
     /// <summary>Gets or initializes a value indicating whether the registration factory enables authoritative Jellyfin access queries.</summary>
     internal bool UseUserAccessQueries { get; init; }
+
+    /// <summary>Gets or sets the server stop clock; tests inject it without changing persisted event times.</summary>
+    internal TimeProvider CompletionClock { get; set; } = TimeProvider.System;
+
+    /// <summary>Gets or sets atomic journal persistence; failed originals remain pending and unavailable.</summary>
+    internal Action<string, string> WriteCompletions { get; set; } = (path, text) => AtomicFile.WriteAllText(path, text);
+
+    /// <summary>Gets the bounded capture count; smaller isolated test limits cannot increase production storage.</summary>
+    internal int CompletionCapacity { get; init; } = 4096;
+
+    /// <inheritdoc />
+    public CompletionBaseline? CaptureCompletionBaseline(Guid userId)
+    {
+        var user = _userManager.GetUserById(userId);
+        if (user is null || user.Id != userId || IsDisabled(user))
+        {
+            return null;
+        }
+
+        lock (_completionGate)
+        {
+            if (!CompletionAvailable())
+            {
+                return null;
+            }
+
+            var now = CompletionClock.GetUtcNow().UtcDateTime;
+            if (now < _completions.HighWaterUtc || !PublishCompletions(_completions with { HighWaterUtc = now }))
+            {
+                return null;
+            }
+
+            return new(_completions.Epoch, _completions.Sequence);
+        }
+    }
+
+    /// <inheritdoc />
+    public Guid? GetCompletionSourceEpoch()
+    {
+        lock (_completionGate)
+        {
+            return PublishedCompletionAvailable() ? _completions.Epoch : null;
+        }
+    }
+
+    private void OnCompletionPlaybackStart(object? sender, PlaybackProgressEventArgs args)
+    {
+        var observedAt = CompletionClock.GetUtcNow().UtcDateTime;
+        if (args.Item is not (Movie or Episode) || args.Item.Id == Guid.Empty || string.IsNullOrWhiteSpace(args.PlaySessionId) || args.PlaySessionId.Length > 256)
+        {
+            return;
+        }
+
+        var users = (args.Users ?? []).Select(user => user.Id).Where(id => id != Guid.Empty).Distinct().Take(128)
+            .Where(id => _userManager.GetUserById(id) is { } user && user.Id == id && !IsDisabled(user)).ToArray();
+        lock (_completionGate)
+        {
+            if (!CompletionAvailable() || observedAt < _completions.HighWaterUtc)
+            {
+                return;
+            }
+
+            if (observedAt > CompletionClock.GetUtcNow().UtcDateTime)
+            {
+                PublishCompletions(_completions with { ClockFault = true, HighWaterUtc = observedAt });
+                return;
+            }
+
+            foreach (var user in users)
+            {
+                var key = (user, args.Item.Id, args.PlaySessionId);
+                if (_activeCompletions.Count < 1024 || _activeCompletions.ContainsKey(key))
+                {
+                    _activeCompletions.TryAdd(key, observedAt);
+                }
+            }
+        }
+    }
+
+    private void OnPlaybackStopped(object? sender, PlaybackStopEventArgs args)
+    {
+        var observedAt = CompletionClock.GetUtcNow().UtcDateTime;
+        var runtime = args.MediaInfo?.RunTimeTicks ?? args.Item?.RunTimeTicks;
+        if (args.Item is not (Movie or Episode) || args.Item.Id == Guid.Empty || string.IsNullOrWhiteSpace(args.PlaySessionId) || args.PlaySessionId.Length > 256)
+        {
+            return;
+        }
+
+        var users = (args.Users ?? []).Where(user => user.Id != Guid.Empty).Select(user => user.Id).Distinct()
+            .Where(id => _userManager.GetUserById(id) is { } user && user.Id == id && !IsDisabled(user)).Take(128).ToArray();
+        lock (_completionGate)
+        {
+            users = users.Where(user => _activeCompletions.Remove((user, args.Item.Id, args.PlaySessionId), out var startedAt) && startedAt <= observedAt).ToArray();
+            if (!CompletionAvailable() || observedAt < _completions.HighWaterUtc || _completions.Sequence > long.MaxValue - users.Length)
+            {
+                return;
+            }
+
+            if (observedAt > CompletionClock.GetUtcNow().UtcDateTime)
+            {
+                PublishCompletions(_completions with { ClockFault = true, HighWaterUtc = observedAt });
+                return;
+            }
+
+            if (users.Length == 0 || !args.PlayedToCompletion || args.PlaybackPositionTicks is not > 0 || runtime is not > 0
+                || (!string.IsNullOrWhiteSpace(args.MediaSourceId) && (!Guid.TryParse(args.MediaSourceId, out var version) || version != args.Item.Id) && args.MediaInfo?.RunTimeTicks is not > 0)
+                || (double)args.PlaybackPositionTicks.Value / runtime.Value < .9)
+            {
+                return;
+            }
+
+            var entries = _completions.Entries.ToDictionary(entry => (entry.User, entry.Item));
+            var sequence = _completions.Sequence;
+            foreach (var user in users)
+            {
+                entries[(user, args.Item.Id)] = new(user, args.Item.Id, observedAt, ++sequence, _completions.Epoch);
+            }
+
+            var retained = entries.Values.OrderByDescending(entry => entry.Sequence).Take(Math.Clamp(CompletionCapacity, 1, 4096)).ToArray();
+            PublishCompletions(new(2, _completions.Epoch, sequence, observedAt, retained));
+        }
+
+        InvalidateMediaTargets();
+    }
+
+    private bool CompletionAvailable()
+    {
+        if (_disposed || _completionCorrupt || _sessions is null || _completionPath is null
+            || (_pendingCompletions is not null && !PublishCompletions(_pendingCompletions)))
+        {
+            return false;
+        }
+
+        var now = CompletionClock.GetUtcNow().UtcDateTime;
+        if (now < _completions.HighWaterUtc)
+        {
+            if (!_completions.ClockFault)
+            {
+                PublishCompletions(_completions with { ClockFault = true });
+            }
+
+            return false;
+        }
+
+        // Old timestamps survive as exclusions, but cannot prove order against predictions made during rollback.
+        return !_completions.ClockFault || PublishCompletions(_completions with { Epoch = Guid.NewGuid(), Sequence = 0, ClockFault = false, HighWaterUtc = now });
+    }
+
+    private bool PublishedCompletionAvailable()
+    {
+        if (CompletionAvailable())
+        {
+            return true;
+        }
+
+        // Failure to publish a new stop must not erase older, already durable preference evidence.
+        return !_disposed && !_completionCorrupt && _sessions is not null && _completionPath is not null
+            && !_completions.ClockFault && _pendingCompletions?.ClockFault != true
+            && CompletionClock.GetUtcNow().UtcDateTime >= _completions.HighWaterUtc
+            && (_pendingCompletions is null || CompletionClock.GetUtcNow().UtcDateTime >= _pendingCompletions.HighWaterUtc);
+    }
+
+    private bool PublishCompletions(CompletionState state)
+    {
+        try
+        {
+            WriteCompletions(_completionPath!, JsonSerializer.Serialize(state, JsonDefaults.Options));
+            _completions = state;
+            _pendingCompletions = null;
+            return true;
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            _pendingCompletions = state;
+            _logger.LogWarning("Confirmed completion persistence is unavailable; chronology remains uncertified.");
+            return false;
+        }
+    }
+
+    private void LoadCompletions()
+    {
+        if (_completionPath is null || !File.Exists(_completionPath))
+        {
+            return;
+        }
+
+        try
+        {
+            if (new FileInfo(_completionPath).Length > 2 * 1024 * 1024)
+            {
+                throw new InvalidDataException("Completion journal exceeds its bound.");
+            }
+
+            var state = JsonSerializer.Deserialize<CompletionState>(File.ReadAllText(_completionPath), JsonDefaults.Options);
+            if (state is null || state.Version != 2 || state.Epoch == Guid.Empty || state.Sequence < 0 || state.Entries.Length > 4096
+                || state.HighWaterUtc.Kind != DateTimeKind.Utc || state.Entries.Any(entry => entry.User == Guid.Empty || entry.Item == Guid.Empty
+                    || entry.Sequence <= 0 || entry.Epoch == Guid.Empty || (entry.Epoch == state.Epoch && entry.Sequence > state.Sequence) || entry.CompletedAtUtc.Kind != DateTimeKind.Utc
+                    || entry.CompletedAtUtc <= DateTime.UnixEpoch || entry.CompletedAtUtc > state.HighWaterUtc)
+                || state.Entries.Select(entry => (entry.User, entry.Item)).Distinct().Count() != state.Entries.Length)
+            {
+                throw new InvalidDataException("Completion journal lacks valid source proof.");
+            }
+
+            _completions = state;
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            _completionCorrupt = true;
+            _logger.LogWarning("Confirmed completion journal is unavailable; existing evidence was preserved.");
+        }
+    }
+
+    private void ApplyCompletion(WatchedItemInfo row, Guid user)
+    {
+        lock (_completionGate)
+        {
+            if (!PublishedCompletionAvailable() || CompletionClock.GetUtcNow().UtcDateTime < _completions.HighWaterUtc)
+            {
+                return;
+            }
+
+            var completion = _completions.Entries.FirstOrDefault(entry => entry.User == user && entry.Item == row.ItemId);
+            if (completion is not null)
+            {
+                row.ConfirmedCompletedAtUtc = completion.CompletedAtUtc;
+                if (completion.Epoch == _completions.Epoch)
+                {
+                    row.CompletionEpoch = completion.Epoch;
+                    row.CompletionSequence = completion.Sequence;
+                }
+            }
+        }
+    }
 
     /// <inheritdoc />
     public UserWatchProfile? GetUserWatchProfile(Guid userId)
@@ -163,7 +420,23 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        _disposed = true;
+        lock (_completionGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _activeCompletions.Clear();
+        }
+
+        if (_sessions is not null)
+        {
+            _sessions.PlaybackStart -= OnCompletionPlaybackStart;
+            _sessions.PlaybackStopped -= OnPlaybackStopped;
+        }
+
         Interlocked.Increment(ref _policyEpoch);
         Interlocked.Increment(ref _libraryEpoch);
         _userDataManager.UserDataSaved -= OnUserDataSaved;
@@ -703,6 +976,8 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
                 .Select(person => person.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
         };
 
+        ApplyCompletion(watchedItem, profile.UserId);
+
         if (item is Episode && seriesCredits is not null)
         {
             var combinedBilling = seriesCredits.People().ToArray();
@@ -1179,4 +1454,8 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
     }
 
     private sealed record MediaTargetSnapshot(double? Share, long Epoch, DateOnly Day, int? MaximumRating, string ExcludedLibraries);
+
+    private sealed record CompletionRecord(Guid User, Guid Item, DateTime CompletedAtUtc, long Sequence, Guid Epoch);
+
+    private sealed record CompletionState(int Version, Guid Epoch, long Sequence, DateTime HighWaterUtc, CompletionRecord[] Entries, bool ClockFault = false);
 }

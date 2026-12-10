@@ -11,6 +11,83 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
     private static readonly DateTime Now = DateTime.UtcNow;
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChoiceFallbackReservesHomogeneousExternalLossEvidenceOutsideItsChoiceRows(bool differentUser)
+    {
+        var user = Guid.NewGuid();
+        var externalUser = differentUser ? Guid.NewGuid() : user;
+        var calibration = Rows(user, 24).Concat(ExternalPositiveRows(externalUser, good: true)).ToArray();
+        var acceptance = Rows(user, 24).Concat(ExternalPositiveRows(externalUser, good: true)).ToArray();
+        var reserved = new HashSet<Guid>();
+        var models = new AdmissionModels(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(features =>
+        {
+            if (!features.IsExternalCandidate) return features.GenreSimilarity > .5 ? .9 : .1;
+            if (features.CombinedCriticScore == 0) Assert.NotEmpty(reserved);
+            return features.CombinedCriticScore == 0 ? .1 : .85;
+        }));
+        var good = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0);
+        Assert.True(good.Accepted);
+        foreach (var row in acceptance.Where(row => row.Features.IsExternalCandidate)) row.Features.CombinedCriticScore = 0;
+        var bad = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.False(bad.Accepted);
+        Assert.True(bad.Utility.IsChoiceRanking);
+        Assert.True(bad.Utility.LowerHeuristicImprovement > 0);
+        Assert.Equal("RejectedChoiceDomainRegression", bad.Reason);
+        Assert.Equal(good.Candidate, bad.Candidate);
+        Assert.Equal(30, reserved.Count);
+        Assert.Equal(reserved.Order(), bad.ExaminedObservationIds.Order());
+        Assert.All(acceptance, row => Assert.Contains(row.ObservationId, reserved));
+        Assert.All(acceptance.Where(row => row.Choice is not null).SelectMany(row => row.Choice!.Alternatives), alternative => Assert.DoesNotContain(alternative.ObservationId, reserved));
+        Assert.All(acceptance, row => Assert.Equal(.85, row.Label));
+    }
+
+    [Fact]
+    public void ChoiceCalibrationCannotBypassPositiveOnlyExternalLossSafety()
+    {
+        var user = Guid.NewGuid();
+        var calibration = Rows(user, 24).Concat(ExternalPositiveRows(Guid.NewGuid(), good: false)).ToArray();
+        var reservations = 0;
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, Rows(user, 24),
+            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(features => features.IsExternalCandidate ? .1 : features.GenreSimilarity > .5 ? .9 : .1)), Now, .75, 0,
+            _ => { reservations++; return null; });
+        Assert.False(decision.Accepted);
+        Assert.Equal("CalibrationDomainRegression", decision.Reason);
+        Assert.Equal(0, reservations);
+        Assert.Empty(decision.ExaminedObservationIds);
+    }
+
+    [Fact]
+    public void ChoiceSourceLossUsesActualChosenSnapshotAndNeverAlternativePseudoLabels()
+    {
+        var user = Guid.NewGuid();
+        var calibration = Rows(user, 24);
+        var acceptance = Rows(user, 24);
+        foreach (var row in calibration.Take(6).Concat(acceptance.Take(6)))
+        {
+            row.Choice!.ChosenFeatures.IsExternalCandidate = true;
+            row.Choice.ChosenFeatures.CombinedCriticScore = 0;
+        }
+
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance,
+            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(features => features.IsExternalCandidate ? .1 : features.GenreSimilarity > .5 ? .9 : .1)), Now, .75, 0);
+        Assert.False(decision.Accepted);
+        Assert.Equal("CalibrationDomainRegression", decision.Reason);
+        Assert.All(calibration.Concat(acceptance), row => Assert.False(row.Features.IsExternalCandidate));
+        Assert.All(calibration.Concat(acceptance), row => Assert.Equal(.85, row.Label));
+        Assert.Empty(decision.ExaminedObservationIds);
+    }
+
+    private static TrainingExample[] ExternalPositiveRows(Guid user, bool good)
+        => Enumerable.Range(0, 6).Select(_ => new TrainingExample
+        {
+            UserId = user, ObservationId = Guid.NewGuid(), HasStableObservationId = true, IsObserved = true,
+            PredictionOrigin = PredictionOrigin.SeerrPersonal, Label = .85, GeneratedAtUtc = Now,
+            Features = new CandidateFeatures { IsExternalCandidate = true, CombinedCriticScore = good ? 1 : 0 }
+        }).ToArray();
+
+    [Theory]
     [InlineData(.6)]
     [InlineData(.1)]
     public void RawReplayAndCurrentViewsCannotCalibrateAgainstAnObsoletePositiveRating(double latestLabel)

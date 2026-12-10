@@ -1611,6 +1611,7 @@ public sealed class NeuralScoringStrategyTests : IDisposable
         var features = GenerateExamples(12).Select(example => example.Features).ToArray();
         var trainedExpected = features.Select(feature => trained.ScoreWithExplanation(feature).FinalScore).ToArray();
         var untrainedExpected = features.Select(feature => untrained.ScoreWithExplanation(feature).FinalScore).ToArray();
+        var trainedParameters = trained.CaptureTrainingCheckpoint();
 
         // Thread-local buffers outlive a strategy; alternating models must not reuse activations.
         for (var iteration = 0; iteration < 24; iteration++)
@@ -1618,7 +1619,7 @@ public sealed class NeuralScoringStrategyTests : IDisposable
             var index = iteration % features.Length;
             Assert.Equal(trainedExpected[index], trained.Score(features[index]));
             Assert.Equal(untrainedExpected[index], untrained.ScoreVector(features[index].ToVector()));
-            Assert.Equal(trainedExpected[index], trained.ScoreVector(features[index].ToVector()));
+            Assert.Equal(trainedExpected[index], trained.ScoreVector(features[index].ToModelVector(trainedParameters.ImputationMeans, trainedParameters.ModelInputPolicyVersion)));
             Assert.Equal(untrainedExpected[index], untrained.Score(features[index]));
         }
     }

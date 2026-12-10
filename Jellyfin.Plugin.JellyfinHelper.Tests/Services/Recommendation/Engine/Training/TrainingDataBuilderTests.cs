@@ -14,6 +14,30 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Tr
 /// </summary>
 public sealed class TrainingDataBuilderTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UndatedRecommendedOpinionCannotBorrowTheRecommendationClock(bool rated)
+    {
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var prediction = DateTime.UtcNow.AddDays(-1);
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo
+        {
+            ItemId = item, ItemType = "Movie", IsFavorite = !rated, UserRating = rated ? 9 : null
+        }] };
+        var result = new RecommendationResult { UserId = user, GeneratedAt = prediction,
+            Recommendations = { new RecommendedItem { ItemId = item, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .7 } } } };
+        var example = Assert.Single(TrainingDataBuilder.BuildExamples([result], new Collection<UserWatchProfile> { profile }, TestContext.Current.CancellationToken).Examples);
+        Assert.True(example.IsObserved);
+        Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
+        Assert.Null(example.OutcomeAtUtc);
+        Assert.Equal(prediction, example.PredictionAtUtc);
+        Assert.Equal(PredictionOrigin.Library, example.PredictionOrigin);
+        Assert.Equal(prediction, result.GeneratedAt);
+        Assert.Equal(.7, result.Recommendations[0].ScoringFeatures!.GenreSimilarity);
+    }
+
     [Fact]
     public void BuildExamples_ObservedSignalsAreDeterministicWithoutFabricatedCrossUserNegatives()
     {
@@ -550,7 +574,13 @@ public sealed class TrainingDataBuilderTests
                         ShownAtUtc = Anchor,
                         RequestedAtUtc = Anchor.AddDays(1),
                         WasWatched = true,
-                        WatchedAtUtc = Anchor.AddDays(2)
+                        WatchedAtUtc = Anchor.AddDays(2),
+                        ConfirmedPlaybackAtUtc = Anchor.AddDays(2),
+                        WatchedConfirmedAtUtc = Anchor.AddDays(3),
+                        CompletionEpoch = user,
+                        CompletionSequence = 1,
+                        RequestCompletionBaseline = (user, 0L),
+                        CompletionSourceCurrent = true
                     }
                 }
             }

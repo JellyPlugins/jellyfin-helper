@@ -172,7 +172,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IUserDataManager>(),
             sp.GetRequiredService<IPluginLogService>(),
             sp.GetRequiredService<ILogger<WatchHistoryService>>(),
-            sp.GetService<ILinkedChildrenService>())
+            sp.GetService<ILinkedChildrenService>(),
+            sp.GetRequiredService<MediaBrowser.Controller.Session.ISessionManager>(),
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "confirmed-completions-v2.json"))
         {
             TitleMetadataCache = sp.GetRequiredService<TitleMetadataCache>(),
             VirtualItems = sp.GetRequiredService<VirtualItemDetector>(),
@@ -309,7 +311,10 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         });
         serviceCollection.AddSingleton<IRecommendationPlaylistService, RecommendationPlaylistService>();
         serviceCollection.AddSingleton<DiscoveryCacheService>();
-        serviceCollection.AddSingleton<IDiscoveryFeedbackStore, DiscoveryFeedbackStore>();
+        serviceCollection.AddSingleton<IDiscoveryFeedbackStore>(sp => new DiscoveryFeedbackStore(sp.GetRequiredService<IPluginLogService>(), sp.GetRequiredService<ILogger<DiscoveryFeedbackStore>>())
+        {
+            CompletionHistory = sp.GetRequiredService<IWatchHistoryService>()
+        });
         serviceCollection.AddSingleton<VirtualItemDetector>();
         serviceCollection.AddSingleton(sp => new SupplementaryTitleMetadataService(
             sp.GetRequiredService<IArrIntegrationService>(),
@@ -397,7 +402,10 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         var dataPath = Plugin.Instance?.DataFolderPath;
         return new RecommendationChoiceHistory(
             serviceProvider.GetRequiredService<IFileSystem>(),
-            string.IsNullOrEmpty(dataPath) ? null : Path.Join(dataPath, "recommendation-choice-history-v1.json"));
+            string.IsNullOrEmpty(dataPath) ? null : Path.Join(dataPath, "recommendation-choice-history-v1.json"))
+        {
+            CompletionSourceEpoch = () => serviceProvider.GetRequiredService<IWatchHistoryService>().GetCompletionSourceEpoch()
+        };
     }
 
     /// <summary>

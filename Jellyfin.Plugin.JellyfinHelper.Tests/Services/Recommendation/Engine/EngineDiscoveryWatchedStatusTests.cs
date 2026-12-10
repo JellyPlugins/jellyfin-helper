@@ -13,6 +13,7 @@ using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using Moq;
 using Xunit;
+using CompletionEvidence = (System.DateTime CompletedAtUtc, System.Guid Epoch, long Sequence);
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
@@ -21,6 +22,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public sealed class EngineDiscoveryWatchedStatusTests
 {
+    private static readonly Guid CompletionSource = Guid.NewGuid();
     private static readonly IReadOnlyList<RecommendationResult> NoPreviousResults =
         new List<RecommendationResult>();
 
@@ -32,15 +34,15 @@ public sealed class EngineDiscoveryWatchedStatusTests
         var user = Guid.NewGuid();
         var movie = Guid.NewGuid();
         harness.FeedbackStore.Setup(store => store.LoadAll()).Returns([MakeRequestedNotWatched(user, 550, "movie")]);
-        harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
         WireLibraryItems(harness, [MakeMovieWithTmdb(movie, 550)]);
         harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile
         {
-            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = movie, ItemType = "Movie", Played = true }]
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = movie, ItemType = "Movie", Played = true, LastPlayedDate = DateTime.UtcNow.AddHours(-1), ConfirmedCompletedAtUtc = DateTime.UtcNow.AddHours(-2), CompletionEpoch = CompletionSource, CompletionSequence = 1 }]
         }]);
         Assert.False(engine.TrainStrategy([new RecommendationResult { UserId = user, Recommendations = [new RecommendedItem { ItemId = movie }] }], cancellationToken: TestContext.Current.CancellationToken));
         harness.LibraryManager.Verify(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.IncludeItemTypes.Length == 1)), Times.Never);
-        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Once);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     private static Movie MakeMovieWithTmdb(Guid id, int tmdbId)
@@ -69,7 +71,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
             UserId = user,
             WatchedItems = new Collection<WatchedItemInfo>(items.Select(item => new WatchedItemInfo
             {
-                ItemId = item.Id, ItemType = item is Series ? "Series" : "Movie", Played = true
+                ItemId = item.Id, ItemType = item is Series ? "Series" : "Movie", Played = true, LastPlayedDate = DateTime.UtcNow.AddHours(-1), ConfirmedCompletedAtUtc = DateTime.UtcNow.AddHours(-2), CompletionEpoch = CompletionSource, CompletionSequence = 1
             }).ToList())
         };
         harness.FeedbackStore.Setup(store => store.LoadAll()).Returns([MakeRequestedNotWatched(user, 550, "movie")]);
@@ -78,7 +80,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
         Assert.False(engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken));
         var expected = (550, "movie");
         harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user,
-            It.Is<IReadOnlySet<(int TmdbId, string MediaType)>>(keys => keys.Count == 1 && keys.Contains(expected)),
+            It.Is<IReadOnlyDictionary<(int TmdbId, string MediaType), CompletionEvidence>>(keys => keys.Count == 1 && keys.ContainsKey(expected)),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -96,16 +98,16 @@ public sealed class EngineDiscoveryWatchedStatusTests
         harness.FeedbackStore.Setup(store => store.LoadAll()).Returns(() =>
             ready && !otherReceiptMissing ? [feedback] : throw new IOException("confirmed receipt not durable"));
         harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(feedback);
-        harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()))
+        harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()))
             .Callback(() => ready = true).ReturnsAsync(true);
         WireLibraryItems(harness, [MakeMovieWithTmdb(movie, 550)]);
         harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile
         {
-            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = movie, ItemType = "Movie", Played = true }]
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = movie, ItemType = "Movie", Played = true, LastPlayedDate = DateTime.UtcNow.AddHours(-1), ConfirmedCompletedAtUtc = DateTime.UtcNow.AddHours(-2), CompletionEpoch = CompletionSource, CompletionSequence = 1 }]
         }]);
         Assert.False(engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken));
         Assert.True(ready);
-        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Once);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Once);
         harness.FeedbackStore.Verify(store => store.LoadAll(), Times.Exactly(2));
         harness.PluginLog.Verify(log => log.LogInfo(It.IsAny<string>(), It.Is<string>(message => message.Contains("Training deferred")), It.IsAny<Microsoft.Extensions.Logging.ILogger>()), otherReceiptMissing ? Times.Once() : Times.Never());
     }
@@ -143,7 +145,8 @@ public sealed class EngineDiscoveryWatchedStatusTests
                 {
                     TmdbId = tmdbId,
                     MediaType = mediaType,
-                    RequestedAtUtc = DateTime.UtcNow,
+                    RequestedAtUtc = DateTime.UtcNow.AddDays(-5),
+                    RequestCompletionBaseline = (CompletionSource, 0L),
                     WasWatched = false
                 }
             }
@@ -171,7 +174,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
             UserName = "requester",
             WatchedItems = new Collection<WatchedItemInfo>
             {
-                new() { ItemId = itemId, Name = "Discovered Film", ItemType = "Movie", Played = true, PlayCount = 1 }
+                new() { ItemId = itemId, Name = "Discovered Film", ItemType = "Movie", Played = true, PlayCount = 1, LastPlayedDate = DateTime.UtcNow.AddHours(-1), ConfirmedCompletedAtUtc = DateTime.UtcNow.AddHours(-2), CompletionEpoch = CompletionSource, CompletionSequence = 1 }
             }
         };
         harness.WatchHistory.Setup(w => w.GetAllUserWatchProfiles())
@@ -183,7 +186,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
         harness.FeedbackStore.Verify(
             f => f.MarkWatchedAsync(
                 userId,
-                It.Is<IReadOnlySet<(int TmdbId, string MediaType)>>(s => s.Contains(expected)),
+                It.Is<IReadOnlyDictionary<(int TmdbId, string MediaType), CompletionEvidence>>(s => s.ContainsKey(expected) && s[expected].CompletedAtUtc == profile.WatchedItems[0].ConfirmedCompletedAtUtc),
                 It.IsAny<CancellationToken>()),
             Times.Once);
     }
@@ -214,7 +217,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
         harness.Engine.TrainStrategy(NoPreviousResults, incremental: false, CancellationToken.None);
 
         harness.FeedbackStore.Verify(
-            store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Never);
+            store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]
@@ -231,7 +234,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
 
         harness.Engine.TrainStrategy(NoPreviousResults, incremental: false, CancellationToken.None);
 
-        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Never);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -242,12 +245,95 @@ public sealed class EngineDiscoveryWatchedStatusTests
         var series = Guid.NewGuid();
         harness.FeedbackStore.Setup(store => store.LoadAll()).Returns([MakeRequestedNotWatched(user, 1399, "tv")]);
         WireLibraryItems(harness, [MakeSeriesWithTmdb(series, 1399)]);
-        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), SeriesId = series, ItemType = "Episode", Played = true }] }]);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), SeriesId = series, ItemType = "Episode", Played = true, LastPlayedDate = DateTime.UtcNow.AddHours(-1), ConfirmedCompletedAtUtc = DateTime.UtcNow.AddHours(-2), CompletionEpoch = CompletionSource, CompletionSequence = 1 }] }]);
 
         harness.Engine.TrainStrategy(NoPreviousResults, incremental: false, CancellationToken.None);
 
         var expected = (1399, "tv");
-        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlySet<(int TmdbId, string MediaType)>>(keys => keys.Contains(expected)), It.IsAny<CancellationToken>()), Times.Once);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlyDictionary<(int TmdbId, string MediaType), CompletionEvidence>>(keys => keys.ContainsKey(expected)), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public void UndatedPlayedMembershipRemainsExclusionOnlyWithoutCertifiedChronology()
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var movie = Guid.NewGuid();
+        harness.FeedbackStore.Setup(store => store.LoadAll()).Returns([MakeRequestedNotWatched(user, 550, "movie")]);
+        WireLibraryItems(harness, [MakeMovieWithTmdb(movie, 550)]);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [new WatchedItemInfo { ItemId = movie, ItemType = "Movie", Played = true }]
+        }]);
+        engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Never);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlySet<(int, string)>>(keys => keys.Contains(new ValueTuple<int, string>(550, "movie"))), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OldCompletedTitleWithNewPartialReplayCannotCertifyPostRequestCompletion(bool oldCompletionKnown)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jfh-completion-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var store = new DiscoveryFeedbackStore(Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.PluginLog.IPluginLogService>(), Mock.Of<Microsoft.Extensions.Logging.ILogger<DiscoveryFeedbackStore>>(), directory);
+            var harness = EngineTestFactory.Create();
+            using var engine = harness.Engine;
+            var user = Guid.NewGuid();
+            var movie = Guid.NewGuid();
+            store.RecordRequested(user, new DiscoveryRecommendation { TmdbId = 550, MediaType = "movie", PredictionOrigin = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.PredictionOrigin.SeerrPersonal,
+                ScoringFeatures = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures { GenreSimilarity = .7, IsExternalCandidate = true } }, DateTime.UtcNow.AddDays(-2));
+            var request = Assert.Single(store.LoadForUser(user)!.Entries).RequestedAtUtc;
+            var row = new WatchedItemInfo { ItemId = movie, ItemType = "Movie", Played = true, PlayCount = 2,
+                LastPlayedDate = DateTime.UtcNow, PlaybackPositionTicks = 10, RuntimeTicks = 100,
+                ConfirmedCompletedAtUtc = oldCompletionKnown ? DateTime.UtcNow.AddDays(-1) : null };
+            harness.FeedbackStore.Setup(feedback => feedback.LoadAll()).Returns(() => store.LoadAll());
+            harness.FeedbackStore.Setup(feedback => feedback.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()))
+                .Returns((Guid id, IReadOnlySet<(int, string)> keys, CancellationToken token) => store.MarkWatchedAsync(id, keys, token));
+            harness.FeedbackStore.Setup(feedback => feedback.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()))
+                .Returns((Guid id, IReadOnlyDictionary<(int, string), CompletionEvidence> keys, CancellationToken token) => store.MarkWatchedAsync(id, keys, token));
+            WireLibraryItems(harness, [MakeMovieWithTmdb(movie, 550)]);
+            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [row] }]);
+            engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken);
+            var saved = Assert.Single(store.LoadForUser(user)!.Entries);
+            Assert.True(saved.WasWatched);
+            Assert.Equal(request, saved.RequestedAtUtc);
+            Assert.True(row.LastPlayedDate >= request);
+            Assert.Null(saved.ConfirmedPlaybackAtUtc);
+            Assert.Contains((550, "movie"), store.GetRequestedItems(user));
+            var example = Assert.Single(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training.DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples(store.LoadAll(), new Dictionary<Guid, UserWatchProfile>(), null, null, TestContext.Current.CancellationToken).Examples);
+            Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.EngineConstants.DiscoveryRequestedLabel, example.Label);
+            Assert.Equal(request, example.GeneratedAtUtc);
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SeriesReconciliationKeepsLatestConfirmedPlayedDateAndIgnoresNewerPartialEpisode()
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var series = Guid.NewGuid();
+        var played = DateTime.UtcNow.AddDays(-10);
+        harness.FeedbackStore.Setup(store => store.LoadAll()).Returns([MakeRequestedNotWatched(user, 1399, "tv")]);
+        WireLibraryItems(harness, [MakeSeriesWithTmdb(series, 1399)]);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile
+        {
+            UserId = user, WatchedItems = [
+                new WatchedItemInfo { ItemId = Guid.NewGuid(), SeriesId = series, ItemType = "Episode", Played = true, LastPlayedDate = played.AddDays(-1), ConfirmedCompletedAtUtc = played.AddDays(-1), CompletionEpoch = CompletionSource, CompletionSequence = 1 },
+                new WatchedItemInfo { ItemId = Guid.NewGuid(), SeriesId = series, ItemType = "Episode", Played = true, LastPlayedDate = played, ConfirmedCompletedAtUtc = played, CompletionEpoch = CompletionSource, CompletionSequence = 2 },
+                new WatchedItemInfo { ItemId = Guid.NewGuid(), SeriesId = series, ItemType = "Episode", Played = false, PlaybackPositionTicks = 10, LastPlayedDate = DateTime.UtcNow.AddHours(-1) }
+            ]
+        }]);
+        engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlyDictionary<(int, string), CompletionEvidence>>(keys => keys.Count == 1 && keys[new ValueTuple<int, string>(1399, "tv")].CompletedAtUtc == played), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -281,7 +367,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
         harness.Engine.TrainStrategy(NoPreviousResults, incremental: false, CancellationToken.None);
 
         harness.FeedbackStore.Verify(
-            f => f.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()),
+            f => f.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
