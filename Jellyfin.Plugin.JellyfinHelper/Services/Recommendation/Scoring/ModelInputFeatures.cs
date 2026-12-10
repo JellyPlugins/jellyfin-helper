@@ -81,13 +81,31 @@ internal static class ModelInputFeatures
         buffer[(int)FeatureIndex.RecencyCriticInteraction] = buffer[(int)FeatureIndex.RecencyScore] * buffer[(int)FeatureIndex.CombinedCriticScore];
     }
 
-    internal static double[] FitImputation(IReadOnlyList<TrainingExample> examples, IReadOnlyList<int> fitting, double[]? prior, int modelInputPolicyVersion = 0)
+    internal static double[]? CopyCompatiblePrior(double[]? prior, int priorPolicyVersion, int modelInputPolicyVersion)
+    {
+        if (!IsSupportedPolicy(priorPolicyVersion) || !IsSupportedPolicy(modelInputPolicyVersion))
+        {
+            throw new ArgumentException("Unsupported model-input preprocessing policy.");
+        }
+
+        var copy = prior is null ? null : (double[])prior.Clone();
+        if (copy is { Length: FeatureCount } && priorPolicyVersion == 0 && modelInputPolicyVersion == CurrentPolicyVersion)
+        {
+            // Legacy popularity describes a different population, not missing local support.
+            copy[(int)FeatureIndex.PopularityScore] = CreateImputationDefaults()[(int)FeatureIndex.PopularityScore];
+        }
+
+        return copy;
+    }
+
+    internal static double[] FitImputation(IReadOnlyList<TrainingExample> examples, IReadOnlyList<int> fitting, double[]? prior, int modelInputPolicyVersion = 0, int? priorPolicyVersion = null)
     {
         if (!IsSupportedPolicy(modelInputPolicyVersion))
         {
             throw new ArgumentException("Unsupported model-input preprocessing policy.", nameof(modelInputPolicyVersion));
         }
 
+        prior = CopyCompatiblePrior(prior, priorPolicyVersion ?? modelInputPolicyVersion, modelInputPolicyVersion);
         var language = LanguageFeatureImputation.Fit(examples, fitting, prior) ?? prior;
         var credits = CreditFeatureImputation.Fit(examples, fitting, language) ?? language;
         var means = new double[FeatureCount];
@@ -98,11 +116,7 @@ internal static class ModelInputFeatures
 
         if (modelInputPolicyVersion == 1)
         {
-            var values = fitting.Order().Select(index => examples[index].Features)
-                .Where(features => !features.IsExternalCandidate && features.HasPopularityMetadata == true)
-                .Select(features => features.PopularityScore).Where(double.IsFinite).ToArray();
-            var index = (int)FeatureIndex.PopularityScore;
-            means[index] = values.Length > 0 ? values.Average() : prior is { Length: FeatureCount } && double.IsFinite(prior[index]) ? Math.Clamp(prior[index], 0, 1) : 0;
+            means[(int)FeatureIndex.PopularityScore] = FitPopularityMean(examples, fitting, prior);
         }
 
         if (fitting.Any(index => examples[index].Features.FeatureDerivationVersion >= 3))
@@ -123,6 +137,16 @@ internal static class ModelInputFeatures
         }
 
         return means;
+    }
+
+    private static double FitPopularityMean(IReadOnlyList<TrainingExample> examples, IReadOnlyList<int> fitting, double[]? prior)
+    {
+        var values = fitting.Order().Select(index => examples[index].Features)
+            .Where(features => !features.IsExternalCandidate && features.HasPopularityMetadata == true)
+            .Select(features => features.PopularityScore).Where(double.IsFinite).ToArray();
+        var index = (int)FeatureIndex.PopularityScore;
+        var fallback = prior is { Length: FeatureCount } && double.IsFinite(prior[index]) ? Math.Clamp(prior[index], 0, 1) : 0;
+        return values.Length > 0 ? values.Average() : fallback;
     }
 
     internal static void ApplyMissing(IReadOnlyList<TrainingExample> examples, double[][] vectors, double[] means, int modelInputPolicyVersion = 0)

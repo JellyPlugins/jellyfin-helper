@@ -1479,7 +1479,7 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         var file = new Mock<IFile>();
         file.Setup(f => f.Exists(weightsFile)).Returns(true);
         file.Setup(f => f.Exists(statePath)).Returns(false);
-        file.Setup(f => f.Delete(weightsFile)).Throws(new UnauthorizedAccessException("locked"));
+        file.Setup(f => f.Delete(weightsFile)).Throws(new UnauthorizedAccessException("locked " + weightsFile));
         file.Setup(f => f.GetLastWriteTimeUtc(weightsFile)).Returns(new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
         var fileSystem = new Mock<IFileSystem>();
         fileSystem.SetupGet(fs => fs.Directory).Returns(directory.Object);
@@ -1490,6 +1490,11 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         var evicted = registry.EvictStaleModels(new DateTime(2020, 6, 1, 0, 0, 0, DateTimeKind.Utc));
 
         Assert.Equal(0, evicted);
+        var warning = Assert.Single(_pluginLog.Invocations, invocation => invocation.Method.Name == nameof(IPluginLogService.LogWarning));
+        Assert.Null(warning.Arguments[2]);
+        var message = Assert.IsType<string>(warning.Arguments[1]);
+        Assert.DoesNotContain(weightsFile, message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_dataPath, message, StringComparison.Ordinal);
     }
 
     [Fact]

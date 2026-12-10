@@ -555,7 +555,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         bool wasWarm;
         lock (_syncRoot)
         {
-            imputationMeans = CopyOptional(_imputationMeans);
+            imputationMeans = ModelInputFeatures.CopyCompatiblePrior(_imputationMeans, _modelInputPolicyVersion, ModelInputFeatures.CurrentPolicyVersion);
             wasWarm = _hasTrainedWeights;
         }
 
@@ -573,6 +573,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         {
             _lastFinalCalibration = null;
             var initialPrediction = CapturePredictionSnapshot();
+            _imputationMeans = imputationMeans;
             _modelInputPolicyVersion = ModelInputFeatures.CurrentPolicyVersion;
             // Use a varying seed based on training generation to avoid always placing
             // the same examples in validation. Still deterministic per generation.
@@ -884,7 +885,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         var bestWeights = (double[])_weights.Clone();
         var bestBias = _bias;
         var initial = new ContextualMemberPredictor(baseline, calibration.GenrePenaltyFloor);
-        var initialLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration.Rows, initial, initial, calibration.ReferenceTime).Loss;
+        var initialLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration.Rows, initial, initial, calibration.ReferenceTime).CandidateLoss;
         var bestLoss = initialLoss;
         var finalLoss = initialLoss;
         var selectedEpoch = 0;
@@ -935,7 +936,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         }
 
         var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(data.Rows, new ContextualMemberPredictor(CapturePredictionSnapshot(), data.GenrePenaltyFloor), new ContextualMemberPredictor(baseline, data.GenrePenaltyFloor), data.ReferenceTime);
-        return (measured.Loss, measured.RankingSafe);
+        return (measured.CandidateLoss, measured.RankingSafe);
     }
 
     /// <summary>

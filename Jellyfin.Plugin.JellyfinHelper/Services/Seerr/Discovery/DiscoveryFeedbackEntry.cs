@@ -17,6 +17,7 @@ public sealed class DiscoveryFeedbackEntry
     public CandidateFeatures? ScoringFeatures { get; set; }
 
     /// <summary>Gets or sets the acquisition route captured from the server-owned delivered prediction.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public PredictionOrigin? PredictionOrigin { get; set; }
 
     /// <summary>Gets or sets immutable underlying metadata from the confirmed prediction, never a later provider refresh.</summary>
@@ -34,9 +35,11 @@ public sealed class DiscoveryFeedbackEntry
     public DateTime? PredictionActionAtUtc { get; set; }
 
     /// <summary>Gets or sets the durable receipt-order epoch that owns the prediction inputs.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? PredictionReceiptEpoch { get; set; }
 
     /// <summary>Gets or sets the admission order within that epoch; legacy absent order preserves first committed inputs.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? PredictionReceiptOrder { get; set; }
 
     /// <summary>Gets or sets the latest explicitly card-backed request that may supersede earlier dismissal or impression inputs.</summary>
@@ -139,24 +142,31 @@ public sealed class DiscoveryFeedbackEntry
     public DateTime? WatchedAtUtc { get; set; }
 
     /// <summary>Gets or sets actual dated Jellyfin playback evidence; legacy reconciliation times never populate it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTime? ConfirmedPlaybackAtUtc { get; set; }
 
     /// <summary>Gets or sets the reconciliation instant, separate from actual playback chronology.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTime? WatchedConfirmedAtUtc { get; set; }
 
     /// <summary>Gets or sets original received completion evidence even when request chronology cannot be certified.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTime? ObservedCompletionAtUtc { get; set; }
 
     /// <summary>Gets or sets the source epoch of the durably retained original completion receipt.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? ObservedCompletionEpoch { get; set; }
 
     /// <summary>Gets or sets the source order of that original receipt, not the request's classified outcome.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? ObservedCompletionSequence { get; set; }
 
     /// <summary>Gets or sets the completion source watermark captured before the owning request.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? RequestCompletionEpoch { get; set; }
 
     /// <summary>Gets or sets the durable completion sequence captured before the owning request.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? RequestCompletionSequence { get; set; }
 
     /// <summary>Gets or sets the detached watermark without serializing value-tuple fields as an empty JSON object.</summary>
@@ -175,9 +185,11 @@ public sealed class DiscoveryFeedbackEntry
     }
 
     /// <summary>Gets or sets the durable completion source epoch, absent on legacy receipts.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? CompletionEpoch { get; set; }
 
     /// <summary>Gets or sets the actual completion event order, never a cumulative play count.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? CompletionSequence { get; set; }
 
     /// <summary>Gets a value indicating whether playback is proven to follow the request and precede confirmation.</summary>

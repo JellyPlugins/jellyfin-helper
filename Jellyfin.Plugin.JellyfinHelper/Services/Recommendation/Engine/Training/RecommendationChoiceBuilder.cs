@@ -29,6 +29,7 @@ internal static class RecommendationChoiceBuilder
         var engaged = EngagedTitles(context.Profile, keys);
         var prepared = new Prepared(context, recorded, engaged);
         var choices = new Dictionary<Guid, RecommendationChoiceEvidence>();
+        var opportunities = new Dictionary<Guid, RecommendationChoiceEvidence>();
         var fitting = new HashSet<Guid>();
         var watched = context.Profile.WatchedItems.Where(item => IsCompletedChoice(item, recommendedAt, context.ReferenceTime))
             .GroupBy(keys.Get);
@@ -47,12 +48,13 @@ internal static class RecommendationChoiceBuilder
 
             if (captured.ForFitting)
             {
+                opportunities[group.Key] = captured.Evidence;
                 fitting.UnionWith(captured.Evidence.Alternatives.Select(alternative => alternative.ObservationId));
             }
         }
 
         return new Plan(choices, fitting.Where(id => !engaged.Contains(id)).Order()
-            .Take(FittingAlternativeLimit(recommendedAt, context.ReferenceTime)).ToHashSet());
+            .Take(FittingAlternativeLimit(recommendedAt, context.ReferenceTime)).ToHashSet()) { FittingOpportunities = opportunities };
     }
 
     internal static HashSet<Guid> EngagedTitles(UserWatchProfile profile, IReadOnlyDictionary<Guid, int> titleIds)
@@ -95,7 +97,7 @@ internal static class RecommendationChoiceBuilder
             return null;
         }
 
-        var selected = group.OrderBy(item => item.ConfirmedCompletedAtUtc).FirstOrDefault(item => AvailableAt(item, recommendedAt, prediction is not null).HasValue);
+        var selected = group.OrderBy(item => item.ConfirmedCompletedAtUtc ?? item.LastPlayedDate).FirstOrDefault(item => AvailableAt(item, recommendedAt, prediction is not null).HasValue);
         if (selected is null)
         {
             return null;
@@ -124,7 +126,7 @@ internal static class RecommendationChoiceBuilder
 
     private static RecommendationChoiceEvidence CaptureChoice(WatchedItemInfo selected, TrainingExample example, Dictionary<Guid, RecommendedItem> recorded, DateTime recommendedAt, ImmutableArray<RecommendationChoiceAlternative> alternatives)
     {
-        var chosenAt = selected.ConfirmedCompletion!.Value.CompletedAtUtc;
+        var chosenAt = selected.ConfirmedCompletion?.CompletedAtUtc ?? DateTimeNormalization.ToUtc(selected.LastPlayedDate!.Value);
         return new RecommendationChoiceEvidence
         {
             ChosenObservationId = example.ObservationId,
@@ -139,12 +141,14 @@ internal static class RecommendationChoiceBuilder
 
     private static bool IsCompletedChoice(WatchedItemInfo item, DateTime recommendationAt, DateTime referenceTime)
     {
-        if (item.ConfirmedCompletion is not { } completion || (string.Equals(item.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) && item.SeriesId.GetValueOrDefault() == Guid.Empty))
+        if ((string.Equals(item.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) && item.SeriesId.GetValueOrDefault() == Guid.Empty)
+            || (item.ConfirmedCompletion is null && (!item.Played || !item.LastPlayedDate.HasValue)))
         {
             return false;
         }
 
-        var playedAt = completion.CompletedAtUtc;
+        // A certificate always wins over a later resume. Scalar legacy state supports fitting only.
+        var playedAt = item.ConfirmedCompletion?.CompletedAtUtc ?? DateTimeNormalization.ToUtc(item.LastPlayedDate!.Value);
         return playedAt > recommendationAt && playedAt <= referenceTime
             && (playedAt - recommendationAt).TotalDays <= EngineConstants.RecommendationInfluenceWindowDays;
     }
@@ -166,6 +170,7 @@ internal static class RecommendationChoiceBuilder
 
     internal sealed record Plan(Dictionary<Guid, RecommendationChoiceEvidence> Choices, HashSet<Guid> FittingAlternatives)
     {
+        internal Dictionary<Guid, RecommendationChoiceEvidence> FittingOpportunities { get; init; } = [];
         internal static Plan Empty => new([], []);
     }
 

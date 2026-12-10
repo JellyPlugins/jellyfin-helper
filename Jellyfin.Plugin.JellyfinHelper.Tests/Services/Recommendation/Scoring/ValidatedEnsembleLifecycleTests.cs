@@ -59,14 +59,14 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var badFit = Examples(600, 24);
         foreach (var row in badFit) row.Label = .85 - row.Label;
         Assert.True(ensemble.TrainValidated(badFit, Examples(400, 25), true, TestContext.Current.CancellationToken));
-        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.False(ensemble.LastAdmission.Accepted);
         Assert.Equal(before, probes.Select(ensemble.Score).ToArray());
         Assert.Equal(beforeFile, File.ReadAllBytes(path));
 
         var homogeneous = Examples(400, 26);
         foreach (var row in homogeneous) row.Label = .85;
         Assert.True(ensemble.TrainValidated(Examples(600, 27), homogeneous, true, TestContext.Current.CancellationToken));
-        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.False(ensemble.LastAdmission.Accepted);
         Assert.Equal(before, probes.Select(ensemble.Score).ToArray());
         Assert.Equal(beforeFile, File.ReadAllBytes(path));
     }
@@ -82,7 +82,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var path = AcceptedModelStore.GetBundlePath(Path.Join(_directory, "replay-state.json"))!;
         var before = File.ReadAllBytes(path);
         Assert.False(ensemble.TrainValidated(fit, holdout, true, TestContext.Current.CancellationToken));
-        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.False(ensemble.LastAdmission.Accepted);
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
@@ -650,7 +650,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.Empty(ensemble.GetAcceptedObservationIds()!);
         ensemble.SetSharedPredictionProvider(() => null);
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
-        Assert.True(ensemble.LastAdmission!.Accepted);
+        Assert.True(ensemble.LastAdmission.Accepted);
     }
 
     [Fact]
@@ -1132,7 +1132,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
         ensemble.SetSharedPredictionProvider(() => null);
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
-        Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
+        Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission.Reason);
     }
 
     [Theory]
@@ -1186,7 +1186,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var fit = Examples(600, 361);
         var holdout = Examples(200, 362);
         foreach (var row in fit.Concat(holdout)) row.Features.CombinedCriticScore = row.Label;
-        if (operation != "promotion") foreach (var row in fit) row.Label = .85 - row.Label;
+        InvertFittingLabelsForWithdrawal(operation, fit);
         var before = store.Read()?.Revision ?? 0;
         ensemble.SetSharedPredictionProvider(() => { ensemble.Dispose(); return null; });
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
@@ -1367,7 +1367,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
             row.Features.CombinedCriticScore = row.Label;
         }
 
-        if (operation != "promotion") foreach (var row in fit) row.Label = .85 - row.Label;
+        InvertFittingLabelsForWithdrawal(operation, fit);
         var excluded = Examples(100, 553);
         foreach (var row in excluded)
         {
@@ -1412,6 +1412,17 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.Equal(ensemble.LastAdmission, assessment.Decision);
         using var restarted = Create(scope);
         Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+    }
+
+    private static void InvertFittingLabelsForWithdrawal(string operation, TrainingExample[] fit)
+    {
+        if (operation != "promotion")
+        {
+            foreach (var row in fit)
+            {
+                row.Label = .85 - row.Label;
+            }
+        }
     }
 
     [Fact]

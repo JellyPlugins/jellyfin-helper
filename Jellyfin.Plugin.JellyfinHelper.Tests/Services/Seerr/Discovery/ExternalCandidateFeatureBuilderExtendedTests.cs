@@ -68,7 +68,7 @@ public sealed class ExternalCandidateFeatureBuilderExtendedTests
         };
         if (kind.EndsWith("expiry", StringComparison.Ordinal))
         {
-            var offset = kind == "before-expiry" ? 1 : kind == "after-expiry" ? -1 : 0;
+            var offset = kind switch { "before-expiry" => 1, "after-expiry" => -1, _ => 0 };
             metadata = metadata with { FetchedAtUtc = reference.AddDays(-30).AddSeconds(offset) };
         }
         var profile = new UserWatchProfile

@@ -13,6 +13,86 @@ public sealed class RecommendationChoiceBuilderTests
     private static readonly DateTime Prediction = DateTime.UtcNow.AddDays(-3);
 
     [Fact]
+    public void ScalarLegacyPlayKeepsBoundedFittingOpportunityWithoutCompletionOrUtilityProof()
+    {
+        var user = Guid.NewGuid();
+        var chosen = Title(user, false);
+        var other = Title(user, false);
+        var watch = new WatchedItemInfo
+        {
+            ItemId = chosen, ItemType = "Movie", Played = true, PlayCount = 1,
+            LastPlayedDate = Prediction.AddDays(1), DateCreated = Prediction.AddDays(-10), Genres = ["Drama"]
+        };
+        var result = Result(user, Item(chosen, .2), Item(other, .9));
+        var examples = TrainingDataBuilder.BuildExamples([result], [Profile(user, watch)], TestContext.Current.CancellationToken).Examples;
+        var positive = Assert.Single(examples, row => row.IsObserved);
+        Assert.Equal(Prediction, positive.GeneratedAtUtc);
+        Assert.Null(positive.OutcomeAtUtc);
+        Assert.True(positive.HasUnknownOutcomeAge);
+        Assert.True(positive.ComputeEffectiveWeight() >= LearnedScoringStrategy.MinSampleWeight);
+        Assert.Equal(0, positive.CompletionProofVersion);
+        Assert.False(positive.HasRecommendationUtilityProof);
+        Assert.False(positive.IsInferredRecommendationOutcome);
+        Assert.Null(positive.Choice);
+        Assert.NotNull(positive.FittingOpportunity);
+        var contrast = Assert.Single(examples, row => row.IsContrastSample);
+        Assert.False(contrast.IsObserved);
+        Assert.True(contrast.IsInferredPlaylistContrast);
+        Assert.Equal(.25, contrast.SampleWeight);
+        Assert.Equal(Prediction, contrast.GeneratedAtUtc);
+        Assert.Equal(result.Recommendations[1].ScoringFeatures!.ToVector(), contrast.Features.ToVector());
+    }
+
+    [Fact]
+    public void UndatedCurrentOpinionFitsButCannotAuthorizeFreshOpportunity()
+    {
+        var user = Guid.NewGuid();
+        var chosen = Title(user, false);
+        var watch = new WatchedItemInfo { ItemId = chosen, ItemType = "Movie", UserRating = 9, Genres = ["Drama"] };
+        var result = Result(user, Item(chosen, .2), Item(Title(user, false), .9));
+        var examples = TrainingDataBuilder.BuildExamples([result], [Profile(user, watch)], TestContext.Current.CancellationToken).Examples;
+        var opinion = Assert.Single(examples, row => row.IsObserved);
+        Assert.Equal(.9, opinion.Label);
+        Assert.True(opinion.HasUnknownOutcomeAge);
+        Assert.InRange(opinion.ComputeEffectiveWeight(), .48, .5);
+        Assert.Equal(Prediction, opinion.GeneratedAtUtc);
+        Assert.Null(opinion.OutcomeAtUtc);
+        Assert.Null(opinion.Choice);
+        Assert.Null(opinion.FittingOpportunity);
+        Assert.False(opinion.HasRecommendationUtilityProof);
+        Assert.DoesNotContain(examples, row => row.IsContrastSample);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UndatedOrganicCurrentPreferenceKeepsItsLegacyUnknownFeatureBoundaryAndStillFits(bool played)
+    {
+        var user = Guid.NewGuid();
+        var title = Title(user, false);
+        var watch = new WatchedItemInfo
+        {
+            ItemId = title, ItemType = "Movie", Genres = ["Drama"], Played = played,
+            IsFavorite = !played, PlayCount = played ? 1 : 0
+        };
+        var profile = Profile(user, watch);
+        var examples = TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples;
+        var preference = Assert.Single(examples);
+        Assert.True(preference.IsObserved);
+        Assert.True(preference.Label > .5);
+        Assert.True(preference.HasUnknownOutcomeAge);
+        Assert.Equal(DateTime.UnixEpoch, preference.GeneratedAtUtc);
+        Assert.Null(preference.OutcomeAtUtc);
+        Assert.True(preference.ComputeEffectiveWeight() >= LearnedScoringStrategy.MinSampleWeight);
+        Assert.Single(TrainingMath.FilterEffectiveExamples(examples, DateTime.UtcNow, LearnedScoringStrategy.MinSampleWeight));
+        Assert.Equal(0, preference.CompletionProofVersion);
+        Assert.False(preference.HasRecommendationUtilityProof);
+        Assert.Null(preference.Choice);
+        Assert.Null(preference.FittingOpportunity);
+        Assert.Null(watch.LastPlayedDate);
+    }
+
+    [Fact]
     public void OldCompletionWithNewPartialReplayCannotCreateChoiceContrastOrInfluenceBoost()
     {
         var user = Guid.NewGuid();

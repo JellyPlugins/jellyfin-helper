@@ -9,7 +9,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 /// <summary>Assessment only; rejecting it leaves the incumbent selection and its files untouched.</summary>
 internal sealed record AdmissionDecision(bool Accepted, string Reason, AdmissionMixture Candidate, AdmissionEvidence Evidence, AdmissionUtility Utility)
 {
-    private IReadOnlyList<Guid> _examinedObservationIds = Array.Empty<Guid>();
+    private readonly IReadOnlyList<Guid> _examinedObservationIds = Array.Empty<Guid>();
 
     /// <summary>Gets the separate calibration-only serving trace; it cannot turn a failed admission into independent approval.</summary>
     public ProvisionalServingAssessment? ProvisionalServing { get; init; }

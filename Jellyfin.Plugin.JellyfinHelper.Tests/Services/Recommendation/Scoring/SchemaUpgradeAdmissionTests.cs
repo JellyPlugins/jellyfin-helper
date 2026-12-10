@@ -686,7 +686,7 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             var snapshot = tracked.CapturePredictionSnapshot();
             var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, new LearnedScoringStrategy.ContextualMemberPredictor(snapshot, .1), baseline, ReferenceTime);
             Assert.True(measured.RankingSafe);
-            measurements.Add((epoch, measured.Loss, TrainingMath.ValidationLoss(calibration, tracked, ReferenceTime, .01, double.NaN), snapshot));
+            measurements.Add((epoch, measured.CandidateLoss, TrainingMath.ValidationLoss(calibration, tracked, ReferenceTime, .01, double.NaN), snapshot));
         }
 
         Measure(0);
@@ -775,7 +775,7 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         var baseline = strategy.CapturePredictionSnapshot();
         Assert.True(ungated.Train(fit));
         var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, ungated, baseline, ReferenceTime);
-        Assert.True(measured.Loss < measured.BaselineLoss);
+        Assert.True(measured.CandidateLoss < measured.BaselineLoss);
         Assert.True(measured.RankingEligible);
         Assert.False(measured.RankingSafe);
         Assert.True(strategy.TrainWithCalibration(fit, calibration, ReferenceTime));
@@ -862,6 +862,89 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             Assert.NotNull(strategy.GetFinalCalibrationResult());
             Assert.False(strategy.TrainWithCalibration(fit, calibration, clock.AddSeconds(1)));
         }
+    }
+
+    [Theory]
+    [InlineData(false, 0, false, 0)]
+    [InlineData(false, 1, false, .8)]
+    [InlineData(false, 0, true, .2)]
+    [InlineData(true, 0, false, 0)]
+    [InlineData(true, 1, false, .8)]
+    [InlineData(true, 0, true, .2)]
+    public void PublicRefitUsesCompatiblePopularityPriorAndMatchingCurrentNormalization(bool neural, int priorPolicy, bool localFitting, double expected)
+    {
+        var fitting = CurrentRows(30, 4);
+        foreach (var (row, index) in fitting.Select((row, index) => (row, index)))
+        {
+            var measuredSupport = index % 2 == 0 ? 0 : .4;
+            row.Features.IsExternalCandidate = !localFitting;
+            row.Features.HasPopularityMetadata = true;
+            row.Features.PopularityScore = localFitting ? measuredSupport : .9;
+            row.Features.MarkExternalFeatureKnown(FeatureIndex.PopularityScore);
+        }
+
+        var originals = fitting.Select(row => JsonSerializer.Serialize(row.Features)).ToArray();
+        var heldOut = CurrentRows(30, 4);
+        foreach (var row in heldOut) { row.Features.HasPopularityMetadata = true; row.Features.PopularityScore = 1; }
+        if (neural)
+        {
+            using var seed = new NeuralScoringStrategy();
+            var initial = seed.CaptureTrainingCheckpoint();
+            initial.ModelInputPolicyVersion = priorPolicy;
+            initial.ImputationMeans = Enumerable.Repeat(.8, CandidateFeatures.FeatureCount).ToArray();
+            using var incumbent = NeuralScoringStrategy.FromParameters(initial)!;
+            using var challenger = incumbent.CreateChallenger()!;
+            var frozen = incumbent.CapturePredictionSnapshot()!;
+            var before = JsonSerializer.Serialize(incumbent.CaptureTrainingCheckpoint());
+            var score = frozen.Score(fitting[0].Features);
+            Assert.True(challenger.Train(fitting, heldOut));
+            var fitted = challenger.CaptureTrainingCheckpoint();
+            Assert.Equal(1, fitted.ModelInputPolicyVersion);
+            Assert.Equal(expected, fitted.ImputationMeans![16], 12);
+            var vectors = fitting.Select(row => row.Features.ToModelVector(fitted.ImputationMeans, 1)).ToArray();
+            var (means, deviations) = LearnedScoringStrategy.ComputeFeatureStatistics(vectors);
+            Assert.Equal(means, fitted.FeatureMeans);
+            Assert.Equal(deviations, fitted.FeatureStdDevs);
+            Assert.Equal(before, JsonSerializer.Serialize(incumbent.CaptureTrainingCheckpoint()));
+            Assert.Equal(score, frozen.Score(fitting[0].Features));
+        }
+        else
+        {
+            var initial = new LearnedScoringStrategy.WeightsData
+            {
+                Version = 6, TrainingGeneration = 1, Weights = new double[CandidateFeatures.FeatureCount], Bias = .3,
+                ModelInputPolicyVersion = priorPolicy, ImputationMeans = Enumerable.Repeat(.8, CandidateFeatures.FeatureCount).ToArray()
+            };
+            var incumbent = LearnedScoringStrategy.FromAcceptedParameters(initial);
+            var frozen = incumbent.CapturePredictionSnapshot();
+            var challenger = incumbent.CreateChallenger();
+            var before = JsonSerializer.Serialize(frozen.ExportParameters());
+            var score = frozen.Score(fitting[0].Features);
+            Assert.True(challenger.Train(fitting, heldOut));
+            var fitted = challenger.CapturePredictionSnapshot().ExportParameters();
+            Assert.Equal(1, fitted.ModelInputPolicyVersion);
+            Assert.Equal(expected, fitted.ImputationMeans![16], 12);
+            var vectors = fitting.Select(row => row.Features.ToModelVector(fitted.ImputationMeans, 1)).ToArray();
+            var (means, deviations) = LearnedScoringStrategy.ComputeFeatureStatistics(vectors);
+            Assert.Equal(means, fitted.FeatureMeans);
+            Assert.Equal(deviations, fitted.FeatureStdDevs);
+            Assert.Equal(before, JsonSerializer.Serialize(incumbent.CapturePredictionSnapshot().ExportParameters()));
+            Assert.Equal(score, frozen.Score(fitting[0].Features));
+            if (priorPolicy == 0 && !localFitting)
+            {
+                var migrated = LearnedScoringStrategy.FromAcceptedParameters(initial);
+                initial.ModelInputPolicyVersion = 1;
+                initial.ImputationMeans[16] = 0;
+                var compatible = LearnedScoringStrategy.FromAcceptedParameters(initial);
+                Assert.True(migrated.Train(fitting));
+                Assert.True(compatible.Train(fitting));
+                Assert.Equal(migrated.LastValidationLoss, compatible.LastValidationLoss);
+                Assert.Equal(migrated.LastBaselineValidationLoss, compatible.LastBaselineValidationLoss);
+                Assert.Equal(JsonSerializer.Serialize(migrated.CapturePredictionSnapshot().ExportParameters()), JsonSerializer.Serialize(compatible.CapturePredictionSnapshot().ExportParameters()));
+            }
+        }
+
+        Assert.Equal(originals, fitting.Select(row => JsonSerializer.Serialize(row.Features)));
     }
 
     [Theory]

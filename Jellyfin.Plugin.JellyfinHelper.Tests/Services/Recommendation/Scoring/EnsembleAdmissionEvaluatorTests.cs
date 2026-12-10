@@ -41,7 +41,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
             original with { Accepted = true }, original with { Reason = "Changed" }, original with { Candidate = new AdmissionMixture(.4, 0) },
             original with { Evidence = new AdmissionEvidence(1, 0, 0, 0) }, original with { Utility = original.Utility with { CandidateLoss = .01 } },
             original with { FeatureDerivationVersion = 3 }, original with { ProvisionalServing = null },
-            original with { ProvisionalServing = original.ProvisionalServing! with { SelectedCalibration = original.ProvisionalServing!.SelectedCalibration with { MixtureLoss = .03 } } },
+            original with { ProvisionalServing = original.ProvisionalServing! with { SelectedCalibration = original.ProvisionalServing.SelectedCalibration with { MixtureLoss = .03 } } },
             original with { ExaminedObservationIds = [] }, original with { ExaminedObservationIds = [Id(2)] }
         ];
         Assert.All(changed, value => Assert.NotEqual(original, value));
@@ -84,6 +84,11 @@ public sealed class EnsembleAdmissionEvaluatorTests
     public void ServingCalibrationJsonCloneAndCanonicalSourceOrderHaveCompleteValueEquality()
     {
         var original = RefreshCalibration();
+        var serializedDomain = JsonNode.Parse(JsonSerializer.Serialize(original.SupportedDomains[0]))!.AsObject();
+        Assert.Equal(original.SupportedDomains[0].SourceDomain, serializedDomain["Domain"]!.GetValue<string>());
+        Assert.False(serializedDomain.ContainsKey("SourceDomain"));
+        Assert.Equal(original.SupportedDomains[0].EffectiveTitleCount, serializedDomain["EffectiveTitles"]!.GetValue<double>());
+        Assert.False(serializedDomain.ContainsKey("EffectiveTitleCount"));
         var clone = JsonSerializer.Deserialize<EnsembleAdmissionEvaluator.ServingCalibration>(JsonSerializer.Serialize(original))!;
         Assert.NotSame(original.SupportedDomains, clone.SupportedDomains);
         Assert.Equal(original, clone);
@@ -107,11 +112,15 @@ public sealed class EnsembleAdmissionEvaluatorTests
         [
             original with { Titles = 41 }, original with { MixtureLoss = .03 }, original with { LearnedLoss = .02 },
             original with { NeuralLoss = .01 }, original with { HeuristicLoss = .11 }, original with { IncumbentLoss = .09 },
+            original with { MixtureLoss = Math.BitIncrement(original.MixtureLoss) }, original with { LearnedLoss = Math.BitIncrement(original.LearnedLoss) },
+            original with { NeuralLoss = double.Epsilon }, original with { HeuristicLoss = Math.BitIncrement(original.HeuristicLoss) },
+            original with { IncumbentLoss = Math.BitIncrement(original.IncumbentLoss!.Value) },
             original with { RankingSafe = false }, original with { UnknownOriginTitles = 1 }, original with { RankingPolicyVersion = 0 },
             original with { SupportedDomains = original.SupportedDomains.Select(row => row with { CandidateLoss = .03 }).ToArray() },
             original with { SupportedDomains = original.SupportedDomains.Select(row => row with { RankingEligible = false }).ToArray() }
         ];
         Assert.All(changed, value => Assert.NotEqual(original, value));
+        Assert.NotEqual(original with { NeuralLoss = 0 }, original with { NeuralLoss = double.Epsilon });
     }
 
     [Fact]
@@ -136,11 +145,11 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var row = valid.SupportedDomains[0];
         IReadOnlyList<EnsembleAdmissionEvaluator.DomainCalibration>[] invalidRows =
         [
-            null!, [null!], [row, row], [row with { Domain = "Unknown" }], [row with { Titles = 5 }],
-            [row with { EffectiveTitles = double.NaN }], [row with { EffectiveTitles = 21 }],
+            null!, [null!], [row, row], [row with { SourceDomain = "Unknown" }], [row with { Titles = 5 }],
+            [row with { EffectiveTitleCount = double.NaN }], [row with { EffectiveTitleCount = 21 }],
             [row with { CandidateLoss = -.01 }], [row with { CandidateLoss = double.PositiveInfinity }],
             [row with { HeuristicLoss = 1.1 }], [row with { IncumbentLoss = double.NaN }], [row with { IncumbentLoss = null }],
-            [row with { Titles = 6, EffectiveTitles = 6, RankingEligible = true }]
+            [row with { Titles = 6, EffectiveTitleCount = 6, RankingEligible = true }]
         ];
         foreach (var rows in invalidRows)
         {
@@ -220,9 +229,13 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var member = Scorer(features => features.CombinedCriticScore);
         var pinnedMixture = Scorer(features => .8 * .5 + .2 * member.Score(features));
         var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, pinnedMixture, Constant(.5), ReferenceTime);
-        Assert.Equal(.64 * (.35 * .35 + .5 * .5) / 2, measured.Loss, 12);
-        Assert.True(measured.Loss > 0);
-        Assert.Equal(0, EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, member, Constant(.5), ReferenceTime).Loss);
+        Assert.Equal(.64 * (.35 * .35 + .5 * .5) / 2, measured.CandidateLoss, 12);
+        Assert.True(measured.CandidateLoss > 0);
+        Assert.Equal(0, EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, member, Constant(.5), ReferenceTime).CandidateLoss);
+        var serialized = JsonNode.Parse(JsonSerializer.Serialize(measured))!.AsObject();
+        Assert.Equal(measured.CandidateLoss, serialized["Loss"]!.GetValue<double>());
+        Assert.False(serialized.ContainsKey("CandidateLoss"));
+        Assert.Equal(measured, JsonSerializer.Deserialize<EnsembleAdmissionEvaluator.CheckpointCalibration>(serialized.ToJsonString()));
     }
 
     [Fact]
@@ -231,11 +244,11 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var rows = Examples(200, 501).Concat(Examples(20, 502, user: 2)).ToArray();
         foreach (var row in rows) row.Features.IsSeries = row.UserId == Id(2);
         var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, Scorer(features => features.IsSeries ? 1 : features.CombinedCriticScore), Constant(.425), ReferenceTime);
-        Assert.Equal(.255625, result.Loss, 12);
+        Assert.Equal(.255625, result.CandidateLoss, 12);
         Assert.Equal(.180625, result.BaselineLoss, 12);
         Assert.True(result.RankingEligible);
         Assert.True(result.RankingSafe);
-        Assert.True(result.Loss > result.BaselineLoss);
+        Assert.True(result.CandidateLoss > result.BaselineLoss);
         var pooledLoss = rows.Average(row => Math.Pow((row.Features.IsSeries ? 1 : row.Label) - row.Label, 2));
         Assert.True(pooledLoss < result.BaselineLoss);
     }
@@ -250,18 +263,18 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var baselineCalls = 0;
         var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows,
             Scorer(_ => { candidateCalls++; return .85; }), Scorer(_ => { baselineCalls++; return .425; }), ReferenceTime);
-        Assert.Equal(.7225 / 5, result.Loss, 12);
+        Assert.Equal(.7225 / 5, result.CandidateLoss, 12);
         Assert.Equal(.180625, result.BaselineLoss, 12);
         Assert.Equal(2, candidateCalls);
         Assert.Equal(2, baselineCalls);
 
         var rawWinner = Constant(.85);
         var rawLoser = Constant(.425);
-        Assert.True(EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, rawWinner, rawLoser, ReferenceTime).Loss < result.BaselineLoss);
+        Assert.True(EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, rawWinner, rawLoser, ReferenceTime).CandidateLoss < result.BaselineLoss);
         var contextualWinner = Constant(.85 * .1);
         var contextualLoser = Constant(.425 * .8);
         var contextual = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, contextualWinner, contextualLoser, ReferenceTime);
-        Assert.True(contextual.Loss > contextual.BaselineLoss);
+        Assert.True(contextual.CandidateLoss > contextual.BaselineLoss);
     }
 
     [Fact]
@@ -271,7 +284,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var initial = Scorer(features => .6 + .1 * features.CombinedCriticScore);
         var regressed = Scorer(features => .5 - .01 * features.CombinedCriticScore);
         var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, regressed, initial, ReferenceTime);
-        Assert.True(result.Loss < result.BaselineLoss);
+        Assert.True(result.CandidateLoss < result.BaselineLoss);
         Assert.True(result.RankingEligible);
         Assert.False(result.RankingSafe);
     }
@@ -282,21 +295,21 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var rows = Examples(20, 505);
         foreach (var row in rows) row.Label = .85;
         var homogeneous = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, Constant(.85), Constant(.5), ReferenceTime);
-        Assert.Equal(0, homogeneous.Loss);
+        Assert.Equal(0, homogeneous.CandidateLoss);
         Assert.False(homogeneous.RankingEligible);
         Assert.True(homogeneous.RankingSafe);
         foreach (var invalid in new[] { double.NaN, double.PositiveInfinity, -.1, 1.1 })
         {
             var result = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows, Constant(invalid), Constant(.5), ReferenceTime);
-            Assert.Equal(double.PositiveInfinity, result.Loss);
+            Assert.Equal(double.PositiveInfinity, result.CandidateLoss);
             Assert.False(result.RankingSafe);
         }
 
         var empty = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration([], Constant(.5), Constant(.5), ReferenceTime);
-        Assert.Equal(double.PositiveInfinity, empty.Loss);
+        Assert.Equal(double.PositiveInfinity, empty.CandidateLoss);
         Assert.False(empty.RankingEligible);
         var contrasts = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(rows.Select(Contrast).ToArray(), Constant(.5), Constant(.5), ReferenceTime);
-        Assert.Equal(double.PositiveInfinity, contrasts.Loss);
+        Assert.Equal(double.PositiveInfinity, contrasts.CandidateLoss);
     }
 
     [Fact]
@@ -311,7 +324,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(cal, models, decision.Candidate, ReferenceTime)!;
         Assert.False(serving.RankingSafe);
         Assert.True(serving.MixtureLoss < serving.HeuristicLoss);
-        var external = Assert.Single(serving.SupportedDomains, domain => domain.Domain == "External");
+        var external = Assert.Single(serving.SupportedDomains, domain => domain.SourceDomain == "External");
         Assert.True(external.CandidateLoss > external.HeuristicLoss);
         Assert.Equal(40, external.Titles);
         Assert.Equal(0, serving.UnknownOriginTitles);
@@ -347,7 +360,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var test = DomainRows(516, externalOrigin: externalOrigin);
         Assert.False(Evaluate(cal, test, DomainModels()).Accepted);
         var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(cal, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
-        Assert.Contains(serving.SupportedDomains, domain => domain.Domain == "External");
+        Assert.Contains(serving.SupportedDomains, domain => domain.SourceDomain == "External");
     }
 
     [Fact]
@@ -370,7 +383,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
     {
         var rows = DomainRows(519, externalCount: count);
         var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(rows, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
-        var external = serving.SupportedDomains.SingleOrDefault(domain => domain.Domain == "External");
+        var external = serving.SupportedDomains.SingleOrDefault(domain => domain.SourceDomain == "External");
         Assert.Equal(lossSupported, external is not null);
         Assert.Equal(rankingSupported, external?.RankingEligible == true);
         Assert.Equal(!lossSupported, serving.RankingSafe);
@@ -385,7 +398,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var replayed = rows.Concat(Enumerable.Repeat(external, 10).SelectMany(copy => copy)).ToArray();
         var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(replayed, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
         Assert.Equal(rows.Length, serving.Titles);
-        Assert.DoesNotContain(serving.SupportedDomains, domain => domain.Domain == "External");
+        Assert.DoesNotContain(serving.SupportedDomains, domain => domain.SourceDomain == "External");
         Assert.True(serving.RankingSafe);
     }
 
@@ -399,7 +412,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
             row.Features.CombinedCriticScore = .85;
         }
         var serving = EnsembleAdmissionEvaluator.EvaluateServingCalibration(rows, DomainModels(), new AdmissionMixture(.5, 0), ReferenceTime)!;
-        var external = Assert.Single(serving.SupportedDomains, domain => domain.Domain == "External");
+        var external = Assert.Single(serving.SupportedDomains, domain => domain.SourceDomain == "External");
         Assert.False(external.RankingEligible);
         Assert.True(external.CandidateLoss > external.HeuristicLoss);
         Assert.False(serving.RankingSafe);
@@ -419,7 +432,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var checkpoint = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(external, Constant(.1), Constant(.85), ReferenceTime);
         Assert.False(checkpoint.RankingEligible);
         Assert.False(checkpoint.RankingSafe);
-        Assert.True(checkpoint.Loss > checkpoint.BaselineLoss);
+        Assert.True(checkpoint.CandidateLoss > checkpoint.BaselineLoss);
         var noRanking = Evaluate(external, test.Where(row => row.Features.IsSeries).ToArray(), DomainModels());
         Assert.False(noRanking.Accepted);
         Assert.Null(noRanking.Utility.CandidateNdcg);

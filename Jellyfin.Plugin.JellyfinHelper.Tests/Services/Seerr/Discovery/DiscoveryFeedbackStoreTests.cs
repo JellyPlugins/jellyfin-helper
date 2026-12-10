@@ -20,6 +20,55 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     private readonly string _tempDir;
     private readonly List<DiscoveryFeedbackStore> _ownedStores = [];
 
+    [Fact]
+    public void AbsentCompletionProvenanceDoesNotConsumeTheCompactedStoreBudget()
+    {
+        var requestedUser = Guid.NewGuid();
+        var dismissedUser = Guid.NewGuid();
+        var file = Path.Join(_tempDir, "jellyfin-helper-discovery-feedback.json");
+        var input = new[]
+        {
+            new DiscoveryFeedbackResult { UserId = requestedUser, Entries = [new DiscoveryFeedbackEntry { TmdbId = 1, Title = new string('ö', 20_000), RequestedAtUtc = DateTime.UtcNow, ShownAtUtc = DateTime.UtcNow, ScoringFeatures = new CandidateFeatures() }, new DiscoveryFeedbackEntry { TmdbId = 2, Title = new string('x', 20_000), ShownAtUtc = DateTime.UtcNow }] },
+            new DiscoveryFeedbackResult { UserId = dismissedUser, Entries = [new DiscoveryFeedbackEntry { TmdbId = 3, Title = new string('x', 20_000), DismissedAtUtc = DateTime.UtcNow, ShownAtUtc = DateTime.UtcNow }] }
+        };
+        File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(input));
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Microsoft.Extensions.Logging.Abstractions.NullLogger<DiscoveryFeedbackStore>.Instance, _tempDir, sizeLimit: 2000);
+        Assert.Equal(2, store.LoadAll().Count);
+        Assert.True(new FileInfo(file).Length <= 2000);
+        Assert.Contains((1, "movie"), store.GetRequestedItems(requestedUser));
+        Assert.Contains((3, "movie"), store.GetDismissedItems(dismissedUser));
+        using var restored = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Microsoft.Extensions.Logging.Abstractions.NullLogger<DiscoveryFeedbackStore>.Instance, _tempDir);
+        Assert.Contains((1, "movie"), restored.GetRequestedItems(requestedUser));
+        Assert.Contains((3, "movie"), restored.GetDismissedItems(dismissedUser));
+    }
+
+    [Fact]
+    public void PresentCompletionProvenanceStillRoundTripsExactly()
+    {
+        var time = DateTime.UtcNow.AddMinutes(-1);
+        var epoch = Guid.NewGuid();
+        var original = new DiscoveryFeedbackEntry
+        {
+            PredictionOrigin = PredictionOrigin.TraktPersonal, PredictionReceiptEpoch = epoch, PredictionReceiptOrder = 4,
+            ConfirmedPlaybackAtUtc = time, WatchedConfirmedAtUtc = time.AddSeconds(1), ObservedCompletionAtUtc = time,
+            ObservedCompletionEpoch = epoch, ObservedCompletionSequence = 6, RequestCompletionEpoch = epoch,
+            RequestCompletionSequence = 5, CompletionEpoch = epoch, CompletionSequence = 6
+        };
+        var restored = System.Text.Json.JsonSerializer.Deserialize<DiscoveryFeedbackEntry>(System.Text.Json.JsonSerializer.Serialize(original))!;
+        Assert.Equal(original.PredictionOrigin, restored.PredictionOrigin);
+        Assert.Equal(original.PredictionReceiptEpoch, restored.PredictionReceiptEpoch);
+        Assert.Equal(original.PredictionReceiptOrder, restored.PredictionReceiptOrder);
+        Assert.Equal(original.ConfirmedPlaybackAtUtc, restored.ConfirmedPlaybackAtUtc);
+        Assert.Equal(original.WatchedConfirmedAtUtc, restored.WatchedConfirmedAtUtc);
+        Assert.Equal(original.ObservedCompletionAtUtc, restored.ObservedCompletionAtUtc);
+        Assert.Equal(original.ObservedCompletionEpoch, restored.ObservedCompletionEpoch);
+        Assert.Equal(original.ObservedCompletionSequence, restored.ObservedCompletionSequence);
+        Assert.Equal(original.RequestCompletionEpoch, restored.RequestCompletionEpoch);
+        Assert.Equal(original.RequestCompletionSequence, restored.RequestCompletionSequence);
+        Assert.Equal(original.CompletionEpoch, restored.CompletionEpoch);
+        Assert.Equal(original.CompletionSequence, restored.CompletionSequence);
+    }
+
     public DiscoveryFeedbackStoreTests()
     {
         _tempDir = Path.Join(Path.GetTempPath(), "jfh-test-" + Guid.NewGuid().ToString("N")[..8]);
@@ -3883,8 +3932,25 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
         {
             RetryTimeProvider = clock,
-            OpenFeedbackRead = file => { reads++; if (unavailableRead) throw new IOException("unavailable read"); return File.OpenRead(file); },
-            WriteFeedback = (file, contents) => { if (unavailableWrite) throw new IOException("unavailable write"); Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(file, contents); }
+            OpenFeedbackRead = file =>
+            {
+                reads++;
+                if (unavailableRead)
+                {
+                    throw new IOException("unavailable read");
+                }
+
+                return File.OpenRead(file);
+            },
+            WriteFeedback = (file, contents) =>
+            {
+                if (unavailableWrite)
+                {
+                    throw new IOException("unavailable write");
+                }
+
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(file, contents);
+            }
         };
         var other = Guid.NewGuid();
         Assert.Throws<IOException>(() => store.RecordDismissed(other, 800, "movie"));
@@ -6397,7 +6463,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         Assert.True(File.Exists(Path.Join(nestedDir, "jellyfin-helper-discovery-feedback.json")));
         var result = store.LoadForUser(userId);
         Assert.NotNull(result);
-        Assert.Equal("FirstRun", Assert.Single(result!.Entries).Title);
+        Assert.Equal("FirstRun", Assert.Single(result.Entries).Title);
     }
 
     [Fact]

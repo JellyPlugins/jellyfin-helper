@@ -3312,7 +3312,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             GenreExposure = PreferenceBuilder.BuildGenreExposureAnalysis(genres, context.Profile),
             User = user,
             ReferenceTimeUtc = context.ReferenceTimeUtc,
-            MetadataObservedThroughUtc = context.MetadataObservedThroughUtc,
             MetadataCutoffUtc = context.Profile.CreditMetadataCutoffUtc,
             MetadataAtReference = context.Candidates.GroupBy(candidate => (candidate.Id, candidate.MediaType))
                 .ToDictionary(group => group.Key, group => group.First().TitleMetadata?.At(context.ReferenceTimeUtc, context.ReferenceTimeUtc.AddDays(-30))),
@@ -3324,7 +3323,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private ExternalCandidateFeatureBuilder.Context WithMetadataAcquisitions(CandidateScoringContext context, ExternalCandidateFeatureBuilder.Context features)
     {
-        var observedThrough = context.CaptureLiveMetadataAcquisitions ? DateTime.UtcNow : context.MetadataObservedThroughUtc ?? context.ReferenceTimeUtc;
+        var observedThrough = context.CaptureLiveMetadataAcquisitions ? DateTime.UtcNow : context.ReferenceTimeUtc;
         var configuration = context.BaseUri is not null && context.ApiKey is not null ? CurrentMetadataConfiguration(context.BaseUri, context.ApiKey) : null;
         var scope = configuration is null ? null : TitleMetadataCache.SeerrScope(configuration, _serverConfiguration?.Configuration?.PreferredMetadataLanguage);
         var receipts = new HashSet<TitleMetadataSnapshot>();
@@ -3397,9 +3396,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
     }
 
-    private void ApplySharedCandidateMetadata(TmdbDiscoverItem candidate, PluginConfiguration config, string? language)
-        => ApplySharedCandidateMetadataAt(candidate, config, language, DateTime.UtcNow);
-
     private void ApplySharedCandidateMetadataAt(TmdbDiscoverItem candidate, PluginConfiguration config, string? language, DateTime referenceTimeUtc)
     {
         var original = candidate.TitleMetadata;
@@ -3426,9 +3422,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         ApplyCachedSnapshotAt(candidate, cached, referenceTimeUtc);
     }
-
-    private static void ApplyCachedSnapshot(TmdbDiscoverItem candidate, TitleMetadataSnapshot? cached)
-        => ApplyCachedSnapshotAt(candidate, cached, DateTime.UtcNow);
 
     private static void ApplyCachedSnapshotAt(TmdbDiscoverItem candidate, TitleMetadataSnapshot? cached, DateTime referenceTimeUtc)
     {
@@ -3699,7 +3692,15 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     }
 
     private static double ScoreExternalCandidate(CandidateFeatures features, IScoringStrategy? strategy)
-        => strategy is not null ? strategy.Score(features) : EngineConstants.ComputeColdStartPrior(features.CombinedCriticScore, features.RecencyScore, features.HasPopularityMetadata == true ? features.PopularityScore : null);
+    {
+        if (strategy is not null)
+        {
+            return strategy.Score(features);
+        }
+
+        double? popularity = features.HasPopularityMetadata == true ? features.PopularityScore : null;
+        return EngineConstants.ComputeColdStartPrior(features.CombinedCriticScore, features.RecencyScore, popularity);
+    }
 
     /// <summary>Retrieves public popular/trending titles without requiring personal history or changing account filters.</summary>
     private async Task GatherColdStartCandidatesAsync(HttpClient client, Uri baseUri, string apiKey, List<TmdbDiscoverItem> candidates, CancellationToken cancellationToken)
@@ -3769,17 +3770,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         HashSet<string> preferredPeople,
         Dictionary<string, double>? genrePreferences = null,
         ExternalCandidateFeatureBuilder.UserContext? userContext = null)
-        => BuildRecommendationCore(item, features, score, topGenres, preferredPeople, genrePreferences, userContext, null);
-
-    private static DiscoveryRecommendation BuildRecommendationCore(
-        TmdbDiscoverItem item,
-        CandidateFeatures features,
-        double score,
-        List<string> topGenres,
-        HashSet<string> preferredPeople,
-        Dictionary<string, double>? genrePreferences,
-        ExternalCandidateFeatureBuilder.UserContext? userContext,
-        ExternalCandidateFeatureBuilder.Context? featureContext)
     {
         var genres = TmdbGenreMap.ToJellyfinGenres(item.GenreIds);
         if (genres.Count == 0 && item.SourceGenres is { } sourceGenres)
@@ -3791,16 +3781,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             ? DetermineReason(features, item, topGenres, preferredPeople)
             : DetermineReasonFromPreferences(features, item, genrePreferences, preferredPeople);
 
-        if (userContext is not null && reasonKey != "reasonPersonNamed")
-        {
-            var metadataReason = DetermineMetadataReasonCore(features, item, userContext, featureContext);
-            if (metadataReason.HasValue)
-            {
-                (reasonKey, relatedInfo) = metadataReason.Value;
-            }
-        }
-
-        return new DiscoveryRecommendation
+        var recommendation = new DiscoveryRecommendation
         {
             TmdbId = item.Id,
             MediaType = string.Equals(item.MediaType, "tv", StringComparison.OrdinalIgnoreCase)
@@ -3830,6 +3811,45 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             TraktSlug = item.TraktSlug,
             SourceRank = item.SourceRank
         };
+
+        ApplyRecommendationMetadataReason(recommendation, item, features, userContext, null);
+        return recommendation;
+    }
+
+    private static DiscoveryRecommendation BuildRecommendationCore(
+        TmdbDiscoverItem item,
+        CandidateFeatures features,
+        double score,
+        List<string> topGenres,
+        HashSet<string> preferredPeople,
+        Dictionary<string, double>? genrePreferences,
+        ExternalCandidateFeatureBuilder.UserContext? userContext,
+        ExternalCandidateFeatureBuilder.Context featureContext)
+    {
+        // Base projection must not inspect metadata before the captured scoring context is applied.
+        var recommendation = BuildRecommendation(item, features, score, topGenres, preferredPeople, genrePreferences, userContext: null);
+        ApplyRecommendationMetadataReason(recommendation, item, features, userContext, featureContext);
+        return recommendation;
+    }
+
+    private static void ApplyRecommendationMetadataReason(
+        DiscoveryRecommendation recommendation,
+        TmdbDiscoverItem item,
+        CandidateFeatures features,
+        ExternalCandidateFeatureBuilder.UserContext? userContext,
+        ExternalCandidateFeatureBuilder.Context? featureContext)
+    {
+        if (userContext is null || recommendation.ReasonKey == "reasonPersonNamed")
+        {
+            return;
+        }
+
+        if (DetermineMetadataReasonCore(features, item, userContext, featureContext) is { } metadataReason)
+        {
+            recommendation.ReasonKey = metadataReason.ReasonKey;
+            recommendation.RelatedInfo = metadataReason.RelatedInfo;
+            recommendation.Reason = metadataReason.RelatedInfo is { } relatedInfo ? $"{metadataReason.ReasonKey}: {relatedInfo}" : metadataReason.ReasonKey;
+        }
     }
 
     /// <summary>
@@ -4446,15 +4466,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <summary>
     ///     Deduplicates candidates against the exclusion set, removes low-rated items, applies parental rating filtering, and optionally filters by year relevance.
     /// </summary>
-    private static List<TmdbDiscoverItem> DeduplicateAndFilter(
-        List<TmdbDiscoverItem> candidates,
-        HashSet<(int TmdbId, string MediaType)> excludedTmdbIds,
-        int? maxParentalRating,
-        double minVoteAverage,
-        double avgYear,
-        bool isChildAccount)
-        => DeduplicateAndFilterAt(candidates, excludedTmdbIds, maxParentalRating, minVoteAverage, avgYear, isChildAccount, DateTime.UtcNow);
-
     private static List<TmdbDiscoverItem> DeduplicateAndFilterAt(
         List<TmdbDiscoverItem> candidates,
         HashSet<(int TmdbId, string MediaType)> excludedTmdbIds,
@@ -5728,8 +5739,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private sealed class CandidateScoringContext
     {
         public DateTime ReferenceTimeUtc { get; init; } = DateTime.UtcNow;
-
-        public DateTime? MetadataObservedThroughUtc { get; init; }
 
         public bool CaptureLiveMetadataAcquisitions { get; init; }
 

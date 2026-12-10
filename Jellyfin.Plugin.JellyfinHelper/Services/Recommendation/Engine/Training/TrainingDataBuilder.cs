@@ -175,7 +175,8 @@ internal static class TrainingDataBuilder
         var recommendedItemIdsByUser = BuildRecommendedItemIdsByUser(previousResults);
 
         // A generated list does not date an unrelated rating, favorite or undated watch.
-        // Unknown-age outcomes remain available to current preferences, not fresh fitting evidence.
+        // Retain the legacy unknown feature boundary, never a publication-derived event date.
+        // Explicit unknown-age confidence keeps genuine current preferences usable for fitting.
         var organicFallbackTimestamp = DateTime.UnixEpoch;
 
         // Bundle shared context so each phase needs only one argument.
@@ -194,7 +195,8 @@ internal static class TrainingDataBuilder
             CancellationToken = cancellationToken,
             HistoryCache = new TrainingHistoryCache(allProfiles, cancellationToken),
             SeriesEpisodeCounts = seriesEpisodeCounts,
-            Choices = []
+            Choices = [],
+            FittingOpportunities = []
         };
 
         EmitRecommendationFeedbackExamples(ctx);
@@ -239,7 +241,7 @@ internal static class TrainingDataBuilder
 
     private static void NormalizeChoiceContrasts(TrainingContext ctx)
     {
-        if (ctx.Choices.Count == 0)
+        if (ctx.Choices.Count == 0 && ctx.FittingOpportunities.Count == 0)
         {
             // No current opportunity can qualify any fitting comparison. Avoid
             // hashing every history title while still rejecting unshown candidates.
@@ -575,14 +577,24 @@ internal static class TrainingDataBuilder
                 ctx.Choices[(prevResult.UserId, choice.Key, choice.Value.RecommendedAtUtc)] = choice.Value;
             }
 
+            foreach (var opportunity in plan.FittingOpportunities)
+            {
+                ctx.FittingOpportunities[(prevResult.UserId, opportunity.Key, opportunity.Value.RecommendedAtUtc)] = opportunity.Value;
+            }
+
             userCtx = userCtx with { FittingChoiceAlternatives = plan.FittingAlternatives };
 
             foreach (var rec in prevResult.Recommendations)
             {
                 var featureContext = GetRecommendationFeatureContext(rec, prevResult, userCtx, ctx);
 
-                ctx.Examples.Add(
-                    BuildRecommendationFeedbackExample(rec, prevResult, featureContext, ctx.Lookups));
+                var example = BuildRecommendationFeedbackExample(rec, prevResult, featureContext, ctx.Lookups);
+                if (ctx.FittingOpportunities.TryGetValue((example.UserId, example.ObservationId, example.GeneratedAtUtc), out var opportunity))
+                {
+                    example.FittingOpportunity = opportunity.Copy();
+                }
+
+                ctx.Examples.Add(example);
             }
         }
     }
@@ -861,8 +873,7 @@ internal static class TrainingDataBuilder
         var predictionTime = DateTimeNormalization.ToUtc(prevResult.GeneratedAt);
         var isSeries = string.Equals(rec.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase);
         var outcome = ResolveRecommendationOutcome(rec.ItemId, isSeries, prevResult, userCtx);
-        var utilityProof = outcome.IsObserved && outcome.AtUtc > predictionTime && outcome.AtUtc <= predictionTime.AddDays(EngineConstants.RecommendationInfluenceWindowDays)
-            && prevResult.Recommendations.Any(offered => offered.ItemId == rec.ItemId);
+        var utilityProof = HasPostPredictionOutcome(outcome.IsObserved, outcome.AtUtc, predictionTime, rec.ItemId, prevResult);
         var observationId = TrainingExample.CreateTitleObservationId(prevResult.UserId, rec.ItemId, lookups.TmdbIds.GetValueOrDefault(rec.ItemId), isSeries);
         var isChoiceContrast = outcome.IsContrast && userCtx.FittingChoiceAlternatives?.Contains(observationId) == true;
         var sampleWeight = isChoiceContrast ? RecommendationChoiceBuilder.ContrastWeightBudget / userCtx.FittingChoiceAlternatives!.Count : 1.0;
@@ -873,9 +884,10 @@ internal static class TrainingDataBuilder
             {
                 Features = rec.ScoringFeatures.Copy(),
                 Label = outcome.Label,
-                GeneratedAtUtc = outcome.IsObserved ? outcome.AtUtc ?? DateTime.UnixEpoch : predictionTime,
+                GeneratedAtUtc = predictionTime,
                 PredictionAtUtc = predictionTime,
                 OutcomeAtUtc = outcome.AtUtc,
+                HasUnknownOutcomeAge = outcome.IsObserved && !outcome.AtUtc.HasValue,
                 CompletionProofVersion = outcome.AtUtc.HasValue ? 1 : 0,
                 CompletionEpoch = outcome.CompletionEpoch,
                 IsInferredRecommendationOutcome = utilityProof,
@@ -895,7 +907,7 @@ internal static class TrainingDataBuilder
         var (genrePreferences, coOccurrence, collaborativeMax, avgYear, genreExposure, preferredPeopleWeights, preferredStudios, preferredTags,
             preferredFranchises, preferredCountries, preferredInheritedTags, preferredWriterWeights) = userCtx.Artifacts;
         // Legacy examples use detached historical inputs, including series-wide self-exclusion.
-        var engagementExclude = isSeries ? ContentScoring.BuildSeriesExcludeSet(rec.ItemId, userProfile) : new HashSet<Guid> { rec.ItemId };
+        var engagementExclude = BuildEngagementExcludeSet(rec.ItemId, isSeries, userProfile);
         var (familiarity, completionRatio, isAbandoned) = ContentScoring.ComputeGenreEngagement(rec.Genres, userProfile, engagementExclude);
         var hasUserInteraction = familiarity > 0.0;
         var userRatingScore = ContentScoring.ComputeGenreRatingScore(rec.Genres, userProfile, engagementExclude);
@@ -993,9 +1005,10 @@ internal static class TrainingDataBuilder
         {
             Features = features,
             Label = outcome.Label,
-            GeneratedAtUtc = outcome.IsObserved ? outcome.AtUtc ?? DateTime.UnixEpoch : predictionTime,
+            GeneratedAtUtc = predictionTime,
             PredictionAtUtc = predictionTime,
             OutcomeAtUtc = outcome.AtUtc,
+            HasUnknownOutcomeAge = outcome.IsObserved && !outcome.AtUtc.HasValue,
             CompletionProofVersion = outcome.AtUtc.HasValue ? 1 : 0,
             CompletionEpoch = outcome.CompletionEpoch,
             IsInferredRecommendationOutcome = utilityProof,
@@ -1010,6 +1023,13 @@ internal static class TrainingDataBuilder
             SampleWeight = sampleWeight
         };
     }
+
+    private static bool HasPostPredictionOutcome(bool isObserved, DateTime? outcomeAtUtc, DateTime predictionTime, Guid itemId, RecommendationResult result)
+        => isObserved && outcomeAtUtc > predictionTime && outcomeAtUtc <= predictionTime.AddDays(EngineConstants.RecommendationInfluenceWindowDays)
+            && result.Recommendations.Any(offered => offered.ItemId == itemId);
+
+    private static HashSet<Guid> BuildEngagementExcludeSet(Guid itemId, bool isSeries, UserWatchProfile profile)
+        => isSeries ? ContentScoring.BuildSeriesExcludeSet(itemId, profile) : new HashSet<Guid> { itemId };
 
     /// <summary>
     ///     Computes the label for a Phase 1 example from the actual watch state. Features stay neutral.
@@ -1255,7 +1275,7 @@ internal static class TrainingDataBuilder
         }
 
         var parentRating = userCtx.UserProfile.WatchedItems.FirstOrDefault(row => row.ItemId == seriesId)?.UserRating;
-        var before = TrainingFeatureComputer.SeriesOutcomeAtUtc(episodes, parentRating) ?? episodes.Select(episode => episode.LastPlayedDate).Max() ?? ctx.OrganicFallbackTimestamp;
+        var before = episodes.Select(episode => episode.LastPlayedDate).Max() ?? TrainingFeatureComputer.SeriesOutcomeAtUtc(episodes, parentRating) ?? ctx.OrganicFallbackTimestamp;
         var history = HistoricalInputs(ctx, userCtx.UserProfile.UserId, before, ContentScoring.BuildSeriesExcludeSet(seriesId, userCtx.UserProfile));
         var artifacts = history.Artifacts;
         TrainingFeatureComputer.AddAggregatedSeriesExample(
@@ -1306,8 +1326,8 @@ internal static class TrainingDataBuilder
         double completionRatio,
         bool isSeries)
     {
-        var excluded = isSeries ? ContentScoring.BuildSeriesExcludeSet(w.ItemId, userCtx.UserProfile) : new HashSet<Guid> { w.ItemId };
-        var predictionTime = DateTimeNormalization.ToUtc(TrainingFeatureComputer.SupportingOutcomeAtUtc(w) ?? w.LastPlayedDate ?? ctx.OrganicFallbackTimestamp);
+        var excluded = BuildEngagementExcludeSet(w.ItemId, isSeries, userCtx.UserProfile);
+        var predictionTime = DateTimeNormalization.ToUtc(w.LastPlayedDate ?? TrainingFeatureComputer.SupportingOutcomeAtUtc(w) ?? ctx.OrganicFallbackTimestamp);
         // An undated current opinion has no historical prediction. Its candidate
         // metadata can be observed now without inventing an earlier favorite/watch
         // time or borrowing current personal history into the epoch context.
@@ -1354,9 +1374,7 @@ internal static class TrainingDataBuilder
         // would let its own episodes leak in. Built from the profile rather than the organic episode
         // lookup, which is a filtered subset: engagement scans the full profile, so a leak-safe exclude
         // must cover every record of this series, not just the ones that survived the lookup's filter.
-        var organicExclude = isSeries
-            ? ContentScoring.BuildSeriesExcludeSet(w.ItemId, userProfile)
-            : new HashSet<Guid> { w.ItemId };
+        var organicExclude = BuildEngagementExcludeSet(w.ItemId, isSeries, userProfile);
 
         var (familiarity2, genreAvgCompletion2, genreAbandonRate2) = ContentScoring.ComputeGenreEngagement(
             wGenres, userProfile, organicExclude);
@@ -1428,9 +1446,10 @@ internal static class TrainingDataBuilder
         {
             Features = features,
             Label = label,
-            GeneratedAtUtc = TrainingFeatureComputer.SupportingOutcomeAtUtc(w) ?? organicFallbackTimestamp,
+            GeneratedAtUtc = predictionTime,
             PredictionAtUtc = predictionTime,
             OutcomeAtUtc = TrainingFeatureComputer.SupportingOutcomeAtUtc(w),
+            HasUnknownOutcomeAge = !TrainingFeatureComputer.SupportingOutcomeAtUtc(w).HasValue,
             CompletionProofVersion = TrainingFeatureComputer.SupportingOutcomeAtUtc(w).HasValue ? 1 : 0,
             CompletionEpoch = w.ConfirmedCompletion?.Epoch,
             PredictionOrigin = PredictionOrigin.Library,
@@ -1499,7 +1518,7 @@ internal static class TrainingDataBuilder
         Dictionary<Guid, DateTime> predictionTimes,
         TrainingContext ctx)
     {
-        if (!ctx.Choices.Keys.Any(choice => choice.User == userProfile.UserId))
+        if (!ctx.Choices.Keys.Any(choice => choice.User == userProfile.UserId) && !ctx.FittingOpportunities.Keys.Any(choice => choice.User == userProfile.UserId))
         {
             // Publication and unrelated users' watches cannot authorize fitting
             // negatives. Avoid even reconstructing their historical feature vectors.
@@ -1856,6 +1875,8 @@ internal static class TrainingDataBuilder
 
         /// <summary>Gets captured revealed choices keyed by the same stable user/title identities as outcomes.</summary>
         public Dictionary<(Guid User, Guid Observation, DateTime Prediction), RecommendationChoiceEvidence> Choices { get; init; }
+
+        public Dictionary<(Guid User, Guid Observation, DateTime Prediction), RecommendationChoiceEvidence> FittingOpportunities { get; init; }
     }
 
     private readonly record struct TrainingSources(IReadOnlyList<RecommendationResult> Previous, Collection<UserWatchProfile> Profiles, IReadOnlyList<DiscoveryFeedbackResult>? Discovery);

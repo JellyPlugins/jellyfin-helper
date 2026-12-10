@@ -13,6 +13,33 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void FittingOpportunitiesAndUncertifiedChoiceShapesCannotEstablishIndependentRankingSupport(bool useChoiceShape)
+    {
+        var user = Guid.NewGuid();
+        TrainingExample[] Slice() => Rows(user, 24).Select(original => new TrainingExample
+        {
+            UserId = user, ObservationId = original.ObservationId, HasStableObservationId = true,
+            Features = original.Features.Copy(), Label = .85, GeneratedAtUtc = original.GeneratedAtUtc,
+            PredictionAtUtc = original.GeneratedAtUtc, HasUnknownOutcomeAge = true,
+            Choice = useChoiceShape ? original.Choice!.Copy() : null,
+            FittingOpportunity = useChoiceShape ? null : original.Choice!.Copy()
+        }).ToArray();
+        var calibration = Slice();
+        var acceptance = Slice();
+        Assert.All(calibration, row => Assert.True(row.ComputeEffectiveWeight(Now) >= LearnedScoringStrategy.MinSampleWeight));
+        Assert.False(ChoiceRankingAdmissionEvaluator.HasSupport(calibration, Now));
+        var reservations = 0;
+        var decision = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance,
+            new(Predictor(_ => .4), Predictor(features => features.GenreSimilarity > .5 ? .9 : .1)), Now, (.75, 0),
+            _ => { reservations++; return null; });
+        Assert.Null(decision);
+        Assert.Equal(0, reservations);
+        Assert.All(calibration.Concat(acceptance), row => { Assert.True(row.IsObserved); Assert.Equal(.85, row.Label); });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void ChoiceFallbackReservesHomogeneousExternalLossEvidenceOutsideItsChoiceRows(bool differentUser)
     {
         var user = Guid.NewGuid();
@@ -50,7 +77,7 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         var calibration = Rows(user, 24).Concat(ExternalPositiveRows(Guid.NewGuid(), good: false)).ToArray();
         var reservations = 0;
         var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, Rows(user, 24),
-            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(features => features.IsExternalCandidate ? .1 : features.GenreSimilarity > .5 ? .9 : .1)), Now, .75, 0,
+            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(ChoiceWithExternalRegression)), Now, .75, 0,
             _ => { reservations++; return null; });
         Assert.False(decision.Accepted);
         Assert.Equal("CalibrationDomainRegression", decision.Reason);
@@ -71,12 +98,22 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         }
 
         var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance,
-            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(features => features.IsExternalCandidate ? .1 : features.GenreSimilarity > .5 ? .9 : .1)), Now, .75, 0);
+            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(ChoiceWithExternalRegression)), Now, .75, 0);
         Assert.False(decision.Accepted);
         Assert.Equal("CalibrationDomainRegression", decision.Reason);
         Assert.All(calibration.Concat(acceptance), row => Assert.False(row.Features.IsExternalCandidate));
         Assert.All(calibration.Concat(acceptance), row => Assert.Equal(.85, row.Label));
         Assert.Empty(decision.ExaminedObservationIds);
+    }
+
+    private static double ChoiceWithExternalRegression(CandidateFeatures features)
+    {
+        if (features.IsExternalCandidate)
+        {
+            return .1;
+        }
+
+        return features.GenreSimilarity > .5 ? .9 : .1;
     }
 
     private static TrainingExample[] ExternalPositiveRows(Guid user, bool good)
@@ -298,6 +335,8 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
             {
                 UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
                 Label = .85, GeneratedAtUtc = Now.AddDays(-3), Features = features,
+                PredictionAtUtc = Now.AddDays(-3), OutcomeAtUtc = Now.AddDays(-2),
+                CompletionProofVersion = 1, ChoiceProofVersion = 1, HasRecommendationUtilityProof = true,
                 Choice = new RecommendationChoiceEvidence
                 {
                     ChosenObservationId = id, AvailableAtUtc = Now.AddDays(-10), RecommendedAtUtc = Now.AddDays(-3), ChosenAtUtc = Now.AddDays(-2),

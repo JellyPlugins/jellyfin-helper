@@ -70,8 +70,7 @@ public sealed class TrainingExample
     }
 
     /// <summary>
-    ///     Gets or sets the compatibility aging clock: the supporting outcome date, or UnixEpoch for an undated observed opinion.
-    ///     Unobserved comparisons retain their prediction clock; original prediction time is kept separately in <see cref="PredictionAtUtc"/>.
+    ///     Gets or sets the original prediction/feature clock. Outcome aging never rewrites prediction inputs.
     /// </summary>
     public DateTime GeneratedAtUtc
     {
@@ -88,6 +87,9 @@ public sealed class TrainingExample
 
     /// <summary>Gets or initializes the dated supporting outcome; null cannot establish fresh chronology.</summary>
     public DateTime? OutcomeAtUtc { get; init; }
+
+    /// <summary>Gets or initializes a value indicating whether a genuine current preference has unknown event age, usable only at conservative fitting confidence.</summary>
+    public bool HasUnknownOutcomeAge { get; init; }
 
     /// <summary>Gets or initializes independently confirmed completion proof; absent legacy choice snapshots remain unproven.</summary>
     public int CompletionProofVersion { get; init; }
@@ -141,6 +143,10 @@ public sealed class TrainingExample
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public RecommendationChoiceEvidence? Choice { get; set; }
 
+    /// <summary>Gets or sets bounded inferred fitting comparisons, separate from certified independent choice evidence.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RecommendationChoiceEvidence? FittingOpportunity { get; set; }
+
     /// <summary>Gets a value indicating whether this stable observation belongs to the permanent held-out partition.</summary>
     internal bool IsPermanentHoldout
     {
@@ -171,13 +177,21 @@ public sealed class TrainingExample
     public double ComputeTemporalWeight(DateTime? referenceTimeUtc = null)
     {
         var reference = DateTimeNormalization.ToUtc(referenceTimeUtc ?? DateTime.UtcNow);
-        var ageDays = (reference - GeneratedAtUtc).TotalDays;
+        var ageDays = (reference - DateTimeNormalization.ToUtc(OutcomeAtUtc ?? GeneratedAtUtc)).TotalDays;
+        var decay = Math.Exp(-TemporalDecayConstant * Math.Max(0, ageDays));
+        if (HasUnknownOutcomeAge && IsObserved)
+        {
+            // Age only the feature snapshot, not the undated opinion. Keep current preferences
+            // usable at bounded conservative confidence without asserting a fresh outcome.
+            return 0.5 * Math.Max(0.5, decay);
+        }
+
         if (ageDays <= 0)
         {
             return 1.0;
         }
 
-        return Math.Exp(-TemporalDecayConstant * ageDays);
+        return decay;
     }
 
     /// <summary>
@@ -218,10 +232,11 @@ public sealed class TrainingExample
             IsPassiveSample = IsPassiveSample,
             Label = Label,
             SampleWeight = SampleWeight,
-            GeneratedAtUtc = uncertifiedCompletion ? DateTime.UnixEpoch : GeneratedAtUtc,
+            GeneratedAtUtc = GeneratedAtUtc,
             FeatureEvidenceAtUtc = FeatureEvidenceAtUtc,
             PredictionAtUtc = uncertifiedCompletion ? PredictionAtUtc ?? Choice?.RecommendedAtUtc ?? GeneratedAtUtc : PredictionAtUtc,
             OutcomeAtUtc = uncertifiedCompletion ? null : OutcomeAtUtc,
+            HasUnknownOutcomeAge = uncertifiedCompletion || HasUnknownOutcomeAge,
             CompletionProofVersion = uncertifiedCompletion ? 0 : CompletionProofVersion,
             CompletionEpoch = CompletionEpoch,
             HasRecommendationUtilityProof = !uncertifiedCompletion && !uncertifiedUtility && HasRecommendationUtilityProof,
@@ -230,7 +245,8 @@ public sealed class TrainingExample
             IsInferredPlaylistContrast = IsInferredPlaylistContrast,
             PredictionOrigin = PredictionOrigin,
             Features = Features.Copy(),
-            Choice = choice?.Copy()
+            Choice = choice?.Copy(),
+            FittingOpportunity = uncertifiedCompletion ? null : FittingOpportunity?.Copy()
         };
 
     /// <summary>Creates an undated fitting view when the original completion source is unavailable or crossed a clock-fault epoch.</summary>

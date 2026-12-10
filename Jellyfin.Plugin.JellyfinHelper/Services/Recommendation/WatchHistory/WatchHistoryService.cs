@@ -289,7 +289,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         catch (Exception exception) when (!exception.IsFatal())
         {
             _pendingCompletions = state;
-            _logger.LogWarning("Confirmed completion persistence is unavailable; chronology remains uncertified.");
+            LogCompletionUnavailable(persistence: true);
             return false;
         }
     }
@@ -323,6 +323,19 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         catch (Exception exception) when (!exception.IsFatal())
         {
             _completionCorrupt = true;
+            LogCompletionUnavailable(persistence: false);
+        }
+    }
+
+    private void LogCompletionUnavailable(bool persistence)
+    {
+        // Completion exceptions can contain private media paths; only the failed operation is logged.
+        if (persistence)
+        {
+            _logger.LogWarning("Confirmed completion persistence is unavailable; chronology remains uncertified.");
+        }
+        else
+        {
             _logger.LogWarning("Confirmed completion journal is unavailable; existing evidence was preserved.");
         }
     }

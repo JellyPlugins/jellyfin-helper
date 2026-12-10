@@ -868,23 +868,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         examples = TrainingMath.FilterEffectiveExamples(examples, referenceTime, MinSampleWeight);
         if (examples.Count < MinTrainingExamples)
         {
-            try
-            {
-                _rwLock.EnterWriteLock();
-                _lastFinalCalibration = null;
-            }
-            catch (ObjectDisposedException)
-            {
-                return false;
-            }
-            finally
-            {
-                if (_rwLock.IsWriteLockHeld)
-                {
-                    _rwLock.ExitWriteLock();
-                }
-            }
-
+            ClearFinalCalibrationForInsufficientExamples();
             return false;
         }
 
@@ -1049,7 +1033,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
                 initialParameters);
 
             // Restore the best weights whenever early stopping observed an improvement, otherwise the reported _lastValidationLoss won't match the persisted model.
-            if (calibration is not null || (useEarlyStopping && bestLoss < double.MaxValue))
+            if (ShouldRestoreBestWeights(calibration is not null, useEarlyStopping, bestLoss))
             {
                 RestoreBestWeights(bestWeights);
                 _biasOutput = bestBO;
@@ -1058,12 +1042,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             _featureMeans = featureMeans;
             _featureStdDevs = featureStdDevs;
             _imputationMeans = imputationMeans;
-            if (_lastFinalCalibration is { SelectedEpoch: 0 })
-            {
-                var generation = _trainingGeneration;
-                ApplyLoadedWeights(initialParameters);
-                _trainingGeneration = generation;
-            }
+            RestoreInitialCheckpointIfSelected(initialParameters);
 
             // A warm-started model may already have seen the internal validation members in an earlier round.
             canUseInternalValidation = useEarlyStopping && !_hasTrainedWeights;
@@ -1101,6 +1080,39 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         return true;
     }
 
+    private static bool ShouldRestoreBestWeights(bool hasCalibration, bool useEarlyStopping, double bestLoss)
+        => hasCalibration || (useEarlyStopping && bestLoss < double.MaxValue);
+
+    private void RestoreInitialCheckpointIfSelected(NeuralWeightsData initialParameters)
+    {
+        if (_lastFinalCalibration is { SelectedEpoch: 0 })
+        {
+            var generation = _trainingGeneration;
+            ApplyLoadedWeights(initialParameters);
+            _trainingGeneration = generation;
+        }
+    }
+
+    private void ClearFinalCalibrationForInsufficientExamples()
+    {
+        try
+        {
+            _rwLock.EnterWriteLock();
+            _lastFinalCalibration = null;
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed models have no calibration result to clear.
+        }
+        finally
+        {
+            if (_rwLock.IsWriteLockHeld)
+            {
+                _rwLock.ExitWriteLock();
+            }
+        }
+    }
+
     private bool TryCaptureTrainingImputationMeans(out double[]? means)
     {
         means = null;
@@ -1115,7 +1127,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
         try
         {
-            means = CopyOptional(_imputationMeans);
+            means = ModelInputFeatures.CopyCompatiblePrior(_imputationMeans, _modelInputPolicyVersion, ModelInputFeatures.CurrentPolicyVersion);
             return true;
         }
         finally
@@ -1288,7 +1300,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         if (calibration is not null)
         {
             baseline = new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(initialParameters), genrePenaltyFloor);
-            bestLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, baseline, baseline, referenceTime).Loss;
+            bestLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, baseline, baseline, referenceTime).CandidateLoss;
         }
 
         var initialLoss = bestLoss;
@@ -1297,11 +1309,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
         for (var epoch = 0; epoch < config.MaxEpochs; epoch++)
         {
-            for (var j = trainIdx.Length - 1; j > 0; j--)
-            {
-                var k = rng.Next(j + 1);
-                (trainIdx[j], trainIdx[k]) = (trainIdx[k], trainIdx[j]);
-            }
+            ShuffleTrainingIndices(trainIdx, rng);
 
             foreach (var idx in trainIdx)
             {
@@ -1312,10 +1320,10 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             {
                 var candidate = new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(CaptureParametersLocked()), genrePenaltyFloor);
                 var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, candidate, baseline, referenceTime);
-                finalLoss = measured.Loss;
-                if (measured.RankingSafe && double.IsFinite(measured.Loss) && measured.Loss < bestLoss)
+                finalLoss = measured.CandidateLoss;
+                if (measured.RankingSafe && double.IsFinite(measured.CandidateLoss) && measured.CandidateLoss < bestLoss)
                 {
-                    bestLoss = measured.Loss;
+                    bestLoss = measured.CandidateLoss;
                     selectedEpoch = epoch + 1;
                     SnapshotBestWeights(bestWeights);
                     bestBO = _biasOutput;
@@ -1334,6 +1342,15 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         }
 
         return bestLoss;
+    }
+
+    private static void ShuffleTrainingIndices(int[] trainIdx, Random rng)
+    {
+        for (var j = trainIdx.Length - 1; j > 0; j--)
+        {
+            var k = rng.Next(j + 1);
+            (trainIdx[j], trainIdx[k]) = (trainIdx[k], trainIdx[j]);
+        }
     }
 
     /// <summary>

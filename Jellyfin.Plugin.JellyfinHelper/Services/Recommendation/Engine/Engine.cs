@@ -3147,24 +3147,29 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             {
                 var mt = mediaTypeByItemId.TryGetValue(w.ItemId, out var resolved) ? resolved : TmdbLibraryMapper.MovieMediaType;
                 var key = (tmdbId, mt);
-                if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || played.Value.Sequence > previous.Value.Sequence)))
-                {
-                    watchedItems[key] = played;
-                }
+                RetainLatestCompletion(watchedItems, key, played);
             }
 
             // Also check series-level TMDb IDs (for TV shows)
             if (w.SeriesId.HasValue && tmdbIdByItemId.TryGetValue(w.SeriesId.Value, out var seriesTmdbId))
             {
                 var key = (seriesTmdbId, "tv");
-                if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || played.Value.Sequence > previous.Value.Sequence)))
-                {
-                    watchedItems[key] = played;
-                }
+                RetainLatestCompletion(watchedItems, key, played);
             }
         }
 
         return watchedItems;
+    }
+
+    private static void RetainLatestCompletion(
+        Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?> watchedItems,
+        (int TmdbId, string MediaType) key,
+        ConfirmedCompletionEvidence? played)
+    {
+        if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || played.Value.Sequence > previous.Value.Sequence)))
+        {
+            watchedItems[key] = played;
+        }
     }
 
     /// <summary>

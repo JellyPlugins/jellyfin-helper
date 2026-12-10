@@ -841,11 +841,11 @@ internal static class EnsembleAdmissionEvaluator
     }
 
     /// <summary>Calibration-only checkpoint objective; ranking availability is not independent admission evidence.</summary>
-    /// <param name="Loss">Candidate macro-user temporal-weighted squared loss.</param>
+    /// <param name="CandidateLoss">Candidate macro-user temporal-weighted squared loss.</param>
     /// <param name="BaselineLoss">Initial checkpoint loss using identical captured evidence and context.</param>
     /// <param name="RankingEligible">Whether at least one user has both observed relevant and non-relevant outcomes.</param>
     /// <param name="RankingSafe">Whether evaluable rankings and supported domains avoid measured regressions.</param>
-    internal sealed record CheckpointCalibration(double Loss, double BaselineLoss, bool RankingEligible, bool RankingSafe);
+    internal sealed record CheckpointCalibration([property: JsonPropertyName("Loss")] double CandidateLoss, double BaselineLoss, bool RankingEligible, bool RankingSafe);
 
     /// <summary>Explicitly calibration-only metrics; not a replacement for the independent acceptance utility.</summary>
     /// <param name="Titles">Observed unique calibration titles.</param>
@@ -854,8 +854,8 @@ internal static class EnsembleAdmissionEvaluator
     /// <param name="NeuralLoss">Neural calibration loss, absent without a trained predictor.</param>
     internal sealed record ServingCalibration([property: JsonRequired] int Titles, [property: JsonRequired] double MixtureLoss, [property: JsonRequired] double LearnedLoss, [property: JsonRequired] double? NeuralLoss)
     {
-        private IReadOnlyList<DomainCalibration>? _supportedDomains = Array.Empty<DomainCalibration>();
-        private bool _rankingSafe;
+        private readonly IReadOnlyList<DomainCalibration>? _supportedDomains = Array.Empty<DomainCalibration>();
+        private readonly bool _rankingSafe;
 
         /// <summary>Gets the actual heuristic calibration loss.</summary>
         [JsonRequired]
@@ -877,7 +877,7 @@ internal static class EnsembleAdmissionEvaluator
         public IReadOnlyList<DomainCalibration> SupportedDomains
         {
             get => _supportedDomains!;
-            init => _supportedDomains = value is null ? null : Array.AsReadOnly(value.OrderBy(row => row?.Domain, StringComparer.Ordinal).ToArray());
+            init => _supportedDomains = value is null ? null : Array.AsReadOnly(value.OrderBy(row => row?.SourceDomain, StringComparer.Ordinal).ToArray());
         }
 
         /// <summary>Gets the observed titles whose legacy provenance does not certify Library or External.</summary>
@@ -890,8 +890,8 @@ internal static class EnsembleAdmissionEvaluator
         /// <param name="other">The independently captured or deserialized measurement.</param>
         /// <returns>Whether the complete measured traces are identical.</returns>
         public bool Equals(ServingCalibration? other)
-            => other is not null && Titles == other.Titles && MixtureLoss.Equals(other.MixtureLoss) && LearnedLoss.Equals(other.LearnedLoss)
-                && NeuralLoss.Equals(other.NeuralLoss) && HeuristicLoss.Equals(other.HeuristicLoss) && IncumbentLoss.Equals(other.IncumbentLoss)
+            => other is not null && Titles == other.Titles && EqualityComparer<double>.Default.Equals(MixtureLoss, other.MixtureLoss) && EqualityComparer<double>.Default.Equals(LearnedLoss, other.LearnedLoss)
+                && EqualityComparer<double?>.Default.Equals(NeuralLoss, other.NeuralLoss) && EqualityComparer<double>.Default.Equals(HeuristicLoss, other.HeuristicLoss) && EqualityComparer<double?>.Default.Equals(IncumbentLoss, other.IncumbentLoss)
                 && _rankingSafe == other._rankingSafe && UnknownOriginTitles == other.UnknownOriginTitles && RankingPolicyVersion == other.RankingPolicyVersion
                 && (_supportedDomains is null ? other._supportedDomains is null : other._supportedDomains is not null && _supportedDomains.SequenceEqual(other._supportedDomains));
 
@@ -926,24 +926,24 @@ internal static class EnsembleAdmissionEvaluator
             => _supportedDomains is { Count: <= 2 } && Titles >= 0 && UnknownOriginTitles >= 0 && UnknownOriginTitles <= Titles
                 && RankingPolicyVersion is 0 or RankingMetrics.PolicyVersion
                 && (RankingPolicyVersion == RankingMetrics.PolicyVersion || (_supportedDomains.Count == 0 && UnknownOriginTitles == 0))
-                && _supportedDomains.All(row => row is not null && (row.Domain is "Library" or "External")
-                    && row.Titles >= MinimumEffectiveSourceLossTitles && row.Titles <= Titles && double.IsFinite(row.EffectiveTitles)
-                    && row.EffectiveTitles + MetricRoundingTolerance >= MinimumEffectiveSourceLossTitles && row.EffectiveTitles <= row.Titles + (MetricRoundingTolerance * row.Titles)
+                && _supportedDomains.All(row => row is not null && (row.SourceDomain is "Library" or "External")
+                    && row.Titles >= MinimumEffectiveSourceLossTitles && row.Titles <= Titles && double.IsFinite(row.EffectiveTitleCount)
+                    && row.EffectiveTitleCount + MetricRoundingTolerance >= MinimumEffectiveSourceLossTitles && row.EffectiveTitleCount <= row.Titles + (MetricRoundingTolerance * row.Titles)
                     && ValidPrediction(row.CandidateLoss) && ValidPrediction(row.HeuristicLoss) && (row.IncumbentLoss is null || ValidPrediction(row.IncumbentLoss.Value))
                     && (IncumbentLoss is null) == (row.IncumbentLoss is null)
-                    && (!row.RankingEligible || row.EffectiveTitles + MetricRoundingTolerance >= MinimumEffectiveTitles))
-                && _supportedDomains.Select(row => row.Domain).Distinct(StringComparer.Ordinal).Count() == _supportedDomains.Count
+                    && (!row.RankingEligible || row.EffectiveTitleCount + MetricRoundingTolerance >= MinimumEffectiveTitles))
+                && _supportedDomains.Select(row => row.SourceDomain).Distinct(StringComparer.Ordinal).Count() == _supportedDomains.Count
                 && _supportedDomains.Sum(row => (long)row.Titles) + UnknownOriginTitles <= Titles;
     }
 
     /// <summary>Calibration-only measurements for a supported coarse domain; no fine retrieval origin is inferred.</summary>
-    /// <param name="Domain">Library or External.</param>
+    /// <param name="SourceDomain">Library or External.</param>
     /// <param name="Titles">Supported observed unique titles.</param>
-    /// <param name="EffectiveTitles">Macro-user temporal-weighted effective support.</param>
+    /// <param name="EffectiveTitleCount">Macro-user temporal-weighted effective support.</param>
     /// <param name="CandidateLoss">Candidate calibration loss.</param>
     /// <param name="HeuristicLoss">Actual heuristic calibration loss.</param>
     /// <param name="IncumbentLoss">Pinned incumbent calibration loss when present.</param>
-    internal sealed record DomainCalibration(string Domain, int Titles, double EffectiveTitles, double CandidateLoss, double HeuristicLoss, double? IncumbentLoss)
+    internal sealed record DomainCalibration([property: JsonPropertyName("Domain")] string SourceDomain, int Titles, [property: JsonPropertyName("EffectiveTitles")] double EffectiveTitleCount, double CandidateLoss, double HeuristicLoss, double? IncumbentLoss)
     {
         /// <summary>Gets a value indicating whether this source also has supported within-user mixed outcomes for ranking.</summary>
         public bool RankingEligible { get; init; }

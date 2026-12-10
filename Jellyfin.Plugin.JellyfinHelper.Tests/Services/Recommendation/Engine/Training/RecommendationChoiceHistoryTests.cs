@@ -14,6 +14,46 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Tr
 public sealed class RecommendationChoiceHistoryTests
 {
     [Fact]
+    public void InferredFittingOpportunitySurvivesRestartWithoutRenewingClocksOrGrantingChoiceProof()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var snapshot = Observation(user, Identity(false), now, true);
+        var opportunity = snapshot.Choice!.Copy();
+        var original = new TrainingExample
+        {
+            UserId = user, ObservationId = snapshot.ObservationId, HasStableObservationId = true,
+            Features = snapshot.Features.Copy(), Label = .9, GeneratedAtUtc = opportunity.RecommendedAtUtc,
+            PredictionAtUtc = opportunity.RecommendedAtUtc, HasUnknownOutcomeAge = true,
+            FittingOpportunity = opportunity
+        };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("inferred-opportunity-replay.json");
+        var active = new HashSet<Guid> { user };
+        var history = new RecommendationChoiceHistory(files, path);
+        var first = history.Merge([original], active, now);
+        Assert.Equal(.25, first.Where(row => row.IsContrastSample).Sum(row => row.SampleWeight), 12);
+        Assert.True(history.Save());
+        var current = original.Copy();
+        current.FittingOpportunity = null;
+        current.GeneratedAtUtc = now;
+        current.PredictionAtUtc = now;
+        var replay = new RecommendationChoiceHistory(files, path).Merge([current], active, now.AddDays(1));
+        var retained = Assert.Single(replay, row => row.FittingOpportunity is not null);
+        Assert.Equal(opportunity.RecommendedAtUtc, retained.GeneratedAtUtc);
+        Assert.Equal(opportunity.RecommendedAtUtc, retained.PredictionAtUtc);
+        Assert.Equal(opportunity.ChosenAtUtc, retained.FittingOpportunity!.ChosenAtUtc);
+        Assert.Equal(snapshot.Features.ToVector(), retained.Features.ToVector());
+        Assert.All(replay, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); Assert.Null(row.OutcomeAtUtc); });
+        var contrast = Assert.Single(replay, row => row.IsContrastSample);
+        Assert.Equal(.25, contrast.SampleWeight);
+        Assert.True(contrast.IsInferredPlaylistContrast);
+        Assert.Equal(opportunity.RecommendedAtUtc, contrast.GeneratedAtUtc);
+        Assert.Equal(opportunity.Alternatives[0].Features.ToVector(), contrast.Features.ToVector());
+        Assert.Equal(1, replay.Where(row => row.IsObserved).Sum(row => row.SampleWeight), 12);
+    }
+
+    [Fact]
     public void AChoiceFirstCapturedDuringCapacityWithholdingRetainsAllOriginalAlternatives()
     {
         var now = DateTime.UtcNow;
@@ -768,7 +808,7 @@ public sealed class RecommendationChoiceHistoryTests
         var archived = System.Text.Json.JsonSerializer.Deserialize<TrainingExample>(saved.RootElement.GetProperty("examples")[0].GetRawText(), Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options)!;
         Assert.Equal(0, archived.CompletionProofVersion);
         Assert.Equal(legacy.ObservationId, archived.ObservationId);
-        Assert.Equal(legacy.Choice!.ChosenAtUtc, archived.Choice!.ChosenAtUtc);
+        Assert.Equal(legacy.Choice.ChosenAtUtc, archived.Choice!.ChosenAtUtc);
     }
 
     private static Guid Identity(bool heldout)

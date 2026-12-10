@@ -48,6 +48,7 @@ namespace Jellyfin.Plugin.JellyfinHelper;
 public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
     private const string PluginApplicationName = "Jellyfin.Plugin.JellyfinHelper";
+    private const string PluginsDirectoryName = "plugins";
 
     /// <inheritdoc />
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
@@ -173,8 +174,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IPluginLogService>(),
             sp.GetRequiredService<ILogger<WatchHistoryService>>(),
             sp.GetService<ILinkedChildrenService>(),
-            sp.GetRequiredService<MediaBrowser.Controller.Session.ISessionManager>(),
-            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "confirmed-completions-v2.json"))
+            sp.GetService<MediaBrowser.Controller.Session.ISessionManager>(),
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "confirmed-completions-v2.json"))
         {
             TitleMetadataCache = sp.GetRequiredService<TitleMetadataCache>(),
             VirtualItems = sp.GetRequiredService<VirtualItemDetector>(),
@@ -270,7 +271,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         });
         serviceCollection.AddSingleton<RecommendationChoiceHistory>(CreateRecommendationChoiceHistory);
         serviceCollection.AddSingleton(sp => new TrainingObservationIdentityStore(
-            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "training-observation-identities.json"),
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "training-observation-identities.json"),
             sp.GetRequiredService<IFileSystem>()));
         serviceCollection.AddSingleton<IRecommendationEngine>(sp => new Engine(
             sp.GetRequiredService<IWatchHistoryService>(),
@@ -297,7 +298,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IUserActivityCacheService, UserActivityCacheService>();
         serviceCollection.AddSingleton(sp => new HostedPlaylistInventory(sp.GetRequiredService<ILibraryManager>(), sp.GetRequiredService<IDbContextFactory<JellyfinDbContext>>()));
         serviceCollection.AddSingleton(sp => new PlaylistExposureHistory(
-            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "playlist-exposures-v1"),
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "playlist-exposures-v1"),
             sp.GetRequiredService<IFileSystem>())
         {
             RecoverPublished = owner => RecommendationPlaylistService.RecoverExposures(owner, sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned(owner))
@@ -307,7 +308,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             LinkedChildren = sp.GetService<ILinkedChildrenService>(),
             ExposureHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
             OwnedPlaylists = sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned,
-            RecoveryDirectory = Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "jellyfin-helper-playlist-recovery")
+            RecoveryDirectory = Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "jellyfin-helper-playlist-recovery")
         });
         serviceCollection.AddSingleton<IRecommendationPlaylistService, RecommendationPlaylistService>();
         serviceCollection.AddSingleton<DiscoveryCacheService>();

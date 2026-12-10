@@ -116,6 +116,7 @@ internal static class ChoiceRankingAdmissionEvaluator
             .GroupBy(example => (example.UserId, example.ObservationId))
             .Select(group => EnsembleAdmissionEvaluator.SelectObservationView(group, referenceTime))
             .Where(example => example.Label > 0.5
+                && HasCertifiedChoice(example, referenceTime)
                 && example.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight
                 && example.Features is { } features && example.Choice is { } choice && choice.IsValid(example.ObservationId, referenceTime)
                 && choice.HasCompatibleDerivation(features.FeatureDerivationVersion))
@@ -133,7 +134,7 @@ internal static class ChoiceRankingAdmissionEvaluator
             .Select(group => EnsembleAdmissionEvaluator.SelectObservationView(group, referenceTime)).Select(example =>
             {
                 var copy = example.Copy();
-                if (copy.Label > .5 && copy.Choice is { } choice && choice.IsValid(copy.ObservationId, referenceTime)
+                if (copy.Label > .5 && HasCertifiedChoice(copy, referenceTime) && copy.Choice is { } choice && choice.IsValid(copy.ObservationId, referenceTime)
                     && choice.HasCompatibleDerivation(copy.Features.FeatureDerivationVersion))
                 {
                     // A revealed choice uses its actual captured prediction inputs. Alternatives
@@ -143,6 +144,14 @@ internal static class ChoiceRankingAdmissionEvaluator
 
                 return copy;
             }).ToArray();
+
+    private static bool HasCertifiedChoice(TrainingExample example, DateTime referenceTime)
+        => example.HasRecommendationUtilityProof && example.ChoiceProofVersion == 1
+            && example.CompletionProofVersion == 1 && !example.HasUnknownOutcomeAge
+            && !example.IsInferredRecommendationOutcome && !example.IsInferredPlaylistContrast
+            && example.Choice is { } choice
+            && (example.PredictionAtUtc ?? example.GeneratedAtUtc) == choice.RecommendedAtUtc
+            && example.OutcomeAtUtc >= choice.ChosenAtUtc && example.OutcomeAtUtc <= referenceTime;
 
     private static bool Supported(ChoiceRow[] rows)
         => rows.Length >= EnsembleAdmissionEvaluator.MinimumEffectiveTitles

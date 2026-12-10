@@ -628,22 +628,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
         foreach (var path in new[] { weightsPath, statePath, bundlePath, bundlePath is null ? null : bundlePath + ".history.0.json", bundlePath is null ? null : bundlePath + ".history.1.json" })
         {
-            if (path is null)
-            {
-                continue;
-            }
-
-            try
-            {
-                if (_fileSystem.File.Exists(path))
-                {
-                    _fileSystem.File.Delete(path);
-                }
-            }
-            catch (Exception ex) when (!ex.IsFatal())
-            {
-                _pluginLog.LogWarning(LogSource, $"Could not delete per-user file '{path}': {ex.Message}", ex, _logger);
-            }
+            DeletePersonalModelFile(path);
         }
 
         RemoveCachedEnsemble(userId);
@@ -658,6 +643,29 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
         return removed;
     }
+
+    private void DeletePersonalModelFile(string? path)
+    {
+        if (path is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_fileSystem.File.Exists(path))
+            {
+                _fileSystem.File.Delete(path);
+            }
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            ReportRetirementFailure("Could not delete a personal-model file.", exception.HResult);
+        }
+    }
+
+    private void ReportRetirementFailure(string message, int errorCode)
+        => _pluginLog.LogWarning(LogSource, $"{message} Error code {errorCode}.", logger: _logger);
 
     private bool PreserveAcceptanceBeforeRetirement(string? statePath, string? bundlePath, AcceptedModelBundle? previous)
     {
@@ -681,7 +689,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, "Could not preserve spent acceptance identities; retaining the personal model checkpoint.", ex, _logger);
+            ReportRetirementFailure("Could not preserve spent acceptance identities; retaining the personal model checkpoint.", ex.HResult);
             return false;
         }
     }
@@ -714,7 +722,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, "Could not persist personal-model retirement; existing trust restrictions remain in force.", ex, _logger);
+            ReportRetirementFailure("Could not persist personal-model retirement; existing trust restrictions remain in force.", ex.HResult);
         }
     }
 

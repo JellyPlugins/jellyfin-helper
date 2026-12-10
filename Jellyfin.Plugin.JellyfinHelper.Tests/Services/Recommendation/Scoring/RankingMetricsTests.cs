@@ -33,12 +33,18 @@ public sealed class RankingMetricsTests
         Assert.Equal(expectedDcg / (1 + (1 / Math.Log2(3))), expected.NdcgAtK, 12);
 
         foreach (var first in Enumerable.Range(0, 5))
-        foreach (var second in Enumerable.Range(0, 5).Where(index => index != first))
-        foreach (var third in Enumerable.Range(0, 5).Where(index => index != first && index != second))
-        foreach (var fourth in Enumerable.Range(0, 5).Where(index => index != first && index != second && index != third))
         {
-            var order = new[] { first, second, third, fourth }.Concat(Enumerable.Range(0, 5).Where(index => index != first && index != second && index != third && index != fourth)).ToArray();
-            Assert.Equal(expected, RankingMetrics.ComputeAllFromArrays(order.Select(index => scores[index]).ToArray(), order.Select(index => labels[index]).ToArray(), 2));
+            foreach (var second in Enumerable.Range(0, 5).Where(index => index != first))
+            {
+                foreach (var third in Enumerable.Range(0, 5).Where(index => index != first && index != second))
+                {
+                    foreach (var fourth in Enumerable.Range(0, 5).Where(index => index != first && index != second && index != third))
+                    {
+                        var order = new[] { first, second, third, fourth }.Concat(Enumerable.Range(0, 5).Where(index => index != first && index != second && index != third && index != fourth)).ToArray();
+                        Assert.Equal(expected, RankingMetrics.ComputeAllFromArrays(order.Select(index => scores[index]).ToArray(), order.Select(index => labels[index]).ToArray(), 2));
+                    }
+                }
+            }
         }
     }
 

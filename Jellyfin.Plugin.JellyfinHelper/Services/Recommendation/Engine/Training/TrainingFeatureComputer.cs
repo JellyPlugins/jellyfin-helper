@@ -138,7 +138,7 @@ internal static class TrainingFeatureComputer
             .OrderByDescending(e => e.LastPlayedDate)
             .FirstOrDefault();
         var outcomeAt = SeriesOutcomeAtUtc(episodes, parentSeriesRating);
-        var predictionTime = DateTimeNormalization.ToUtc(outcomeAt ?? mostRecent?.LastPlayedDate ?? organicFallbackTimestamp);
+        var predictionTime = DateTimeNormalization.ToUtc(mostRecent?.LastPlayedDate ?? outcomeAt ?? organicFallbackTimestamp);
         episodes = episodes.Select(episode => episode.AtMetadataCutoff(predictionTime)).ToList();
         mostRecent = mostRecent?.AtMetadataCutoff(predictionTime);
 
@@ -272,9 +272,10 @@ internal static class TrainingFeatureComputer
             {
                 Features = features,
                 Label = label,
-                GeneratedAtUtc = outcomeAt ?? DateTime.UnixEpoch,
+                GeneratedAtUtc = predictionTime,
                 PredictionAtUtc = predictionTime,
                 OutcomeAtUtc = outcomeAt,
+                HasUnknownOutcomeAge = isObserved && !outcomeAt.HasValue,
                 CompletionProofVersion = outcomeAt.HasValue ? 1 : 0,
                 CompletionEpoch = outcomeAt.HasValue ? episodes.Select(episode => episode.ConfirmedCompletion?.Epoch).FirstOrDefault(epoch => epoch.HasValue) : null,
                 PredictionOrigin = PredictionOrigin.Library,

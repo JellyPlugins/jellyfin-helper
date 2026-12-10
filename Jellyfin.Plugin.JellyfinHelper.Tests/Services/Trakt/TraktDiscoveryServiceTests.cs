@@ -87,6 +87,9 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     private TraktDiscoveryService CreateService()
         => CreateService(() => DateTimeOffset.Now);
 
+    private TraktDiscoveryService CreateService(Func<DateTimeOffset> now)
+        => CreateServiceWithFactory(_factory.Object, now);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -109,9 +112,6 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         Assert.All(captured, candidate => Assert.Equal(trending ? PredictionOrigin.TraktTrending : PredictionOrigin.TraktPersonal, candidate.PredictionOrigin));
         Assert.Equal(new[] { 10, 20 }, captured.OrderBy(candidate => candidate.SourceRank).Select(candidate => candidate.TmdbId));
     }
-
-    private TraktDiscoveryService CreateService(Func<DateTimeOffset> now)
-        => CreateServiceWithFactory(_factory.Object, now);
 
     [Theory]
     [InlineData(false)]

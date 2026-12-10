@@ -2088,7 +2088,7 @@ public sealed class WatchHistoryServiceTests
         var profile = _service.GetUserWatchProfile(user.Id);
 
         Assert.NotNull(profile);
-        Assert.Equal(1, profile!.FavoriteCount);
+        Assert.Equal(1, profile.FavoriteCount);
         Assert.Contains(profile.WatchedItems, w => w.ItemId == movie.Id && w.IsFavorite);
     }
 
@@ -2112,7 +2112,7 @@ public sealed class WatchHistoryServiceTests
         var profile = _service.GetUserWatchProfile(user.Id);
 
         Assert.NotNull(profile);
-        Assert.Contains(series.Id, profile!.FavoriteSeriesIds);
+        Assert.Contains(series.Id, profile.FavoriteSeriesIds);
         var synthetic = Assert.Single(profile.WatchedItems, w => w.ItemId == series.Id && w.IsFavorite);
         Assert.Empty(synthetic.PeopleNames);
     }

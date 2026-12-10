@@ -63,6 +63,7 @@ public sealed class ModelInputFeaturesTests
         var prior = Enumerable.Repeat(.8, 41).ToArray();
         var means = ModelInputFeatures.FitImputation(examples, [0, 1, 2, 3, 4], prior, 1);
         Assert.Equal(.2, means[16]);
+        Assert.Equal(.2, ModelInputFeatures.FitImputation(examples, [0, 1, 2, 3, 4], prior, 1, 0)[16]);
         Assert.Equal(.8, ModelInputFeatures.FitImputation(examples, [0, 1, 2, 3, 4], prior, 0)[16]);
         Assert.Equal(.2, examples[2].Features.ToModelVector(means, 1)[16]);
         Assert.Equal(.2, examples[3].Features.ToModelVector(means, 1)[16]);
@@ -75,6 +76,7 @@ public sealed class ModelInputFeaturesTests
         }
 
         Assert.Equal(.8, ModelInputFeatures.FitImputation(examples, [2, 3, 4], prior, 1)[16]);
+        Assert.Equal(0, ModelInputFeatures.FitImputation(examples, [2, 3, 4], prior, 1, 0)[16]);
         Assert.Equal(0, ModelInputFeatures.FitImputation(examples, [2, 3, 4], null, 1)[16]);
         examples[0].Label = 1;
         examples[1].Label = 0;
@@ -129,6 +131,44 @@ public sealed class ModelInputFeaturesTests
         Assert.Equal(1, newModel.CapturePredictionSnapshot().ExportParameters().ModelInputPolicyVersion);
         Assert.Equal(0, frozen.ExportParameters().ModelInputPolicyVersion);
         Assert.Equal(before, frozen.Score(legacy));
+    }
+
+    [Theory]
+    [InlineData(0, false, 0)]
+    [InlineData(1, false, .8)]
+    [InlineData(0, true, .2)]
+    [InlineData(1, true, .2)]
+    public void PopularityPriorMigrationDiscardsOnlyIncompatibleCoordinateBeforeFitting(int priorPolicy, bool localFitting, double expected)
+    {
+        var prior = Enumerable.Repeat(.8, CandidateFeatures.FeatureCount).ToArray();
+        var original = prior.ToArray();
+        TrainingExample[] examples =
+        [
+            new() { Features = new() { IsExternalCandidate = true, HasPopularityMetadata = true, PopularityScore = .9 } },
+            new() { Features = new() { HasPopularityMetadata = true, PopularityScore = 0 } },
+            new() { Features = new() { HasPopularityMetadata = true, PopularityScore = .4 } },
+            new() { Features = new() { HasPopularityMetadata = true, PopularityScore = 1 } }
+        ];
+        var fitting = localFitting ? new[] { 0, 1, 2 } : new[] { 0 };
+        var compatible = ModelInputFeatures.CopyCompatiblePrior(prior, priorPolicy, 1)!;
+        Assert.NotSame(prior, compatible);
+        Assert.Equal(priorPolicy == 0 ? ModelInputFeatures.CreateImputationDefaults()[16] : .8, compatible[16]);
+        Assert.Equal(prior.Where((_, index) => index != 16), compatible.Where((_, index) => index != 16));
+        var raw = examples.Select(row => row.Features.ToVector()).ToArray();
+        var legacy = examples.Select(row => row.Features.ToModelVector(prior, 0)).ToArray();
+        var means = ModelInputFeatures.FitImputation(examples, fitting, prior, 1, priorPolicy);
+        Assert.Equal(expected, means[16]);
+        Assert.Equal(means, ModelInputFeatures.FitImputation(examples, fitting, compatible, 1));
+        var working = examples.Select(row => row.Features.ToModelVector(compatible, 1)).ToArray();
+        ModelInputFeatures.ApplyMissing(examples, working, means, 1);
+        for (var index = 0; index < examples.Length; index++)
+        {
+            Assert.Equal(examples[index].Features.ToModelVector(means, 1), working[index]);
+            Assert.Equal(raw[index], examples[index].Features.ToVector());
+            Assert.Equal(legacy[index], examples[index].Features.ToModelVector(prior, 0));
+        }
+
+        Assert.Equal(original, prior);
     }
 
     [Theory]
