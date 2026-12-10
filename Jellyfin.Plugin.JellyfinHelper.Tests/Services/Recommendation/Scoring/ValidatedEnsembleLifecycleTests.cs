@@ -1762,6 +1762,46 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         }
     }
 
+    [Fact]
+    public void FreshHistoricalApprovalClearsLegacySuppressionButKeepsSpentWithdrawalEvidence()
+    {
+        var statePath = Path.Join(_directory, "suppressed-history-state.json");
+        var legacy = LinearBundle(true, 1, DateTime.UtcNow.AddHours(-1));
+        File.WriteAllText(Path.Join(_directory, "suppressed-history-ml.json"), System.Text.Json.JsonSerializer.Serialize(legacy.Learned));
+        File.WriteAllText(statePath, System.Text.Json.JsonSerializer.Serialize(legacy.State));
+        using var ensemble = Create("suppressed-history");
+        var fit = Examples(600, 351);
+        var holdout = Examples(200, 352);
+        foreach (var row in fit)
+        {
+            row.Features.CombinedCriticScore = row.Label;
+            row.Label = .85 - row.Label;
+        }
+
+        foreach (var row in holdout) row.Features.CombinedCriticScore = row.Label;
+        Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal("LegacyModelWithdrawnOnNewEvidence", ensemble.LastAdmission!.Reason);
+        var suppressed = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.True(suppressed.LegacyModelSuppressed);
+        var store = new AcceptedModelStore(statePath);
+        var historical = LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2));
+        File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath) + ".history.0.json", System.Text.Json.JsonSerializer.Serialize(historical));
+        var fresh = Examples(400, 354);
+        foreach (var row in fresh) row.Features.CombinedCriticScore = row.Label;
+        Assert.True(ensemble.TrainValidated(fit, fresh, false, TestContext.Current.CancellationToken));
+        Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
+        var restored = store.Read()!;
+        var assessment = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.False(assessment.LegacyModelSuppressed);
+        Assert.Empty(assessment.LegacyWithdrawalObservationIds);
+        Assert.Null(assessment.LegacyWithdrawalUtility);
+        Assert.True(store.ReadSpentAcceptanceIds(restored).IsSupersetOf(suppressed.LegacyWithdrawalObservationIds));
+        using var restarted = Create("suppressed-history");
+        Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+        Assert.True(restarted.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+        Assert.Equal(ensemble.Score(fresh[0].Features), restarted.Score(fresh[0].Features));
+    }
+
     [Theory]
     [InlineData(.95)]
     [InlineData(.55)]

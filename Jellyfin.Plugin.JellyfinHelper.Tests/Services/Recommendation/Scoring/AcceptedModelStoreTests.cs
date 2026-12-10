@@ -302,6 +302,86 @@ public sealed class AcceptedModelStoreTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("absent-lineage")]
+    [InlineData("wrong-source")]
+    [InlineData("changed-weights")]
+    [InlineData("changed-neural-weights")]
+    [InlineData("changed-input-policy")]
+    [InlineData("nonfinite-bias")]
+    [InlineData("zero-equivalent")]
+    [InlineData("non-utc-publication")]
+    [InlineData("retired-source")]
+    [InlineData("memory-source")]
+    [InlineData("missing-memory-source")]
+    [InlineData("changed-fitting-time")]
+    [InlineData("missing-calibration")]
+    [InlineData("missing-digest")]
+    public void ClockRollbackRequiresAnExplicitUnchangedProvisionalParameterLineage(string fault)
+    {
+        var statePath = Path.Join(_directory, "retained-lineage.json");
+        var original = Bundle();
+        original.Version = 2;
+        original.IsProvisional = true;
+        original.ProvisionalOperatingPolicyVersion = EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion;
+        original.Utility = null;
+        original.CalibrationLoss = .01;
+        original.CalibrationTitleCount = 24;
+        original.OperatingInputDigest = new string('a', 64);
+        original.State.TrainingExampleCount = 100;
+        original.Learned.TrainingGeneration = 1;
+        original.Neural!.TrainingGeneration = 1;
+        original.Revision = 3;
+        original.TrainedAtUtc = DateTime.UtcNow.AddDays(2);
+        original.PublishedAtUtc = original.TrainedAtUtc;
+        if (fault == "zero-equivalent") original.Learned.Bias = 0.0;
+        if (fault == "retired-source")
+        {
+            original.Retired = true;
+            original.State.QualityGateFrozen = true;
+            original.RetirementUtility = new AdmissionUtility(.01, .9, .02, null, .02);
+        }
+
+        var memoryOnly = fault is "memory-source" or "missing-memory-source";
+        var store = new AcceptedModelStore(memoryOnly ? null : statePath);
+        Assert.True(store.Commit(original));
+        var retained = memoryOnly ? JsonSerializer.Deserialize<AcceptedModelBundle>(JsonSerializer.Serialize(original))! : store.Read()!;
+
+        retained.Revision++;
+        retained.RestoredFromRevision = original.Revision;
+        retained.PublishedAtUtc = DateTime.UtcNow;
+        retained.Retired = false;
+        retained.State.QualityGateFrozen = false;
+        switch (fault)
+        {
+            case "absent-lineage": retained.RestoredFromRevision = null; break;
+            case "wrong-source": retained.RestoredFromRevision = original.Revision - 1; break;
+            case "changed-weights": retained.Learned.Weights[0] += .01; break;
+            case "changed-neural-weights": retained.Neural!.BiasOutput += .01; break;
+            case "changed-input-policy": retained.Learned.ModelInputPolicyVersion = 1; break;
+            case "nonfinite-bias": retained.Learned.Bias = double.NaN; break;
+            case "zero-equivalent": retained.Learned.Bias = BitConverter.Int64BitsToDouble(long.MinValue); break;
+            case "non-utc-publication": retained.PublishedAtUtc = DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Local); break;
+            case "changed-fitting-time": retained.TrainedAtUtc = original.TrainedAtUtc.AddTicks(1); break;
+            case "missing-calibration": retained.CalibrationLoss = null; break;
+            case "missing-digest": retained.OperatingInputDigest = null; break;
+        }
+
+        if (memoryOnly)
+        {
+            Assert.Equal(fault == "memory-source", store.Commit(retained, fault == "memory-source" ? original : null));
+            return;
+        }
+
+        var expectedPublication = fault is "valid" or "zero-equivalent";
+        Assert.Equal(expectedPublication, store.Commit(retained));
+        var loaded = store.Read()!;
+        Assert.Equal(original.TrainedAtUtc, loaded.TrainedAtUtc);
+        Assert.Equal(expectedPublication ? retained.Revision : original.Revision, loaded.Revision);
+        Assert.Null(loaded.Utility);
+    }
+
     [Fact]
     public void FailedReplacementOfRejectedPreLedgerModelSpendsLegacyIdsBeforeTheModelWrite()
     {

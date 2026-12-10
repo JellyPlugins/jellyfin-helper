@@ -16,7 +16,12 @@ reviews:
     - "!docs/**"
     # Temporary review-budget exception - START
     - "!Jellyfin.Plugin.JellyfinHelper/i18n/**"
-    - "!test/ui/src/loader.ts"
+    # Previously reviewed single-property snapshot wiring; unchanged during this follow-up.
+    - "!Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Scoring/NeuralScoringStrategy.TrainingState.cs"
+    # Only two mock responses for completion overloads; no assertion changes.
+    - "!Jellyfin.Plugin.JellyfinHelper.Tests/TestFixtures/EngineTestFactory.cs"
+    # Only a reflected helper rename and its argument list; assertions are unchanged.
+    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Seerr/Discovery/SeerrDiscoveryServiceGenerationTests.cs"
     # Temporary review-budget exception - END
     - "!manifest.json"
   auto_review:

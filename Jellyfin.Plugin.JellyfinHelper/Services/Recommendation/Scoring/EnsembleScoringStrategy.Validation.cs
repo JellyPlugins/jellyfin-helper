@@ -1121,6 +1121,7 @@ public sealed partial class EnsembleScoringStrategy
                 Revision = Math.Max(_acceptedBundle?.Revision ?? 0, _lastKnownAcceptedRevision) + 1,
                 TrainedAtUtc = provisional is { RetainedParameters: true, OwnedNeuralRefresh: false } ? _acceptedBundle!.TrainedAtUtc : now,
                 PublishedAtUtc = now,
+                RestoredFromRevision = RetainedPublicationSourceRevision(provisional, now),
                 AcceptanceObservationIds = ids,
                 Utility = provisional is null ? decision.Utility : null,
                 State = new EnsembleStateData
@@ -1135,7 +1136,7 @@ public sealed partial class EnsembleScoringStrategy
                     UpdatedAt = provisional is { RetainedParameters: true, OwnedNeuralRefresh: false } ? _acceptedBundle!.State.UpdatedAt : now.ToString("O", CultureInfo.InvariantCulture)
                 }
             };
-            if (!new AcceptedModelStore(_statePath, _logger).Commit(bundle))
+            if (!new AcceptedModelStore(_statePath, _logger).Commit(bundle, _acceptedBundle))
             {
                 _lastAdmission = AdmissionAttemptStatus(decision) with { Accepted = false, Reason = CheckpointCommitFailure };
                 SaveAssessment(DateTime.UtcNow);
@@ -1148,6 +1149,7 @@ public sealed partial class EnsembleScoringStrategy
             _lastAdmission = decision;
             _provisionalServingReason = decision.ProvisionalServing is null ? null : decision.Reason;
             _lastKnownAcceptedRevision = bundle.Revision;
+            AdvanceRetirementBoundary(bundle);
             _supersededCheckpoint = null;
             _usesInheritedPrior = false;
             _legacyModelSuppressed = false;
@@ -1175,6 +1177,18 @@ public sealed partial class EnsembleScoringStrategy
 
             SaveAssessment(DateTime.UtcNow);
             return true;
+        }
+    }
+
+    private long? RetainedPublicationSourceRevision(ProvisionalCommit? provisional, DateTime publishedAtUtc)
+        => provisional is { RetainedParameters: true, OwnedNeuralRefresh: false } && publishedAtUtc < _acceptedBundle!.TrainedAtUtc ? _acceptedBundle.Revision : null;
+
+    private void AdvanceRetirementBoundary(AcceptedModelBundle bundle)
+    {
+        if (_retiredThroughModelRevision is null && _modelRetiredAtUtc is not null)
+        {
+            // A fresh approval advances the ordinal boundary without inventing a fitting timestamp.
+            _retiredThroughModelRevision = bundle.Revision - 1;
         }
     }
 
@@ -1252,7 +1266,7 @@ public sealed partial class EnsembleScoringStrategy
                 Revision = Math.Max(previous.Revision, _lastKnownAcceptedRevision) + 1,
                 TrainedAtUtc = previous.TrainedAtUtc,
                 PublishedAtUtc = previous.PublishedAtUtc,
-                RestoredFromRevision = previous.RestoredFromRevision,
+                RestoredFromRevision = previous.IsProvisional && previous.RestoredFromRevision is not null ? previous.Revision : previous.RestoredFromRevision,
                 AcceptanceObservationIds = ids,
                 Utility = previous.Utility,
                 Retired = true,
@@ -1269,7 +1283,7 @@ public sealed partial class EnsembleScoringStrategy
                     MetricsHistory = _metricsHistory.ToList()
                 }
             };
-            if (!new AcceptedModelStore(_statePath, _logger).Commit(retired))
+            if (!new AcceptedModelStore(_statePath, _logger).Commit(retired, previous))
             {
                 _lastAdmission = _lastAdmission! with { Accepted = false, Reason = CheckpointCommitFailure };
                 SaveAssessment(DateTime.UtcNow);
@@ -1493,15 +1507,12 @@ public sealed partial class EnsembleScoringStrategy
             }
 
             _acceptedBundle = restored;
-            if (_retiredThroughModelRevision is null && _modelRetiredAtUtc is not null)
-            {
-                // Only fresh independent approval can replace an old wall-clock retirement
-                // with an ordinal boundary; all previously known publications remain retired.
-                _retiredThroughModelRevision = restored.Revision - 1;
-            }
-
+            AdvanceRetirementBoundary(restored);
             _lastKnownAcceptedRevision = restored.Revision;
             _requiresIndependentRecovery = false;
+            _legacyModelSuppressed = false;
+            _legacyWithdrawalUtility = null;
+            _legacyWithdrawalObservations = [];
             _acceptanceLedgerRequired = restored.AcceptanceLedgerRequired;
             _spentAcceptanceObservations.UnionWith(ids);
             _acceptedPrediction = selected.Prediction;

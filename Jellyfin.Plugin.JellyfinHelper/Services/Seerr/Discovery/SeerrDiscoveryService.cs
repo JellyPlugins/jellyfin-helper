@@ -1355,7 +1355,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return new(false, "Seerr configuration changed before request submission. Please retry.");
         }
 
-        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, requestParams.TmdbId, requestParams.MediaType, null, cancellationToken, cancellationToken).ConfigureAwait(false);
+        var status = await FetchTitleStatusAsync(client, (baseUri, apiKey), requestParams.TmdbId, requestParams.MediaType, null, cancellationToken, cancellationToken).ConfigureAwait(false);
         if (!status.Verified)
         {
             return new SeerrRequestResult(false, status.ErrorMessage ?? "Seerr status check failed. Please try again later.");
@@ -1429,7 +1429,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             var confirmation = string.Empty;
             if (statusCode is HttpStatusCode.Conflict or HttpStatusCode.Accepted)
             {
-                var status = await FetchTitleStatusAsync(client, baseUri, apiKey, tmdbId, mediaType, null, cancellationToken, cancellationToken).ConfigureAwait(false);
+                var status = await FetchTitleStatusAsync(client, (baseUri, apiKey), tmdbId, mediaType, null, cancellationToken, cancellationToken).ConfigureAwait(false);
                 if (status.Verified && status.AlreadyRequested)
                 {
                     return SeerrRequestResult.ExistingRequest();
@@ -3118,7 +3118,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     try
                     {
                         ThrowIfStatusBudgetExpired(budget, deadline);
-                        var status = await FetchTitleStatusAsync(client, baseUri, apiKey, item.TmdbId, item.MediaType, language, cancellationToken, budget.Token).ConfigureAwait(false);
+                        var status = await FetchTitleStatusAsync(client, (baseUri, apiKey), item.TmdbId, item.MediaType, language, cancellationToken, budget.Token).ConfigureAwait(false);
                         return (Item: item, Status: status);
                     }
                     finally
@@ -3170,14 +3170,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private async Task<SeerrTitleStatus> FetchTitleStatusAsync(
         HttpClient client,
-        Uri baseUri,
-        string apiKey,
+        (Uri BaseUri, string ApiKey) credentials,
         int tmdbId,
         string mediaType,
         string? language,
         CancellationToken callerCancellation,
         CancellationToken cancellationToken)
     {
+        var (baseUri, apiKey) = credentials;
         cancellationToken.ThrowIfCancellationRequested();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromMilliseconds(MetadataEnrichmentTimeoutMs));
@@ -3263,7 +3263,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     var status = cached?.ValidatedStatus ?? default;
                     if (status.PosterPath is null)
                     {
-                        status = await FetchTitleStatusAsync(client, credentials.BaseUri, credentials.ApiKey, item.TmdbId, item.MediaType, language, cancellationToken, budget.Token).ConfigureAwait(false);
+                        status = await FetchTitleStatusAsync(client, credentials, item.TmdbId, item.MediaType, language, cancellationToken, budget.Token).ConfigureAwait(false);
                     }
 
                     if (status.Verified && !status.AlreadyAvailable && !status.AlreadyRequested && status.PosterPath is not null)
@@ -3330,7 +3330,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         foreach (var candidate in context.Candidates)
         {
             if (scope is null || !_serverMetadataAcquisitions.TryGetValue(candidate, out var observation)
-                || !ReferenceEquals(candidate.SeerrTitleMetadata, observation) || observation.ObservationScope != scope
+                || observation.TmdbId != candidate.Id || observation.MediaType != candidate.MediaType
+                || observation.Source != SeerrMetadataSource || observation.ObservationScope != scope
                 || observation.FetchedAtUtc > observedThrough || observation.FetchedAtUtc < context.ReferenceTimeUtc
                 || (features.MetadataCutoffUtc is { } cutoff && observation.FetchedAtUtc > cutoff))
             {
@@ -3463,6 +3464,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var preScored = new List<(TmdbDiscoverItem Item, double Score)>(context.Candidates.Count);
         foreach (var candidate in context.Candidates)
         {
+            candidate.VoteAverageValue ??= ExternalCandidateFeatureBuilder.CurrentMetadata(candidate, features)?.CommunityRating;
             var vector = ExternalCandidateFeatureBuilder.Build(candidate, features);
             var score = ScoreExternalCandidate(vector, HasCandidatePersonalEvidence(candidate, vector, features) ? strategy : null);
             preScored.Add((candidate, score));
@@ -3601,6 +3603,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var minimumYear = context.RankBasedOrdering ? 0 : ComputeMinYear(context.AvgYear, context.Profile.MaxParentalRating is <= ChildAccountMaxParentalRating, context.ReferenceTimeUtc);
         foreach (var candidate in context.Candidates)
         {
+            candidate.VoteAverageValue ??= ExternalCandidateFeatureBuilder.CurrentMetadata(candidate, featureContext)?.CommunityRating;
             if (!CanFinalScore(context, candidate) || !PassesYearFilter(candidate, minimumYear) || !PassesFinalQualityFloor(candidate, context.RankBasedOrdering, context.Profile.MaxParentalRating is <= ChildAccountMaxParentalRating))
             {
                 continue;
@@ -3629,7 +3632,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var reasonPeople = userStrategy is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : context.PreferredPeople;
         foreach (var (item, features, score, personalized) in topN)
         {
-            var recommendation = BuildRecommendationCore(item, features, score, context.TopGenres, reasonPeople, featureContext.GenrePreferences, personalized ? featureContext.User : null, featureContext);
+            var recommendation = BuildRecommendationCore(item, features, score, context.TopGenres, reasonPeople, personalized ? featureContext.User : null, featureContext);
             recommendation.IsPersonalized = personalized;
             recommendation.TmdbCollectionId = item.CollectionId;
             if (recommendation.ReasonKey == "reasonGenre" && recommendation.RelatedInfo is { } genre)
@@ -3822,12 +3825,11 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         double score,
         List<string> topGenres,
         HashSet<string> preferredPeople,
-        Dictionary<string, double>? genrePreferences,
         ExternalCandidateFeatureBuilder.UserContext? userContext,
         ExternalCandidateFeatureBuilder.Context featureContext)
     {
         // Base projection must not inspect metadata before the captured scoring context is applied.
-        var recommendation = BuildRecommendation(item, features, score, topGenres, preferredPeople, genrePreferences, userContext: null);
+        var recommendation = BuildRecommendation(item, features, score, topGenres, preferredPeople, featureContext.GenrePreferences, userContext: null);
         ApplyRecommendationMetadataReason(recommendation, item, features, userContext, featureContext);
         return recommendation;
     }
@@ -4867,9 +4869,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 return false;
             }
 
+            // The shared cache may add another request's fields. Only the original
+            // immutable transport observation can prove acquisition by this pass.
+            var observed = candidate.SeerrTitleMetadata;
             CacheSharedTitleMetadata(baseUri, apiKey, requestedLanguage, candidate);
 
-            if (fetched.FromTransport && candidate.SeerrTitleMetadata is { } observed)
+            if (fetched.FromTransport && observed is not null)
             {
                 _serverMetadataAcquisitions.AddOrUpdate(candidate, observed);
             }

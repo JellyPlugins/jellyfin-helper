@@ -310,6 +310,115 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         Assert.Equal("AcceptanceLedgerUnavailable", decision.Reason);
     }
 
+    [Theory]
+    [InlineData("chosen", "heuristic", "refusal")]
+    [InlineData("chosen", "learned", "refusal")]
+    [InlineData("chosen", "neural", "refusal")]
+    [InlineData("chosen", "incumbent", "refusal")]
+    [InlineData("alternative", "heuristic", "refusal")]
+    [InlineData("alternative", "learned", "refusal")]
+    [InlineData("alternative", "neural", "refusal")]
+    [InlineData("alternative", "incumbent", "refusal")]
+    [InlineData("chosen", "heuristic", "throw")]
+    [InlineData("chosen", "learned", "throw")]
+    [InlineData("chosen", "neural", "throw")]
+    [InlineData("chosen", "incumbent", "throw")]
+    [InlineData("alternative", "heuristic", "throw")]
+    [InlineData("alternative", "learned", "throw")]
+    [InlineData("alternative", "neural", "throw")]
+    [InlineData("alternative", "incumbent", "throw")]
+    [InlineData("chosen", "heuristic", "nan")]
+    [InlineData("chosen", "learned", "nan")]
+    [InlineData("chosen", "neural", "nan")]
+    [InlineData("chosen", "incumbent", "nan")]
+    [InlineData("alternative", "heuristic", "nan")]
+    [InlineData("alternative", "learned", "nan")]
+    [InlineData("alternative", "neural", "nan")]
+    [InlineData("alternative", "incumbent", "nan")]
+    public void AcceptanceReservationPrecedesEveryChosenAndAlternativePredictorAndSurvivesFailure(string part, string member, string fault)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jellyfin-choice-reservation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var ledgerPath = Path.Join(directory, "spent.txt");
+            var previouslySpent = Guid.NewGuid();
+            new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Spend([previouslySpent], [], false);
+            var user = Guid.NewGuid();
+            var calibration = Rows(user, 24);
+            var acceptance = Rows(user, 24);
+            MarkChoiceAcceptance(acceptance);
+            var calls = 0;
+            var models = CreateChoiceReservationModels((part, member, fault), () => calls++);
+            string? Reserve(IReadOnlyCollection<Guid> ids) => ReserveFailureEvidence(ledgerPath, fault, ids);
+
+            AdmissionDecision? decision = null;
+            void EvaluateAcceptance() => decision = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, (.75, .3), Reserve);
+            var error = Record.Exception(EvaluateAcceptance);
+            if (fault == "throw") Assert.IsType<InvalidOperationException>(error);
+            else Assert.Null(error);
+            Assert.False(decision?.Accepted == true);
+            var spent = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Read([], true);
+            Assert.Contains(previouslySpent, spent);
+            Assert.All(calibration, row => Assert.DoesNotContain(row.ObservationId, spent));
+            Assert.All(acceptance.SelectMany(row => row.Choice!.Alternatives), alternative => Assert.DoesNotContain(alternative.ObservationId, spent));
+            if (fault == "refusal")
+            {
+                Assert.Equal(0, calls);
+                Assert.Single(spent);
+            }
+            else
+            {
+                Assert.Equal(acceptance.Select(row => row.ObservationId).Append(previouslySpent).Order(), spent.Order());
+                Assert.True(calls > 0);
+                var beforeReplay = calls;
+                Assert.Null(Record.Exception(EvaluateAcceptance));
+                Assert.Equal(beforeReplay, calls);
+                Assert.False(decision?.Accepted == true);
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void MarkChoiceAcceptance(IEnumerable<TrainingExample> acceptance)
+    {
+        foreach (var row in acceptance)
+        {
+            row.Features.IsSeries = true;
+            row.Choice!.ChosenFeatures.IsSeries = true;
+            foreach (var alternative in row.Choice.Alternatives) alternative.Features.IsSeries = true;
+        }
+    }
+
+    private static AdmissionModels CreateChoiceReservationModels((string Part, string Member, string Fault) scenario, Action acceptanceScored)
+    {
+        IScoringStrategy Watch(string name, Func<CandidateFeatures, double> score) => Predictor(features =>
+        {
+            if (features.IsSeries)
+            {
+                acceptanceScored();
+                var matchingPart = (features.GenreSimilarity > .5) == (scenario.Part == "chosen");
+                if (name == scenario.Member && matchingPart && scenario.Fault == "throw") throw new InvalidOperationException("Injected choice acceptance predictor failure.");
+                if (name == scenario.Member && matchingPart && scenario.Fault == "nan") return double.NaN;
+            }
+
+            return score(features);
+        });
+        return new AdmissionModels(Watch("heuristic", _ => .4), Watch("learned", features => features.GenreSimilarity > .5 ? .9 : .1), Watch("neural", _ => .4), Watch("incumbent", _ => .4));
+    }
+
+    private static string? ReserveFailureEvidence(string ledgerPath, string fault, IReadOnlyCollection<Guid> ids)
+    {
+        var ledger = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText);
+        if (ids.Any(ledger.Read([], true).Contains)) return "AcceptanceEvidenceAlreadySpent";
+        if (fault == "refusal") return "AcceptanceLedgerUnavailable";
+        ledger.Spend(ids, [], true);
+        return null;
+    }
+
     private static TrainingExample[] LosingTopTenChoices(Guid user)
     {
         var rows = Rows(user, 24);
@@ -404,7 +513,7 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
     }
 
     [Fact]
-    public void ChoiceCalibrationCoefficientsSurviveMissingSupportAndInvalidAcceptancePredictionsWithoutSpendingEvidence()
+    public void ChoiceCalibrationCoefficientsSurviveMissingSupportWhileInvalidAcceptancePredictionsSpendEvidence()
     {
         var user = Guid.NewGuid();
         var calibration = Rows(user, 24);
@@ -421,12 +530,14 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         Assert.False(unsupported.Accepted);
         Assert.Equal("InsufficientIndependentRankingEvidence", unsupported.Reason);
         Assert.Equal(accepted.Candidate, unsupported.Candidate);
+        Assert.False(reserved);
         foreach (var row in acceptance) row.Choice!.ChosenFeatures.IsSeries = true;
         var invalid = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0, _ => { reserved = true; return null; });
         Assert.False(invalid.Accepted);
         Assert.Equal("InvalidChoicePrediction", invalid.Reason);
         Assert.Equal(accepted.Candidate, invalid.Candidate);
-        Assert.False(reserved);
+        Assert.True(reserved);
+        Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), invalid.ExaminedObservationIds.Order());
     }
 
     private static IScoringStrategy Predictor(Func<CandidateFeatures, double> score)

@@ -201,9 +201,22 @@ public sealed class LearnedScoringStrategyRobustnessTests : IDisposable
         VerifyLogLevel(logger, LogLevel.Warning, string.Empty, Times.Never());
     }
 
+    [Fact]
+    public void OmittedLegacyInputPolicyStillReportsExpectedReplacement()
+    {
+        var node = Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(LegacyWeights()));
+        node.Remove("ModelInputPolicyVersion");
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(node.ToJsonString(), logger);
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Once());
+        VerifyLogLevel(logger, LogLevel.Warning, string.Empty, Times.Never());
+    }
+
     [Theory]
     [InlineData("Version", "7")]
     [InlineData("Version", "4")]
+    [InlineData("ModelInputPolicyVersion", "99")]
+    [InlineData("ModelInputPolicyVersion", "1")]
     [InlineData("Weights", "null")]
     [InlineData("Weights", "[0.1]")]
     [InlineData("Bias", "1e400")]

@@ -173,9 +173,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IUserDataManager>(),
             sp.GetRequiredService<IPluginLogService>(),
             sp.GetRequiredService<ILogger<WatchHistoryService>>(),
-            sp.GetService<ILinkedChildrenService>(),
-            sp.GetService<MediaBrowser.Controller.Session.ISessionManager>(),
-            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "confirmed-completions-v2.json"))
+            (sp.GetService<ILinkedChildrenService>(),
+                sp.GetService<MediaBrowser.Controller.Session.ISessionManager>(),
+                Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "confirmed-completions-v2.json")))
         {
             TitleMetadataCache = sp.GetRequiredService<TitleMetadataCache>(),
             VirtualItems = sp.GetRequiredService<VirtualItemDetector>(),

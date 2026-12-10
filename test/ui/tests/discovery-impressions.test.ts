@@ -1,11 +1,145 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInstrumenter } from 'istanbul-lib-instrument';
 import { ajaxRouter, AjaxCall, flush } from '../src/apiStub.js';
-import { freshDiscoveryHelpers, saveCoverage, UiBridge } from '../src/loader.js';
+import { freshConfigPage, freshDiscoveryHelpers, prepareUiTestSource, prepareUnwrappedUiTestSource, saveCoverage, UiBridge } from '../src/loader.js';
 
 afterAll(saveCoverage);
 
 const FIRST = '00000000-0000-0000-0000-000000000001';
 const SECOND = '00000000-0000-0000-0000-000000000002';
+
+describe('UI prepared source cache', () => {
+  let directory = '';
+  let file: string;
+  const source = "(function () {\nvar count = 0;\nfunction bump() { return ++count; }\nfunction schedule() { setTimeout(bump, 10); }\nfunction current() { return count; }\nbootstrap();\n})();";
+  const drops: Array<[RegExp, string]> = [[/^bootstrap\(\);$/m, 'bootstrap']];
+
+  beforeEach(() => {
+    directory = '';
+    const root = process.platform === 'win32' && process.env.LOCALAPPDATA
+      ? join(process.env.LOCALAPPDATA, 'Temp', 'opencode')
+      : tmpdir();
+    mkdirSync(root, { recursive: true });
+    directory = mkdtempSync(join(root, 'ui-source-cache-'));
+    file = join(directory, 'fixture.js');
+    writeFileSync(file, source);
+  });
+
+  afterEach(() => {
+    const coverage = (globalThis as any).__coverage__;
+    if (directory) {
+      for (const key of Object.keys(coverage ?? {})) {
+        if (key.endsWith('/' + directory.split(/[\\/]/).pop() + '/fixture.js')) delete coverage[key];
+      }
+      rmSync(directory, { recursive: true, force: true });
+    }
+    vi.restoreAllMocks();
+  });
+
+  function transforms() {
+    return vi.spyOn(Object.getPrototypeOf(createInstrumenter()), 'instrumentSync');
+  }
+
+  test('unchanged preparation does not repeat instrumentation', () => {
+    const first = prepareUiTestSource(file);
+    const spy = transforms();
+    expect(prepareUiTestSource(file)).toBe(first);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  test('source contents invalidate the sole current label entry even when an older variant returns', () => {
+    const spy = transforms();
+    const first = prepareUiTestSource(file);
+    writeFileSync(file, source.replace('return ++count', 'return count += 2'));
+    expect(prepareUiTestSource(file)).not.toBe(first);
+    writeFileSync(file, source);
+    expect(prepareUiTestSource(file)).toBe(first);
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  test('guard labels and wrapped versus unwrapped shapes never reuse incompatible transforms', () => {
+    const spy = transforms();
+    const normal = prepareUnwrappedUiTestSource(file, drops);
+    const guard = prepareUiTestSource(file, 'js/cache-fixture.guard.js');
+    expect(guard).not.toBe(normal);
+    expect(prepareUnwrappedUiTestSource(file, drops)).toBe(normal);
+    const wrapped = prepareUiTestSource(file);
+    expect(wrapped).not.toBe(normal);
+    expect(prepareUnwrappedUiTestSource(file, drops)).toBe(normal);
+    expect(spy).toHaveBeenCalledTimes(4);
+  });
+
+  test.each(['open', 'close', 'drop'])('cached unwrapped preparation still validates the %s anchor', (anchor) => {
+    prepareUnwrappedUiTestSource(file, drops);
+    const invalid = anchor === 'open' ? source.replace('(function () {', '')
+      : anchor === 'close' ? source.replace('})();', '') : source.replace('bootstrap();', '');
+    writeFileSync(file, invalid);
+    expect(() => prepareUnwrappedUiTestSource(file, drops)).toThrow(anchor === 'drop' ? /bootstrap not found/ : /IIFE markers not found/);
+  });
+
+  test('changed drop shapes invalidate preparation for unchanged raw source', () => {
+    const first = prepareUnwrappedUiTestSource(file, drops);
+    const spy = transforms();
+    const changed = prepareUnwrappedUiTestSource(file, [...drops, [/function schedule\(\) \{[^\n]+\}/, 'schedule']]);
+    expect(changed).not.toBe(first);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  test('raw source changes invalidate even when dropped text produces the same transformed source', () => {
+    const flexibleDrops: Array<[RegExp, string]> = [[/^bootstrap\([^\n]*\);$/m, 'bootstrap']];
+    const first = prepareUnwrappedUiTestSource(file, flexibleDrops);
+    const spy = transforms();
+    writeFileSync(file, source.replace('bootstrap();', 'bootstrap(1);'));
+    expect(prepareUnwrappedUiTestSource(file, flexibleDrops)).toBe(first);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  test('equivalent transformed text still invalidates when the unwrap anchor shape changes', () => {
+    const first = prepareUnwrappedUiTestSource(file, drops);
+    const spy = transforms();
+    expect(prepareUnwrappedUiTestSource(file, [[/^bootstrap\(\);$/gm, 'bootstrap']])).toBe(first);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  test('cached source creates fresh functions, closure state and timers while coverage keeps accruing', () => {
+    const prepared = prepareUnwrappedUiTestSource(file, drops);
+    const instantiate = () => new Function(prepared + '\nreturn { bump, schedule, current };')();
+    const first = instantiate();
+    const second = instantiate();
+    expect(first).not.toBe(second);
+    expect(first.bump).not.toBe(second.bump);
+    const coverage = (globalThis as any).__coverage__;
+    const key = Object.keys(coverage).find(key => key.endsWith('/' + directory.split(/[\\/]/).pop() + '/fixture.js'))!;
+    const hits = () => Object.values(coverage[key].s).reduce((sum: number, count: any) => sum + count, 0);
+    const before = hits();
+    first.schedule();
+    vi.advanceTimersByTime(10);
+    expect(first.current()).toBe(1);
+    expect(second.current()).toBe(0);
+    const afterFirst = hits();
+    expect(afterFirst).toBeGreaterThan(before);
+    expect(second.bump()).toBe(1);
+    expect(hits()).toBeGreaterThan(afterFirst);
+  });
+
+  test('real config and Discovery bridges stay fresh after preparation is warm', () => {
+    const first = freshConfigPage();
+    const second = freshConfigPage();
+    expect(first).not.toBe(second);
+    expect(first.handleDiscoveryRequestError).not.toBe(second.handleDiscoveryRequestError);
+    const discovery = freshDiscoveryHelpers();
+    const fresh = freshDiscoveryHelpers();
+    expect(discovery).not.toBe(fresh);
+    expect(discovery.setCachedDiscoveryResult).not.toBe(fresh.setCachedDiscoveryResult);
+    const data = { Recommendations: [] };
+    discovery.setCachedDiscoveryResult(data);
+    expect(discovery.getCachedDiscoveryResult()).toBe(data);
+    expect(fresh.getCachedDiscoveryResult()).toBeNull();
+  });
+});
 
 class VisibilityObserver {
   static instances: VisibilityObserver[] = [];

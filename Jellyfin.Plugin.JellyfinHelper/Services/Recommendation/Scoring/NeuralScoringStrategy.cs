@@ -1017,20 +1017,12 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
             var bestLoss = RunTrainingEpochs(
                 epochConfig,
-                trainIdx,
-                valIdx,
-                examples,
-                vectors,
-                weights,
-                buffers,
-                bestWeights,
-                rng,
-                dropoutRng,
+                (trainIdx, valIdx),
+                (examples, vectors, weights),
+                (buffers, bestWeights),
+                (rng, dropoutRng),
                 ref bestBO,
-                calibration,
-                referenceTime,
-                genrePenaltyFloor,
-                initialParameters);
+                (calibration, referenceTime, genrePenaltyFloor, initialParameters));
 
             // Restore the best weights whenever early stopping observed an improvement, otherwise the reported _lastValidationLoss won't match the persisted model.
             if (ShouldRestoreBestWeights(calibration is not null, useEarlyStopping, bestLoss))
@@ -1262,38 +1254,27 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
     ///     Runs the full training epoch loop (per-epoch shuffle, per-example forward/backward/Adam step, and early-stopping bookkeeping).
     /// </summary>
     /// <param name="config">Scalar epoch-loop configuration.</param>
-    /// <param name="trainIdx">Training-split indices (shuffled in place each epoch).</param>
-    /// <param name="valIdx">Validation-split indices (empty when early stopping is off).</param>
-    /// <param name="examples">The training examples.</param>
-    /// <param name="vectors">The standardized feature vectors aligned to <paramref name="examples"/>.</param>
-    /// <param name="weights">The per-example effective weights.</param>
-    /// <param name="buffers">Pre-allocated per-layer scratch buffers.</param>
-    /// <param name="bestWeights">Best-so-far weight snapshot buffers.</param>
-    /// <param name="rng">The shuffle RNG.</param>
-    /// <param name="dropoutRng">The dropout draw RNG.</param>
+    /// <param name="indices">Training indices shuffled in place and the validation indices.</param>
+    /// <param name="data">Aligned training examples, standardized vectors, and effective weights.</param>
+    /// <param name="snapshots">Pre-allocated scratch buffers and best-so-far weight snapshot buffers.</param>
+    /// <param name="randomness">The original shuffle and dropout RNG instances.</param>
     /// <param name="bestBO">Best-so-far output bias (updated in place).</param>
-    /// <param name="calibration">Permanent checkpoint-selection observations, or null for the public metrics-only path.</param>
-    /// <param name="referenceTime">The captured evidence eligibility clock.</param>
-    /// <param name="genrePenaltyFloor">The captured member scoring context.</param>
-    /// <param name="initialParameters">Original preprocessing coordinates and optimizer before fitting policy migration.</param>
+    /// <param name="selectionContext">Permanent calibration, its eligibility clock and genre context, and original preprocessing/optimizer parameters.</param>
     /// <returns>The best validation loss observed (<see cref="double.MaxValue"/> if none improved).</returns>
     private double RunTrainingEpochs(
         EpochLoopConfig config,
-        int[] trainIdx,
-        int[] valIdx,
-        IReadOnlyList<TrainingExample> examples,
-        double[][] vectors,
-        double[] weights,
-        TrainingBuffers buffers,
-        WeightSnapshot bestWeights,
-        Random rng,
-        Random dropoutRng,
+        (int[] Training, int[] Validation) indices,
+        (IReadOnlyList<TrainingExample> Examples, double[][] Vectors, double[] Weights) data,
+        (TrainingBuffers Scratch, WeightSnapshot Best) snapshots,
+        (Random Shuffle, Random Dropout) randomness,
         ref double bestBO,
-        IReadOnlyList<TrainingExample>? calibration,
-        DateTime referenceTime,
-        double genrePenaltyFloor,
-        NeuralWeightsData initialParameters)
+        (IReadOnlyList<TrainingExample>? Calibration, DateTime ReferenceTime, double GenrePenaltyFloor, NeuralWeightsData InitialParameters) selectionContext)
     {
+        var (trainIdx, valIdx) = indices;
+        var (examples, vectors, weights) = data;
+        var (buffers, bestWeights) = snapshots;
+        var (rng, dropoutRng) = randomness;
+        var (calibration, referenceTime, genrePenaltyFloor, initialParameters) = selectionContext;
         var bestLoss = double.MaxValue;
         var patience = 0;
         (IReadOnlyList<TrainingExample> Rows, IScoringStrategy Baseline)? checkpointCalibration = calibration is null

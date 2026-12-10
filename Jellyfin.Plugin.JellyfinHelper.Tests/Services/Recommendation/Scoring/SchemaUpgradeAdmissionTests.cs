@@ -2236,6 +2236,50 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetainedProvisionalParametersSurviveClockRollbackWithoutInventingAFittingTime(bool legacyRetirement)
+    {
+        var statePath = Path.Join(_directory, "retained-clock-rollback.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath)) Assert.True(seed.HasOwnOperatingModel);
+        var store = new AcceptedModelStore(statePath);
+        var original = store.Read()!;
+        original.TrainedAtUtc = DateTime.UtcNow.AddDays(2);
+        original.PublishedAtUtc = original.TrainedAtUtc;
+        original.State.UpdatedAt = original.TrainedAtUtc.ToString("O");
+        original.Learned.UpdatedAt = original.State.UpdatedAt;
+        Assert.True(store.Commit(original));
+        if (legacyRetirement)
+        {
+            var path = statePath + ".assessment.json";
+            var journal = JsonNode.Parse(File.ReadAllText(path))!;
+            journal["RetiredAtUtc"] = DateTime.UtcNow.AddDays(-1);
+            journal["RetiredThroughModelRevision"] = null;
+            File.WriteAllText(path, journal.ToJsonString());
+        }
+
+        using var ensemble = Create(statePath);
+        ensemble.SetPinnedNeuralTrainingPrior(new NeuralScoringStrategy.PredictionSnapshot(original.Neural!, original.NeuralFeatureDerivationVersion));
+        var fit = CurrentRows(520, 4);
+        foreach (var row in fit) row.Label = .70;
+        Assert.True(ensemble.TrainValidated(fit, CurrentHoldout(), false, TestContext.Current.CancellationToken));
+        Assert.Equal("ProvisionalParametersRetained", ensemble.LastAdmission!.Reason);
+        var retained = store.Read()!;
+        Assert.Equal(original.TrainedAtUtc, retained.TrainedAtUtc);
+        Assert.Equal(original.State.UpdatedAt, retained.State.UpdatedAt);
+        Assert.Equal(original.Learned.Weights, retained.Learned.Weights);
+        Assert.True(retained.PublishedAtUtc < retained.TrainedAtUtc);
+        Assert.True(retained.Revision > original.Revision);
+        using var restarted = Create(statePath);
+        Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+        Assert.Equal(ensemble.Score(fit[0].Features), restarted.Score(fit[0].Features));
+        if (legacyRetirement)
+        {
+            Assert.Equal(original.Revision, EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!.RetiredThroughModelRevision);
+        }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

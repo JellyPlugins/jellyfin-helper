@@ -20,6 +20,131 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     private readonly string _tempDir;
     private readonly List<DiscoveryFeedbackStore> _ownedStores = [];
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADelayedPreRequestStopWithAHigherSequenceCannotHideEligibleCaseVariantEvidence(bool asynchronous)
+    {
+        var epoch = Guid.NewGuid();
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            ReceiptTimeProvider = clock, CompletionHistory = BaselineHistory(epoch)
+        };
+        var user = Guid.NewGuid();
+        store.RecordRequested(user, 700, "tv");
+        var delayed = new CompletionEvidence(clock.Now.AddSeconds(-1), epoch, 2);
+        clock.Now = clock.Now.AddMinutes(1);
+        var eligible = new CompletionEvidence(clock.Now, epoch, 1);
+        var input = new Dictionary<(int, string), CompletionEvidence> { [(700, "TV")] = delayed, [(700, "tv")] = eligible };
+        if (asynchronous)
+        {
+            Assert.True(await store.MarkWatchedAsync(user, input, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        }
+        else
+        {
+            store.MarkWatched(user, input);
+        }
+
+        var saved = Assert.Single(Assert.Single(store.LoadAll()).Entries);
+        Assert.True(saved.HasProvenPostRequestPlayback);
+        Assert.Equal(eligible.CompletedAtUtc, saved.ConfirmedPlaybackAtUtc);
+        Assert.Equal(eligible.Sequence, saved.CompletionSequence);
+    }
+
+    [Fact]
+    public void LaterOriginalEventWithALowerSequenceCannotRenewAnAlreadyCertifiedOutcome()
+    {
+        var epoch = Guid.NewGuid();
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-3) };
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            ReceiptTimeProvider = clock, CompletionHistory = BaselineHistory(epoch)
+        };
+        var user = Guid.NewGuid();
+        store.RecordRequested(user, 700, "tv");
+        clock.Now = clock.Now.AddMinutes(1);
+        var first = new CompletionEvidence(clock.Now, epoch, 2);
+        store.MarkWatched(user, new Dictionary<(int, string), CompletionEvidence> { [(700, "tv")] = first });
+        clock.Now = clock.Now.AddMinutes(1);
+        var later = new CompletionEvidence(clock.Now, epoch, 1);
+        store.MarkWatched(user, new Dictionary<(int, string), CompletionEvidence> { [(700, "tv")] = later });
+        var saved = Assert.Single(Assert.Single(store.LoadAll()).Entries);
+        Assert.Equal(first.CompletedAtUtc, saved.ConfirmedPlaybackAtUtc);
+        Assert.Equal(first.CompletedAtUtc, saved.WatchedConfirmedAtUtc);
+        Assert.Equal(first.Sequence, saved.CompletionSequence);
+        Assert.Equal(later.CompletedAtUtc, saved.ObservedCompletionAtUtc);
+        Assert.Equal(later.Sequence, saved.ObservedCompletionSequence);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task CaseVariantCompletionKeysRetainTheNewerSameEpochReceipt(bool reverse, bool asynchronous)
+    {
+        var epoch = Guid.NewGuid();
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            ReceiptTimeProvider = clock, CompletionHistory = BaselineHistory(epoch)
+        };
+        var user = Guid.NewGuid();
+        store.RecordRequested(user, 700, "tv");
+        var before = new CompletionEvidence(clock.Now.AddMinutes(-1), epoch, 1);
+        clock.Now = clock.Now.AddMinutes(1);
+        var after = new CompletionEvidence(clock.Now, epoch, 2);
+        var input = new Dictionary<(int, string), CompletionEvidence>();
+        input.Add((700, reverse ? "tv" : "TV"), reverse ? before : after);
+        input.Add((700, reverse ? "TV" : "tv"), reverse ? after : before);
+        if (asynchronous)
+        {
+            Assert.True(await store.MarkWatchedAsync(user, input, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        }
+        else
+        {
+            store.MarkWatched(user, input);
+        }
+
+        var saved = Assert.Single(Assert.Single(store.LoadAll()).Entries);
+        Assert.True(saved.HasProvenPostRequestPlayback);
+        Assert.Equal(after.CompletedAtUtc, saved.ConfirmedPlaybackAtUtc);
+        Assert.Equal(after.Epoch, saved.CompletionEpoch);
+        Assert.Equal(after.Sequence, saved.CompletionSequence);
+        Assert.Equal(after.CompletedAtUtc, saved.ObservedCompletionAtUtc);
+        Assert.Equal(before, input[(700, "tv")]);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AmbiguousNormalizedCompletionReceiptsCannotInventAnEpochOrEventTime(bool differentEpochs, bool reverse)
+    {
+        var epoch = Guid.NewGuid();
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            ReceiptTimeProvider = clock, CompletionHistory = BaselineHistory(epoch)
+        };
+        var user = Guid.NewGuid();
+        store.RecordRequested(user, 700, "tv");
+        clock.Now = clock.Now.AddMinutes(1);
+        var first = new CompletionEvidence(clock.Now.AddSeconds(-1), epoch, 2);
+        var second = new CompletionEvidence(clock.Now, differentEpochs ? Guid.NewGuid() : epoch, 2);
+        var input = new Dictionary<(int, string), CompletionEvidence>();
+        input.Add((700, "TV"), reverse ? second : first);
+        input.Add((700, "tv"), reverse ? first : second);
+        Assert.Throws<ArgumentException>(() => store.MarkWatched(user, input));
+        var saved = Assert.Single(Assert.Single(store.LoadAll()).Entries);
+        Assert.False(saved.WasWatched);
+        Assert.Null(saved.ConfirmedPlaybackAtUtc);
+        Assert.Null(saved.CompletionEpoch);
+        Assert.Null(saved.CompletionSequence);
+    }
+
     [Fact]
     public void MissingNativeCompletionKeyDoesNotInventDefaultSourceProvenance()
     {
@@ -171,19 +296,33 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         Assert.Equal(.7, card.ScoringFeatures!.GenreSimilarity);
     }
 
-    [Fact]
-    public async Task FailedDatedPlaybackWriteRetainsDetachedDatesAcrossDelayedRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedDatedPlaybackWriteRetainsDetachedDatesAcrossDelayedRetry(bool delayedFailure)
     {
         var requested = DateTime.UtcNow.AddDays(-30);
         var clock = new ReceiptClock { Now = requested };
         var retry = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider();
         var fail = false;
         var epoch = Guid.NewGuid();
+        using var releaseFailure = new ManualResetEventSlim(!delayedFailure);
+        var failureStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
         {
             ReceiptTimeProvider = clock, RetryTimeProvider = retry,
             CompletionHistory = BaselineHistory(epoch),
-            WriteFeedback = (path, contents) => { if (fail) throw new IOException("offline"); Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents); }
+            WriteFeedback = (path, contents) =>
+            {
+                if (fail)
+                {
+                    failureStarted.TrySetResult();
+                    releaseFailure.Wait(TestContext.Current.CancellationToken);
+                    throw new IOException("offline");
+                }
+
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
+            }
         };
         var user = Guid.NewGuid();
         store.RecordRequested(user, 700, "movie");
@@ -192,15 +331,26 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         var played = requested.AddDays(2);
         var evidence = new Dictionary<(int, string), CompletionEvidence> { [(700, "movie")] = new(played, epoch, 1) };
         fail = true;
-        Assert.False(await store.MarkWatchedAsync(user, evidence, TestContext.Current.CancellationToken));
-        evidence[(700, "movie")] = new(DateTime.UtcNow, epoch, 2);
-        clock.Now = DateTime.UtcNow;
-        fail = false;
-        retry.ExpireDeadlines();
-        await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-        var saved = Assert.Single(Assert.Single(store.LoadAll()).Entries);
-        Assert.Equal(played, saved.ConfirmedPlaybackAtUtc);
-        Assert.Equal(confirmed, saved.WatchedConfirmedAtUtc);
+        try
+        {
+            Assert.False(await store.MarkWatchedAsync(user, evidence, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            await failureStarted.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            evidence[(700, "movie")] = new(DateTime.UtcNow, epoch, 2);
+            clock.Now = DateTime.UtcNow;
+            releaseFailure.Set();
+            await retry.WaitForDeadlineAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            fail = false;
+            retry.ExpireDeadlines();
+            await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            var saved = Assert.Single(Assert.Single(store.LoadAll()).Entries);
+            Assert.Equal(played, saved.ConfirmedPlaybackAtUtc);
+            Assert.Equal(confirmed, saved.WatchedConfirmedAtUtc);
+        }
+        finally
+        {
+            releaseFailure.Set();
+            await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
     }
 
     [Fact]

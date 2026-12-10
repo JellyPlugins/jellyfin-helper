@@ -70,7 +70,8 @@ internal static class EnsembleAdmissionEvaluator
         }
 
         var availableAcceptanceTitles = test.Length;
-        var sourceRows = SupportedLossSlices(test).SelectMany(slice => slice).ToArray();
+        var originalAcceptance = test;
+        var sourceRows = DomainSafetyRows(test);
         var testUsers = MixedUsers(test).ToHashSet();
         test = test.Where(row => plan.Users.Contains(row.UserId) && testUsers.Contains(row.UserId)).ToArray();
         if (!HasSupport(test))
@@ -82,17 +83,17 @@ internal static class EnsembleAdmissionEvaluator
         }
 
         var rankingIds = test.Select(row => (row.UserId, row.ObservationId)).ToHashSet();
-        test = ScoreEvidence(test, models, neuralCap > 0);
-        if (!ValidScores(test))
-        {
-            return AdmissionDecision.Unknown("InvalidPrediction", plan.Rows.Length, test.Length) with { Candidate = plan.Selected };
-        }
-
         var examined = test.Concat(sourceRows).DistinctBy(row => (row.UserId, row.ObservationId)).ToArray();
         var reservationFailure = ReserveEvidence(examined, reserveEvidence);
         if (reservationFailure is not null)
         {
             return AdmissionDecision.Unknown(reservationFailure, plan.Rows.Length, test.Length) with { Candidate = plan.Selected };
+        }
+
+        test = ScoreEvidence(test, models, neuralCap > 0);
+        if (!ValidScores(test))
+        {
+            return AdmissionDecision.Unknown("InvalidPrediction", plan.Rows.Length, test.Length) with { Candidate = plan.Selected, ExaminedObservationIds = examined.Select(row => row.ObservationId).Distinct().ToArray() };
         }
 
         examined = test.Concat(ScoreEvidence(sourceRows.Where(row => !rankingIds.Contains((row.UserId, row.ObservationId))).ToArray(), models, neuralCap > 0)).ToArray();
@@ -102,7 +103,7 @@ internal static class EnsembleAdmissionEvaluator
         }
 
         test = examined.Where(row => rankingIds.Contains((row.UserId, row.ObservationId))).ToArray();
-        return AssessSelectedMixture(plan, test, models.Incumbent is not null, examined) with
+        return AssessSelectedMixture(plan, test, models.Incumbent is not null, examined, originalAcceptance) with
         {
             FeatureDerivationVersion = derivationVersion,
             ExaminedObservationIds = examined.Select(row => row.ObservationId).Distinct().ToArray()
@@ -139,7 +140,8 @@ internal static class EnsembleAdmissionEvaluator
 
     private static CalibrationPlan PrepareCalibration(EvidenceRow[] cal, int acceptanceTitles, AdmissionModels models, double alphaCap, double neuralCap)
     {
-        var sourceRows = SupportedLossSlices(cal).SelectMany(slice => slice).ToArray();
+        var originalCalibration = cal;
+        var sourceRows = DomainSafetyRows(cal);
         // A cross-user positive/negative difference is not evidence that either user's own ranking is useful.
         var eligibleUsers = MixedUsers(cal).ToHashSet();
         if (eligibleUsers.Count == 0)
@@ -169,7 +171,7 @@ internal static class EnsembleAdmissionEvaluator
             selected = noNeural;
         }
 
-        if (!SupportedDomainsSafe(scored, row => selected.Score(row.Scores), row => row.Scores.Heuristic))
+        if (!SupportedDomainsSafe(scored, row => selected.Score(row.Scores), row => row.Scores.Heuristic, originalCalibration))
         {
             return new CalibrationPlan(cal, eligibleUsers, selected, noNeural, AdmissionDecision.Unknown("CalibrationDomainRegression", cal.Length, acceptanceTitles) with { Candidate = selected });
         }
@@ -181,7 +183,7 @@ internal static class EnsembleAdmissionEvaluator
         => rows.All(row => ValidPrediction(row.Scores.Heuristic) && ValidPrediction(row.Scores.Learned)
             && ValidPrediction(row.Scores.Neural) && ValidPrediction(row.Scores.Incumbent));
 
-    private static AdmissionDecision AssessSelectedMixture(CalibrationPlan plan, EvidenceRow[] test, bool hasIncumbent, EvidenceRow[] sourceRows)
+    private static AdmissionDecision AssessSelectedMixture(CalibrationPlan plan, EvidenceRow[] test, bool hasIncumbent, EvidenceRow[] sourceRows, EvidenceRow[] originalAcceptance)
     {
         var selected = plan.Selected;
         AdmissionMixture heuristic = default;
@@ -195,10 +197,10 @@ internal static class EnsembleAdmissionEvaluator
             ? ImprovementLowerBound(test, row => row.Scores.Incumbent, row => selected.Score(row.Scores), weights, groups)
             : (double?)null;
         var accepted = lowerH > 0 && RankSafe(test, selected, heuristic)
-            && SupportedDomainsSafe(sourceRows, row => selected.Score(row.Scores), row => row.Scores.Heuristic)
+            && SupportedDomainsSafe(sourceRows, row => selected.Score(row.Scores), row => row.Scores.Heuristic, originalAcceptance)
             && (selected.Neural <= 0 || (lowerN > 0 && HasNeuralRankingIncrement(test, selected, plan.NoNeural)))
             && (!hasIncumbent || (lowerIncumbent > 0 && RankSafeAgainstIncumbent(test, selected)
-                && SupportedDomainsSafe(sourceRows, row => selected.Score(row.Scores), row => row.Scores.Incumbent)));
+                && SupportedDomainsSafe(sourceRows, row => selected.Score(row.Scores), row => row.Scores.Incumbent, originalAcceptance)));
 
         return new AdmissionDecision(
             accepted,
@@ -395,7 +397,10 @@ internal static class EnsembleAdmissionEvaluator
     internal static TrainingExample[] SelectOrdinaryAcceptanceEvidence(IReadOnlyList<TrainingExample> calibration, IReadOnlyList<TrainingExample> acceptance, DateTime referenceTime)
     {
         var users = MixedUsers(CaptureEvidence(calibration, referenceTime)).ToHashSet();
-        var sourceIds = SelectDomainSafetyObservationIds(acceptance, referenceTime).ToHashSet();
+        var rows = CaptureEvidence(acceptance, referenceTime);
+        var domains = DomainSafetyRows(rows).Select(row => row.Domain).ToHashSet();
+        // Preserve domain support context here; only actually examined loss/ranking rows are later reserved.
+        var sourceIds = rows.Where(row => domains.Contains(row.Domain)).Select(row => row.ObservationId).ToHashSet();
         return acceptance.Where(row => users.Contains(row.UserId) || sourceIds.Contains(row.ObservationId)).ToArray();
     }
 
@@ -437,13 +442,13 @@ internal static class EnsembleAdmissionEvaluator
             return null;
         }
 
-        rows = ScoreEvidence(rows, new AdmissionModels(heuristic, heuristic, Incumbent: incumbent), false);
-        if (rows.Any(row => !ValidPrediction(row.Scores.Heuristic) || !ValidPrediction(row.Scores.Incumbent)))
+        if (ReserveEvidence(rows, reserveEvidence) is not null)
         {
             return null;
         }
 
-        if (ReserveEvidence(rows, reserveEvidence) is not null)
+        rows = ScoreEvidence(rows, new AdmissionModels(heuristic, heuristic, Incumbent: incumbent), false);
+        if (rows.Any(row => !ValidPrediction(row.Scores.Heuristic) || !ValidPrediction(row.Scores.Incumbent)))
         {
             return null;
         }
@@ -468,7 +473,8 @@ internal static class EnsembleAdmissionEvaluator
     internal static AdmissionUtility? EvaluateFixedVersion(IReadOnlyList<TrainingExample> examples, IScoringStrategy heuristic, IScoringStrategy candidate, IScoringStrategy incumbent, DateTime referenceTime, Func<IReadOnlyCollection<Guid>, string?>? reserveEvidence = null)
     {
         var rows = CaptureEvidence(examples, referenceTime);
-        var sourceRows = SupportedLossSlices(rows).SelectMany(slice => slice).ToArray();
+        var originalRows = rows;
+        var sourceRows = DomainSafetyRows(rows);
         var users = MixedUsers(rows).ToHashSet();
         rows = rows.Where(row => users.Contains(row.UserId)).ToArray();
         if (!HasSupport(rows))
@@ -494,8 +500,8 @@ internal static class EnsembleAdmissionEvaluator
         var lowerCurrent = ImprovementLowerBound(rows, row => row.Scores.Incumbent, row => row.Scores.Learned);
         if (!RankSafe(rows, row => row.Scores.Learned, row => row.Scores.Heuristic)
             || !RankSafe(rows, row => row.Scores.Learned, row => row.Scores.Incumbent)
-            || !SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Heuristic)
-            || !SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Incumbent))
+            || !SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Heuristic, originalRows)
+            || !SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Incumbent, originalRows))
         {
             return null;
         }
@@ -553,7 +559,8 @@ internal static class EnsembleAdmissionEvaluator
     internal static double? EvaluateFixedNeuralIncrement(IReadOnlyList<TrainingExample> examples, IScoringStrategy heuristic, IScoringStrategy candidate, IScoringStrategy noNeural, DateTime referenceTime, Func<IReadOnlyCollection<Guid>, string?>? reserveEvidence = null)
     {
         var rows = CaptureEvidence(examples, referenceTime);
-        var sourceRows = SupportedLossSlices(rows).SelectMany(slice => slice).ToArray();
+        var originalRows = rows;
+        var sourceRows = DomainSafetyRows(rows);
         var users = MixedUsers(rows).ToHashSet();
         rows = rows.Where(row => users.Contains(row.UserId)).ToArray();
         if (!HasSupport(rows))
@@ -577,7 +584,7 @@ internal static class EnsembleAdmissionEvaluator
         rows = examined.Where(row => rankingIds.Contains((row.UserId, row.ObservationId))).ToArray();
         var lower = ImprovementLowerBound(rows, row => row.Scores.Incumbent, row => row.Scores.Learned);
         if (lower > 0 && RankSafe(rows, row => row.Scores.Learned, row => row.Scores.Incumbent)
-            && SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Incumbent)
+            && SupportedDomainsSafe(examined, row => row.Scores.Learned, row => row.Scores.Incumbent, originalRows)
             && MeanNdcg(rows, row => row.Scores.Learned, FullListRankingK) > MeanNdcg(rows, row => row.Scores.Incumbent, FullListRankingK) + MetricRoundingTolerance)
         {
             return lower;
@@ -643,16 +650,26 @@ internal static class EnsembleAdmissionEvaluator
         => rows.Where(row => row.Domain != EvidenceDomain.Unknown).GroupBy(row => row.Domain).Select(domain => domain.ToArray())
             .Where(slice => slice.Length >= MinimumEffectiveSourceLossTitles && EffectiveTitles(slice) + MetricRoundingTolerance >= MinimumEffectiveSourceLossTitles).ToArray();
 
-    private static bool SupportedDomainsSafe(EvidenceRow[] rows, Func<EvidenceRow, double> candidate, Func<EvidenceRow, double> reference)
-        => SupportedLossSlices(rows).All(slice => Loss(slice, candidate) <= Loss(slice, reference) + MetricRoundingTolerance)
-            && SupportedDomainSlices(rows).All(slice => RankSafe(slice, candidate, reference));
+    private static EvidenceRow[] DomainSafetyRows(EvidenceRow[] rows)
+        // Whole-domain macro loss can lack support even when one user's ranking is independently supported.
+        => SupportedLossSlices(rows).Concat(SupportedDomainSlices(rows)).SelectMany(slice => slice)
+            .DistinctBy(row => (row.UserId, row.ObservationId)).ToArray();
 
-    /// <summary>Identifies observed source loss evidence without reading prediction utility or inventing alternative labels.</summary>
+    private static bool SupportedDomainsSafe(EvidenceRow[] rows, Func<EvidenceRow, double> candidate, Func<EvidenceRow, double> reference, EvidenceRow[]? originalRows = null)
+    {
+        var lossIds = SupportedLossSlices(originalRows ?? rows).SelectMany(slice => slice).Select(row => (row.UserId, row.ObservationId)).ToHashSet();
+        // Keeping ranking-only rows must not turn an unsupported whole-domain loss into a supported subset loss.
+        return SupportedLossSlices(rows.Where(row => lossIds.Contains((row.UserId, row.ObservationId))).ToArray())
+            .All(slice => Loss(slice, candidate) <= Loss(slice, reference) + MetricRoundingTolerance)
+            && SupportedDomainSlices(rows).All(slice => RankSafe(slice, candidate, reference));
+    }
+
+    /// <summary>Identifies independently supported source loss or ranking evidence without reading prediction utility.</summary>
     /// <param name="examples">Observed examples in one evidence partition.</param>
     /// <param name="referenceTime">Captured effective-weight clock.</param>
-    /// <returns>The supported source-safety title identities, including homogeneous users.</returns>
+    /// <returns>The supported source-safety title identities; homogeneous users contribute only to supported loss slices.</returns>
     internal static Guid[] SelectDomainSafetyObservationIds(IReadOnlyList<TrainingExample> examples, DateTime referenceTime)
-        => SupportedLossSlices(CaptureEvidence(examples, referenceTime)).SelectMany(slice => slice).Select(row => row.ObservationId).Distinct().ToArray();
+        => DomainSafetyRows(CaptureEvidence(examples, referenceTime)).Select(row => row.ObservationId).Distinct().ToArray();
 
     /// <summary>Checks a fixed mixture on observed source losses; callers reserve acceptance identities before invoking this.</summary>
     /// <param name="examples">Calibration or already reserved acceptance observations.</param>
@@ -663,10 +680,11 @@ internal static class EnsembleAdmissionEvaluator
     /// <returns>Whether supported observed sources avoid loss and eligible ranking regressions.</returns>
     internal static bool EvaluateDomainSafety(IReadOnlyList<TrainingExample> examples, AdmissionModels models, AdmissionMixture mixture, DateTime referenceTime, bool againstIncumbent = false)
     {
-        var rows = SupportedLossSlices(CaptureEvidence(examples, referenceTime)).SelectMany(slice => slice).ToArray();
+        var originalRows = CaptureEvidence(examples, referenceTime);
+        var rows = DomainSafetyRows(originalRows);
         rows = ScoreEvidence(rows, models, mixture.Neural > 0);
-        return ValidScores(rows) && SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Heuristic)
-            && (!againstIncumbent || SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Incumbent));
+        return ValidScores(rows) && SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Heuristic, originalRows)
+            && (!againstIncumbent || SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Incumbent, originalRows));
     }
 
     private static DomainCalibration[] MeasureSupportedDomains(EvidenceRow[] rows, Func<EvidenceRow, double> candidate, bool hasIncumbent)

@@ -158,8 +158,9 @@ internal sealed class AcceptedModelStore
 
     /// <summary>Validates and atomically stores a complete version before its caller publishes it in memory.</summary>
     /// <param name="bundle">The complete version to commit.</param>
+    /// <param name="retainedSource">The authoritative incumbent for memory-only retained publications; disk scopes read their own receipt.</param>
     /// <returns>False on validation/storage failure, leaving the old authoritative version untouched.</returns>
-    internal bool Commit(AcceptedModelBundle bundle)
+    internal bool Commit(AcceptedModelBundle bundle, AcceptedModelBundle? retainedSource = null)
     {
         ArgumentNullException.ThrowIfNull(bundle);
         if (!Valid(bundle))
@@ -169,13 +170,18 @@ internal sealed class AcceptedModelStore
 
         if (_path is null)
         {
-            return true;
+            return ValidRetainedPublication(bundle, retainedSource);
         }
 
         try
         {
             var previous = ReadStoredBundle();
             ValidateStoredReceipt(previous);
+            if (!ValidRetainedPublication(bundle, previous))
+            {
+                return false;
+            }
+
             bundle.AcceptanceLedgerRequired = true;
             var json = JsonSerializer.Serialize(bundle, JsonOptions);
             if (System.Text.Encoding.UTF8.GetByteCount(json) > MaximumBundleBytes)
@@ -273,10 +279,71 @@ internal sealed class AcceptedModelStore
 
     private static bool ValidPublication(AcceptedModelBundle bundle)
         => bundle.RestoredFromRevision is { } originalRevision
-            ? originalRevision > 0 && originalRevision < bundle.Revision && !bundle.IsProvisional
-                && bundle.PublishedAtUtc is { Kind: DateTimeKind.Utc } && ValidEvidence(bundle)
-                && FinitePositive(bundle.Utility?.LowerIncumbentImprovement)
+            ? originalRevision > 0 && originalRevision < bundle.Revision && bundle.PublishedAtUtc is { Kind: DateTimeKind.Utc }
+                && ValidLineageEvidence(bundle)
             : bundle.PublishedAtUtc is null || (bundle.PublishedAtUtc.Value.Kind == DateTimeKind.Utc && bundle.PublishedAtUtc >= bundle.TrainedAtUtc);
+
+    private static bool ValidLineageEvidence(AcceptedModelBundle bundle)
+    {
+        if (bundle.IsProvisional)
+        {
+            return bundle.ProvisionalOperatingPolicyVersion == EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion
+                && bundle.OperatingInputDigest is { Length: 64 } digest && digest.All(Uri.IsHexDigit) && ValidCheckpointEvidence(bundle);
+        }
+
+        return ValidEvidence(bundle) && FinitePositive(bundle.Utility?.LowerIncumbentImprovement);
+    }
+
+    // Provisional lineage preserves personal fitting provenance, never independent approval.
+    // Compare predictor coordinates, not optional clamp/write metadata normalized during legacy loading.
+    private static bool ValidRetainedPublication(AcceptedModelBundle bundle, AcceptedModelBundle? previous)
+        => !bundle.IsProvisional || bundle.RestoredFromRevision is null
+            || (previous is not null && Valid(previous) && !previous.Retired && bundle.RestoredFromRevision == previous.Revision
+                && bundle.TrainedAtUtc == previous.TrainedAtUtc && bundle.State.UpdatedAt == previous.State.UpdatedAt
+                && bundle.FeatureDerivationVersion == previous.FeatureDerivationVersion
+                && bundle.NeuralFeatureDerivationVersion == previous.NeuralFeatureDerivationVersion
+                && SameFittedLearnedCoordinates(bundle.Learned, previous.Learned)
+                && SameFittedNeuralCoordinates(bundle.Neural, previous.Neural));
+
+    private static bool SameFittedNeuralCoordinates(NeuralScoringStrategy.NeuralWeightsData? candidate, NeuralScoringStrategy.NeuralWeightsData? original)
+    {
+        if (candidate is null || original is null)
+        {
+            return candidate is null && original is null;
+        }
+
+        var candidateCoordinates = new NeuralScoringStrategy.PredictionSnapshot(candidate).ExportParameters();
+        var originalCoordinates = new NeuralScoringStrategy.PredictionSnapshot(original).ExportParameters();
+        candidateCoordinates.UpdatedAt = string.Empty;
+        originalCoordinates.UpdatedAt = string.Empty;
+        return JsonSerializer.Serialize(candidateCoordinates, JsonOptions) == JsonSerializer.Serialize(originalCoordinates, JsonOptions);
+    }
+
+    private static bool SameFittedLearnedCoordinates(LearnedScoringStrategy.WeightsData candidate, LearnedScoringStrategy.WeightsData original)
+        => candidate.Version == original.Version && candidate.TrainingGeneration == original.TrainingGeneration
+            && candidate.ModelInputPolicyVersion == original.ModelInputPolicyVersion && SameFiniteCoordinate(candidate.Bias, original.Bias)
+            && candidate.Weights.AsSpan().SequenceEqual(original.Weights)
+            && SameOptionalCoordinates(candidate.FeatureMeans, original.FeatureMeans)
+            && SameOptionalCoordinates(candidate.FeatureStdDevs, original.FeatureStdDevs)
+            && SameOptionalCoordinates(candidate.ImputationMeans, original.ImputationMeans);
+
+    private static bool SameOptionalCoordinates(double[]? candidate, double[]? original)
+        => candidate is null ? original is null : original is not null && candidate.AsSpan().SequenceEqual(original);
+
+    private static bool SameFiniteCoordinate(double candidate, double original)
+    {
+        if (!double.IsFinite(candidate) || !double.IsFinite(original))
+        {
+            return false;
+        }
+
+        var candidateBits = BitConverter.DoubleToInt64Bits(candidate);
+        var originalBits = BitConverter.DoubleToInt64Bits(original);
+        // Finite numerical equality treats signed zeros alike, but must not admit any tolerance or NaN.
+        candidateBits = candidateBits == long.MinValue ? 0 : candidateBits;
+        originalBits = originalBits == long.MinValue ? 0 : originalBits;
+        return candidateBits == originalBits;
+    }
 
     private static bool ValidReceipt(AcceptedModelBundle bundle)
         => bundle.Version is 1 or 2 && bundle.Revision is > 0 and < long.MaxValue && bundle.Learned is not null

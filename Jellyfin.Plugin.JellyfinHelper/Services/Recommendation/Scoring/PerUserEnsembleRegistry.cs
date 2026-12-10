@@ -107,6 +107,9 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
     internal int ResidentModelCount => _perUser.Count;
 
+    /// <summary>Gets the atomic retirement-boundary writer, replaceable for deterministic storage-failure tests.</summary>
+    internal Action<string, string> RetirementAssessmentWriter { get; init; } = (path, json) => AtomicFile.WriteAllText(path, json);
+
     /// <inheritdoc />
     public EnsembleScoringStrategy GlobalEnsemble => _globalEnsemble;
 
@@ -620,7 +623,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             return false;
         }
 
-        if (!PreserveAcceptanceBeforeRetirement(statePath, bundlePath, previous))
+        if (!PreserveAcceptanceBeforeRetirement(statePath, bundlePath, previous) || !PreserveRetirementAssessment(statePath, previous))
         {
             RemoveCachedEnsemble(userId);
             return false;
@@ -633,15 +636,9 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
         RemoveCachedEnsemble(userId);
 
-        // The weights file is the source of truth for a per-user model. If a delete failure left it on disk the
-        // model is not actually retired and the read path can rebuild it, so report that back to the caller.
-        var removed = !HasModelFile(userId);
-        if (removed)
-        {
-            PreserveRetirementAssessment(statePath, previous);
-        }
-
-        return removed;
+        // The durable revision boundary prevents revival even if deletion fails. Count eviction only
+        // after both serving checkpoints are gone, so a retry can finish removing retained files.
+        return !HasModelFile(userId);
     }
 
     private void DeletePersonalModelFile(string? path)
@@ -694,22 +691,31 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
     }
 
-    private void PreserveRetirementAssessment(string? statePath, AcceptedModelBundle? previous)
+    private bool PreserveRetirementAssessment(string? statePath, AcceptedModelBundle? previous)
     {
-        if (statePath is null || !_fileSystem.File.Exists(statePath + AssessmentSuffix))
+        if (statePath is null)
         {
-            return;
+            return true;
         }
 
         try
         {
-            var assessment = EnsembleScoringStrategy.ReadAssessment(statePath + AssessmentSuffix, requireOperatingReceipts: true);
-            if (assessment is null)
+            var exists = _fileSystem.File.Exists(statePath + AssessmentSuffix);
+            if (!exists && previous is null)
             {
-                return; // Damaged trust data remains damaged; retirement is not an independent recovery decision.
+                return true;
             }
 
-            assessment.AcceptanceLedgerRequired |= previous?.AcceptanceLedgerRequired == true || previous?.AcceptanceObservationIds.Length > 0;
+            var assessment = exists
+                ? EnsembleScoringStrategy.ReadAssessment(statePath + AssessmentSuffix, requireOperatingReceipts: true)
+                : new ModelTrainingAssessment { IndependentAdmissionEnabled = true, IndependentRecoveryRequired = true };
+            if (assessment is null)
+            {
+                // Damaged trust data must not be repaired, or discard the last known checkpoint revision.
+                return previous is null;
+            }
+
+            assessment.AcceptanceLedgerRequired |= previous is not null || _fileSystem.File.Exists(AcceptedModelStore.GetLedgerPath(statePath)!);
             _ = new AcceptedModelStore(statePath, _logger).ReadSpentAcceptanceIds(null, assessment.AcceptanceLedgerRequired);
             assessment.IndependentRecoveryRequired |= previous?.Retired == true;
             assessment.HighestSeenAcceptedModelRevision = Math.Max(assessment.HighestSeenAcceptedModelRevision, Math.Max(assessment.AcceptedModelRevision, previous?.Revision ?? 0));
@@ -718,11 +724,13 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             assessment.RetiredAtUtc = DateTime.UtcNow;
             assessment.AcceptedModelRevision = 0;
             // Keep maturity, reserved inputs, recovery/withdrawal restrictions and the exact ledger untouched.
-            AtomicFile.WriteAllText(statePath + AssessmentSuffix, JsonSerializer.Serialize(assessment, AssessmentOptions));
+            RetirementAssessmentWriter(statePath + AssessmentSuffix, JsonSerializer.Serialize(assessment, AssessmentOptions));
+            return true;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
             ReportRetirementFailure("Could not persist personal-model retirement; existing trust restrictions remain in force.", ex.HResult);
+            return false;
         }
     }
 

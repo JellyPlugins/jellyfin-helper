@@ -3010,7 +3010,8 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var requested = feedback.Entries.Where(entry => entry.RequestedAtUtc.HasValue && !entry.HasCertifiedPostRequestPlayback)
-                    .Select(entry => (entry.TmdbId, MediaType: string.Equals(entry.MediaType, "tv", StringComparison.OrdinalIgnoreCase) ? "tv" : TmdbLibraryMapper.MovieMediaType)).ToHashSet();
+                    .GroupBy(entry => (entry.TmdbId, MediaType: string.Equals(entry.MediaType, "tv", StringComparison.OrdinalIgnoreCase) ? "tv" : TmdbLibraryMapper.MovieMediaType))
+                    .ToDictionary(group => group.Key, group => group.OrderByDescending(entry => entry.RequestedAtUtc).First());
                 if (!UpdateWatchedStatusForUser(feedback.UserId, profileById, tmdbIdByItemId, mediaTypeByItemId, requested, cancellationToken))
                 {
                     return false;
@@ -3077,7 +3078,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         Dictionary<Guid, UserWatchProfile> profileById,
         Dictionary<Guid, int> tmdbIdByItemId,
         Dictionary<Guid, string> mediaTypeByItemId,
-        HashSet<(int TmdbId, string MediaType)> requestedItems,
+        Dictionary<(int TmdbId, string MediaType), DiscoveryFeedbackEntry> requestedItems,
         CancellationToken cancellationToken)
     {
         try
@@ -3091,11 +3092,11 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             // Collect composite (TmdbId, MediaType) keys of items this user has watched.
             // MediaType resolved from library item type (Movie -> "movie", Series -> "tv").
             var referenceTime = DateTime.UtcNow;
-            var watchedItems = CollectWatchedTmdbKeys(userProfile, tmdbIdByItemId, mediaTypeByItemId);
+            var watchedItems = CollectWatchedTmdbKeys(userProfile, tmdbIdByItemId, mediaTypeByItemId, requestedItems, referenceTime);
             // No-op watches are not lost discovery outcomes. Restrict receipts to
             // this user's requested titles so large libraries cannot saturate the
             // bounded rejection ledger with unrelated played movie/TV identities.
-            watchedItems = watchedItems.Where(item => requestedItems.Contains(item.Key)).ToDictionary(item => item.Key, item => item.Value);
+            watchedItems = watchedItems.Where(item => requestedItems.ContainsKey(item.Key)).ToDictionary(item => item.Key, item => item.Value);
 
             if (watchedItems.Count > 0)
             {
@@ -3137,7 +3138,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     private static Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?> CollectWatchedTmdbKeys(
         UserWatchProfile userProfile,
         Dictionary<Guid, int> tmdbIdByItemId,
-        Dictionary<Guid, string> mediaTypeByItemId)
+        Dictionary<Guid, string> mediaTypeByItemId,
+        Dictionary<(int TmdbId, string MediaType), DiscoveryFeedbackEntry> requests,
+        DateTime referenceTime)
     {
         var watchedItems = new Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?>();
         foreach (var w in userProfile.WatchedItems.Where(w => w.Played))
@@ -3147,14 +3150,14 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             {
                 var mt = mediaTypeByItemId.TryGetValue(w.ItemId, out var resolved) ? resolved : TmdbLibraryMapper.MovieMediaType;
                 var key = (tmdbId, mt);
-                RetainLatestCompletion(watchedItems, key, played);
+                RetainLatestCompletion(watchedItems, key, played, requests.GetValueOrDefault(key), referenceTime);
             }
 
             // Also check series-level TMDb IDs (for TV shows)
             if (w.SeriesId.HasValue && tmdbIdByItemId.TryGetValue(w.SeriesId.Value, out var seriesTmdbId))
             {
                 var key = (seriesTmdbId, "tv");
-                RetainLatestCompletion(watchedItems, key, played);
+                RetainLatestCompletion(watchedItems, key, played, requests.GetValueOrDefault(key), referenceTime);
             }
         }
 
@@ -3164,13 +3167,45 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     private static void RetainLatestCompletion(
         Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?> watchedItems,
         (int TmdbId, string MediaType) key,
-        ConfirmedCompletionEvidence? played)
+        ConfirmedCompletionEvidence? played,
+        DiscoveryFeedbackEntry? request,
+        DateTime referenceTime)
     {
-        if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || played.Value.Sequence > previous.Value.Sequence)))
+        if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || IsLaterCompletion(played.Value, previous.Value, request, referenceTime))))
         {
             watchedItems[key] = played;
         }
     }
+
+    private static bool IsLaterCompletion(ConfirmedCompletionEvidence candidate, ConfirmedCompletionEvidence previous, DiscoveryFeedbackEntry? request, DateTime referenceTime)
+    {
+        var candidateEligible = IsPostRequestCompletion(candidate, request, referenceTime);
+        var previousEligible = IsPostRequestCompletion(previous, request, referenceTime);
+        if (candidateEligible != previousEligible)
+        {
+            return candidateEligible;
+        }
+
+        if (candidate.Epoch == previous.Epoch)
+        {
+            return candidate.Sequence > previous.Sequence;
+        }
+
+        // Sequences only order one epoch. A request's own source proof takes priority over stale retained episodes.
+        var requestEpoch = request?.RequestCompletionBaseline?.Epoch;
+        if (requestEpoch.HasValue && (candidate.Epoch == requestEpoch || previous.Epoch == requestEpoch))
+        {
+            return candidate.Epoch == requestEpoch;
+        }
+
+        return candidate.CompletedAtUtc > previous.CompletedAtUtc
+            || (candidate.CompletedAtUtc == previous.CompletedAtUtc && candidate.Epoch.CompareTo(previous.Epoch) > 0);
+    }
+
+    private static bool IsPostRequestCompletion(ConfirmedCompletionEvidence completion, DiscoveryFeedbackEntry? request, DateTime referenceTime)
+        => request?.RequestedAtUtc is { } requestedAt && request.RequestCompletionBaseline is { } baseline
+            && completion.Epoch == baseline.Epoch && completion.Sequence > baseline.Sequence
+            && completion.CompletedAtUtc > requestedAt && completion.CompletedAtUtc <= referenceTime;
 
     /// <summary>
     ///     Builds the community-popularity map (itemId -> number of users who have watched it) used by GenerateColdStartRecommendations from the current watch profiles.

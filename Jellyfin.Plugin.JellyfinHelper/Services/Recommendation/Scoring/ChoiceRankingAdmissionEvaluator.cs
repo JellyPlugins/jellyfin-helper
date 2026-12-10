@@ -48,12 +48,6 @@ internal static class ChoiceRankingAdmissionEvaluator
             return AdmissionDecision.Unknown("InsufficientIndependentRankingEvidence", cal.Length, test.Length) with { Candidate = selected };
         }
 
-        test = Score(test, models);
-        if (!ValidScores(test))
-        {
-            return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected };
-        }
-
         var sourceViews = SourceViews(acceptance, referenceTime);
         var examined = test.Select(row => row.ObservationId)
             .Concat(EnsembleAdmissionEvaluator.SelectDomainSafetyObservationIds(sourceViews, referenceTime)).Distinct().ToArray();
@@ -61,6 +55,12 @@ internal static class ChoiceRankingAdmissionEvaluator
         if (failure is not null)
         {
             return AdmissionDecision.Unknown(failure, cal.Length, test.Length) with { Candidate = selected };
+        }
+
+        test = Score(test, models);
+        if (!ValidScores(test))
+        {
+            return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected, ExaminedObservationIds = examined };
         }
 
         var sourceSafe = EnsembleAdmissionEvaluator.EvaluateDomainSafety(sourceViews, models, selected, referenceTime, models.Incumbent is not null);

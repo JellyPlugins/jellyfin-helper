@@ -186,7 +186,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
         harness.FeedbackStore.Verify(
             f => f.MarkWatchedAsync(
                 userId,
-                It.Is<IReadOnlyDictionary<(int TmdbId, string MediaType), CompletionEvidence>>(s => s.ContainsKey(expected) && s[expected].CompletedAtUtc == profile.WatchedItems[0].ConfirmedCompletedAtUtc),
+                It.Is<IReadOnlyDictionary<(int TmdbId, string MediaType), CompletionEvidence>>(s => HasCompletionAt(s, expected, profile.WatchedItems[0].ConfirmedCompletedAtUtc)),
                 It.IsAny<CancellationToken>()),
             Times.Once);
     }
@@ -279,17 +279,21 @@ public sealed class EngineDiscoveryWatchedStatusTests
         var directory = Path.Join(Path.GetTempPath(), "jfh-completion-" + Guid.NewGuid().ToString("N"));
         try
         {
-            using var store = new DiscoveryFeedbackStore(Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.PluginLog.IPluginLogService>(), Mock.Of<Microsoft.Extensions.Logging.ILogger<DiscoveryFeedbackStore>>(), directory);
+            var source = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory.IWatchHistoryService>();
+            source.Setup(history => history.CaptureCompletionBaseline(It.IsAny<Guid>())).Returns((CompletionSource, 1L));
+            using var store = new DiscoveryFeedbackStore(Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.PluginLog.IPluginLogService>(), Mock.Of<Microsoft.Extensions.Logging.ILogger<DiscoveryFeedbackStore>>(), directory) { CompletionHistory = source.Object };
             var harness = EngineTestFactory.Create();
             using var engine = harness.Engine;
             var user = Guid.NewGuid();
             var movie = Guid.NewGuid();
+            var completedAt = DateTime.UtcNow.AddDays(-3);
             store.RecordRequested(user, new DiscoveryRecommendation { TmdbId = 550, MediaType = "movie", PredictionOrigin = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.PredictionOrigin.SeerrPersonal,
                 ScoringFeatures = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures { GenreSimilarity = .7, IsExternalCandidate = true } }, DateTime.UtcNow.AddDays(-2));
             var request = Assert.Single(store.LoadForUser(user)!.Entries).RequestedAtUtc;
             var row = new WatchedItemInfo { ItemId = movie, ItemType = "Movie", Played = true, PlayCount = 2,
                 LastPlayedDate = DateTime.UtcNow, PlaybackPositionTicks = 10, RuntimeTicks = 100,
-                ConfirmedCompletedAtUtc = oldCompletionKnown ? DateTime.UtcNow.AddDays(-1) : null };
+                ConfirmedCompletedAtUtc = completedAt, CompletionEpoch = oldCompletionKnown ? CompletionSource : null,
+                CompletionSequence = oldCompletionKnown ? 1L : null };
             harness.FeedbackStore.Setup(feedback => feedback.LoadAll()).Returns(() => store.LoadAll());
             harness.FeedbackStore.Setup(feedback => feedback.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()))
                 .Returns((Guid id, IReadOnlySet<(int, string)> keys, CancellationToken token) => store.MarkWatchedAsync(id, keys, token));
@@ -303,6 +307,10 @@ public sealed class EngineDiscoveryWatchedStatusTests
             Assert.Equal(request, saved.RequestedAtUtc);
             Assert.True(row.LastPlayedDate >= request);
             Assert.Null(saved.ConfirmedPlaybackAtUtc);
+            Assert.Equal(oldCompletionKnown ? completedAt : (DateTime?)null, saved.ObservedCompletionAtUtc);
+            Assert.Equal(oldCompletionKnown ? CompletionSource : (Guid?)null, saved.ObservedCompletionEpoch);
+            Assert.Equal(oldCompletionKnown ? 1L : (long?)null, saved.ObservedCompletionSequence);
+            Assert.False(saved.HasCertifiedPostRequestPlayback);
             Assert.Contains((550, "movie"), store.GetRequestedItems(user));
             var example = Assert.Single(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training.DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples(store.LoadAll(), new Dictionary<Guid, UserWatchProfile>(), null, null, TestContext.Current.CancellationToken).Examples);
             Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.EngineConstants.DiscoveryRequestedLabel, example.Label);
@@ -333,7 +341,63 @@ public sealed class EngineDiscoveryWatchedStatusTests
             ]
         }]);
         engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken);
-        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlyDictionary<(int, string), CompletionEvidence>>(keys => keys.Count == 1 && keys[new ValueTuple<int, string>(1399, "tv")].CompletedAtUtc == played), It.IsAny<CancellationToken>()), Times.Once);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlyDictionary<(int, string), CompletionEvidence>>(keys => keys.Count == 1 && HasCompletionAt(keys, new ValueTuple<int, string>(1399, "tv"), played)), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private static bool HasCompletionAt(IReadOnlyDictionary<(int, string), CompletionEvidence> keys, (int, string) key, DateTime? completedAt)
+        => keys.TryGetValue(key, out var completion) && completion.CompletedAtUtc == completedAt;
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void SeriesReconciliationUsesEligibleRequestProofBeforeComparingSequences(bool reverse, bool delayedOriginal)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jfh-completion-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var source = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory.IWatchHistoryService>();
+            source.Setup(history => history.CaptureCompletionBaseline(It.IsAny<Guid>())).Returns((CompletionSource, 0L));
+            source.Setup(history => history.GetCompletionSourceEpoch()).Returns(CompletionSource);
+            using var store = new DiscoveryFeedbackStore(Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.PluginLog.IPluginLogService>(), Mock.Of<Microsoft.Extensions.Logging.ILogger<DiscoveryFeedbackStore>>(), directory) { CompletionHistory = source.Object };
+            var harness = EngineTestFactory.Create();
+            using var engine = harness.Engine;
+            var user = Guid.NewGuid();
+            var series = Guid.NewGuid();
+            var oldEpoch = Guid.NewGuid();
+            var requestAt = DateTime.UtcNow.AddDays(-2);
+            store.RecordRequested(user, new DiscoveryRecommendation { TmdbId = 1399, MediaType = "tv",
+                PredictionOrigin = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.PredictionOrigin.SeerrPersonal,
+                ScoringFeatures = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.CandidateFeatures { GenreSimilarity = .7, IsExternalCandidate = true } }, requestAt);
+            var completedAt = DateTime.UtcNow;
+            Assert.True(completedAt > Assert.Single(store.LoadForUser(user)!.Entries).RequestedAtUtc);
+            var rows = new[]
+            {
+                new WatchedItemInfo { ItemId = Guid.NewGuid(), SeriesId = series, ItemType = "Episode", Played = true, ConfirmedCompletedAtUtc = requestAt.AddDays(-1), CompletionEpoch = delayedOriginal ? CompletionSource : oldEpoch, CompletionSequence = delayedOriginal ? 2 : 500 },
+                new WatchedItemInfo { ItemId = Guid.NewGuid(), SeriesId = series, ItemType = "Episode", Played = true, ConfirmedCompletedAtUtc = completedAt, CompletionEpoch = CompletionSource, CompletionSequence = 1 }
+            };
+            harness.FeedbackStore.Setup(feedback => feedback.LoadAll()).Returns(() => store.LoadAll());
+            harness.FeedbackStore.Setup(feedback => feedback.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()))
+                .Returns((Guid id, IReadOnlySet<(int, string)> keys, CancellationToken token) => store.MarkWatchedAsync(id, keys, token));
+            harness.FeedbackStore.Setup(feedback => feedback.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()))
+                .Returns((Guid id, IReadOnlyDictionary<(int, string), CompletionEvidence> keys, CancellationToken token) => store.MarkWatchedAsync(id, keys, token));
+            WireLibraryItems(harness, [MakeSeriesWithTmdb(series, 1399)]);
+            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user,
+                WatchedItems = new Collection<WatchedItemInfo>((reverse ? rows.Reverse() : rows).Select(row => row.CopyPlaybackHistory()).ToList()) }]);
+            engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken);
+            var saved = Assert.Single(store.LoadForUser(user)!.Entries);
+            Assert.True(saved.HasCertifiedPostRequestPlayback);
+            Assert.Equal(completedAt, saved.ConfirmedPlaybackAtUtc);
+            Assert.Equal(CompletionSource, saved.CompletionEpoch);
+            Assert.Equal(1, saved.CompletionSequence);
+            var example = Assert.Single(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training.DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples(store.LoadAll(), new Dictionary<Guid, UserWatchProfile>(), null, null, TestContext.Current.CancellationToken).Examples);
+            Assert.Equal(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.EngineConstants.DiscoveryRequestedAndWatchedLabel, example.Label);
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]

@@ -59,6 +59,7 @@ public sealed class ExternalCandidateFeatureBuilderExtendedTests
     [InlineData("after-expiry", false)]
     public void PostReferenceProducerEvidenceRequiresBoundedSameScopeAcquisitionProof(string kind, bool available)
     {
+        ArgumentNullException.ThrowIfNull(kind);
         var reference = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
         var observedThrough = reference.AddSeconds(10);
         var metadata = new TitleMetadataSnapshot

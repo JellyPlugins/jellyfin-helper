@@ -464,7 +464,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             Array.Clear(vector, 0, CandidateFeatures.FeatureCount);
             lock (_syncRoot)
             {
-                return ComputePrediction(features, vector, _weights, _bias, _featureMeans, _featureStdDevs, _imputationMeans, _modelInputPolicyVersion);
+                return ComputePrediction(features, vector, _weights, _bias, (_featureMeans, _featureStdDevs), _imputationMeans, _modelInputPolicyVersion);
             }
         }
         finally
@@ -476,12 +476,12 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
     private static double[]? CopyOptional(double[]? values) => values is null ? null : (double[])values.Clone();
 
     private static double ComputePrediction(
-        CandidateFeatures features, double[] vector, double[] weights, double bias, double[]? means, double[]? standardDeviations, double[]? imputationMeans, int modelInputPolicyVersion)
+        CandidateFeatures features, double[] vector, double[] weights, double bias, (double[]? Means, double[]? StandardDeviations) normalization, double[]? imputationMeans, int modelInputPolicyVersion)
     {
         features.WriteForModel(vector, imputationMeans, modelInputPolicyVersion);
-        if (means is not null && standardDeviations is not null)
+        if (normalization is { Means: not null, StandardDeviations: not null })
         {
-            StandardizeSingleVector(vector, means, standardDeviations);
+            StandardizeSingleVector(vector, normalization.Means, normalization.StandardDeviations);
         }
 
         return Math.Clamp(ScoringHelper.ComputeRawScore(vector, weights, bias), 0.0, 1.0);
@@ -1620,7 +1620,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             try
             {
                 Array.Clear(vector, 0, CandidateFeatures.FeatureCount);
-                return ComputePrediction(features, vector, _data.Weights, _data.Bias, _data.FeatureMeans, _data.FeatureStdDevs, _data.ImputationMeans, _data.ModelInputPolicyVersion);
+                return ComputePrediction(features, vector, _data.Weights, _data.Bias, (_data.FeatureMeans, _data.FeatureStdDevs), _data.ImputationMeans, _data.ModelInputPolicyVersion);
             }
             finally
             {

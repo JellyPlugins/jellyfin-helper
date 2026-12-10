@@ -1284,12 +1284,10 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         {
             if (saved)
             {
-                foreach (var receipt in write.Receipts)
+                foreach (var processing in write.Receipts.Where(receipt => receipt.Key.Kind is ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
+                             .Select(receipt => receipt.Processing).OfType<ReceiptProcessing>())
                 {
-                    if (receipt.Processing is { } processing && receipt.Key.Kind is ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
-                    {
-                        processing.CompletionProcessed = true;
-                    }
+                    processing.CompletionProcessed = true;
                 }
 
                 if (ReferenceEquals(_priorityRecoveryOwner, write))
@@ -2417,7 +2415,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             return modified;
         }
 
-        if (entry.HasProvenPostRequestPlayback && (completion is not { } next || next.Sequence >= entry.CompletionSequence))
+        if (RetainCertifiedCompletion(entry, completion, played))
         {
             return modified;
         }
@@ -2432,6 +2430,13 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         return true;
     }
 
+    private static bool RetainCertifiedCompletion(DiscoveryFeedbackEntry entry, ConfirmedCompletionEvidence? completion, DateTime played)
+    {
+        // Callback order cannot rejuvenate the original certified outcome, even when a later event has a lower sequence.
+        return entry.HasProvenPostRequestPlayback
+            && (completion is not { } next || next.Sequence >= entry.CompletionSequence || played >= entry.ConfirmedPlaybackAtUtc);
+    }
+
     private Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence> NormalizeCompletions(IReadOnlyDictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence> items, DateTime reference)
     {
         ArgumentNullException.ThrowIfNull(items);
@@ -2441,11 +2446,34 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             if (title.TmdbId > 0 && completion.Epoch != Guid.Empty && completion.Sequence > 0
                 && completion.CompletedAtUtc.Kind == DateTimeKind.Utc && completion.CompletedAtUtc > DateTime.UnixEpoch && completion.CompletedAtUtc <= reference)
             {
-                result[(title.TmdbId, NormalizeMediaType(title.MediaType))] = completion;
+                AddNormalizedCompletion(result, (title.TmdbId, NormalizeMediaType(title.MediaType)), completion);
             }
         }
 
         return result;
+    }
+
+    private static void AddNormalizedCompletion(
+        Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence> result,
+        (int TmdbId, string MediaType) key,
+        ConfirmedCompletionEvidence completion)
+    {
+        if (!result.TryGetValue(key, out var previous))
+        {
+            result.Add(key, completion);
+            return;
+        }
+
+        if (previous.Epoch != completion.Epoch || (previous.Sequence == completion.Sequence && previous.CompletedAtUtc != completion.CompletedAtUtc))
+        {
+            throw new ArgumentException("Normalized completion evidence has conflicting provenance.");
+        }
+
+        // Delayed callbacks can publish out of sequence; retain the latest original event time before breaking ties by sequence.
+        if (completion.CompletedAtUtc > previous.CompletedAtUtc || (completion.CompletedAtUtc == previous.CompletedAtUtc && completion.Sequence > previous.Sequence))
+        {
+            result[key] = completion;
+        }
     }
 
     /// <inheritdoc />

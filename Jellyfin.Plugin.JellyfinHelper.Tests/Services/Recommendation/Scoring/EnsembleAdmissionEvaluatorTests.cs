@@ -1,7 +1,10 @@
+using System.Collections.ObjectModel;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
@@ -10,6 +13,43 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
 public sealed class EnsembleAdmissionEvaluatorTests
 {
     private static readonly DateTime ReferenceTime = new(2100, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ManualPlayedE2eSeedNeedsConfirmedCompletionBeforeSupportingProvisionalCalibration(bool confirmed)
+    {
+        var now = DateTime.UtcNow;
+        var playedAt = now.AddMinutes(-1);
+        var profile = new UserWatchProfile { UserId = Id(904), WatchedItems = new Collection<WatchedItemInfo>(Enumerable.Range(1, 160).Select(index => new WatchedItemInfo
+        {
+            ItemId = Id(904000 + index), ItemType = "Movie", Played = true, PlayCount = 1, LastPlayedDate = playedAt,
+            IsFavorite = index == 1, ConfirmedCompletedAtUtc = confirmed ? playedAt : null,
+            CompletionEpoch = confirmed ? Id(905) : null, CompletionSequence = confirmed ? index : null
+        }).ToList()) };
+        var rows = TrainingDataBuilder.BuildExamples([], new Collection<UserWatchProfile> { profile }, now, TestContext.Current.CancellationToken).Examples;
+        Assert.Equal(160, rows.Count);
+        Assert.All(rows, row =>
+        {
+            Assert.True(row.IsObserved);
+            Assert.True(row.Label > RankingMetrics.DefaultRelevanceThreshold);
+            Assert.Equal(!confirmed, row.HasUnknownOutcomeAge);
+            if (!confirmed)
+            {
+                Assert.Null(row.OutcomeAtUtc);
+                Assert.InRange(row.ComputeEffectiveWeight(now), .25, .5);
+            }
+        });
+        var fitting = rows.Take(120).ToArray();
+        var calibration = rows.Skip(120).ToArray();
+        Assert.Equal(confirmed, EnsembleAdmissionEvaluator.HasServingCalibrationSupport(calibration, now));
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1));
+        Assert.True(ensemble.TrainValidated(fitting, calibration, false, TestContext.Current.CancellationToken));
+        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.Null(ensemble.LastAdmission.Utility.CandidateLoss);
+        Assert.Equal(confirmed, ensemble.LastAdmission.ProvisionalServing is not null);
+        Assert.Equal(confirmed, ensemble.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+    }
 
     [Fact]
     public void UnknownAgePreferencesRemainFittableWithoutEstablishingCalibrationSupport()
@@ -184,9 +224,8 @@ public sealed class EnsembleAdmissionEvaluatorTests
             [row with { HeuristicLoss = 1.1 }], [row with { IncumbentLoss = double.NaN }], [row with { IncumbentLoss = null }],
             [row with { Titles = 6, EffectiveTitleCount = 6, RankingEligible = true }]
         ];
-        foreach (var rows in invalidRows)
+        foreach (var invalid in invalidRows.Select(rows => valid with { SupportedDomains = rows }))
         {
-            var invalid = valid with { SupportedDomains = rows };
             Assert.False(invalid.HasValidDomainEvidence());
             Assert.False(invalid.RankingSafe);
             Assert.False(RefreshProof(RefreshDecision(invalid)));
@@ -371,7 +410,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var test = DomainRows(514);
         foreach (var row in cal.Concat(test)) row.Features.RecencyScore = 1;
         var models = new AdmissionModels(DomainModels().Heuristic,
-            Scorer(features => features.IsSeries && features.RecencyScore == 0 ? .15 + .6 * features.CombinedCriticScore : features.CombinedCriticScore));
+            Scorer(features => features.IsSeries && features.RecencyScore < .5 ? .15 + .6 * features.CombinedCriticScore : features.CombinedCriticScore));
         var good = Evaluate(cal, test, models);
         Assert.True(good.Accepted);
         foreach (var row in test) row.Features.RecencyScore = 0;
@@ -482,7 +521,7 @@ public sealed class EnsembleAdmissionEvaluatorTests
         var reserved = new HashSet<Guid>();
         var model = Scorer(features =>
         {
-            if (features.RecencyScore == 0)
+            if (features.RecencyScore < .5)
             {
                 if (features.IsSeries && externalUser == 2) Assert.NotEmpty(reserved);
                 return features.IsSeries ? .15 + .6 * features.CombinedCriticScore : features.CombinedCriticScore;
@@ -523,6 +562,107 @@ public sealed class EnsembleAdmissionEvaluatorTests
         Assert.Null(decision.Utility.CandidateLoss);
         Assert.Empty(decision.ExaminedObservationIds);
         Assert.Equal(test.Select(row => row.ObservationId).Order(), requested.Order());
+    }
+
+    [Fact]
+    public void AcceptanceOnlyExternalRankingSurvivesUnsupportedWholeDomainLossWithoutChangingCalibration()
+    {
+        var calibration = Examples(80, 560, origin: PredictionOrigin.Library);
+        var matching = Examples(80, 561, origin: PredictionOrigin.Library);
+        var external = Examples(20, 562, user: 2, origin: PredictionOrigin.SeerrPersonal);
+        var singleton = Examples(1, 563, user: 3, origin: PredictionOrigin.SeerrPersonal);
+        foreach (var row in external.Concat(singleton)) row.Features.IsExternalCandidate = true;
+        var acceptance = matching.Concat(external).Concat(singleton).ToArray();
+        var heuristic = Scorer(features => features.IsExternalCandidate ? .6 + .1 * features.CombinedCriticScore : .5);
+        var learned = Scorer(features =>
+        {
+            if (!features.IsExternalCandidate)
+            {
+                return features.CombinedCriticScore;
+            }
+
+            return features.RecencyScore < .5 ? .5 - .5 * features.CombinedCriticScore : .85 + .1 * features.CombinedCriticScore;
+        });
+        var models = new AdmissionModels(heuristic, learned);
+        var good = Evaluate(calibration, matching, models);
+        Assert.True(good.Accepted);
+        var labels = external.Select(row => row.Label).ToArray();
+        var candidateScores = external.Select(row => good.Candidate.Score(new AdmissionScores(heuristic.Score(row.Features), learned.Score(row.Features), 0, 0))).ToArray();
+        Assert.True(RankingMetrics.ComputeNdcgAtK(candidateScores, labels) < RankingMetrics.ComputeNdcgAtK(external.Select(row => heuristic.Score(row.Features)).ToArray(), labels));
+        var domain = EnsembleAdmissionEvaluator.EvaluateServingCalibration(acceptance, models, good.Candidate, ReferenceTime)!;
+        Assert.DoesNotContain(domain.SupportedDomains, row => row.SourceDomain == "External");
+        var externalRows = external.Concat(singleton).ToArray();
+        var totals = externalRows.GroupBy(row => row.UserId).ToDictionary(group => group.Key, group => group.Sum(row => row.ComputeEffectiveWeight(ReferenceTime)));
+        var weights = externalRows.Select(row => row.ComputeEffectiveWeight(ReferenceTime) / totals[row.UserId] / totals.Count).ToArray();
+        var effective = Math.Pow(weights.Sum(), 2) / weights.Sum(weight => weight * weight);
+        Assert.Equal(80.0 / 21, effective, 12);
+        Assert.True(effective < EnsembleAdmissionEvaluator.MinimumEffectiveSourceLossTitles);
+        var reserved = new HashSet<Guid>();
+        var bad = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, ReferenceTime, .75, 0,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.False(bad.Accepted);
+        Assert.Equal("RejectedIndependentUtility", bad.Reason);
+        Assert.Equal(good.Candidate, bad.Candidate);
+        Assert.True(bad.Utility.LowerHeuristicImprovement > 0);
+        Assert.Equal(matching.Count, bad.Evidence.AcceptanceTitles);
+        var expected = matching.Concat(external).Select(row => row.ObservationId).Order().ToArray();
+        Assert.Equal(expected, reserved.Order());
+        Assert.Equal(expected, bad.ExaminedObservationIds.Order());
+        Assert.All(singleton, row => Assert.DoesNotContain(row.ObservationId, reserved));
+        var selected = EnsembleAdmissionEvaluator.SelectOrdinaryAcceptanceEvidence(calibration, acceptance, ReferenceTime);
+        Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), selected.Select(row => row.ObservationId).Order());
+        Assert.False(EnsembleAdmissionEvaluator.EvaluateDomainSafety(external.Concat(singleton).ToArray(), models, good.Candidate, ReferenceTime));
+        Assert.Null(EnsembleAdmissionEvaluator.EvaluateFixedVersion(selected, heuristic, learned, Constant(.5), ReferenceTime));
+        foreach (var row in external.Concat(singleton)) row.Features.RecencyScore = 1;
+        var safe = Evaluate(calibration, acceptance, models);
+        Assert.True(safe.Accepted);
+        Assert.Equal(good.Candidate, safe.Candidate);
+        Assert.False(EnsembleAdmissionEvaluator.EvaluateDomainSafety(external.ToArray(), models, safe.Candidate, ReferenceTime));
+        Assert.True(EnsembleAdmissionEvaluator.EvaluateDomainSafety(external.Concat(singleton).ToArray(), models, safe.Candidate, ReferenceTime));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReservationIncludesRankingOnlyExternalSupportBeforeAnyAcceptancePredictor(bool refuse)
+    {
+        var calibration = Examples(80, 720, origin: PredictionOrigin.Library);
+        var matching = Examples(80, 721, origin: PredictionOrigin.Library);
+        var external = Examples(20, 722, user: 2, origin: PredictionOrigin.SeerrPersonal);
+        var unsupported = Examples(1, 723, user: 3, origin: PredictionOrigin.SeerrPersonal);
+        var acceptance = matching.Concat(external).Concat(unsupported).ToArray();
+        foreach (var row in external.Concat(unsupported)) row.Features.IsExternalCandidate = true;
+        foreach (var row in acceptance) row.Features.IsSeries = true;
+        var expected = matching.Concat(external).Select(row => row.ObservationId).Order().ToArray();
+        var reserved = new HashSet<Guid>();
+        var calls = 0;
+        IScoringStrategy Watch(Func<CandidateFeatures, double> score) => Scorer(features =>
+        {
+            if (features.IsSeries)
+            {
+                calls++;
+                Assert.Equal(expected, reserved.Order());
+            }
+
+            return score(features);
+        });
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance,
+            new AdmissionModels(Watch(_ => .5), Watch(features => features.CombinedCriticScore)), ReferenceTime, .75, 0,
+            ids => { reserved.UnionWith(ids); return refuse ? "AcceptanceLedgerUnavailable" : null; });
+        Assert.Equal(expected, reserved.Order());
+        Assert.DoesNotContain(unsupported[0].ObservationId, reserved);
+        if (refuse)
+        {
+            Assert.False(decision.Accepted);
+            Assert.Equal(0, calls);
+            Assert.Empty(decision.ExaminedObservationIds);
+        }
+        else
+        {
+            Assert.True(decision.Accepted);
+            Assert.True(calls > 0);
+            Assert.Equal(expected, decision.ExaminedObservationIds.Order());
+        }
     }
 
     [Fact]
@@ -955,6 +1095,106 @@ public sealed class EnsembleAdmissionEvaluatorTests
         Assert.Null(EnsembleAdmissionEvaluator.EvaluateWithdrawal(rows, bad, Constant(.5), ReferenceTime));
         Assert.Null(EnsembleAdmissionEvaluator.EvaluateFixedVersion(rows, Constant(.5), bad, Constant(.5), ReferenceTime));
         Assert.Null(EnsembleAdmissionEvaluator.EvaluateFixedVersion(rows, bad, Constant(.5), Constant(.5), ReferenceTime));
+    }
+
+    [Theory]
+    [InlineData(false, "heuristic", "refusal")]
+    [InlineData(false, "learned", "refusal")]
+    [InlineData(false, "neural", "refusal")]
+    [InlineData(false, "incumbent", "refusal")]
+    [InlineData(false, "heuristic", "throw")]
+    [InlineData(false, "learned", "throw")]
+    [InlineData(false, "neural", "throw")]
+    [InlineData(false, "incumbent", "throw")]
+    [InlineData(false, "heuristic", "nan")]
+    [InlineData(false, "learned", "nan")]
+    [InlineData(false, "neural", "nan")]
+    [InlineData(false, "incumbent", "nan")]
+    [InlineData(true, "heuristic", "refusal")]
+    [InlineData(true, "incumbent", "refusal")]
+    [InlineData(true, "heuristic", "throw")]
+    [InlineData(true, "incumbent", "throw")]
+    [InlineData(true, "heuristic", "nan")]
+    [InlineData(true, "incumbent", "nan")]
+    public void AcceptanceReservationPrecedesEveryOrdinaryAndWithdrawalPredictorAndSurvivesFailure(bool withdrawal, string member, string fault)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jellyfin-reservation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var ledgerPath = Path.Join(directory, "spent.txt");
+            var previouslySpent = Id(987654321);
+            new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Spend([previouslySpent], [], false);
+            var calibration = Examples(40, 710);
+            var observed = Examples(40, 711);
+            var excluded = Examples(1, 712, user: 2)[0];
+            var acceptance = observed.Append(excluded).ToArray();
+            foreach (var row in acceptance) row.Features.IsSeries = true;
+            var calls = 0;
+            var models = CreateReservationFaultModels((member, fault), () => calls++);
+            string? Reserve(IReadOnlyCollection<Guid> ids) => ReserveFailureEvidence(ledgerPath, fault, ids);
+
+            AdmissionDecision? decision = null;
+            AdmissionUtility? utility = null;
+            void EvaluateAcceptance()
+            {
+                if (withdrawal) utility = EnsembleAdmissionEvaluator.EvaluateWithdrawal(acceptance, models.Heuristic, models.Incumbent!, ReferenceTime, Reserve);
+                else decision = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, ReferenceTime, .75, .3, Reserve);
+            }
+
+            var error = Record.Exception(EvaluateAcceptance);
+            if (fault == "throw") Assert.IsType<InvalidOperationException>(error);
+            else Assert.Null(error);
+            Assert.Null(utility);
+            Assert.False(decision?.Accepted == true);
+            var spent = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Read([], true);
+            Assert.Contains(previouslySpent, spent);
+            Assert.DoesNotContain(excluded.ObservationId, spent);
+            Assert.All(calibration, row => Assert.DoesNotContain(row.ObservationId, spent));
+            if (fault == "refusal")
+            {
+                Assert.Equal(0, calls);
+                Assert.Single(spent);
+            }
+            else
+            {
+                Assert.Equal(observed.Select(row => row.ObservationId).Append(previouslySpent).Order(), spent.Order());
+                Assert.True(calls > 0);
+                var beforeReplay = calls;
+                Assert.Null(Record.Exception(EvaluateAcceptance));
+                Assert.Equal(beforeReplay, calls);
+                Assert.False(decision?.Accepted == true);
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static AdmissionModels CreateReservationFaultModels((string Member, string Fault) scenario, Action acceptanceScored)
+    {
+        IScoringStrategy Watch(string name, Func<CandidateFeatures, double> score) => Scorer(features =>
+        {
+            if (features.IsSeries)
+            {
+                acceptanceScored();
+                if (name == scenario.Member && scenario.Fault == "throw") throw new InvalidOperationException("Injected acceptance predictor failure.");
+                if (name == scenario.Member && scenario.Fault == "nan") return double.NaN;
+            }
+
+            return score(features);
+        });
+        return new AdmissionModels(Watch("heuristic", _ => .5), Watch("learned", features => features.CombinedCriticScore), Watch("neural", _ => .5), Watch("incumbent", _ => .5));
+    }
+
+    private static string? ReserveFailureEvidence(string ledgerPath, string fault, IReadOnlyCollection<Guid> ids)
+    {
+        var ledger = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText);
+        if (ids.Any(ledger.Read([], true).Contains)) return "AcceptanceEvidenceAlreadySpent";
+        if (fault == "refusal") return "AcceptanceLedgerUnavailable";
+        ledger.Spend(ids, [], true);
+        return null;
     }
 
     private static AdmissionDecision Evaluate(IReadOnlyList<TrainingExample> cal, IReadOnlyList<TrainingExample> test, AdmissionModels models)

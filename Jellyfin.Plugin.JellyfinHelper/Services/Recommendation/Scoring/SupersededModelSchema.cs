@@ -34,7 +34,7 @@ internal static class SupersededModelSchema
             && (!bundle.IsProvisional || (bundle.OperatingInputDigest is { Length: 64 } digest && digest.All(Uri.IsHexDigit)));
 
     private static bool IntactLearned(LearnedScoringStrategy.WeightsData data)
-        => data.Version == 5 && data.TrainingGeneration > 0 && FiniteArray(data.Weights, PreviousFeatureCount) && double.IsFinite(data.Bias)
+        => data.Version == 5 && data.ModelInputPolicyVersion == 0 && data.TrainingGeneration > 0 && FiniteArray(data.Weights, PreviousFeatureCount) && double.IsFinite(data.Bias)
             && TrainingMath.ValidNormalization(data.FeatureMeans, data.FeatureStdDevs, PreviousFeatureCount)
             && (data.ImputationMeans is null || FiniteArray(data.ImputationMeans, PreviousFeatureCount))
             && IntactLearnedLimits(data);
@@ -52,7 +52,7 @@ internal static class SupersededModelSchema
     }
 
     private static bool IntactNeural(NeuralScoringStrategy.NeuralWeightsData data)
-        => data.Version == 5 && data.TrainingGeneration > 0
+        => data.Version == 5 && data.ModelInputPolicyVersion == 0 && data.TrainingGeneration > 0
             && FiniteArray(data.WeightsIH, PreviousFeatureCount * PreviousHidden1Size) && FiniteArray(data.BiasH1, PreviousHidden1Size)
             && FiniteArray(data.WeightsH1H2, PreviousHidden1Size * 96) && FiniteArray(data.BiasH2, 96)
             && FiniteArray(data.WeightsH2H3, 96 * 48) && FiniteArray(data.BiasH3, 48)
