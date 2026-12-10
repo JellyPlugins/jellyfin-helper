@@ -1016,7 +1016,7 @@
     }
 
     function traktCacheFresh(entry) {
-        if (!entry || entry.userId !== currentDiscoveryUserId()) {
+        if (!entry || entry.needsRefill || entry.userId !== currentDiscoveryUserId()) {
             return false;
         }
         if (_invalidDiscoveryDeliveries.has(entry.data?.DeliveryId)) return false;
@@ -1145,6 +1145,7 @@
             container._jfhDeliveryRefreshInFlight = null;
             container._jfhActiveRefill = null;
             container._jfhPendingRefill = null;
+            container._jfhSuspendedRefills = null;
             for (var card of container.querySelectorAll('.jfh-discovery-card')) {
                 if (card._jfhConsumeTimer) clearTimeout(card._jfhConsumeTimer);
                 card._jfhConsumeTimer = null;
@@ -1554,6 +1555,11 @@
             generation: _discoveryGeneration,
             resp: { ...probe.resp, Result: filtered(probe.resp.Result) }
         };
+        if (personal?.data?.Recommendations?.length && !_traktPersonalCache.data?.Recommendations?.length) _traktPersonalCache = null;
+        if (trending?.data?.Recommendations?.length && !_traktTrendingCache.data?.Recommendations?.length) _traktTrendingCache = null;
+        if (_traktPersonalCache && (personal?.data?.Recommendations?.length || 0) > (_traktPersonalCache.data?.Recommendations?.length || 0)) _traktPersonalCache.needsRefill = true;
+        if (_traktTrendingCache && (trending?.data?.Recommendations?.length || 0) > (_traktTrendingCache.data?.Recommendations?.length || 0)) _traktTrendingCache.needsRefill = true;
+        if (probe?.resp?.Result?.Recommendations?.length > (_traktProbeResult?.resp?.Result?.Recommendations?.length || 0)) _traktProbeResult = null;
         // Mutations invalidate the captured generation. Fresh observers receive an initial
         // visibility check from the browser for remaining cards without weakening session guards.
         resumeDiscoveryImpressions();
@@ -1602,11 +1608,21 @@
         var owner = card.closest('.jfh-ui-surface');
         if (!owner) return;
         var view = captureDiscoveryView(owner);
+        card._jfhConsuming = true;
+        card._jfhConsumeView = view;
         window.JellyfinHelperUi.removeCard(card, function () {
             if (!isSameDiscoverySession(deferred.request) || !isCurrentDiscoveryView(owner, view)) return;
-            if (deferred.refill && isCurrentDiscoveryView(owner, deferred.view)) refreshDiscoveryDelivery(owner, captureDiscoveryRequest(), true);
+            var scheduled = card._jfhRemovalRefill;
+            card._jfhRemovalRefill = null;
+            if ((scheduled && isSameDiscoverySession(scheduled.request) && isCurrentDiscoveryView(owner, scheduled.view))
+                || (deferred.refill && isCurrentDiscoveryView(owner, deferred.view))) refreshDiscoveryDelivery(owner, captureDiscoveryRequest(), true);
             else observeVisibleDiscoveryCards(owner);
         });
+    }
+
+    function rememberDiscoveryRemovalRefill(card, view) {
+        var owner = card?.closest('.jfh-ui-surface');
+        if (owner && isCurrentDiscoveryView(owner, view)) card._jfhRemovalRefill = { request: captureDiscoveryRequest(), view: view };
     }
 
     function renderSidebarExternalLinksHtml(r, mediaType) {
@@ -2067,6 +2083,7 @@
                 markDiscoveryRequestDone(btn);
                 updateVisibleRequestedCards(tmdbId, mediaType, card);
                 reconcileConsumedDiscoveryCards(tmdbId, mediaType, card, deliveryView);
+                rememberDiscoveryRemovalRefill(card, deliveryView);
                 // After 5 seconds: fade out and remove the card (consumed from pool)
                 if (card?.isConnected && deliveryContainer && isCurrentDiscoveryView(deliveryContainer, deliveryView)
                     && !deferProtectedDiscoveryConsumption(card, deliveryView, true)) {
@@ -2257,6 +2274,7 @@
             if (!isSameDiscoverySession(request) || _discoveryDisabled) return;
             consumeDiscoveryItem(tmdbId, mediaType);
             reconcileConsumedDiscoveryCards(tmdbId, mediaType, card, deliveryView, true);
+            rememberDiscoveryRemovalRefill(card, deliveryView);
             // Remove the card with a fade-out animation
             if (card?.isConnected && deliveryContainer && isCurrentDiscoveryView(deliveryContainer, deliveryView)
                 && !deferProtectedDiscoveryConsumption(card, deliveryView, true)) {
@@ -2622,6 +2640,11 @@
             document.querySelectorAll('.jfh-ui-surface').forEach(function (container) {
                 var refill = container._jfhPendingRefill || container._jfhActiveRefill;
                 if (refill) unfinishedRefills.push({ container: container, ...refill });
+                unfinishedRefills.push(...(container._jfhSuspendedRefills || []));
+                container._jfhSuspendedRefills = null;
+                for (var card of container.querySelectorAll('.jfh-discovery-card')) {
+                    if (card._jfhRemovalRefill) unfinishedRefills.push({ container: container, card: card, ...card._jfhRemovalRefill });
+                }
                 stopDiscoveryImpressions(container);
                 container._jfhDeliveryRefreshInFlight = null;
                 container._jfhActiveRefill = null;
@@ -2660,14 +2683,35 @@
         if (_tabPanel.querySelector('.jfh-discovery-spinner')) renderDiscovery(_tabPanel, false);
     }
 
+    function suspendDiscoveryRefill(refill) {
+        var pending = refill.container._jfhSuspendedRefills;
+        if (!pending) {
+            pending = [];
+            refill.container._jfhSuspendedRefills = pending;
+        }
+        if (!pending.some(function (item) { return item.card === refill.card; })) pending.push(refill);
+    }
+
     function resumeDiscoveryRefills(refills) {
-        if (_discoveryDisabled || !isOnHomePage()) return;
+        if (_discoveryDisabled) return;
+        var owners = new Set();
         for (var refill of refills) {
             var view = captureDiscoveryView(refill.container);
             if (!isSameDiscoverySession(refill.request) || !isCurrentDiscoveryView(refill.container, view)
                 || view.source !== refill.view.source || view.visit !== refill.view.visit) continue;
-            refreshDiscoveryDelivery(refill.container, captureDiscoveryRequest(), true);
+            if (!isOnHomePage()) {
+                suspendDiscoveryRefill(refill);
+                continue;
+            }
+            if (refill.card) {
+                refill.card._jfhRemovalRefill = { request: captureDiscoveryRequest(), view: view };
+                settleStaleDiscoveryConsumption(refill.container);
+                if (refill.card.isConnected) continue;
+                refill.card._jfhRemovalRefill = null;
+            }
+            owners.add(refill.container);
         }
+        for (var owner of owners) refreshDiscoveryDelivery(owner, captureDiscoveryRequest(), true);
     }
 
     function afterHostSessionChange() {
