@@ -1143,6 +1143,7 @@
             container._jfhDiscoveryViewVersion = (container._jfhDiscoveryViewVersion || 0) + 1;
             stopDiscoveryImpressions(container);
             container._jfhDeliveryRefreshInFlight = null;
+            container._jfhActiveRefill = null;
             container._jfhPendingRefill = null;
             for (var card of container.querySelectorAll('.jfh-discovery-card')) {
                 if (card._jfhConsumeTimer) clearTimeout(card._jfhConsumeTimer);
@@ -1493,6 +1494,7 @@
         }
         request = own ? fetchOwnDiscovery(view) : fetchForegroundTrakt(source, view, url);
         container._jfhDeliveryRefreshInFlight = request;
+        container._jfhActiveRefill = refill ? { request: request, view: view } : null;
         var responsePromise = request.promise;
         responsePromise.then(function (response) {
             if (!isCurrentDiscoverySourceRequest(request) || !isCurrentDiscoveryView(container, view) || _discoveryDisabled) return;
@@ -1509,6 +1511,7 @@
         }).finally(function () {
             if (container._jfhDeliveryRefreshInFlight !== request) return;
             container._jfhDeliveryRefreshInFlight = null;
+            container._jfhActiveRefill = null;
             var pending = container._jfhPendingRefill;
             container._jfhPendingRefill = null;
             if (pending && isSameDiscoverySession(pending.request) && isCurrentDiscoveryView(container, pending.view)) {
@@ -2095,7 +2098,7 @@
                 markDiscoveryRequestDone(btn);
                 return;
             }
-            if (recoverActionDelivery(btn, err, request)) return;
+            if (recoverActionDelivery(btn, err, request, deliveryId)) return;
             btn.textContent = t('discoveryRequestFailed', 'Failed');
             btn.classList.add('jfh-discovery-btn-failed');
             var serverMessage = extractErrorMessage(err);
@@ -2269,7 +2272,7 @@
             }
         }).catch(function (error) {
             if (!isSameDiscoverySession(request) || _discoveryDisabled) return;
-            if (recoverActionDelivery(btn, error, request)) return;
+            if (recoverActionDelivery(btn, error, request, deliveryId)) return;
             btn.disabled = false;
             btn.textContent = t('discoveryDismiss', 'Not interested');
             showToast(t('discoveryDismissError', 'Could not dismiss this item. Please try again.'));
@@ -2286,14 +2289,14 @@
 
     // An acknowledged card can lose its delivery before its timestamp expires (another tab may evict it).
     // Refresh evidence after that specific rejection, but never automatically repeat a media request or dismissal.
-    function recoverActionDelivery(button, error, request) {
+    function recoverActionDelivery(button, error, request, deliveryId) {
         if (error?.status !== 400 || extractErrorMessage(error) !== 'No matching recent discovery delivery for this action.'
-            || !isSameDiscoverySession(request) || _discoveryDisabled) return false;
+            || !isSameDiscoverySession(request) || _discoveryDisabled || !deliveryId) return false;
+        rememberInvalidDiscoveryDelivery(deliveryId);
         var card = button.closest('.jfh-discovery-card');
         var container = card?.closest('.jfh-ui-surface');
-        if (!container?.isConnected || !card._jfhDeliveryId) return false;
-        card._jfhInvalidDeliveryId = card._jfhDeliveryId;
-        rememberInvalidDiscoveryDelivery(card._jfhDeliveryId);
+        if (!container?.isConnected || !card.isConnected || card._jfhDeliveryId !== deliveryId) return true;
+        card._jfhInvalidDeliveryId = deliveryId;
         button.disabled = false;
         button.classList.remove('jfh-discovery-btn-failed');
         var requesting = button.dataset.jfhAction === 'request';
@@ -2613,11 +2616,15 @@
         var session = captureDiscoveryRequest();
         var hash = window.location.hash;
         var routeChanged = _lifecycleState?.hash !== hash;
+        var unfinishedRefills = [];
         if (routeChanged) {
             _discoveryViewGeneration++;
             document.querySelectorAll('.jfh-ui-surface').forEach(function (container) {
+                var refill = container._jfhPendingRefill || container._jfhActiveRefill;
+                if (refill) unfinishedRefills.push({ container: container, ...refill });
                 stopDiscoveryImpressions(container);
                 container._jfhDeliveryRefreshInFlight = null;
+                container._jfhActiveRefill = null;
                 container._jfhPendingRefill = null;
             });
         }
@@ -2634,6 +2641,7 @@
         }
         if (routeChanged) {
             resumeDiscoveryViewLoad();
+            resumeDiscoveryRefills(unfinishedRefills);
             resumeDiscoveryImpressions();
         }
         // The drawer can mount or change its links without changing the session or route.
@@ -2650,6 +2658,16 @@
         if (_discoveryDisabled || !isOnHomePage() || !_tabPanel?.isConnected) return;
         if (_tabPanel.classList.contains('tabContent') && !_tabPanel.classList.contains('is-active')) return;
         if (_tabPanel.querySelector('.jfh-discovery-spinner')) renderDiscovery(_tabPanel, false);
+    }
+
+    function resumeDiscoveryRefills(refills) {
+        if (_discoveryDisabled || !isOnHomePage()) return;
+        for (var refill of refills) {
+            var view = captureDiscoveryView(refill.container);
+            if (!isSameDiscoverySession(refill.request) || !isCurrentDiscoveryView(refill.container, view)
+                || view.source !== refill.view.source || view.visit !== refill.view.visit) continue;
+            refreshDiscoveryDelivery(refill.container, captureDiscoveryRequest(), true);
+        }
     }
 
     function afterHostSessionChange() {
