@@ -658,6 +658,101 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         Assert.Equal(clean.CapturePredictionSnapshot().ExportParameters().Bias, withIneligible.CapturePredictionSnapshot().ExportParameters().Bias);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnknownAgePreferencesCanFitButCannotSelectPermanentCalibrationCheckpoints(bool neural)
+    {
+        var fit = CurrentRows(60, 4).Select(UnknownAgePreference).ToArray();
+        var unknown = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0)
+            .Select(UnknownAgePreference).ToArray();
+        var changedLabels = unknown.Select(row => row.Copy()).ToArray();
+        foreach (var row in unknown) row.Label = 0;
+        foreach (var row in changedLabels) row.Label = 1;
+        Assert.All(fit, row => Assert.True(row.ComputeEffectiveWeight(ReferenceTime) >= LearnedScoringStrategy.MinSampleWeight));
+        Assert.Null(LearnedScoringStrategy.CapturePermanentCalibration(fit, unknown, ReferenceTime));
+        if (neural)
+        {
+            using var seed = new NeuralScoringStrategy();
+            var frozen = seed.CapturePredictionSnapshot()!;
+            var before = JsonSerializer.Serialize(seed.CaptureTrainingCheckpoint());
+            var score = frozen.Score(fit[0].Features);
+            using var ordinary = seed.CreateChallenger()!;
+            using var calibrated = seed.CreateChallenger()!;
+            using var relabelled = seed.CreateChallenger()!;
+            Assert.True(ordinary.TrainWithCalibration(fit, null, ReferenceTime));
+            Assert.True(calibrated.TrainWithCalibration(fit, unknown, ReferenceTime));
+            Assert.True(relabelled.TrainWithCalibration(fit, changedLabels, ReferenceTime));
+            Assert.Null(calibrated.GetFinalCalibrationResult());
+            Assert.Null(relabelled.GetFinalCalibrationResult());
+            var expected = JsonSerializer.Serialize(ordinary.CaptureTrainingCheckpoint());
+            Assert.Equal(expected, JsonSerializer.Serialize(calibrated.CaptureTrainingCheckpoint()));
+            Assert.Equal(expected, JsonSerializer.Serialize(relabelled.CaptureTrainingCheckpoint()));
+            Assert.Equal(before, JsonSerializer.Serialize(seed.CaptureTrainingCheckpoint()));
+            Assert.Equal(score, frozen.Score(fit[0].Features));
+        }
+        else
+        {
+            var seed = new LearnedScoringStrategy();
+            var frozen = seed.CapturePredictionSnapshot();
+            var before = JsonSerializer.Serialize(frozen.ExportParameters());
+            var score = frozen.Score(fit[0].Features);
+            var ordinary = seed.CreateChallenger();
+            var calibrated = seed.CreateChallenger();
+            var relabelled = seed.CreateChallenger();
+            Assert.True(ordinary.TrainWithCalibration(fit, null, ReferenceTime));
+            Assert.True(calibrated.TrainWithCalibration(fit, unknown, ReferenceTime));
+            Assert.True(relabelled.TrainWithCalibration(fit, changedLabels, ReferenceTime));
+            Assert.Null(calibrated.GetFinalCalibrationResult());
+            Assert.Null(relabelled.GetFinalCalibrationResult());
+            var expected = JsonSerializer.Serialize(ordinary.CapturePredictionSnapshot().ExportParameters());
+            Assert.Equal(expected, JsonSerializer.Serialize(calibrated.CapturePredictionSnapshot().ExportParameters()));
+            Assert.Equal(expected, JsonSerializer.Serialize(relabelled.CapturePredictionSnapshot().ExportParameters()));
+            Assert.Equal(before, JsonSerializer.Serialize(seed.CapturePredictionSnapshot().ExportParameters()));
+            Assert.Equal(score, frozen.Score(fit[0].Features));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnknownAgeCalibrationDuplicatesCannotReplaceKnownCheckpointEvidenceOrChangeSelection(bool neural)
+    {
+        var fit = CurrentRows(neural ? 30 : 12, 4);
+        var known = CurrentHoldout().Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        var unknown = known.Select(UnknownAgePreference).ToArray();
+        foreach (var row in unknown) { row.GeneratedAtUtc = ReferenceTime.AddDays(1); row.Label = 0; }
+        var mixed = known.Concat(unknown).ToArray();
+        var captured = LearnedScoringStrategy.CapturePermanentCalibration(fit, mixed, ReferenceTime)!;
+        Assert.Equal(known.Length, captured.Length);
+        Assert.All(captured, row => Assert.False(row.HasUnknownOutcomeAge));
+        Assert.Equal(known.Select(row => row.Label), captured.Select(row => row.Label));
+        if (neural)
+        {
+            using var seed = new NeuralScoringStrategy();
+            using var ordinary = seed.CreateChallenger()!;
+            using var calibrated = seed.CreateChallenger()!;
+            Assert.True(ordinary.TrainWithCalibration(fit, known, ReferenceTime, .5));
+            Assert.True(calibrated.TrainWithCalibration(fit, mixed, ReferenceTime, .5));
+            Assert.NotNull(ordinary.GetFinalCalibrationResult());
+            Assert.Equal(ordinary.GetFinalCalibrationResult(), calibrated.GetFinalCalibrationResult());
+            Assert.True(double.IsFinite(calibrated.GetFinalCalibrationResult()!.BestLoss));
+            Assert.Equal(JsonSerializer.Serialize(ordinary.CaptureTrainingCheckpoint()), JsonSerializer.Serialize(calibrated.CaptureTrainingCheckpoint()));
+        }
+        else
+        {
+            var seed = new LearnedScoringStrategy();
+            var ordinary = seed.CreateChallenger();
+            var calibrated = seed.CreateChallenger();
+            Assert.True(ordinary.TrainWithCalibration(fit, known, ReferenceTime, .5));
+            Assert.True(calibrated.TrainWithCalibration(fit, mixed, ReferenceTime, .5));
+            Assert.NotNull(ordinary.GetFinalCalibrationResult());
+            Assert.Equal(ordinary.GetFinalCalibrationResult(), calibrated.GetFinalCalibrationResult());
+            Assert.True(double.IsFinite(calibrated.GetFinalCalibrationResult()!.BestLoss));
+            Assert.Equal(JsonSerializer.Serialize(ordinary.CapturePredictionSnapshot().ExportParameters()), JsonSerializer.Serialize(calibrated.CapturePredictionSnapshot().ExportParameters()));
+        }
+    }
+
     [Fact]
     public void LearnedCheckpointUsesCapturedContextAndMacroUsersRatherThanRawTitleWeightedLoss()
     {
@@ -2413,6 +2508,14 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         foreach (var row in rows) row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
         return rows;
     }
+
+    private static TrainingExample UnknownAgePreference(TrainingExample row) => new()
+    {
+        Features = row.Features.Copy(), Label = row.Label, SampleWeight = row.SampleWeight,
+        UserId = row.UserId, ObservationId = row.ObservationId, ObservationAliases = row.ObservationAliases,
+        HasStableObservationId = row.HasStableObservationId, GeneratedAtUtc = row.GeneratedAtUtc,
+        PredictionAtUtc = row.PredictionAtUtc, HasUnknownOutcomeAge = true, IsObserved = row.IsObserved
+    };
 
     private static TrainingExample[] CurrentHoldout()
     {

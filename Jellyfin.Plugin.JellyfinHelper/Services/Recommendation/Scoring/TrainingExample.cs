@@ -246,8 +246,20 @@ public sealed class TrainingExample
             PredictionOrigin = PredictionOrigin,
             Features = Features.Copy(),
             Choice = choice?.Copy(),
-            FittingOpportunity = uncertifiedCompletion ? null : FittingOpportunity?.Copy()
+            FittingOpportunity = uncertifiedCompletion ? null : CopyFittingOpportunity(FittingOpportunity)
         };
+
+    private static RecommendationChoiceEvidence? CopyFittingOpportunity(RecommendationChoiceEvidence? opportunity)
+    {
+        // Malformed optional comparisons cannot erase an otherwise valid observed preference.
+        if (opportunity is null || opportunity.ChosenFeatures is null || opportunity.Alternatives.IsDefault
+            || opportunity.Alternatives.Any(alternative => alternative?.Features is null))
+        {
+            return null;
+        }
+
+        return opportunity.Copy();
+    }
 
     /// <summary>Creates an undated fitting view when the original completion source is unavailable or crossed a clock-fault epoch.</summary>
     /// <returns>A detached unknown-age view, preserving original labels, features, acquisition and spent identities.</returns>

@@ -143,12 +143,7 @@ internal static class TrainingFeatureComputer
         mostRecent = mostRecent?.AtMetadataCutoff(predictionTime);
 
         var playedEps = episodes.Count(e => e.Played);
-        var completionRatio = episodes.Count > 0
-            ? Math.Clamp(
-                episodes.Average(ContentScoring.ComputeCompletionRatio),
-                0.0,
-                1.0)
-            : 0.0;
+        var completionRatio = ComputeSeriesCompletionRatio(episodes);
 
         var collabScore = ContentScoring.ComputeCollaborativeScore(seriesId, coOccurrence, collaborativeMax);
 
@@ -287,6 +282,11 @@ internal static class TrainingFeatureComputer
                 IsObserved = isObserved
             });
     }
+
+    private static double ComputeSeriesCompletionRatio(List<WatchedItemInfo> episodes)
+        => episodes.Count > 0
+            ? Math.Clamp(episodes.Average(ContentScoring.ComputeCompletionRatio), 0.0, 1.0)
+            : 0.0;
 
     /// <summary>Derives the series label and observation status from current outcomes, never historical features.</summary>
     /// <param name="episodes">Current episode outcomes.</param>

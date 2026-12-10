@@ -118,13 +118,12 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     {
         var service = CreateService();
         var calls = 0;
+        var body = resolved ? "{\"id\":77,\"voteAverage\":8}" : "{\"id\":77}";
+        using var warmResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+        using var statusResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
         using var client = new HttpClient(new MetadataHandler((request, token) =>
         {
-            Interlocked.Increment(ref calls);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(resolved ? "{\"id\":77,\"voteAverage\":8}" : "{\"id\":77}"),
-            });
+            return Task.FromResult(Interlocked.Increment(ref calls) == 1 ? warmResponse : statusResponse);
         }));
         var time = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
         var profile = new UserWatchProfile { UserId = Guid.Parse("00000000-0000-0000-0000-000000000022") };
@@ -150,13 +149,12 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     {
         var service = CreateService();
         var paths = new List<string>();
+        using var initialResponse = new HttpResponseMessage(status) { Content = new StringContent("{\"results\":[]}") };
+        using var fallbackResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"results\":[{\"id\":99,\"voteAverage\":8}]}") };
         using var client = new HttpClient(new MetadataHandler((request, token) =>
         {
             paths.Add(request.RequestUri!.PathAndQuery);
-            return Task.FromResult(new HttpResponseMessage(paths.Count == 1 ? status : HttpStatusCode.OK)
-            {
-                Content = new StringContent(paths.Count == 1 ? "{\"results\":[]}" : "{\"results\":[{\"id\":99,\"voteAverage\":8}]}"),
-            });
+            return Task.FromResult(paths.Count == 1 ? initialResponse : fallbackResponse);
         }));
         var method = typeof(SeerrDiscoveryService).GetMethod("GatherVarietyCandidatesAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var candidates = new List<TmdbDiscoverItem>();
@@ -180,10 +178,18 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     {
         var service = CreateService();
         var paths = new List<string>();
+        const string emptyResults = "{\"results\":[]}";
+        using var firstResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(emptyResults) };
+        using var secondResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(emptyResults) };
+        using var thirdResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(emptyResults) };
+        using var fourthResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(emptyResults) };
+        using var fifthResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(emptyResults) };
+        HttpResponseMessage[] responses = [firstResponse, secondResponse, thirdResponse, fourthResponse, fifthResponse];
+        var responseIndex = -1;
         using var client = new HttpClient(new MetadataHandler((request, token) =>
         {
             paths.Add(request.RequestUri!.AbsolutePath);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"results\":[]}") });
+            return Task.FromResult(responses[Interlocked.Increment(ref responseIndex)]);
         }));
         var personalType = typeof(SeerrDiscoveryService).GetNestedType("PersonalRetrievalContext", BindingFlags.NonPublic)!;
         var personal = Activator.CreateInstance(personalType, [null, new Dictionary<string, int> { ["tv"] = 8, ["movie"] = 7 }]);

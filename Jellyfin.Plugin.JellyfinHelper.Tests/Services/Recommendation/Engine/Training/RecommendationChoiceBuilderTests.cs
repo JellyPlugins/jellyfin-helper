@@ -108,7 +108,10 @@ public sealed class RecommendationChoiceBuilderTests
         var positive = Assert.Single(examples, row => row.IsObserved);
         Assert.NotEqual(EngineConstants.RecommendationInfluencedLabel, positive.Label);
         Assert.Equal(Prediction.AddDays(-1), positive.OutcomeAtUtc);
-        Assert.Equal(Prediction.AddDays(-1), positive.GeneratedAtUtc);
+        Assert.Equal(Prediction, positive.GeneratedAtUtc);
+        Assert.Equal(Prediction, positive.PredictionAtUtc);
+        Assert.Null(positive.FittingOpportunity);
+        Assert.False(positive.HasRecommendationUtilityProof);
         Assert.Equal(.2, result.Recommendations[0].ScoringFeatures!.GenreSimilarity);
     }
 

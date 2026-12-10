@@ -50,8 +50,8 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         var models = new AdmissionModels(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(features =>
         {
             if (!features.IsExternalCandidate) return features.GenreSimilarity > .5 ? .9 : .1;
-            if (features.CombinedCriticScore == 0) Assert.NotEmpty(reserved);
-            return features.CombinedCriticScore == 0 ? .1 : .85;
+            if (features.CombinedCriticScore <= 0) Assert.NotEmpty(reserved);
+            return features.CombinedCriticScore <= 0 ? .1 : .85;
         }));
         var good = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0);
         Assert.True(good.Accepted);

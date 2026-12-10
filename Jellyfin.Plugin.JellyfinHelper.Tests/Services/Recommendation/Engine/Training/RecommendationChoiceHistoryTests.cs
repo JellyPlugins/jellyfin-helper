@@ -14,6 +14,48 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Tr
 public sealed class RecommendationChoiceHistoryTests
 {
     [Fact]
+    public void FirstUncertifiedCaptureRetainsPhysicalIdentityReferencesButCannotAuthorizeFittingComparisons()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var chosenItem = Guid.NewGuid();
+        var otherItem = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(user, chosenItem);
+        var other = TrainingExample.CreateLibraryObservationId(user, otherItem);
+        // Legacy timestamps are archived as identity provenance, never upgraded to completion proof.
+        var legacy = new TrainingExample
+        {
+            UserId = user, ObservationId = chosen, HasStableObservationId = true, Label = .85,
+            GeneratedAtUtc = now.AddDays(-3), Features = new CandidateFeatures { GenreSimilarity = .7 },
+            Choice = new RecommendationChoiceEvidence
+            {
+                ChosenObservationId = chosen, ChosenItemId = chosenItem, ChosenFeatures = new CandidateFeatures { GenreSimilarity = .7 },
+                RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2), AvailableAtUtc = now.AddDays(-4),
+                Alternatives = [new(other, new CandidateFeatures { GenreSimilarity = .2 }) { LibraryItemId = otherItem }]
+            }
+        };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("first-uncertified-identity-capture.json");
+        var history = new RecommendationChoiceHistory(files, path);
+        var active = new HashSet<Guid> { user };
+        var merged = history.Merge([legacy], active, now);
+        Assert.DoesNotContain(merged, row => row.Choice is not null || row.FittingOpportunity is not null || row.IsContrastSample);
+        Assert.True(Assert.Single(merged).HasUnknownOutcomeAge);
+        Assert.Equal(legacy.GeneratedAtUtc, Assert.Single(merged).GeneratedAtUtc);
+        Assert.True(history.Save());
+        var restarted = new RecommendationChoiceHistory(files, path);
+        var references = restarted.CaptureEligibleReplayTitles([], active, (_, _) => true, (_, _, _) => true, TestContext.Current.CancellationToken);
+        Assert.Equal(new HashSet<(Guid, Guid)> { (user, chosen), (user, other) }, references);
+        var current = legacy.WithUncertifiedCompletion();
+        var replay = restarted.Merge([current], active, now);
+        Assert.DoesNotContain(replay, row => row.Choice is not null || row.FittingOpportunity is not null || row.IsContrastSample);
+        Assert.False(Assert.Single(replay).HasRecommendationUtilityProof);
+        Assert.Equal(0, Assert.Single(replay).CompletionProofVersion);
+        Assert.Null(Assert.Single(replay).OutcomeAtUtc);
+        Assert.NotNull(legacy.Choice);
+    }
+
+    [Fact]
     public void InferredFittingOpportunitySurvivesRestartWithoutRenewingClocksOrGrantingChoiceProof()
     {
         var now = DateTime.UtcNow;
@@ -799,7 +841,10 @@ public sealed class RecommendationChoiceHistoryTests
         Assert.DoesNotContain(merged, row => row.Choice is not null || row.IsContrastSample);
         Assert.Equal(legacy.ObservationId, Assert.Single(merged).ObservationId);
         Assert.Equal(legacy.Features.ToVector(), Assert.Single(merged).Features.ToVector());
-        Assert.Equal(DateTime.UnixEpoch, Assert.Single(merged).GeneratedAtUtc);
+        Assert.Equal(legacy.GeneratedAtUtc, Assert.Single(merged).GeneratedAtUtc);
+        Assert.True(Assert.Single(merged).HasUnknownOutcomeAge);
+        Assert.Null(Assert.Single(merged).FittingOpportunity);
+        Assert.True(Assert.Single(merged).ComputeEffectiveWeight(now) >= LearnedScoringStrategy.MinSampleWeight);
         Assert.Null(Assert.Single(merged).OutcomeAtUtc);
         Assert.NotNull(legacy.Choice);
         Assert.Equal(file, files.File.ReadAllText(path));
@@ -830,7 +875,15 @@ public sealed class RecommendationChoiceHistoryTests
         source = null;
         var unknown = history.Merge([original.Copy(null)], new HashSet<Guid> { user }, now);
         Assert.DoesNotContain(unknown, row => row.Choice is not null || row.IsContrastSample);
-        Assert.All(unknown, row => Assert.Equal(DateTime.UnixEpoch, row.GeneratedAtUtc));
+        Assert.All(unknown, row =>
+        {
+            Assert.Equal(original.GeneratedAtUtc, row.GeneratedAtUtc);
+            Assert.Null(row.OutcomeAtUtc);
+            Assert.True(row.HasUnknownOutcomeAge);
+            Assert.False(row.HasRecommendationUtilityProof);
+            Assert.Null(row.FittingOpportunity);
+            Assert.True(row.ComputeEffectiveWeight(now) >= LearnedScoringStrategy.MinSampleWeight);
+        });
         source = user;
         var restored = history.Merge([original.Copy(null)], new HashSet<Guid> { user }, now);
         Assert.Contains(restored, row => row.Choice is not null);

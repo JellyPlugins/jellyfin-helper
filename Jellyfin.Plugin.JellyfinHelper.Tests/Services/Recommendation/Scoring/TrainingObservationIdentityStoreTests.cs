@@ -15,6 +15,146 @@ public sealed class TrainingObservationIdentityStoreTests
     private static readonly Guid Item = Guid.Parse("00000001-0000-0000-0000-000000000000");
     private static readonly DateTime EvidenceAt = DateTime.UtcNow.AddDays(-1);
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AMalformedFittingSnapshotCannotPublishComparisonsOrEraseTheObservedPreference(int malformed)
+    {
+        var chosen = TrainingExample.CreateLibraryObservationId(User, Item);
+        var other = Guid.NewGuid();
+        var row = FittingExample(chosen, Item, TrainingExample.CreateLibraryObservationId(User, other), other);
+        row.FittingOpportunity = malformed switch
+        {
+            0 => row.FittingOpportunity! with { Alternatives = default },
+            1 => row.FittingOpportunity! with { ChosenFeatures = null! },
+            _ => row.FittingOpportunity! with { Alternatives = [null!] }
+        };
+        var normalized = Assert.Single(new TrainingObservationIdentityStore().Normalize([row], [new(User, Item, 0, false)]));
+        Assert.Null(normalized.FittingOpportunity);
+        Assert.Null(normalized.Choice);
+        Assert.True(normalized.IsObserved);
+        Assert.True(normalized.HasUnknownOutcomeAge);
+        Assert.False(normalized.HasRecommendationUtilityProof);
+        Assert.Equal(row.Features.ToVector(), normalized.Features.ToVector());
+        Assert.Equal(row.GeneratedAtUtc, normalized.GeneratedAtUtc);
+        Assert.Equal(row.Label, normalized.Label);
+        Assert.True(normalized.ComputeEffectiveWeight() >= LearnedScoringStrategy.MinSampleWeight);
+    }
+
+    [Fact]
+    public void FittingCaptureProviderAliasesStayDetachedAndStableAcrossExternalAcquisitionAndRestart()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "fitting-external-alias-bindings.json"));
+        var other = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(User, Item);
+        var alternative = TrainingExample.CreateLibraryObservationId(User, other);
+        var original = FittingExample(chosen, Item, alternative, other);
+        var store = Store(files, path);
+        store.Normalize([original], [new(User, Item, 0, false), new(User, other, 0, false)]);
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        var external = FittingExample(provider, Item, TrainingExample.CreateProviderObservationId(User, 12, "movie"), other);
+        external.PredictionOrigin = PredictionOrigin.SeerrPersonal;
+        external.Features.IsExternalCandidate = true;
+        var bound = Assert.Single(store.Normalize([external], [new(User, Item, 11, false), new(User, other, 12, false)], required: true));
+        var captured = Assert.Single(store.NormalizeCapturedChoices([external]));
+        var restarted = Assert.Single(Store(files, path).Normalize([external], [new(User, Item, 11, false), new(User, other, 12, false)], required: true));
+        foreach (var row in new[] { bound, captured, restarted })
+        {
+            Assert.Equal(chosen, row.ObservationId);
+            Assert.Equal(chosen, row.FittingOpportunity!.ChosenObservationId);
+            Assert.Equal(alternative, Assert.Single(row.FittingOpportunity.Alternatives).ObservationId);
+            Assert.Equal(other, Assert.Single(row.FittingOpportunity.Alternatives).LibraryItemId);
+            Assert.Equal(external.GeneratedAtUtc, row.GeneratedAtUtc);
+            Assert.Equal(external.FittingOpportunity!.ChosenAtUtc, row.FittingOpportunity.ChosenAtUtc);
+            Assert.Equal(external.Features.ToVector(), row.Features.ToVector());
+            Assert.Equal(PredictionOrigin.SeerrPersonal, row.PredictionOrigin);
+            Assert.True(row.HasUnknownOutcomeAge);
+            Assert.Null(row.Choice);
+            Assert.Null(row.OutcomeAtUtc);
+            Assert.False(row.HasRecommendationUtilityProof);
+            Assert.Equal(0, row.CompletionProofVersion);
+        }
+
+        captured.FittingOpportunity!.ChosenFeatures.GenreSimilarity = .1;
+        Assert.Equal(.4, external.FittingOpportunity!.ChosenFeatures.GenreSimilarity);
+        Assert.Equal(provider, external.FittingOpportunity.ChosenObservationId);
+        Assert.Equal(chosen, original.ObservationId);
+    }
+
+    [Fact]
+    public void FittingOnlyPhysicalDuplicateCannotBorrowAPublishedProviderAliasAtCapacityOrAfterRestart()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "fitting-copy-source-capacity.json"));
+        var other = Guid.NewGuid();
+        var duplicate = Guid.NewGuid();
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        var alternative = TrainingExample.CreateLibraryObservationId(User, other);
+        var original = FittingExample(provider, Item, alternative, other);
+        var unbound = FittingExample(provider, duplicate, alternative, other);
+        var store = new TrainingObservationIdentityStore(path, files, files.File.WriteAllText, maximumAliases: 3);
+        var initial = new[] { new TrainingObservationIdentityStore.Reference(User, Item, 11, false), new(User, other, 0, false) };
+        store.Normalize([original], initial);
+        var before = files.File.ReadAllText(path);
+        var references = initial.Append(new(User, duplicate, 11, false)).ToArray();
+        foreach (var current in new[] { store, new TrainingObservationIdentityStore(path, files, files.File.WriteAllText, maximumAliases: 3) })
+        {
+            var retained = Assert.Single(current.Normalize([original, unbound], references, required: true));
+            Assert.Equal(Item, retained.FittingOpportunity!.ChosenItemId);
+            Assert.Null(retained.Choice);
+            Assert.False(retained.HasRecommendationUtilityProof);
+            Assert.True(current.Capacity.Limited);
+            Assert.Equal(1, current.Capacity.DeferredExamples);
+            Assert.Contains(TrainingExample.CreateLibraryObservationId(User, duplicate), current.Capacity.WithheldIdentities);
+            Assert.False(current.Matches(User, duplicate, provider, provider));
+            Assert.True(current.Matches(User, Item, provider, provider));
+            Assert.Equal(before, files.File.ReadAllText(path));
+        }
+    }
+
+    [Fact]
+    public void FailedFittingAliasPublicationCannotPublishAnInMemoryPhysicalBindingOrRenewProof()
+    {
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "failed-fitting-alias-publication.json"));
+        var fail = false;
+        var store = new TrainingObservationIdentityStore(path, files, (target, text) =>
+        {
+            if (fail && target == path) throw new IOException("Alias publication unavailable.");
+            files.File.WriteAllText(target, text);
+        });
+        var other = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(User, Item);
+        var alternative = TrainingExample.CreateLibraryObservationId(User, other);
+        store.Normalize([FittingExample(chosen, Item, alternative, other)], [new(User, Item, 0, false), new(User, other, 0, false)]);
+        var before = files.File.ReadAllText(path);
+        var provider = TrainingExample.CreateProviderObservationId(User, 11, "movie");
+        var row = FittingExample(provider, Item, alternative, other);
+        var references = new[] { new TrainingObservationIdentityStore.Reference(User, Item, 11, false), new(User, other, 0, false) };
+        fail = true;
+        Assert.Throws<IOException>(() => store.Normalize([row], references, required: true));
+        Assert.Equal(before, files.File.ReadAllText(path));
+        Assert.False(store.Matches(User, Item, chosen, provider));
+        var beforeRestart = Store(files, path);
+        beforeRestart.Normalize([], [], required: true);
+        Assert.False(beforeRestart.Matches(User, Item, chosen, provider));
+        fail = false;
+        var retried = Assert.Single(store.Normalize([row], references, required: true));
+        Assert.Equal(chosen, retried.ObservationId);
+        Assert.Equal(chosen, retried.FittingOpportunity!.ChosenObservationId);
+        Assert.Equal(row.GeneratedAtUtc, retried.GeneratedAtUtc);
+        Assert.Equal(row.FittingOpportunity!.ChosenAtUtc, retried.FittingOpportunity.ChosenAtUtc);
+        Assert.Null(retried.Choice);
+        Assert.Null(retried.OutcomeAtUtc);
+        Assert.True(retried.HasUnknownOutcomeAge);
+        Assert.False(retried.HasRecommendationUtilityProof);
+        var afterRestart = Store(files, path);
+        afterRestart.Normalize([], [], required: true);
+        Assert.True(afterRestart.Matches(User, Item, chosen, provider));
+    }
+
     [Fact]
     public void ProviderResolutionCannotMoveAnObservedLibraryTitleIntoAcceptanceAfterRestart()
     {
@@ -957,6 +1097,19 @@ public sealed class TrainingObservationIdentityStoreTests
 
     private static TrainingObservationIdentityStore Store(MockFileSystem files, string path)
         => new(path, files, (target, contents) => files.File.WriteAllText(target, contents));
+
+    private static TrainingExample FittingExample(Guid observation, Guid physical, Guid alternative, Guid alternativePhysical) => new()
+    {
+        UserId = User, ObservationId = observation, HasStableObservationId = true, IsObserved = true,
+        Features = new() { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .4 },
+        Label = .85, SampleWeight = .7, GeneratedAtUtc = EvidenceAt.AddDays(-2), PredictionAtUtc = EvidenceAt.AddDays(-2), HasUnknownOutcomeAge = true,
+        FittingOpportunity = new RecommendationChoiceEvidence
+        {
+            ChosenObservationId = observation, ChosenItemId = physical, ChosenFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .4 },
+            RecommendedAtUtc = EvidenceAt.AddDays(-2), ChosenAtUtc = EvidenceAt.AddDays(-1), AvailableAtUtc = EvidenceAt.AddDays(-3),
+            Alternatives = [new(alternative, new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .2 }) { LibraryItemId = alternativePhysical }]
+        }
+    };
 
     private static TrainingExample Example(Guid observation, Guid? user = null) => new()
     {

@@ -2097,7 +2097,10 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var row = new TrainingExample
         {
             UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
-            Features = features, GeneratedAtUtc = now.AddDays(-3), Label = positive ? .85 : 0
+            Features = features, GeneratedAtUtc = now.AddDays(-3), Label = positive ? .85 : 0,
+            PredictionAtUtc = now.AddDays(-3), OutcomeAtUtc = now.AddDays(-2),
+            CompletionProofVersion = positive ? 1 : 0,
+            HasRecommendationUtilityProof = positive, ChoiceProofVersion = positive ? 1 : 0
         };
         if (positive)
         {

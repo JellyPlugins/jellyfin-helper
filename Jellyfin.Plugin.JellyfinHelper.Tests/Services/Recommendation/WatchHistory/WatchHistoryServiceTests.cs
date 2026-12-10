@@ -260,7 +260,9 @@ public sealed class WatchHistoryServiceTests
             Assert.False(example.HasRecommendationUtilityProof);
             Assert.Null(example.Choice);
             Assert.Equal(row.ConfirmedCompletedAtUtc, example.OutcomeAtUtc);
-            Assert.Equal(row.ConfirmedCompletedAtUtc, example.GeneratedAtUtc);
+            Assert.Equal(row.LastPlayedDate, example.GeneratedAtUtc);
+            Assert.Equal(row.LastPlayedDate, example.PredictionAtUtc);
+            Assert.False(example.HasUnknownOutcomeAge);
             Assert.Single(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.TrainingMath.FilterEffectiveExamples([example], DateTime.UtcNow, .03));
             var capture = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.EnsembleAdmissionEvaluator).GetMethod("CaptureEvidence", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
             var evidence = (Array)capture.Invoke(null, [new[] { example }, DateTime.UtcNow])!;

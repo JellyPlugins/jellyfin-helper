@@ -184,7 +184,7 @@ public sealed class HistoricalRecencyTests
     }
 
     [Fact]
-    public void ASeriesChoiceRetainsItsSelectedPhysicalParentRatherThanTheLaterWatchedDuplicate()
+    public void OrganicSeriesDuplicatesRetainTheirOwnPhysicalParentsWithoutInventingAnOfferedChoice()
     {
         var user = Guid.NewGuid();
         var selectedParent = Guid.NewGuid();
@@ -201,10 +201,14 @@ public sealed class HistoricalRecencyTests
         };
         var result = new RecommendationResult { UserId = user, GeneratedAt = Prediction, Recommendations = [new RecommendedItem { ItemId = alternative, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion } }] };
         var examples = TrainingDataBuilder.BuildExamples([result], [profile], TestContext.Current.CancellationToken).Examples;
-        var chosen = Assert.Single(examples, row => row.Choice is not null);
-        Assert.Equal(selectedEpisode, chosen.Choice!.ChosenItemId);
+        Assert.DoesNotContain(examples, row => row.Choice is not null || row.FittingOpportunity is not null || row.IsContrastSample);
+        var chosen = Assert.Single(examples, row => row.IsObserved && row.GeneratedAtUtc == Prediction.AddDays(1));
         Assert.Equal(TrainingExample.CreateLibraryObservationId(user, selectedParent), Assert.Single(chosen.ObservationAliases!));
         Assert.DoesNotContain(TrainingExample.CreateLibraryObservationId(user, laterParent), chosen.ObservationAliases!);
+        var later = Assert.Single(examples, row => row.IsObserved && row.GeneratedAtUtc == Prediction.AddDays(2));
+        Assert.Equal(TrainingExample.CreateLibraryObservationId(user, laterParent), Assert.Single(later.ObservationAliases!));
+        Assert.Equal(chosen.ObservationId, later.ObservationId);
+        Assert.All(new[] { chosen, later }, row => { Assert.True(row.HasUnknownOutcomeAge); Assert.Null(row.OutcomeAtUtc); Assert.False(row.HasRecommendationUtilityProof); });
     }
 
     [Theory]
@@ -231,7 +235,13 @@ public sealed class HistoricalRecencyTests
             Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
             Assert.False(example.Features.HasRecencyMetadata);
             Assert.Equal(.5, example.Features.RecencyScore);
-            Assert.Empty(TrainingMath.FilterEffectiveExamples([example], Prediction, LearnedScoringStrategy.MinSampleWeight));
+            Assert.True(example.IsObserved);
+            Assert.True(example.HasUnknownOutcomeAge);
+            Assert.Null(example.OutcomeAtUtc);
+            Assert.Null(example.Choice);
+            Assert.Null(example.FittingOpportunity);
+            Assert.False(example.HasRecommendationUtilityProof);
+            Assert.Single(TrainingMath.FilterEffectiveExamples([example], Prediction, LearnedScoringStrategy.MinSampleWeight));
         }
     }
 

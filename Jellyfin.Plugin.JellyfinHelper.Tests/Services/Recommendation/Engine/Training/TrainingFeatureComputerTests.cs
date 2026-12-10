@@ -780,9 +780,14 @@ public class TrainingFeatureComputerTests
         episodes[1].RuntimeTicks = 100;
         var context = ContentScoring.BuildSeriesAffinityContext(profile, new Dictionary<Guid, int> { [series] = 2 });
         var example = RunAggregatedSeriesExample(episodes, series, profile, context);
-        Assert.Equal(rated ? DateTime.UnixEpoch : old, example.GeneratedAtUtc);
+        Assert.Equal(recent, example.GeneratedAtUtc);
         Assert.Equal(rated ? (DateTime?)null : old, example.OutcomeAtUtc);
-        Assert.Equal(rated ? recent : old, example.PredictionAtUtc);
+        Assert.Equal(recent, example.PredictionAtUtc);
+        Assert.Equal(rated, example.HasUnknownOutcomeAge);
+        Assert.Null(example.Choice);
+        Assert.Null(example.FittingOpportunity);
+        Assert.False(example.HasRecommendationUtilityProof);
+        if (!rated) Assert.Equal(.5, example.ComputeTemporalWeight(old.AddDays(90)), 12);
         Assert.Equal(PredictionOrigin.Library, example.PredictionOrigin);
     }
 
@@ -793,8 +798,14 @@ public class TrainingFeatureComputerTests
         var context = ContentScoring.BuildSeriesAffinityContext(profile, new Dictionary<Guid, int> { [series] = 2 });
         var example = RunAggregatedSeriesExample(episodes, series, profile, context, parentRating: 9);
         Assert.Equal(.9, example.Label);
-        Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
+        Assert.Equal(episodes.Max(episode => episode.LastPlayedDate), example.GeneratedAtUtc);
         Assert.Null(example.OutcomeAtUtc);
+        Assert.True(example.HasUnknownOutcomeAge);
+        Assert.True(example.ComputeEffectiveWeight() >= LearnedScoringStrategy.MinSampleWeight);
+        Assert.Equal(0, example.CompletionProofVersion);
+        Assert.Null(example.Choice);
+        Assert.Null(example.FittingOpportunity);
+        Assert.False(example.HasRecommendationUtilityProof);
         Assert.Equal(episodes.Max(episode => episode.LastPlayedDate), example.PredictionAtUtc);
     }
 

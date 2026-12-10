@@ -50,6 +50,11 @@ public sealed class ChoiceRankingTrainingTests
             IsObserved = true,
             Label = .85,
             GeneratedAtUtc = now.AddDays(-3),
+            PredictionAtUtc = now.AddDays(-3),
+            OutcomeAtUtc = now.AddDays(-2),
+            CompletionProofVersion = 1,
+            HasRecommendationUtilityProof = true,
+            ChoiceProofVersion = 1,
             Features = features,
             Choice = new RecommendationChoiceEvidence
             {

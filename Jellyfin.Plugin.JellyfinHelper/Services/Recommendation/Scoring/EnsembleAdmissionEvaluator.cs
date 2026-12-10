@@ -587,7 +587,7 @@ internal static class EnsembleAdmissionEvaluator
     }
 
     private static EvidenceRow[] CaptureEvidence(IReadOnlyList<TrainingExample> examples, DateTime referenceTime)
-        => examples.Where(example => example.IsObserved && example.HasStableObservationId && example.ObservationId != Guid.Empty
+        => examples.Where(example => example.IsObserved && !example.HasUnknownOutcomeAge && example.HasStableObservationId && example.ObservationId != Guid.Empty
                 && example.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight)
             .GroupBy(example => (example.UserId, example.ObservationId))
             .Select(group => group.OrderByDescending(example => example.GeneratedAtUtc).First())

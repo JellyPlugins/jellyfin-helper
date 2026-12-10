@@ -30,8 +30,13 @@ public sealed class TrainingDataBuilderTests
             Recommendations = { new RecommendedItem { ItemId = item, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .7 } } } };
         var example = Assert.Single(TrainingDataBuilder.BuildExamples([result], new Collection<UserWatchProfile> { profile }, TestContext.Current.CancellationToken).Examples);
         Assert.True(example.IsObserved);
-        Assert.Equal(DateTime.UnixEpoch, example.GeneratedAtUtc);
+        Assert.Equal(prediction, example.GeneratedAtUtc);
         Assert.Null(example.OutcomeAtUtc);
+        Assert.True(example.HasUnknownOutcomeAge);
+        Assert.InRange(example.ComputeEffectiveWeight(), .25, .5);
+        Assert.Null(example.Choice);
+        Assert.Null(example.FittingOpportunity);
+        Assert.False(example.HasRecommendationUtilityProof);
         Assert.Equal(prediction, example.PredictionAtUtc);
         Assert.Equal(PredictionOrigin.Library, example.PredictionOrigin);
         Assert.Equal(prediction, result.GeneratedAt);

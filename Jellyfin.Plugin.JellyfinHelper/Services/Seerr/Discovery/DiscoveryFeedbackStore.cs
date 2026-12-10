@@ -2395,7 +2395,9 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         }
 
         var modified = false;
-        var completion = evidence?.GetValueOrDefault((entry.TmdbId, entry.MediaType));
+        ConfirmedCompletionEvidence? completion = evidence is not null && evidence.TryGetValue((entry.TmdbId, entry.MediaType), out var observed)
+            ? observed
+            : null;
         if (entry.ObservedCompletionAtUtc != played || entry.ObservedCompletionEpoch != completion?.Epoch || entry.ObservedCompletionSequence != completion?.Sequence)
         {
             entry.ObservedCompletionAtUtc = played;
@@ -2409,13 +2411,13 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             return modified;
         }
 
-        if (evidence is not null && (completion is null || entry.RequestCompletionBaseline is not { } baseline
-            || completion?.Epoch != baseline.Epoch || completion?.Sequence <= baseline.Sequence))
+        if (evidence is not null && (completion is not { } source || entry.RequestCompletionBaseline is not { } baseline
+            || source.Epoch != baseline.Epoch || source.Sequence <= baseline.Sequence))
         {
             return modified;
         }
 
-        if (entry.HasProvenPostRequestPlayback && (completion is null || completion?.Sequence >= entry.CompletionSequence))
+        if (entry.HasProvenPostRequestPlayback && (completion is not { } next || next.Sequence >= entry.CompletionSequence))
         {
             return modified;
         }

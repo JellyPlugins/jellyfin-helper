@@ -12,6 +12,39 @@ public sealed class EnsembleAdmissionEvaluatorTests
     private static readonly DateTime ReferenceTime = new(2100, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     [Fact]
+    public void UnknownAgePreferencesRemainFittableWithoutEstablishingCalibrationSupport()
+    {
+        var unknown = UnknownAgePreferences(80, 901);
+        Assert.All(unknown, row => Assert.True(row.ComputeEffectiveWeight(ReferenceTime) >= LearnedScoringStrategy.MinSampleWeight));
+        Assert.False(EnsembleAdmissionEvaluator.HasServingCalibrationSupport(unknown, ReferenceTime));
+        var models = new AdmissionModels(Constant(.5), Scorer(features => features.CombinedCriticScore));
+        Assert.Null(EnsembleAdmissionEvaluator.EvaluateServingCalibration(unknown, models, new AdmissionMixture(.5, 0), ReferenceTime));
+    }
+
+    [Fact]
+    public void UnknownAgePreferencesCannotReserveOrApproveFreshIndependentAcceptance()
+    {
+        var calibration = Examples(80, 902);
+        var unknown = UnknownAgePreferences(80, 903);
+        var reserved = new HashSet<Guid>();
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, unknown,
+            new AdmissionModels(Constant(.5), Scorer(features => features.CombinedCriticScore)), ReferenceTime, .75, 0,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.False(decision.Accepted);
+        Assert.Null(decision.Utility.LowerHeuristicImprovement);
+        Assert.Empty(reserved);
+        Assert.Empty(decision.ExaminedObservationIds);
+    }
+
+    private static TrainingExample[] UnknownAgePreferences(int count, int seed)
+        => Examples(count, seed).Select(row => new TrainingExample
+        {
+            Features = row.Features.Copy(), Label = row.Label, UserId = row.UserId, ObservationId = row.ObservationId,
+            HasStableObservationId = true, IsObserved = true, GeneratedAtUtc = ReferenceTime, PredictionAtUtc = ReferenceTime,
+            HasUnknownOutcomeAge = true
+        }).ToArray();
+
+    [Fact]
     public void AdmissionDecisionReceiptAndNestedDiagnosticGraphHaveDetachedJsonValueEquality()
     {
         var ids = new[] { Id(3), Id(1), Id(2) };

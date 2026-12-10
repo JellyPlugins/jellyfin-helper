@@ -20,7 +20,7 @@ public sealed class ReplayIdentityRegressionTests
     [InlineData(800, "movie", false)]
     [InlineData(0, "movie", false)]
     [InlineData(700, "tv", false)]
-    public void AnAllowedDuplicateCannotProveTheOriginalPhysicalCopiesCapturedProviderIdentity(int currentOriginalProvider, string currentOriginalType, bool retain)
+    public void AnAllowedDuplicateCannotProveTheOriginalFittingComparisonsPhysicalProviderIdentity(int currentOriginalProvider, string currentOriginalType, bool retain)
     {
         var user = Guid.NewGuid();
         var chosen = Guid.NewGuid();
@@ -31,11 +31,13 @@ public sealed class ReplayIdentityRegressionTests
         var chosenKey = TrainingExample.CreateProviderObservationId(user, 900, "movie");
         var originalKey = TrainingExample.CreateProviderObservationId(user, 700, "movie");
         var alternativeKey = TrainingExample.CreateProviderObservationId(user, 801, "movie");
+        // This is a dated inferred comparison, not a certified completion or causal choice.
         var captured = new TrainingExample
         {
             UserId = user, ObservationId = chosenKey, HasStableObservationId = true, IsObserved = true,
             Features = new CandidateFeatures { GenreSimilarity = .7 }, Label = .85, GeneratedAtUtc = now.AddDays(-3),
-            Choice = new RecommendationChoiceEvidence
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosenKey, ChosenItemId = chosen, ChosenFeatures = new CandidateFeatures { GenreSimilarity = .7 },
                 AvailableAtUtc = now.AddDays(-5), RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2),
@@ -63,19 +65,20 @@ public sealed class ReplayIdentityRegressionTests
         using var service = new TrainingService(watch.Object, feedback.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger>()) { ChoiceHistory = history };
         var batch = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [new HeuristicScoringStrategy(), new[] { new RecommendationResult { UserId = user } }, null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
-        var choice = Assert.Single(examples, row => row.Choice is not null).Choice!;
+        Assert.All(examples, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); });
+        var choice = Assert.Single(examples, row => row.FittingOpportunity is not null).FittingOpportunity!;
         Assert.Equal(retain ? 2 : 1, choice.Alternatives.Length);
         Assert.Equal(retain, choice.Alternatives.Any(item => item.ObservationId == originalKey));
         if (!retain) Assert.DoesNotContain(examples, row => row.IsContrastSample && row.ObservationId == originalKey);
-        Assert.Equal(2, captured.Choice!.Alternatives.Length);
+        Assert.Equal(2, captured.FittingOpportunity!.Alternatives.Length);
         Assert.Equal(now.AddDays(-3), choice.RecommendedAtUtc);
-        Assert.True(ScoringHelper.IsContentEligible(captured.Choice.Alternatives[0].Features));
+        Assert.True(ScoringHelper.IsContentEligible(captured.FittingOpportunity.Alternatives[0].Features));
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void CapturedEpisodeChoicesResolveOnlyTheirOwnParentAndKeepOriginalPredictionInputs(bool libraryAlias)
+    public void CapturedEpisodeFittingComparisonsResolveOnlyTheirOwnParentAndKeepOriginalPredictionInputs(bool libraryAlias)
     {
         var user = Guid.NewGuid();
         var episode = Guid.NewGuid();
@@ -84,11 +87,13 @@ public sealed class ReplayIdentityRegressionTests
         var now = DateTime.UtcNow;
         var chosenKey = libraryAlias ? TrainingExample.CreateLibraryObservationId(user, series) : TrainingExample.CreateProviderObservationId(user, 900, "tv");
         var alternativeKey = TrainingExample.CreateProviderObservationId(user, 801, "movie");
+        // The physical episode/parent identity must be checked even without a completion certificate.
         var captured = new TrainingExample
         {
             UserId = user, ObservationId = chosenKey, HasStableObservationId = true, IsObserved = true,
             Features = new CandidateFeatures { GenreSimilarity = .7 }, Label = .85, GeneratedAtUtc = now.AddDays(-3),
-            Choice = new RecommendationChoiceEvidence
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosenKey, ChosenItemId = episode, ChosenFeatures = new CandidateFeatures { GenreSimilarity = .7 },
                 AvailableAtUtc = now.AddDays(-5), RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2),
@@ -116,12 +121,13 @@ public sealed class ReplayIdentityRegressionTests
         using var service = new TrainingService(watch.Object, feedback.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger>()) { ChoiceHistory = history };
         var batch = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [new HeuristicScoringStrategy(), new[] { new RecommendationResult { UserId = user } }, null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
-        var replay = Assert.Single(examples, row => row.Choice is not null);
+        Assert.All(examples, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); });
+        var replay = Assert.Single(examples, row => row.FittingOpportunity is not null);
         Assert.Equal(chosenKey, replay.ObservationId);
-        Assert.Equal(episode, replay.Choice!.ChosenItemId);
-        Assert.Equal(.7, replay.Choice.ChosenFeatures.GenreSimilarity);
-        Assert.Equal(now.AddDays(-3), replay.Choice.RecommendedAtUtc);
-        Assert.Equal(alternative, Assert.Single(replay.Choice.Alternatives).LibraryItemId);
+        Assert.Equal(episode, replay.FittingOpportunity!.ChosenItemId);
+        Assert.Equal(.7, replay.FittingOpportunity.ChosenFeatures.GenreSimilarity);
+        Assert.Equal(now.AddDays(-3), replay.FittingOpportunity.RecommendedAtUtc);
+        Assert.Equal(alternative, Assert.Single(replay.FittingOpportunity.Alternatives).LibraryItemId);
         Assert.Equal(.7, captured.Features.GenreSimilarity);
     }
 

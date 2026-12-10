@@ -21,6 +21,45 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     private readonly List<DiscoveryFeedbackStore> _ownedStores = [];
 
     [Fact]
+    public void MissingNativeCompletionKeyDoesNotInventDefaultSourceProvenance()
+    {
+        var time = DateTime.UtcNow;
+        var entry = new DiscoveryFeedbackEntry { TmdbId = 7, RequestedAtUtc = time.AddMinutes(-2) };
+        var watched = new Dictionary<(int, string), DateTime> { [(7, "movie")] = time.AddMinutes(-1) };
+        var native = new Dictionary<(int, string), CompletionEvidence>();
+        var reconcile = typeof(DiscoveryFeedbackStore).GetMethod("ReconcileDatedCompletion", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        Assert.True(Assert.IsType<bool>(reconcile.Invoke(null, [entry, watched, time, native])));
+        Assert.Equal(watched[(7, "movie")], entry.ObservedCompletionAtUtc);
+        Assert.Null(entry.ObservedCompletionEpoch);
+        Assert.Null(entry.ObservedCompletionSequence);
+        Assert.False(entry.WasWatched);
+        Assert.Null(entry.ConfirmedPlaybackAtUtc);
+    }
+
+    [Fact]
+    public void LaterNativeRewatchCannotRenewTheOriginalPostRequestOutcome()
+    {
+        var time = DateTime.UtcNow;
+        var epoch = Guid.NewGuid();
+        var first = time.AddMinutes(-1);
+        var later = time.AddSeconds(-10);
+        var entry = new DiscoveryFeedbackEntry
+        {
+            TmdbId = 7, RequestedAtUtc = time.AddMinutes(-2), RequestCompletionEpoch = epoch, RequestCompletionSequence = 1,
+            WasWatched = true, WatchedAtUtc = first, ConfirmedPlaybackAtUtc = first, WatchedConfirmedAtUtc = first.AddSeconds(1),
+            CompletionEpoch = epoch, CompletionSequence = 2
+        };
+        var watched = new Dictionary<(int, string), DateTime> { [(7, "movie")] = later };
+        var native = new Dictionary<(int, string), CompletionEvidence> { [(7, "movie")] = (later, epoch, 3) };
+        var reconcile = typeof(DiscoveryFeedbackStore).GetMethod("ReconcileDatedCompletion", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        Assert.True(Assert.IsType<bool>(reconcile.Invoke(null, [entry, watched, time, native])));
+        Assert.Equal(first, entry.ConfirmedPlaybackAtUtc);
+        Assert.Equal(2, entry.CompletionSequence);
+        Assert.Equal(later, entry.ObservedCompletionAtUtc);
+        Assert.Equal(3, entry.ObservedCompletionSequence);
+    }
+
+    [Fact]
     public void AbsentCompletionProvenanceDoesNotConsumeTheCompactedStoreBudget()
     {
         var requestedUser = Guid.NewGuid();
@@ -169,27 +208,38 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     {
         var epoch = Guid.NewGuid();
         var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        var blockWriter = false;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
         using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
         {
             ReceiptTimeProvider = clock, CompletionHistory = BaselineHistory(epoch),
-            WaitTimeProvider = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider()
+            WaitTimeProvider = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider(),
+            WriteFeedback = (path, contents) =>
+            {
+                if (blockWriter)
+                {
+                    started.TrySetResult();
+                    release.Wait(TestContext.Current.CancellationToken);
+                }
+
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
+            }
         };
         var user = Guid.NewGuid();
         store.RecordRequested(user, 700, "movie");
         clock.Now = clock.Now.AddMinutes(1);
         var original = new CompletionEvidence(clock.Now, epoch, 1);
-        var gate = (System.Threading.Lock)typeof(DiscoveryFeedbackStore).GetField("_fileLock", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(store)!;
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var release = new ManualResetEventSlim();
-        var holder = Task.Run(() => { lock (gate) { started.TrySetResult(); release.Wait(TestContext.Current.CancellationToken); } }, CancellationToken.None);
+        blockWriter = true;
+        var first = store.RecordRequestedAsync(user, 1, "movie", TestContext.Current.CancellationToken);
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-            var pending = Enumerable.Range(1, 64).Select(id => store.RecordRequestedAsync(user, id, "movie", TestContext.Current.CancellationToken)).ToArray();
-            Assert.False(await store.MarkWatchedAsync(user, new Dictionary<(int, string), CompletionEvidence> { [(700, "movie")] = original }, TestContext.Current.CancellationToken));
+            // The active writer has left the queue; all 64 queued slots must also be occupied.
+            var pending = Enumerable.Range(2, 64).Select(id => store.RecordRequestedAsync(user, id, "movie", TestContext.Current.CancellationToken)).Prepend(first).ToArray();
+            Assert.False(await store.MarkWatchedAsync(user, new Dictionary<(int, string), CompletionEvidence> { [(700, "movie")] = original }, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
             release.Set();
-            await holder.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-            await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.All(await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.True(saved));
             await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
             store.MarkWatched(user, new HashSet<(int, string)> { (700, "movie") });
             Assert.Throws<IOException>(() => store.LoadAll());
@@ -202,7 +252,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         finally
         {
             release.Set();
-            await holder.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         }
     }
 

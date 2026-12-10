@@ -14,6 +14,10 @@ reviews:
     - "!**/obj/**"
     - "!**/node_modules/**"
     - "!docs/**"
+    # Temporary review-budget exception - START
+    - "!Jellyfin.Plugin.JellyfinHelper/i18n/**"
+    - "!test/ui/src/loader.ts"
+    # Temporary review-budget exception - END
     - "!manifest.json"
   auto_review:
     enabled: true

@@ -57,7 +57,8 @@ internal sealed class RecommendationChoiceHistory
         var originalRows = originalCaptures ?? current;
         bool UnknownSource(TrainingExample row) => HasUnknownCompletionSource(row, CompletionSourceEpoch is not null, sourceEpoch);
         TrainingExample Qualify(TrainingExample row) => UnknownSource(row) ? row.WithUncertifiedCompletion() : row;
-        var unqualifiedOriginals = originalRows.Where(UnknownSource).Select(row => row.Copy()).ToArray();
+        var unqualifiedOriginals = originalRows.Where(row => UnknownSource(row) || HasUncertifiedChoice(row))
+            .Select(row => row.Copy()).ToArray();
         current = current.Select(Qualify).ToArray();
         var engaged = current.Where(row => row.IsObserved && row.HasStableObservationId).Select(Key).ToHashSet();
         engaged.UnionWith(engagedTitles ?? new HashSet<(Guid, Guid)>());
@@ -73,12 +74,7 @@ internal sealed class RecommendationChoiceHistory
         var replayed = new List<TrainingExample>();
         lock (_gate)
         {
-            var restored = _unprovenCaptures.Where(row => CompletionSourceEpoch is not null && sourceEpoch.HasValue
-                && row.CompletionEpoch == sourceEpoch && Valid(row, referenceTime)).ToArray();
-            foreach (var row in restored)
-            {
-                _entries.TryAdd(Key(row), row.Copy());
-            }
+            var restored = RestoreProvenCaptures(sourceEpoch, referenceTime);
 
             _unprovenCaptures = _unprovenCaptures.Except(restored).Concat(unqualifiedOriginals)
                 .Concat(_entries.Values.Where(UnknownSource).Select(row => row.Copy()))
@@ -110,6 +106,18 @@ internal sealed class RecommendationChoiceHistory
 
         ApplyOpportunityContrasts(result, referenceTime, engaged, replayed);
         return result;
+    }
+
+    private TrainingExample[] RestoreProvenCaptures(Guid? sourceEpoch, DateTime referenceTime)
+    {
+        var restored = _unprovenCaptures.Where(row => CompletionSourceEpoch is not null && sourceEpoch.HasValue
+            && row.CompletionEpoch == sourceEpoch && Valid(row, referenceTime)).ToArray();
+        foreach (var row in restored)
+        {
+            _entries.TryAdd(Key(row), row.Copy());
+        }
+
+        return restored;
     }
 
     private static bool HasUnknownCompletionSource(TrainingExample row, bool hasSource, Guid? sourceEpoch)
@@ -210,7 +218,11 @@ internal sealed class RecommendationChoiceHistory
         return eligible;
     }
 
-    private HashSet<(Guid User, Guid Title, Guid? Item)> CaptureNeededReplayReferences(IReadOnlyList<TrainingExample> current, IReadOnlySet<Guid> activeUsers)
+    /// <summary>Captures physical/title references including dormant proof, without asserting current eligibility or recommendation utility.</summary>
+    /// <param name="current">The current detached fitting views.</param>
+    /// <param name="activeUsers">Owners whose current profiles were available.</param>
+    /// <returns>Bounded referenced identities, including their original physical copies.</returns>
+    internal HashSet<(Guid User, Guid Title, Guid? Item)> CaptureNeededReplayReferences(IReadOnlyList<TrainingExample> current, IReadOnlySet<Guid> activeUsers)
     {
         var needed = new HashSet<(Guid User, Guid Title, Guid? Item)>();
         lock (_gate)
@@ -484,7 +496,7 @@ internal sealed class RecommendationChoiceHistory
                 return;
             }
 
-            _unprovenCaptures = (saved.Examples ?? []).Where(row => row is not null && row.Choice is not null && (row.CompletionProofVersion != 1 || !row.HasRecommendationUtilityProof || row.ChoiceProofVersion != 1))
+            _unprovenCaptures = (saved.Examples ?? []).Where(row => row is not null && HasUncertifiedChoice(row))
                 .Take(MaximumEntries).Select(row => row.Copy()).ToArray();
             foreach (var row in (saved.Examples ?? []).Where(row => row is not null && Valid(row, DateTime.UtcNow)).Take(MaximumEntries))
             {
@@ -508,6 +520,9 @@ internal sealed class RecommendationChoiceHistory
             && row.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight;
 
     private static RecommendationChoiceEvidence? Opportunity(TrainingExample row) => row.Choice ?? row.FittingOpportunity;
+
+    private static bool HasUncertifiedChoice(TrainingExample row)
+        => row.Choice is not null && (row.CompletionProofVersion != 1 || !row.HasRecommendationUtilityProof || row.ChoiceProofVersion != 1);
 
     private static TrainingExample WithOpportunity(TrainingExample row, RecommendationChoiceEvidence? opportunity)
     {

@@ -670,6 +670,8 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             return null;
         }
 
+        // Undated preferences can fit conservatively but cannot prove checkpoint quality.
+        calibration = calibration.Where(row => !row.HasUnknownOutcomeAge).ToArray();
         var fittingIds = fitting.SelectMany(row => (row.ObservationAliases ?? []).Append(row.ObservationId)).ToHashSet();
         if (calibration.Any(row => !IsReservedCalibration(row, fittingIds)))
         {
@@ -689,6 +691,23 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             && row.IsPermanentHoldout && (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0
             && AllFinite(row.Features.ToModelVector(null))
             && !fittingIds.Contains(row.ObservationId) && !(row.ObservationAliases?.Any(fittingIds.Contains) ?? false);
+
+    private static (int[] Training, int[] Validation) PartitionFoldIndices(IReadOnlyList<TrainingExample> examples, int[] indices, int validationStart, int validationEnd)
+    {
+        var validation = indices[validationStart..validationEnd];
+        var training = new int[examples.Count - validation.Length];
+        var next = 0;
+        for (var index = 0; index < indices.Length; index++)
+        {
+            if (index < validationStart || index >= validationEnd)
+            {
+                training[next++] = indices[index];
+            }
+        }
+
+        return (training.Concat(validation.Where(index => !examples[index].IsObserved || examples[index].HasUnknownOutcomeAge)).ToArray(),
+            validation.Where(index => examples[index].IsObserved && !examples[index].HasUnknownOutcomeAge).ToArray());
+    }
 
     /// <summary>
     ///     Runs k-fold cross-validation for reliable loss estimation.
@@ -726,20 +745,7 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
             var valStart = fold * foldSize;
             var valEnd = fold == KFoldCount - 1 ? examples.Count : valStart + foldSize;
 
-            // Build train/val index arrays for this fold
-            var foldValIndices = allIndices[valStart..valEnd];
-            var foldTrainIndices = new int[examples.Count - foldValIndices.Length];
-            var ti = 0;
-            for (var j = 0; j < allIndices.Length; j++)
-            {
-                if (j < valStart || j >= valEnd)
-                {
-                    foldTrainIndices[ti++] = allIndices[j];
-                }
-            }
-
-            foldTrainIndices = foldTrainIndices.Concat(foldValIndices.Where(index => !examples[index].IsObserved)).ToArray();
-            foldValIndices = foldValIndices.Where(index => examples[index].IsObserved).ToArray();
+            var (foldTrainIndices, foldValIndices) = PartitionFoldIndices(examples, allIndices, valStart, valEnd);
             var foldBaseline = TrainingMath.BaselineValidationLoss(
                 foldTrainIndices.Select(index => examples[index]).ToArray(),
                 foldValIndices.Select(index => examples[index]).ToArray(),

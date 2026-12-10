@@ -1138,8 +1138,8 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
     private static void RestrictValidationToObservedExamples(IReadOnlyList<TrainingExample> examples, ref int[] training, ref int[] validation, ref bool useEarlyStopping)
     {
-        training = training.Concat(validation.Where(index => !examples[index].IsObserved)).ToArray();
-        validation = validation.Where(index => examples[index].IsObserved).ToArray();
+        training = training.Concat(validation.Where(index => !examples[index].IsObserved || examples[index].HasUnknownOutcomeAge)).ToArray();
+        validation = validation.Where(index => examples[index].IsObserved && !examples[index].HasUnknownOutcomeAge).ToArray();
         useEarlyStopping = useEarlyStopping && validation.Length >= MinValidationExamples;
         if (!useEarlyStopping)
         {
@@ -1296,11 +1296,12 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
     {
         var bestLoss = double.MaxValue;
         var patience = 0;
-        IScoringStrategy? baseline = null;
-        if (calibration is not null)
+        (IReadOnlyList<TrainingExample> Rows, IScoringStrategy Baseline)? checkpointCalibration = calibration is null
+            ? null
+            : (calibration, new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(initialParameters), genrePenaltyFloor));
+        if (checkpointCalibration is { } initialCalibration)
         {
-            baseline = new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(initialParameters), genrePenaltyFloor);
-            bestLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, baseline, baseline, referenceTime).CandidateLoss;
+            bestLoss = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(initialCalibration.Rows, initialCalibration.Baseline, initialCalibration.Baseline, referenceTime).CandidateLoss;
         }
 
         var initialLoss = bestLoss;
@@ -1316,10 +1317,10 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
                 TrainOnExample(idx, config, examples, vectors, weights, buffers, dropoutRng);
             }
 
-            if (calibration is not null && baseline is not null)
+            if (checkpointCalibration is { } selection)
             {
                 var candidate = new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(CaptureParametersLocked()), genrePenaltyFloor);
-                var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(calibration, candidate, baseline, referenceTime);
+                var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(selection.Rows, candidate, selection.Baseline, referenceTime);
                 finalLoss = measured.CandidateLoss;
                 if (measured.RankingSafe && double.IsFinite(measured.CandidateLoss) && measured.CandidateLoss < bestLoss)
                 {
@@ -1336,7 +1337,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
             }
         }
 
-        if (calibration is not null)
+        if (checkpointCalibration.HasValue)
         {
             _lastFinalCalibration = new LearnedScoringStrategy.FinalCalibrationResult(selectedEpoch, initialLoss, bestLoss, finalLoss);
         }

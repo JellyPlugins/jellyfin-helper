@@ -48,6 +48,32 @@ public sealed class NeuralScoringStrategyTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InternalValidationReturnsUnknownAgePreferencesToFittingWithoutCheckpointProof(bool knownValidation)
+    {
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7, CombinedCriticScore = .6 };
+        TrainingExample[] examples =
+        [
+            new() { Features = features.Copy(), IsObserved = true },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = true },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = !knownValidation },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = true },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = !knownValidation }
+        ];
+        var method = typeof(NeuralScoringStrategy).GetMethod("RestrictValidationToObservedExamples", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object[] arguments = [examples, new[] { 0 }, new[] { 1, 2, 3, 4 }, true];
+        method.Invoke(null, arguments);
+        var training = Assert.IsType<int[]>(arguments[1]);
+        var validation = Assert.IsType<int[]>(arguments[2]);
+        Assert.Equal(knownValidation, arguments[3]);
+        Assert.Equal(knownValidation ? new[] { 0, 1, 3 } : new[] { 0, 1, 2, 3, 4 }, training);
+        Assert.Equal(knownValidation ? new[] { 2, 4 } : [], validation);
+        Assert.All(validation, index => Assert.False(examples[index].HasUnknownOutcomeAge));
+        Assert.All(new[] { 1, 3 }, index => Assert.Contains(index, training));
+    }
+
     // Name / NameKey
 
     [Fact]

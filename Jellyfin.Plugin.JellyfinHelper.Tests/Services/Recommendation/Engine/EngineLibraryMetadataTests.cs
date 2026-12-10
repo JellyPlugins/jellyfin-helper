@@ -213,8 +213,8 @@ public sealed class EngineLibraryMetadataTests : IDisposable
         var savedChoice = new TrainingExample
         {
             UserId = user, ObservationId = chosenId, HasStableObservationId = true, IsObserved = true, Label = .85,
-            GeneratedAtUtc = now.AddDays(-3), Features = features.Copy(),
-            Choice = new RecommendationChoiceEvidence
+            GeneratedAtUtc = now.AddDays(-3), PredictionAtUtc = now.AddDays(-3), HasUnknownOutcomeAge = true, Features = features.Copy(),
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosenId, ChosenItemId = chosen.Id, ChosenFeatures = features.Copy(), AvailableAtUtc = now.AddDays(-5),
                 RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2),
@@ -240,14 +240,34 @@ public sealed class EngineLibraryMetadataTests : IDisposable
             TrainingContrasts = [new RecommendedItem { ItemId = excludedCopy.Id, ItemType = "Movie", TmdbId = 800, ScoringFeatures = features.Copy() }]
         };
         engine.TrainStrategy([previous], cancellationToken: TestContext.Current.CancellationToken);
-        // Re-read retained choice evidence through its public merge contract. Current
-        // organic evidence has no choices and cannot reconstruct removed alternatives.
+        // Legacy playback has no completion or utility certificate. Its fitting-only
+        // replay must still enforce scope without manufacturing admission evidence.
         var organic = savedChoice.Copy();
-        organic.Choice = null;
+        organic.FittingOpportunity = null;
         var retained = replay.Merge([organic], new HashSet<Guid> { user }, now);
-        var choice = Assert.Single(retained, row => row.Choice is not null).Choice!;
+        var retainedOpportunity = Assert.Single(retained, row => row.FittingOpportunity is not null);
+        var choice = retainedOpportunity.FittingOpportunity!;
         Assert.Equal(unseenId, Assert.Single(choice.Alternatives).ObservationId);
-        Assert.Equal(4, savedChoice.Choice!.Alternatives.Length);
+        Assert.All(retained, row =>
+        {
+            Assert.Null(row.Choice);
+            Assert.False(row.HasRecommendationUtilityProof);
+            Assert.Equal(0, row.ChoiceProofVersion);
+            Assert.Equal(0, row.CompletionProofVersion);
+            Assert.Null(row.OutcomeAtUtc);
+        });
+        Assert.All(retained.Where(row => row.IsObserved), row =>
+        {
+            Assert.True(row.HasUnknownOutcomeAge);
+            Assert.InRange(row.ComputeTemporalWeight(now), .25, .5);
+        });
+        var fittingContrast = Assert.Single(retained, row => row.IsContrastSample);
+        Assert.False(fittingContrast.IsObserved);
+        Assert.Equal(unseenId, fittingContrast.ObservationId);
+        Assert.Equal(now.AddDays(-3), retainedOpportunity.PredictionAtUtc);
+        Assert.Equal(now.AddDays(-3), retainedOpportunity.GeneratedAtUtc);
+        Assert.Equal(.9, choice.ChosenFeatures.GenreSimilarity);
+        Assert.Equal(4, savedChoice.FittingOpportunity!.Alternatives.Length);
         harness.PluginLog.Verify(log => log.LogInfo("Recommendations", It.Is<string>(message => message.Contains("2 discovery", StringComparison.Ordinal)), It.IsAny<Microsoft.Extensions.Logging.ILogger>()), Times.Once);
         var retainedPrediction = Assert.Single(previous.Recommendations);
         Assert.Single(previous.TrainingContrasts!);
