@@ -595,13 +595,21 @@ public sealed class UserDiscoveryController : ControllerBase
             return overrideError;
         }
 
-        var certificationError = await ValidateRequestCertificationAsync(currentJellyfinUserId, dto.TmdbId, mediaType, cancellationToken).ConfigureAwait(false);
+        var certification = _discovery is SeerrDiscoveryService native
+            ? await native.CaptureRequestCertificationAsync(currentJellyfinUserId, dto.TmdbId, mediaType, cancellationToken).ConfigureAwait(false)
+            : null;
+        var certificationError = certification is null
+            ? await ValidateRequestCertificationAsync(currentJellyfinUserId, dto.TmdbId, mediaType, cancellationToken).ConfigureAwait(false)
+            : RequestCertificationError(certification.Allowed, certification.Verified);
         if (certificationError is not null)
         {
             return certificationError;
         }
 
-        var submission = new SeerrDiscoveryService.CapturedSubmission(dto.TmdbId, mediaType, seerrUserId, dto.ServerId, dto.ProfileId, rootFolder, requestScope);
+        var submission = new SeerrDiscoveryService.CapturedSubmission(dto.TmdbId, mediaType, seerrUserId, dto.ServerId, dto.ProfileId, rootFolder, requestScope)
+        {
+            Certification = certification
+        };
         return await SubmitValidatedRequestAsync(submission, currentJellyfinUserId, delivery, dto, cancellationToken).ConfigureAwait(false);
     }
 
@@ -638,7 +646,14 @@ public sealed class UserDiscoveryController : ControllerBase
         }
 
         SeerrRequestResult? result = null;
+        ObjectResult? localAdmissionError = null;
         var sendStarted = false;
+        SeerrRequestResult? CheckAdmission()
+        {
+            localAdmissionError = ValidateSubmissionAdmission(submission, user);
+            return localAdmissionError is null ? null : new SeerrRequestResult(false, ((RequestResult)localAdmissionError.Value!).Message);
+        }
+
         void BeforeSend()
         {
             if (admission.Prepared is { } prepared)
@@ -651,35 +666,33 @@ public sealed class UserDiscoveryController : ControllerBase
         {
             if (_discovery is SeerrDiscoveryService native)
             {
-                result = await native.SubmitCapturedRequestAsync(submission with { BeforeSend = BeforeSend, SendStarted = () => sendStarted = true }, cancellationToken).ConfigureAwait(false);
+                result = await native.SubmitCapturedRequestAsync(submission with { CheckAdmission = CheckAdmission, BeforeSend = BeforeSend, SendStarted = () => sendStarted = true }, cancellationToken).ConfigureAwait(false);
             }
             else
             {
                 // A custom submitter exposes no POST boundary. Preserve possible
                 // acceptance once its call begins rather than inventing no-send proof.
-                BeforeSend();
-                sendStarted = true;
-                result = await _discovery.SubmitRequestAsync(submission.TmdbId, submission.MediaType, submission.SeerrUserId, submission.ServerId, submission.ProfileId, submission.RootFolder, cancellationToken).ConfigureAwait(false);
+                result = CheckAdmission();
+                if (result is null)
+                {
+                    BeforeSend();
+                    sendStarted = true;
+                    result = await _discovery.SubmitRequestAsync(submission.TmdbId, submission.MediaType, submission.SeerrUserId, submission.ServerId, submission.ProfileId, submission.RootFolder, cancellationToken).ConfigureAwait(false);
+                }
             }
 
             if (!result.Success)
             {
                 RetireUnacceptedRequest(admission.Prepared, result);
+                if (localAdmissionError is not null)
+                {
+                    return localAdmissionError;
+                }
+
                 return StatusCode(502, new RequestResult { Success = false, Message = result.Message });
             }
 
-            var confirmationError = await ConfirmAcceptedRequestAsync(user, admission.Prepared, submission.SourceScope).ConfigureAwait(false);
-            if (confirmationError is not null)
-            {
-                await PersistRequestBookkeepingAsync(dto, submission.MediaType, user, delivery, feedbackConfirmed: true).ConfigureAwait(false);
-                return confirmationError;
-            }
-
-            await PersistRequestBookkeepingAsync(dto, submission.MediaType, user, delivery, admission.Prepared is not null).ConfigureAwait(false);
-
-            return StatusCode(
-                result.AlreadyRequested ? StatusCodes.Status200OK : StatusCodes.Status201Created,
-                new RequestResult { Success = true, AlreadyRequested = result.AlreadyRequested, Message = result.Message });
+            return await CompleteAcceptedSubmissionAsync(submission, user, delivery, dto, admission.Prepared, result).ConfigureAwait(false);
         }
         catch (IOException exception) when (!sendStarted && !cancellationToken.IsCancellationRequested)
         {
@@ -688,10 +701,49 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         finally
         {
-            var definitelyUnaccepted = result is { Success: false, SubmissionUncertain: false }
-                || (result is null && _discovery is SeerrDiscoveryService && !sendStarted);
-            FinishUpstreamAttempt(admission.Prepared, result?.SubmissionUncertain == true || (result is null && sendStarted), definitelyUnaccepted);
+            FinishValidatedAttempt(admission.Prepared, result, sendStarted);
         }
+    }
+
+    private ObjectResult? ValidateSubmissionAdmission(SeerrDiscoveryService.CapturedSubmission submission, Guid user)
+    {
+        if (User.Identity?.IsAuthenticated != true || GetCurrentUserId() != user || !IsDiscoveryUserAccessEnabled())
+        {
+            return StatusCode(403, new RequestResult { Success = false, Message = "Discovery request access is no longer permitted. No Seerr request was submitted." });
+        }
+
+        if (_discovery is not SeerrDiscoveryService native)
+        {
+            return null;
+        }
+
+        var certification = submission.Certification;
+        var current = certification is not null && certification.Owner == user && certification.TmdbId == submission.TmdbId && certification.MediaType == submission.MediaType
+            ? native.RevalidateRequestCertification(certification)
+            : (Allowed: false, Verified: true);
+        return RequestCertificationError(current.Allowed, current.Verified);
+    }
+
+    private async Task<ActionResult<RequestResult>> CompleteAcceptedSubmissionAsync(SeerrDiscoveryService.CapturedSubmission submission, Guid user, DeliveredCandidate? delivery, DiscoveryRequestDto dto, DiscoveryFeedbackStore.PreparedRequest? prepared, SeerrRequestResult result)
+    {
+        var confirmationError = await ConfirmAcceptedRequestAsync(user, prepared, submission.SourceScope).ConfigureAwait(false);
+        if (confirmationError is not null)
+        {
+            await PersistRequestBookkeepingAsync(dto, submission.MediaType, user, delivery, feedbackConfirmed: true).ConfigureAwait(false);
+            return confirmationError;
+        }
+
+        await PersistRequestBookkeepingAsync(dto, submission.MediaType, user, delivery, prepared is not null).ConfigureAwait(false);
+        return StatusCode(
+            result.AlreadyRequested ? StatusCodes.Status200OK : StatusCodes.Status201Created,
+            new RequestResult { Success = true, AlreadyRequested = result.AlreadyRequested, Message = result.Message });
+    }
+
+    private void FinishValidatedAttempt(DiscoveryFeedbackStore.PreparedRequest? prepared, SeerrRequestResult? result, bool sendStarted)
+    {
+        var definitelyUnaccepted = result is { Success: false, SubmissionUncertain: false }
+            || (result is null && _discovery is SeerrDiscoveryService && !sendStarted);
+        FinishUpstreamAttempt(prepared, result?.SubmissionUncertain == true || (result is null && sendStarted), definitelyUnaccepted);
     }
 
     private void FinishUpstreamAttempt(DiscoveryFeedbackStore.PreparedRequest? prepared, bool uncertain, bool definitelyUnaccepted)
@@ -754,15 +806,20 @@ public sealed class UserDiscoveryController : ControllerBase
     private async Task<ObjectResult?> ValidateRequestCertificationAsync(Guid userId, int tmdbId, string mediaType, CancellationToken cancellationToken)
     {
         var certification = await _discovery.VerifyRequestForUserAsync(userId, tmdbId, mediaType, cancellationToken).ConfigureAwait(false);
-        if (certification.Verified && certification.Allowed)
+        return RequestCertificationError(certification.Allowed, certification.Verified);
+    }
+
+    private ObjectResult? RequestCertificationError(bool allowed, bool verified)
+    {
+        if (verified && allowed)
         {
             return null;
         }
 
-        return StatusCode(certification.Verified ? 403 : 503, new RequestResult
+        return StatusCode(verified ? 403 : 503, new RequestResult
         {
             Success = false,
-            Message = certification.Verified ? "This title is not permitted by your Jellyfin parental policy." : "Could not verify this title's age certification. Please try again later."
+            Message = verified ? "This title is not permitted by your Jellyfin parental policy." : "Could not verify this title's age certification. Please try again later."
         });
     }
 
@@ -827,26 +884,15 @@ public sealed class UserDiscoveryController : ControllerBase
             return StatusCode(403, new RequestResult { Success = false, Message = "You are not authorized to override the default quality profile." });
         }
 
-        var matchedProfile = permissions.Profiles.FirstOrDefault(profile =>
-            profile.ServerId == serverId && profile.ProfileId == profileId);
-        if (matchedProfile == null)
+        var matchingProfiles = permissions.Profiles.Where(profile =>
+            profile.ServerId == serverId && profile.ProfileId == profileId).ToArray();
+        if (matchingProfiles.Length == 0)
         {
             return StatusCode(403, new RequestResult { Success = false, Message = "You are not authorized to use this quality profile." });
         }
 
-        // Validate root folder against the matched profile. When the profile has no specific root folder (empty/null), accept both null and empty from the client - the request will use Seerr's server default.
-        var profileHasRootFolder = !string.IsNullOrEmpty(matchedProfile.RootFolder);
-        if (profileHasRootFolder)
+        if (!matchingProfiles.Any(profile => string.Equals(rootFolder, string.IsNullOrWhiteSpace(profile.RootFolder) ? null : profile.RootFolder.Trim(), StringComparison.Ordinal)))
         {
-            if (rootFolder == null || !string.Equals(rootFolder, matchedProfile.RootFolder, StringComparison.Ordinal))
-            {
-                return StatusCode(403, new RequestResult { Success = false, Message = "You are not authorized to use this root folder." });
-            }
-        }
-        else if (rootFolder != null)
-        {
-            // Profile has no root folder constraint - reject if client sends a non-empty
-            // root folder (trying to override to an arbitrary path when none is configured).
             return StatusCode(403, new RequestResult { Success = false, Message = "You are not authorized to use this root folder." });
         }
 

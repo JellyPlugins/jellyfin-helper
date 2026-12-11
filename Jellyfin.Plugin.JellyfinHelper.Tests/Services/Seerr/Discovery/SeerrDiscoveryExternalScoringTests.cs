@@ -56,6 +56,324 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     private static readonly string TraktScope = TitleMetadataCache.SourceDigest(new("trakt", "https://api.trakt.tv", "public-metadata"), null);
 
     [Theory]
+    [InlineData(0, 0, true, 4, false)]
+    [InlineData(1, 1, true, 4, false)]
+    [InlineData(0, 1, true, 4, false)]
+    [InlineData(1, 0, true, 4, false)]
+    [InlineData(1, 1, false, 4, false)]
+    [InlineData(1, 1, true, 0, false)]
+    [InlineData(1, 1, true, 2, false)]
+    [InlineData(1, 1, true, 3, false)]
+    [InlineData(1, 1, true, 4, true)]
+    public async Task ProductionDiscoveryCoverageUsesCapturedParticipatingScorerDespiteMidPassReconfiguration(int learnedPolicy, int neuralPolicy, bool active, int priorDerivation, bool cold)
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        if (cold) _history.Setup(history => history.GetUserWatchProfile(user)).Returns(new UserWatchProfile { UserId = user });
+        var learnedParameters = new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters();
+        learnedParameters.ModelInputPolicyVersion = learnedPolicy;
+        var learned = LearnedScoringStrategy.FromAcceptedParameters(learnedParameters);
+        using var seed = new NeuralScoringStrategy();
+        var neuralParameters = seed.CaptureTrainingCheckpoint();
+        neuralParameters.ModelInputPolicyVersion = neuralPolicy;
+        neuralParameters.TrainingGeneration = 1;
+        using var neural = NeuralScoringStrategy.FromParameters(neuralParameters)!;
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), neural, blendBounds: new(.6, .75, 1), ownsNeural: false);
+        ensemble.InitializeOperatingPrior(new AcceptedPrediction(ensemble.HeuristicStrategy, learned.CapturePredictionSnapshot(), neural.CapturePredictionSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion), new AdmissionMixture(.4, .2), .3, priorDerivation));
+        if (!active) ensemble.Reconfigure(0, 0, 1);
+        var captured = ensemble.CaptureServingSnapshot();
+        var registry = new Mock<IPerUserEnsembleRegistry>();
+        registry.Setup(value => value.GetEnsembleForUser(user)).Returns(ensemble);
+        var coverage = new MetadataCoverage();
+        var service = CreateService(options: new(ScoringRegistry: registry.Object, Coverage: coverage));
+        _onDetailFetch = () => ensemble.Reconfigure(0, 0, 1);
+        double[]? originalFeatures = null;
+        service.GetType().GetProperty("ObserveScoringStage", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service,
+            (Action<string, ExternalCandidateFeatureBuilder.Context, IReadOnlyList<TmdbDiscoverItem>>)((stage, context, candidates) =>
+            {
+                if (stage == "final") originalFeatures = ExternalCandidateFeatureBuilder.Build(Assert.Single(candidates), context).ToVector();
+            }));
+
+        var result = await service.ScoreExternalCandidatesAsync(user, [Candidate(101)], TestContext.Current.CancellationToken);
+        var recommendation = Assert.Single(result!.Recommendations);
+        var features = recommendation.ScoringFeatures!;
+        Assert.NotNull(originalFeatures);
+        Assert.Equal(originalFeatures, features.ToVector());
+        Assert.Equal(BitConverter.DoubleToInt64Bits(InvokeScoringStage<double>("ScoreExternalCandidate", null, features, cold ? null : captured.Strategy)), BitConverter.DoubleToInt64Bits(recommendation.Score));
+        Assert.True(_detailCalls > 0);
+        registry.Verify(value => value.GetEnsembleForUser(user), cold ? Times.Never() : Times.Once());
+        var frames = coverage.Capture();
+        var participates = active && priorDerivation == CandidateFeatures.CurrentFeatureDerivationVersion && !cold;
+        Assert.Equal(participates ? 2 : 1, frames.Count);
+        if (!participates)
+        {
+            var frame = Assert.Single(frames);
+            Assert.Equal("discovery-selection:heuristic", frame.Stage);
+            Assert.Equal(1, frame.Vectors);
+            Assert.All(frame.Raw, count => Assert.Equal(1, count));
+            Assert.All(frame.Imputed, count => Assert.Equal(0, count));
+            return;
+        }
+
+        Assert.True(captured.LearnedParticipatesIn(features.FeatureDerivationVersion, 0));
+        Assert.True(captured.NeuralParticipatesIn(features.FeatureDerivationVersion, 0));
+        Assert.False(ensemble.CaptureServingSnapshot().LearnedParticipatesIn(features.FeatureDerivationVersion, 0));
+        Assert.False(ensemble.CaptureServingSnapshot().NeuralParticipatesIn(features.FeatureDerivationVersion, 0));
+        foreach (var component in new[] { (Name: "learned", Policy: captured.LearnedModelInputPolicyVersion), (Name: "neural", Policy: captured.NeuralModelInputPolicyVersion) })
+        {
+            var policy = Assert.IsType<int>(component.Policy);
+            var frame = Assert.Single(frames, frame => frame.Stage == "discovery-selection:" + component.Name + "-policy" + component.Policy);
+            Assert.Equal(1, frame.Vectors);
+            var lower = new double[CandidateFeatures.FeatureCount];
+            var upper = new double[CandidateFeatures.FeatureCount];
+            features.WriteForModel(lower, Enumerable.Repeat(.25, CandidateFeatures.FeatureCount).ToArray(), policy);
+            features.WriteForModel(upper, Enumerable.Repeat(.75, CandidateFeatures.FeatureCount).ToArray(), policy);
+            var index = (int)FeatureIndex.PopularityScore;
+            Assert.Equal(Math.Abs(lower[index] - upper[index]) > 1e-12 ? 1 : 0, frame.Imputed[index]);
+            Assert.Equal(1 - frame.Imputed[index], frame.Raw[index]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MeasuredDetailZeroReplacesOnlyProvisionalCachedEight(bool ranked)
+    {
+        var cache = new TitleMetadataCache();
+        var service = CreateService(titleMetadataCache: cache);
+        var reference = DateTime.UtcNow;
+        cache.Store(Plugin.Instance!.Configuration, new TitleMetadataSnapshot { TmdbId = 77, CommunityRating = 8, FetchedAtUtc = reference.AddMinutes(-1) });
+        var details = 0;
+        using var client = new HttpClient(new MetadataHandler((request, token) =>
+        {
+            if (service.CaptureMetadataStatistics().ActiveFlights > 0) Interlocked.Increment(ref details);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":77,\"voteAverage\":0}") });
+        }));
+        var candidate = new TmdbDiscoverItem { Id = 77 };
+        var context = ReplayScoringContext(new() { UserId = Guid.NewGuid() }, [candidate], reference, ranked, client);
+        context.GetType().GetProperty("CaptureLiveMetadataAcquisitions")!.SetValue(context, true);
+        var selected = await InvokeScoringStage<Task<List<DiscoveryRecommendation>>>("ScoreCandidatesForUserAsync", service, context, TestContext.Current.CancellationToken);
+        Assert.Equal(1, details);
+        Assert.Equal(0, candidate.VoteAverageValue);
+        if (ranked)
+        {
+            var card = Assert.Single(selected);
+            Assert.Equal(0, card.TmdbRating);
+            Assert.Equal(0, card.ScoringFeatures!.CombinedCriticScore);
+        }
+        else
+        {
+            Assert.Empty(selected);
+        }
+    }
+
+    [Theory]
+    [InlineData("source-zero")]
+    [InlineData("detail-zero")]
+    [InlineData("cache-zero")]
+    [InlineData("unknown")]
+    public async Task RankedRatingAuthorityPreservesMeasuredZeroAndUnknownAtTheSameDetailBudget(string evidence)
+    {
+        var cache = new TitleMetadataCache();
+        var service = CreateService(titleMetadataCache: cache);
+        var reference = DateTime.UtcNow;
+        if (evidence == "cache-zero") cache.Store(Plugin.Instance!.Configuration, new() { TmdbId = 77, CommunityRating = 0, FetchedAtUtc = reference.AddMinutes(-1) });
+        var details = 0;
+        var calls = 0;
+        using var client = new HttpClient(new MetadataHandler((request, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            if (service.CaptureMetadataStatistics().ActiveFlights > 0) Interlocked.Increment(ref details);
+            var numeric = string.Empty;
+            if (evidence == "source-zero") numeric = ",\"voteAverage\":8";
+            else if (evidence == "detail-zero") numeric = ",\"voteAverage\":0";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":77" + numeric + "}") });
+        }));
+        var candidate = new TmdbDiscoverItem { Id = 77, VoteAverageValue = evidence == "source-zero" ? 0 : null };
+        var context = ReplayScoringContext(new() { UserId = Guid.NewGuid() }, [candidate], reference, true, client);
+        context.GetType().GetProperty("CaptureLiveMetadataAcquisitions")!.SetValue(context, true);
+        var selected = await InvokeScoringStage<Task<List<DiscoveryRecommendation>>>("ScoreCandidatesForUserAsync", service, context, TestContext.Current.CancellationToken);
+        var card = Assert.Single(selected);
+        Assert.Equal(evidence != "unknown", card.HasRatingMetadata);
+        Assert.Equal(evidence == "unknown" ? .5 : 0, card.ScoringFeatures!.CombinedCriticScore);
+        Assert.Equal(0, card.TmdbRating);
+        Assert.Equal(1, details);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task RawDetailCachedAfterCaptureCannotSupplyScoringFieldsOrCreateAnotherFetch()
+    {
+        var service = CreateService();
+        var reference = DateTime.UtcNow;
+        var calls = 0;
+        using var client = new HttpClient(new MetadataHandler((request, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":77,\"voteAverage\":8,\"genres\":[{\"id\":28,\"name\":\"Action\"}],\"keywords\":[{\"id\":1,\"name\":\"theme\"}]}") });
+        }));
+        Assert.True(await InvokeScoringStage<Task<bool>>("EnrichCandidateWithMetadataAsync", service, client, new Uri("https://seerr.example.com"), "seerr-key", new TmdbDiscoverItem { Id = 77 }, TestContext.Current.CancellationToken, false));
+        var candidate = new TmdbDiscoverItem { Id = 77 };
+        var context = ReplayScoringContext(new() { UserId = Guid.NewGuid() }, [candidate], reference, client: client);
+        var selected = await InvokeScoringStage<Task<List<DiscoveryRecommendation>>>("ScoreCandidatesForUserAsync", service, context, TestContext.Current.CancellationToken);
+        Assert.Empty(selected);
+        Assert.Null(candidate.VoteAverageValue);
+        Assert.Null(candidate.KnownKeywords);
+        Assert.Empty(candidate.GenreIds);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task MandatoryEnrichmentUsesTheSameCapturedClockBeforeFinalScoring()
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user, maxParentalRating: 6);
+        var service = CreateService();
+        const string body = "{\"id\":101,\"voteAverage\":8,\"adult\":false,\"genres\":[],\"releases\":{\"results\":[{\"iso_3166_1\":\"DE\",\"release_dates\":[{\"certification\":\"6\"}]}]}}";
+        _history.Setup(history => history.GetSeriesEpisodeCounts()).Callback(() =>
+        {
+            var detail = System.Text.Json.JsonSerializer.Deserialize<SeerrMediaDetailResponse>(body)!;
+            var key = typeof(SeerrDiscoveryService).GetMethod("MetadataCacheKey", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [new Uri("https://seerr.example.com"), "seerr-key", "api/v1/movie/101"]);
+            typeof(SeerrDiscoveryService).GetMethod("CacheValidatedDetail", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, [key, detail, DateTime.UtcNow, SeerrTitleStatus.Parse(body, 101, "movie")]);
+        }).Returns(new Dictionary<Guid, int>());
+        var candidate = Candidate(101);
+        candidate.VoteAverageValue = null;
+        var result = await service.ScoreExternalCandidatesAsync(user, [candidate], TestContext.Current.CancellationToken);
+        Assert.Null(result);
+        Assert.Equal(0, _detailCalls);
+        Assert.Equal(0, service.CaptureMetadataStatistics().FailedFetches);
+    }
+
+    [Fact]
+    public async Task StatusDeferralPropagatesOriginalRetryWithoutAnotherTransport()
+    {
+        var service = CreateService();
+        var original = new ProviderDeferredException(TimeSpan.FromMinutes(7), HttpStatusCode.TooManyRequests, "original cooldown");
+        var calls = 0;
+        using var client = new HttpClient(new MetadataHandler((request, token) => { Interlocked.Increment(ref calls); throw original; }));
+        var operation = InvokeScoringStage<Task<SeerrTitleStatus>>("FetchTitleStatusAsync", service, client, (new Uri("https://seerr.example.com"), "seerr-key"), 77, "movie", null, CancellationToken.None, TestContext.Current.CancellationToken);
+        Assert.Same(original, await Assert.ThrowsAsync<ProviderDeferredException>(() => operation));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void DedupQualityDoesNotLoseQualifyingRatingToNewerReleaseYear()
+    {
+        var rows = new List<TmdbDiscoverItem> { new() { Id = 77, SourceYear = 2025, VoteAverage = 4 }, new() { Id = 77, SourceYear = 2024, VoteAverage = 8 } };
+        var selected = InvokeScoringStage<List<TmdbDiscoverItem>>("DeduplicateAndFilterAt", null, rows, new HashSet<(int, string)>(), null, 5d, 0d, false, DateTime.UtcNow);
+        Assert.Equal(8, Assert.Single(selected).VoteAverage);
+    }
+
+    [Fact]
+    public async Task CallerCancellationIsObservedBeforeUnconfiguredPosterNoWorkReturn()
+    {
+        var service = CreateService();
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.HydratePosterPathsAsync(Guid.NewGuid(), new DiscoveryResult(), cancellation.Token));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DefaultTlsHydrationValidatesNullAndCancellationBeforePolicyNoWork(bool nullResult)
+    {
+        var service = new Mock<ISeerrDiscoveryService> { CallBase = true };
+        var user = Guid.NewGuid();
+        using var cancellation = new CancellationTokenSource();
+        var policy = !Plugin.Instance!.Configuration.SeerrSkipCertificateValidation;
+        if (nullResult)
+        {
+            var error = await Assert.ThrowsAsync<ArgumentNullException>(() => service.Object.HydratePosterPathsAsync(user, null!, policy, cancellation.Token));
+            Assert.Equal("result", error.ParamName);
+        }
+        else
+        {
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.Object.HydratePosterPathsAsync(user, new DiscoveryResult { UserId = user }, policy, cancellation.Token));
+        }
+
+        service.Verify(value => value.HydratePosterPathsAsync(It.IsAny<Guid>(), It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task DefaultTlsHydrationObservesCallerCancellationAfterLegacyHydrationReturns()
+    {
+        var service = new Mock<ISeerrDiscoveryService> { CallBase = true };
+        var user = Guid.NewGuid();
+        var result = new DiscoveryResult { UserId = user };
+        using var cancellation = new CancellationTokenSource();
+        service.Setup(value => value.HydratePosterPathsAsync(user, result, cancellation.Token)).Returns(async () =>
+        {
+            await cancellation.CancelAsync();
+            return result.Clone();
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.Object.HydratePosterPathsAsync(user, result, Plugin.Instance!.Configuration.SeerrSkipCertificateValidation, cancellation.Token));
+        service.Verify(value => value.HydratePosterPathsAsync(user, result, cancellation.Token), Times.Once());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{\"pages\":1,\"results\":100}")]
+    public async Task FullRosterPageWithoutConsistentCompletionWitnessIsNotComplete(string? pageInfo)
+    {
+        var service = CreateService();
+        var calls = 0;
+        using var client = new HttpClient(new MetadataHandler((request, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"results\":" + System.Text.Json.JsonSerializer.Serialize(Enumerable.Range(1, 50).Select(id => new { id })) + (pageInfo is null ? "" : ",\"pageInfo\":" + pageInfo) + "}") });
+        }));
+        var result = await InvokeScoringStage<Task<(IReadOnlyList<SeerrUser> Users, bool Complete)>>("FetchAllUserPagesAsync", service, client, new Uri("https://seerr.example.com"), "seerr-key", TestContext.Current.CancellationToken);
+        Assert.False(result.Complete);
+        Assert.InRange(calls, 1, 20);
+    }
+
+    [Fact]
+    public async Task SupplementalSeedFailureRetainsThreeSuccessfulPublicQueriesWithoutRefetch()
+    {
+        var service = CreateService();
+        var calls = 0;
+        using var client = new HttpClient(new MetadataHandler((request, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            var seed = request.RequestUri!.AbsolutePath.EndsWith("recommendations", StringComparison.Ordinal);
+            return Task.FromResult(new HttpResponseMessage(seed ? HttpStatusCode.BadGateway : HttpStatusCode.OK) { Content = new StringContent(seed ? "{}" : "{\"results\":[{\"id\":77,\"voteAverage\":8}]}") });
+        }));
+        var personalType = typeof(SeerrDiscoveryService).GetNestedType("PersonalRetrievalContext", BindingFlags.NonPublic)!;
+        var personal = Activator.CreateInstance(personalType, [null, new Dictionary<string, int> { ["movie"] = 7 }]);
+        var candidates = new List<TmdbDiscoverItem>();
+        await InvokeScoringStage<Task>("GatherNormalCandidatesAsync", service, client, new Uri("https://seerr.example.com"), "key", new List<string> { "Unmapped genre" }, personal, candidates, TestContext.Current.CancellationToken);
+        Assert.Equal(3, candidates.Count);
+        Assert.Equal(4, calls);
+    }
+
+    [Fact]
+    public async Task RestrictedCertificationDispatchesExplicitlyRatedCandidateBeforeTwelveUnratedTimeouts()
+    {
+        var service = CreateService(configureLocalization: mapper => mapper.Setup(value => value.GetRatingScore("PG", "US")).Returns(new ParentalRatingScore(6, null)));
+        var calls = new List<int>();
+        var rated = new TmdbDiscoverItem { Id = 99, VoteAverage = 8 };
+        var candidates = Enumerable.Range(1, 12).Select(id => new TmdbDiscoverItem { Id = id }).Append(rated).ToList();
+        using var client = new HttpClient(new MetadataHandler(async (request, token) =>
+        {
+            var id = int.Parse(request.RequestUri!.Segments[^1], System.Globalization.CultureInfo.InvariantCulture);
+            lock (calls) calls.Add(id);
+            if (id != 99) await Task.Delay(Timeout.Infinite, token);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":99,\"voteAverage\":8,\"adult\":false,\"releases\":{\"results\":[{\"iso_3166_1\":\"US\",\"release_dates\":[{\"certification\":\"PG\"}]}]}}") };
+        }));
+        await InvokeScoringStage<Task>("EnrichRequiredMetadataAsync", service, client, new Uri("https://seerr.example.com"), "seerr-key", candidates, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(50), TestContext.Current.CancellationToken);
+        Assert.Equal(99, calls[0]);
+        Assert.InRange(calls.Count, 1, 13);
+        Assert.True(rated.MetadataFetchSucceeded);
+        Assert.NotNull(rated.CertificationScore);
+        Assert.All(candidates.Where(item => item.Id != 99), item => Assert.Null(item.CertificationScore));
+        Assert.Equal(3, typeof(SeerrDiscoveryService).GetField("MetadataEnrichmentParallelism", BindingFlags.Static | BindingFlags.NonPublic)!.GetRawConstantValue());
+        Assert.Equal(40_000, SeerrDiscoveryService.RequiredMetadataBudgetMs);
+        Assert.Equal(12_000, SeerrDiscoveryService.MetadataEnrichmentTimeoutMs);
+    }
+
+    [Theory]
     [InlineData(PredictionOrigin.TraktPersonal)]
     [InlineData(PredictionOrigin.TraktTrending)]
     public async Task TrustedExternalPredictionOriginSurvivesMappingAndRecommendationProjection(PredictionOrigin origin)
@@ -107,7 +425,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         bool Pass(TmdbDiscoverItem item) => Assert.IsType<bool>(method.Invoke(null, [item, false, false]));
         Assert.False(Pass(new() { Id = 7 }));
         Assert.False(Pass(new() { Id = 7, VoteAverage = 0, TitleMetadata = new() { CommunityRating = 8 } }));
-        Assert.True(Pass(new() { Id = 7, TitleMetadata = new() { CommunityRating = 8 } }));
+        Assert.False(Pass(new() { Id = 7, TitleMetadata = new() { CommunityRating = 8 } }));
         Assert.True(Pass(new() { Id = 7, VoteAverage = 8 }));
     }
 
@@ -125,10 +443,10 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         {
             return Task.FromResult(Interlocked.Increment(ref calls) == 1 ? warmResponse : statusResponse);
         }));
-        var time = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
         var profile = new UserWatchProfile { UserId = Guid.Parse("00000000-0000-0000-0000-000000000022") };
         var warm = new TmdbDiscoverItem { Id = 77 };
         Assert.True(await InvokeScoringStage<Task<bool>>("EnrichCandidateWithMetadataAsync", service, client, new Uri("https://seerr.example.com"), "seerr-key", warm, TestContext.Current.CancellationToken, false));
+        var time = DateTime.UtcNow;
         var unknown = new TmdbDiscoverItem { Id = 77 };
         var filtered = InvokeScoringStage<List<TmdbDiscoverItem>>("DeduplicateAndFilterAt", null, new List<TmdbDiscoverItem> { unknown }, new HashSet<(int, string)>(), null, 5d, 0d, false, time);
         Assert.Single(filtered);
@@ -154,13 +472,21 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var reference = DateTime.UtcNow;
         cache.Store(Plugin.Instance!.Configuration, new TitleMetadataSnapshot { TmdbId = 77, CommunityRating = 8, FetchedAtUtc = reference.AddMinutes(-1) });
         var calls = 0;
+        var detailCalls = 0;
+        var contents = new List<LifetimeContent>();
         using var client = new HttpClient(new MetadataHandler((request, token) =>
         {
             Interlocked.Increment(ref calls);
-            return Task.FromResult(new HttpResponseMessage(partial ? HttpStatusCode.OK : HttpStatusCode.InternalServerError)
+            if (service.CaptureMetadataStatistics().ActiveFlights > 0) Interlocked.Increment(ref detailCalls);
+            var response = new HttpResponseMessage(partial ? HttpStatusCode.OK : HttpStatusCode.InternalServerError)
             {
-                Content = new StringContent("{\"id\":77,\"overview\":\"Partial detail\"}")
-            });
+                Content = new LifetimeContent("{\"id\":77,\"overview\":\"Partial detail\"}")
+            };
+            var content = Assert.IsType<LifetimeContent>(response.Content);
+            Assert.False(content.Disposed);
+            Assert.DoesNotContain(content, contents);
+            contents.Add(content);
+            return Task.FromResult(response);
         }));
         var candidate = new TmdbDiscoverItem { Id = 77, VoteAverageValue = sourceRating };
         var profile = new UserWatchProfile { UserId = Guid.NewGuid() };
@@ -179,7 +505,9 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         }
 
         Assert.Equal(sourceRating ?? 8, candidate.VoteAverageValue);
-        Assert.InRange(calls, 0, 2);
+        Assert.Equal(1, detailCalls);
+        Assert.Equal(sourceRating == 0 ? 1 : 2, calls);
+        Assert.All(contents, content => Assert.True(content.Disposed));
     }
 
     [Theory]
@@ -201,7 +529,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(transportHasCompany
-                    ? "{\"id\":77,\"overview\":\"Partial detail\",\"productionCompanies\":[{\"id\":1,\"name\":\"Studio A\"}]}"
+                    ? "{\"id\":77,\"overview\":\"Partial detail\",\"productionCompanies\":[{\"id\":1,\"name\":\"Studio A\"}],\"keywords\":[{\"id\":1,\"name\":\"theme\"}],\"genres\":[{\"id\":28,\"name\":\"Action\"}]}"
                     : "{\"id\":77,\"overview\":\"Partial detail\"}")
             };
         }));
@@ -223,27 +551,41 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         context.GetType().GetProperty("CaptureLiveMetadataAcquisitions")!.SetValue(context, true);
         var features = ReplayFeatureContext(profile, reference) with
         {
-            MetadataAtReference = new Dictionary<(int, string), TitleMetadataSnapshot?> { [(77, "movie")] = null }
+            MetadataAtReference = new Dictionary<(int, string), TitleMetadataSnapshot?> { [(77, "movie")] = null },
+            GenrePreferences = new() { ["Action"] = 1 },
+            User = ExternalCandidateFeatureBuilder.PrepareUserContext(profile, reference) with { Tags = new(StringComparer.OrdinalIgnoreCase) { "theme" } }
         };
         var operation = InvokeScoringStage<Task<bool>>("EnrichCandidateWithMetadataAsync", service, client, new Uri("https://seerr.example.com"), "seerr-key", candidate, TestContext.Current.CancellationToken, false);
-        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
-        cache.Store(Plugin.Instance!.Configuration, new TitleMetadataSnapshot
+        try
         {
-            TmdbId = 77, FetchedAtUtc = DateTime.UtcNow, ProductionCompanies = [new("tmdb", "production-company", 1, "Studio A")]
-        });
-        release.TrySetResult();
+            var first = await Task.WhenAny(entered.Task, operation).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            if (first == operation) Assert.True(await operation);
+            Assert.True(entered.Task.IsCompletedSuccessfully);
+            cache.Store(Plugin.Instance!.Configuration, new TitleMetadataSnapshot
+            {
+                TmdbId = 77, FetchedAtUtc = DateTime.UtcNow, ProductionCompanies = [new("tmdb", "production-company", 1, "Studio A")], Keywords = ["theme"], GenreIds = [28]
+            });
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
         Assert.True(await operation);
         Assert.NotNull(candidate.SeerrTitleMetadata!.ProductionCompanies);
         var witnessed = InvokeScoringStage<ExternalCandidateFeatureBuilder.Context>("WithMetadataAcquisitions", service, context, features);
         var receipt = Assert.Single(witnessed.MetadataAcquisitions!);
         Assert.Equal(transportHasCompany, receipt.ProductionCompanies.HasValue);
         Assert.Equal(transportHasCompany, ExternalCandidateFeatureBuilder.Build(candidate, witnessed).HasProducerMetadata);
+        Assert.Equal(transportHasCompany, ExternalCandidateFeatureBuilder.Build(candidate, witnessed).HasGenreEvidence);
+        Assert.Equal(transportHasCompany, ExternalCandidateFeatureBuilder.Build(candidate, witnessed).IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
         var foreign = new TmdbDiscoverItem { Id = 77, VoteAverage = 8, TitleMetadata = candidate.TitleMetadata, SeerrTitleMetadata = candidate.SeerrTitleMetadata };
         var foreignContext = ReplayScoringContext(profile, [foreign], reference, client: client);
         foreignContext.GetType().GetProperty("CaptureLiveMetadataAcquisitions")!.SetValue(foreignContext, true);
         var unwitnessed = InvokeScoringStage<ExternalCandidateFeatureBuilder.Context>("WithMetadataAcquisitions", service, foreignContext, features);
         Assert.Empty(unwitnessed.MetadataAcquisitions!);
         Assert.False(ExternalCandidateFeatureBuilder.Build(foreign, unwitnessed).HasProducerMetadata);
+        Assert.False(ExternalCandidateFeatureBuilder.Build(foreign, unwitnessed).HasGenreEvidence);
+        Assert.False(ExternalCandidateFeatureBuilder.Build(foreign, unwitnessed).IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
         Assert.Equal(1, calls);
     }
 
@@ -328,7 +670,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var runs = new List<(string Mode, List<DiscoveryRecommendation> Selected, List<object> Stages, int Details)>();
         foreach (var mode in new[] { "none", "production", "oracle", "production-reversed" })
         {
-            runs.Add(await RunFixedHttpReplayAsync(mode, profile, time, features, serving.Strategy));
+            runs.Add(await RunFixedHttpReplayAsync(mode, profile, time, features));
         }
 
         const int k = 10;
@@ -341,7 +683,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     }
 
     private async Task<(string Mode, List<DiscoveryRecommendation> Selected, List<object> Stages, int Details)> RunFixedHttpReplayAsync(
-        string mode, UserWatchProfile profile, DateTime time, ExternalCandidateFeatureBuilder.Context features, IScoringStrategy strategy)
+        string mode, UserWatchProfile profile, DateTime time, ExternalCandidateFeatureBuilder.Context features)
     {
         var service = CreateService();
         var details = 0;
@@ -359,26 +701,45 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var filtered = InvokeScoringStage<List<TmdbDiscoverItem>>("DeduplicateAndFilterAt", null, raw, new HashSet<(int, string)> { (1, "movie") }, null, 5d, 0d, false, time);
         stages.Add(new { Stage = "retrieved", Identities = raw.Select(item => new { item.MediaType, item.Id }).OrderBy(item => item.MediaType).ThenBy(item => item.Id).ToArray(), Exclusions = new[] { new { Id = 1, Cause = "owned" } } });
         var context = ReplayScoringContext(profile, filtered, time, client: client);
-        var pre = InvokeScoringStage<List<TmdbDiscoverItem>>("PreScoreCandidates", null, context, features, strategy);
-        stages.Add(new { Stage = "pre", FeatureScoringTime = features.ReferenceTimeUtc, Candidates = pre.Select((item, rank) => new { item.Id, item.MediaType, item.SourceRank, Rank = rank, Score = InvokeScoringStage<double>("ScoreExternalCandidate", null, ExternalCandidateFeatureBuilder.Build(item, features), null) }).ToArray() });
+        context.GetType().GetProperty("CaptureLiveMetadataAcquisitions")!.SetValue(context, true);
+        ExternalCandidateFeatureBuilder.Context? finalContext = null;
+        var enrichmentRequests = 0;
+        service.GetType().GetProperty("ObserveScoringStage", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service,
+            (Action<string, ExternalCandidateFeatureBuilder.Context, IReadOnlyList<TmdbDiscoverItem>>)((stage, captured, items) =>
+            {
+                Assert.Equal(time, captured.ReferenceTimeUtc);
+                Assert.NotNull(captured.MetadataAtReference);
+                if (stage == "final")
+                {
+                    finalContext = captured;
+                    enrichmentRequests = details;
+                }
+
+                stages.Add(new { Stage = stage, FeatureScoringTime = captured.ReferenceTimeUtc, Candidates = items.Select((item, rank) => new { item.Id, item.MediaType, item.SourceRank, Rank = rank, Score = InvokeScoringStage<double>("ScoreExternalCandidate", null, ExternalCandidateFeatureBuilder.Build(item, captured), null) }).ToArray() });
+            }));
         if (mode == "oracle")
         {
-            await InvokeScoringStage<Task>("EnrichCandidatesWithMetadataAsync", service, client, new Uri("https://seerr.example.com"), "seerr-key", pre, TestContext.Current.CancellationToken);
+            service.GetType().GetProperty("EnrichmentFixture", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service,
+                (Func<IReadOnlyList<TmdbDiscoverItem>, CancellationToken, Task>)((items, token) => InvokeScoringStage<Task>("EnrichCandidatesWithMetadataAsync", service, client, new Uri("https://seerr.example.com"), "seerr-key", items.ToList(), token)));
         }
-        else if (mode != "none")
+        else if (mode == "none")
         {
-            await InvokeScoringStage<Task>("EnrichOptionalCandidatesAsync", service, context, pre, TestContext.Current.CancellationToken);
+            service.GetType().GetProperty("EnrichmentFixture", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service,
+                (Func<IReadOnlyList<TmdbDiscoverItem>, CancellationToken, Task>)((items, token) => Task.CompletedTask));
         }
 
-        var enrichmentRequests = details;
+        var selected = await InvokeScoringStage<Task<List<DiscoveryRecommendation>>>("ScoreCandidatesForUserAsync", service, context, TestContext.Current.CancellationToken);
         Assert.Equal(time, features.ReferenceTimeUtc);
         Assert.Equal(time, context.GetType().GetProperty("ReferenceTimeUtc")!.GetValue(context));
-        stages.Add(new { Stage = "enriched", Identities = pre.Where(item => item.MetadataFetchAttempted).Select(item => new { item.MediaType, item.Id }).OrderBy(item => item.MediaType).ThenBy(item => item.Id).ToArray(), Requests = enrichmentRequests });
-        var final = InvokeScoringStage<List<DiscoveryRecommendation>>("FinalScoreCandidates", null, context, features, strategy);
-        stages.Add(new { Stage = "final", FeatureScoringTime = features.ReferenceTimeUtc, Candidates = final.Select((item, rank) => new { item.TmdbId, item.MediaType, item.Score, item.SourceRank, item.AvailabilityVerified, Rank = rank }).ToArray(), Exclusions = filtered.Where(item => !final.Any(value => value.TmdbId == item.Id && value.MediaType == item.MediaType)).Select(item => new { item.Id, Cause = item.IsAlreadyAvailable ? "available" : "unresolved-quality" }).ToArray() });
-        var beforeVerification = final.ToArray();
-        var selected = await InvokeScoringStage<Task<List<DiscoveryRecommendation>>>("VerifySelectedTitlesAsync", service, context, final, TestContext.Current.CancellationToken);
-        stages.Add(new { Stage = "selected", Candidates = selected.Select((item, rank) => new { item.TmdbId, item.MediaType, item.Score, item.AvailabilityVerified, Rank = rank }).ToArray(), Exclusions = beforeVerification.Where(item => !final.Contains(item)).Select(item => new { item.TmdbId, Cause = "verified-available-or-requested" }).ToArray() });
+        Assert.Equal(enrichmentRequests, finalContext!.MetadataAcquisitions!.Count);
+        if (mode != "none")
+        {
+            var acquired = filtered.First(item => item.MetadataFetchSucceeded);
+            Assert.True(ExternalCandidateFeatureBuilder.Build(acquired, finalContext).IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
+            Assert.False(ExternalCandidateFeatureBuilder.Build(acquired, finalContext with { MetadataAcquisitions = new HashSet<TitleMetadataSnapshot>() }).IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
+        }
+
+        stages.Add(new { Stage = "selected", Candidates = selected.Select((item, rank) => new { item.TmdbId, item.MediaType, item.Score, item.AvailabilityVerified, Rank = rank }).ToArray() });
         Assert.All(selected, item => Assert.True(item.AvailabilityVerified));
         Assert.DoesNotContain(selected, item => item.TmdbId is 1 or 2);
         Assert.Equal(mode switch { "none" => 0, "oracle" => 47, _ => 20 }, enrichmentRequests);
@@ -398,7 +759,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new
             {
                 id, voteAverage = id >= 46 ? 8 : 6, popularity = id >= 46 ? 200 : id,
-                genres = new[] { new { id = id <= 45 ? 28 : 80 } }, mediaInfo = new { status = id == 2 ? 5 : 1 },
+                genres = new[] { new { id = id <= 45 ? 28 : 80 } }, keywords = Array.Empty<object>(), mediaInfo = new { status = id == 2 ? 5 : 1 },
             })),
         };
     }
@@ -1240,10 +1601,17 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         durable.RecordDismissed(user, 700, "tv");
         var recoveredSnapshot = durable.LoadAll().ToList();
         DiscoveryFeedbackStore? store = null;
+        var failInitialRead = true;
         using var recovering = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
         {
-            OpenFeedbackRead = _ =>
+            OpenFeedbackRead = path =>
             {
+                if (!failInitialRead)
+                {
+                    return File.OpenRead(path);
+                }
+
+                failInitialRead = false;
                 // Model another reader publishing the actual durable snapshot in the
                 // handoff before this already-failed read reaches the serving caller.
                 typeof(DiscoveryFeedbackStore).GetField("_memoryCache", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(store, recoveredSnapshot);
@@ -1363,7 +1731,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
 
     private PerUserEnsembleRegistry? _registryOverride;
 
-    private SeerrDiscoveryService CreateService(Action<Mock<IDiscoveryFeedbackStore>>? configureFeedback = null, IServerConfigurationManager? serverConfiguration = null, Action<Mock<ILocalizationManager>>? configureLocalization = null, TitleMetadataCache? titleMetadataCache = null, IDiscoveryFeedbackStore? feedbackStoreOverride = null, TimeProvider? cacheWaitClock = null, Action<Mock<IArrIntegrationService>>? configureArr = null)
+    private SeerrDiscoveryService CreateService(Action<Mock<IDiscoveryFeedbackStore>>? configureFeedback = null, IServerConfigurationManager? serverConfiguration = null, Action<Mock<ILocalizationManager>>? configureLocalization = null, TitleMetadataCache? titleMetadataCache = null, IDiscoveryFeedbackStore? feedbackStoreOverride = null, TimeProvider? cacheWaitClock = null, ServiceOptions? options = null)
     {
         var factory = new Mock<System.Net.Http.IHttpClientFactory>();
         // Valid minimal details are the default. Failure scenarios explicitly select their HTTP status
@@ -1383,7 +1751,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             var current = _history.Object.GetUserWatchProfile(owner);
             return current?.UserId == owner ? MediaTypeBalance.TargetSeriesShare(current) : null;
         });
-        configureArr?.Invoke(arr);
+        options?.ConfigureArr?.Invoke(arr);
         _libraryManager.Setup(lm => lm.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([]);
         var learned = new LearnedScoringStrategy(null, new Mock<ILogger<LearnedScoringStrategy>>().Object);
         var heuristic = new HeuristicScoringStrategy(genrePenaltyFloor: 1.0);
@@ -1421,11 +1789,12 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         configureLocalization?.Invoke(localization);
         return new SeerrDiscoveryService(
             new(factory.Object, _history.Object, arr.Object, _libraryManager.Object),
-            new(perUserRegistry, cache, feedbackStoreOverride ?? feedbackStore.Object),
+            new(options?.ScoringRegistry ?? perUserRegistry, cache, feedbackStoreOverride ?? feedbackStore.Object),
             new(pluginLog.Object, TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object),
             new(Localization: localization.Object, ServerConfiguration: serverConfiguration, TitleMetadataCache: titleMetadataCache))
         {
-            Resources = _resources
+            Resources = _resources,
+            Coverage = options?.Coverage
         };
     }
 
@@ -2972,7 +3341,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
         using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var second = Enrich(new TmdbDiscoverItem { Id = 77, MediaType = "movie" }, cancelled.Token);
-        cancelled.Cancel();
+        await cancelled.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second);
         Assert.Equal(1, calls);
         release.TrySetResult();
@@ -3448,6 +3817,40 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     }
 
     [Fact]
+    public async Task PosterHydrationCannotReuseDetailsFetchedUnderAnotherTlsPolicy()
+    {
+        var user = Guid.NewGuid();
+        SetupProfile(user);
+        var service = CreateService();
+        _detailById[101] = """{"id":101,"posterPath":"/old.jpg"}""";
+        await service.ScoreExternalCandidatesAsync(user, [RankedCandidate(101, 0)], TestContext.Current.CancellationToken);
+        var before = _detailCalls;
+        Plugin.Instance!.Configuration.SeerrSkipCertificateValidation = true;
+        _detailById[101] = """{"id":101,"posterPath":"/current.jpg"}""";
+        var prediction = new DiscoveryResult { UserId = user, Recommendations = [new() { TmdbId = 101, MediaType = "movie", Score = .7 }] };
+        var result = await service.HydratePosterPathsAsync(user, prediction, TestContext.Current.CancellationToken);
+        Assert.Equal(before + 1, _detailCalls);
+        Assert.Equal("/current.jpg", result.Recommendations[0].PosterPath);
+        Assert.Null(prediction.Recommendations[0].PosterPath);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CallerCapturedPosterPolicyMismatchMakesNoProviderRequest(bool expectedSkip)
+    {
+        var user = Guid.NewGuid();
+        var service = CreateService();
+        Plugin.Instance!.Configuration.SeerrSkipCertificateValidation = !expectedSkip;
+        var prediction = new DiscoveryResult { UserId = user, Recommendations = [new() { TmdbId = 101, MediaType = "movie", Score = .7 }] };
+        var result = await service.HydratePosterPathsAsync(user, prediction, expectedSkip, TestContext.Current.CancellationToken);
+        Assert.Equal(0, _detailCalls);
+        Assert.Null(result.Recommendations[0].PosterPath);
+        Assert.Equal(.7, result.Recommendations[0].Score);
+        Assert.NotSame(prediction, result);
+    }
+
+    [Fact]
     public async Task CachedOriginalRequestedStatusCannotLoseItsRequestEvidenceThroughDetailProjection()
     {
         var user = Guid.NewGuid();
@@ -3521,6 +3924,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     [InlineData("failure")]
     [InlineData("identity")]
     [InlineData("configuration-changed")]
+    [InlineData("tls-changed")]
     public async Task WarmPosterHydration_PreservesUsableCacheOnMissingOrUntrustedImages(string boundary)
     {
         var user = Guid.NewGuid();
@@ -3531,6 +3935,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         if (boundary == "unconfigured") Plugin.Instance!.Configuration.SeerrUrl = string.Empty;
         if (boundary == "failure") _detailStatus = HttpStatusCode.ServiceUnavailable;
         if (boundary == "configuration-changed") _onDetailFetch = () => Plugin.Instance!.Configuration.SeerrUrl = "https://changed.example.com";
+        if (boundary == "tls-changed") _onDetailFetch = () => Plugin.Instance!.Configuration.SeerrSkipCertificateValidation = true;
 
         var recovered = await service.HydratePosterPathsAsync(user, prediction, TestContext.Current.CancellationToken);
 
@@ -3713,11 +4118,11 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         SetupProfile(userId);
         Plugin.Instance!.Configuration.RadarrInstances = [new Jellyfin.Plugin.JellyfinHelper.Configuration.ArrInstanceConfig { Url = "https://radarr.example.test", ApiKey = "test" }];
         Mock<IArrIntegrationService>? arr = null;
-        var service = CreateService(configureArr: mock =>
+        var service = CreateService(options: new(ConfigureArr: mock =>
         {
             arr = mock;
             mock.Setup(value => value.GetRadarrMoviesAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
-        });
+        }));
 
         await service.ScoreExternalCandidatesAsync(userId, [Candidate(101)], CancellationToken.None);
         await service.ScoreExternalCandidatesAsync(userId, [Candidate(101)], CancellationToken.None);
@@ -4019,8 +4424,21 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         Assert.Equal(2, result.Recommendations.Count);
     }
 
+    private sealed record ServiceOptions(Action<Mock<IArrIntegrationService>>? ConfigureArr = null, IPerUserEnsembleRegistry? ScoringRegistry = null, MetadataCoverage? Coverage = null);
+
     private sealed class MetadataHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request, cancellationToken);
+    }
+
+    private sealed class LifetimeContent(string body) : StringContent(body)
+    {
+        internal bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
     }
 }

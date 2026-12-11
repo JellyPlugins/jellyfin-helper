@@ -19,6 +19,46 @@ public class TrainingFeatureComputerTests
     private static readonly string[] BillingNamesWithBlanks = ["Alice", "", "  ", "Bob"];
     private static readonly double[] BillingOrders = [3.0, 9.0, 9.0, 1.0];
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NumericProducersExposeObservedLocalPopularityToPolicyOneIncludingZero(bool recommendation)
+    {
+        var features = new CandidateFeatures { CollaborativeScore = 0 };
+        var clock = DateTime.UtcNow;
+        if (recommendation)
+        {
+            TrainingFeatureComputer.ApplyRecommendationNumericMetadata(features, new() { CommunityRating = 0, CriticRating = 0 }, clock, 2000);
+        }
+        else
+        {
+            TrainingFeatureComputer.ApplyNumericMetadata(features, new() { AcquiredAtUtc = clock, CommunityRating = 0, CriticRating = 0 }, clock, 2000);
+        }
+
+        Assert.True(features.HasPopularityMetadata);
+        var vector = new double[CandidateFeatures.FeatureCount];
+        var means = Enumerable.Repeat(.73, CandidateFeatures.FeatureCount).ToArray();
+        features.WriteForModel(vector, means, 1);
+        Assert.Equal(features.PopularityScore, vector[(int)FeatureIndex.PopularityScore]);
+        features.IsExternalCandidate = true;
+        features.WriteForModel(vector, means, 1);
+        Assert.Equal(.73, vector[(int)FeatureIndex.PopularityScore]);
+        var external = new CandidateFeatures { IsExternalCandidate = true };
+        if (recommendation)
+        {
+            TrainingFeatureComputer.ApplyRecommendationNumericMetadata(external, new() { CommunityRating = 0, CriticRating = 0 }, clock, 2000);
+        }
+        else
+        {
+            TrainingFeatureComputer.ApplyNumericMetadata(external, new() { AcquiredAtUtc = clock, CommunityRating = 0, CriticRating = 0 }, clock, 2000);
+        }
+
+        external.WriteForModel(vector, means, 0);
+        Assert.Equal(external.PopularityScore, vector[(int)FeatureIndex.PopularityScore]);
+        external.WriteForModel(vector, means, 1);
+        Assert.Equal(.73, vector[(int)FeatureIndex.PopularityScore]);
+    }
+
     // BuildStudioPreferenceSetFromCache
 
     [Fact]
@@ -862,6 +902,7 @@ public class TrainingFeatureComputerTests
     public void AddAggregatedSeriesExample_AllEpisodesPlayed_EmitsPositiveEngagementLabel()
     {
         var (seriesId, profile, episodes) = BuildSeriesEpisodes(totalEpisodes: 4, playedEpisodes: 4);
+        foreach (var episode in episodes) episode.SeriesTags = ["SlowBurn", "PrestigeTV"];
         var examples = new List<TrainingExample>();
         var genrePreferences = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["Drama"] = 1.0 };
         var exposure = BuildExposure(genrePreferences, profile);
@@ -887,6 +928,11 @@ public class TrainingFeatureComputerTests
             LastPlayedDate = episodes.Min(episode => episode.LastPlayedDate!.Value).AddDays(-10)
         });
         var creditTime = episodes.Min(episode => episode.LastPlayedDate!.Value).AddDays(-11);
+        var originalPrediction = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult
+        {
+            UserId = profile.UserId, GeneratedAt = creditTime,
+            Recommendations = [new() { ItemId = seriesId, ItemType = "Series", Tags = ["SlowBurn", "PrestigeTV"] }]
+        };
         var parentCredits = CreditMetadataCapture.Native(new MediaBrowser.Controller.Entities.TV.Series { Id = seriesId },
             [new MediaBrowser.Controller.Entities.PersonInfo { Name = "AliceDirector", Type = Jellyfin.Data.Enums.PersonKind.Director }], creditTime);
         foreach (var episode in episodes) episode.SeriesCredits = parentCredits;
@@ -901,7 +947,7 @@ public class TrainingFeatureComputerTests
             new TrainingFeatureComputer.SeriesFeatureInputs { GenrePreferences = genrePreferences, GenreExposure = exposure, AvgYear = 2020,
                 CachedPeopleLookup = peopleLookup, PreferredPeopleWeights = preferredPeopleWeights, PreferredStudios = preferredStudios,
                 ItemTagsLookup = itemTagsLookup, PreferredTags = preferredTags, OrganicFallbackTimestamp = DateTime.UtcNow,
-                SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(ProducerMetadata: new Dictionary<Guid, TitleMetadataSnapshot?> { [seriesId] = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.TestMockFactory.CreateProducerMetadata(1, "PremiumStudio", "tv", episodes.Max(episode => episode.LastPlayedDate)!.Value.AddMinutes(-1)) }) });
+                SeriesMetadata = new TrainingFeatureComputer.SeriesMetadata(ProducerMetadata: new Dictionary<Guid, TitleMetadataSnapshot?> { [seriesId] = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.TestMockFactory.CreateProducerMetadata(1, "PremiumStudio", "tv", episodes.Max(episode => episode.LastPlayedDate)!.Value.AddMinutes(-1)) }, CandidateTagCapture: (originalPrediction.GeneratedAt, originalPrediction.Recommendations[0].Tags)) });
 
         var ex = Assert.Single(examples);
 
@@ -939,6 +985,7 @@ public class TrainingFeatureComputerTests
         }
 
         var prior = new WatchedItemInfo { ItemId = Guid.NewGuid(), Played = true, LastPlayedDate = episodes.Max(row => row.LastPlayedDate!.Value).AddDays(-1), Genres = ["Animation", "Action"], Tags = ["shounen", "pirate", "friendship"] };
+        prior.TitleMetadata = new() { FetchedAtUtc = prior.LastPlayedDate.Value.AddHours(-1), Keywords = ["shounen", "pirate", "friendship"] };
         profile.WatchedItems.Add(prior);
         var preferences = new Dictionary<string, double> { ["Animation"] = 1, ["Action"] = 1 };
         var tags = new Dictionary<Guid, IReadOnlyList<string>> { [series] = ["JE Arr Tag: german"] };
@@ -958,6 +1005,7 @@ public class TrainingFeatureComputerTests
         Assert.Equal(fallback.Features.ToVector(), reused.Features.ToVector());
         Assert.Equal(fallback.Label, reused.Label);
         prior.Tags = [];
+        prior.TitleMetadata = prior.TitleMetadata with { FetchedAtUtc = episodes.Max(row => row.LastPlayedDate!.Value).AddDays(1) };
         Assert.Equal(reused.Features.GenreSimilarity, Emit(prepared).Features.GenreSimilarity);
         Assert.True(Emit(null).Features.GenreSimilarity > reused.Features.GenreSimilarity);
     }
@@ -1067,7 +1115,7 @@ public class TrainingFeatureComputerTests
         var prepared = TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples;
         var seriesExample = Assert.Single(prepared, row => row.Features.IsSeries);
         Assert.Equal(available, seriesExample.Features.ContentTasteKey.HasValue);
-        Assert.Equal(prediction.AddDays(acquiredDays), prior.TitleMetadata!.FetchedAtUtc);
+        Assert.Equal(prediction.AddDays(acquiredDays), prior.TitleMetadata.FetchedAtUtc);
     }
 
     [Fact]

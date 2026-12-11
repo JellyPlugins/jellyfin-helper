@@ -2,7 +2,10 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Jellyfin.Plugin.JellyfinHelper.Api;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
+using Microsoft.Extensions.Logging;
+using Moq;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
@@ -62,6 +65,99 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         Assert.Equal(old.AcceptanceObservationIds.Order(), restarted.GetAcceptedObservationIds()!.Order());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void V5PublicationBeforeFittingIsWarnedAndNeverReportedAsExpectedReplacement(bool invalid)
+    {
+        var path = Path.Join(_directory, "publication-warning.json");
+        var bundle = PreviousBundle(Rows(520, 1));
+        bundle.PublishedAtUtc = invalid ? bundle.TrainedAtUtc.AddSeconds(-1) : bundle.TrainedAtUtc;
+        WritePreviousSnapshot(path, bundle);
+        var bytes = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(path)!);
+        var logger = new Mock<ILogger>();
+        logger.Setup(log => log.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
+        Assert.Null(new AcceptedModelStore(path, logger.Object).Read(out var superseded));
+        Assert.Equal(!invalid, superseded is not null);
+        logger.Verify(log => log.Log(invalid ? LogLevel.Warning : LogLevel.Information, It.IsAny<EventId>(),
+            It.IsAny<It.IsAnyType>(), It.Is<Exception?>(exception => exception == null),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Once);
+        Assert.Equal(bytes, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(path)!));
+    }
+
+    [Fact]
+    public void AssessmentWriteFailuresDoNotExportTheirStructuredExceptions()
+    {
+        const string sentinel = "PRIVATE_ASSESSMENT_PAYLOAD";
+        var logger = new Mock<ILogger>();
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: Path.Join(_directory, "privacy.json"), logger: logger.Object)
+        {
+            AssessmentWriter = (_, _) => throw new IOException(sentinel)
+        };
+        typeof(EnsembleScoringStrategy).GetMethod("SaveAssessment", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(ensemble, [DateTime.UtcNow]);
+        var entry = Assert.Single(logger.Invocations, invocation => invocation.Method.Name == "Log");
+        Assert.Null(entry.Arguments[3]);
+        var logged = Assert.IsType<string>(Assert.IsType<object>(entry.Arguments[2], exactMatch: false).ToString());
+        Assert.DoesNotContain(sentinel, logged, StringComparison.Ordinal);
+        Assert.Contains("HResult", logged, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ParameterPersistenceFailuresDoNotExportPrivatePathsOrExceptions(bool neural, bool save)
+    {
+        const string sentinel = "PRIVATE_PARAMETER_PAYLOAD";
+        var path = Path.Join(_directory, sentinel + ".json");
+        if (save) Directory.CreateDirectory(path);
+        else File.WriteAllText(path, "{" + sentinel);
+        var logger = new Mock<ILogger>();
+        if (neural)
+        {
+            using var strategy = new NeuralScoringStrategy(path, logger.Object);
+            if (save) Assert.True(strategy.Train(CurrentRows(30, 4)));
+        }
+        else
+        {
+            var strategy = new LearnedScoringStrategy(path, logger.Object);
+            if (save) Assert.True(strategy.Train(CurrentRows(12, 4)));
+        }
+        var entry = Assert.Single(logger.Invocations, invocation => invocation.Method.Name == "Log");
+        Assert.Null(entry.Arguments[3]);
+        var logged = Assert.IsType<string>(Assert.IsType<object>(entry.Arguments[2], exactMatch: false).ToString());
+        Assert.DoesNotContain(sentinel, logged, StringComparison.Ordinal);
+        Assert.Contains("HResult", logged, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AssessmentReadAndReservationFailuresKeepExceptionPayloadsPrivate(bool reserve)
+    {
+        const string sentinel = "PRIVATE_RESERVATION_PAYLOAD";
+        var statePath = Path.Join(_directory, sentinel + ".json");
+        if (reserve) Directory.CreateDirectory(statePath + ".assessment.json");
+        else File.WriteAllText(statePath + ".assessment.json", "{" + sentinel);
+        var logger = new Mock<ILogger>();
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: statePath, logger: logger.Object);
+        if (reserve)
+        {
+            var reservation = typeof(EnsembleScoringStrategy).GetMethod("ReserveAcceptanceEvidence", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.Equal("CheckpointCommitFailed", reservation.Invoke(ensemble, [new[] { Guid.NewGuid() }, ensemble.CaptureEvaluationConfiguration(), new HashSet<Guid>(), new string('A', 64)]));
+        }
+        var entries = logger.Invocations.Where(invocation => invocation.Method.Name == "Log").ToArray();
+        Assert.NotEmpty(entries);
+        Assert.All(entries, entry =>
+        {
+            Assert.Null(entry.Arguments[3]);
+            var logged = Assert.IsType<string>(Assert.IsType<object>(entry.Arguments[2], exactMatch: false).ToString());
+            Assert.DoesNotContain(sentinel, logged, StringComparison.Ordinal);
+        });
+    }
+
     [Fact]
     public void ProvisionalServingDoesNotEraseAvailableIndependentAcceptanceTitles()
     {
@@ -104,6 +200,9 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     [InlineData("learned-shape")]
     [InlineData("learned-bias")]
     [InlineData("learned-normalization")]
+    [InlineData("unknown-learned-field")]
+    [InlineData("unknown-neural-field")]
+    [InlineData("invalid-publication")]
     [InlineData("learned-imputation")]
     [InlineData("learned-limits")]
     [InlineData("learned-unfitted")]
@@ -153,10 +252,17 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         using (var loaded = Create(statePath))
         {
             Assert.Equal(0, loaded.GetDiagnosticsSnapshot().EffectiveAlpha);
-            loaded.TrainValidated(fit, Holdout(), false, TestContext.Current.CancellationToken);
+            if (fault is "malformed-assessment" or "oversized-assessment" or "missing-recovery-field" or "missing-reservations" or "duplicate-recovery-field")
+            {
+                Assert.Equal("UnreadableAdmissionAssessment", loaded.LastAdmission!.Reason);
+            }
+            var readableLedger = loaded.GetAcceptedObservationIds() is not null;
+            Assert.Equal(readableLedger, loaded.TrainValidated(fit, Holdout(), false, TestContext.Current.CancellationToken));
             Assert.Equal(0, loaded.GetDiagnosticsSnapshot().EffectiveAlpha);
             Assert.NotEqual("Provisional", loaded.GetDiagnosticsSnapshot().ValidationLevel);
-            Assert.False(loaded.LastAdmission?.Accepted);
+            Assert.NotNull(loaded.LastAdmission);
+            Assert.False(loaded.LastAdmission.Accepted);
+            Assert.Equal(readableLedger ? "HomogeneousObservedOutcomes" : "AcceptanceLedgerUnavailable", loaded.LastAdmission.Reason);
             Assert.Equal(bundle, File.Exists(bundlePath) ? File.ReadAllBytes(bundlePath) : null);
             Assert.Equal(ledger, File.Exists(ledgerPath) ? File.ReadAllBytes(ledgerPath) : null);
         }
@@ -180,6 +286,14 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         if (neuralPresent) { old.Neural!.FeatureMeans = old.Neural.FeatureStdDevs = old.Neural.ImputationMeans = null; }
         else { old.Neural = null; old.Mixture = new AdmissionMixture(.75, 0); old.State.NeuralBeta = 0; }
         WritePreviousSnapshot(statePath, old);
+        var modelPath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var model = JsonNode.Parse(File.ReadAllText(modelPath))!;
+        foreach (var field in new[] { "FeatureMeans", "FeatureStdDevs", "ImputationMeans", "WeightLimits", "BiasLimit", "UpdatedAt", "ModelInputPolicyVersion" }) model["Learned"]!.AsObject().Remove(field);
+        if (neuralPresent)
+        {
+            foreach (var field in new[] { "FeatureMeans", "FeatureStdDevs", "ImputationMeans", "TrainingState", "UpdatedAt", "ModelInputPolicyVersion" }) model["Neural"]!.AsObject().Remove(field);
+        }
+        File.WriteAllText(modelPath, model.ToJsonString());
         File.Delete(AcceptedModelStore.GetLedgerPath(statePath)!);
         var assessment = JsonNode.Parse(File.ReadAllText(statePath + ".assessment.json"))!;
         assessment["AcceptanceLedgerRequired"] = false;
@@ -386,6 +500,24 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         Assert.Equal("ProvisionalParametersRetained", restarted.LastAdmission!.Reason);
         Assert.Null(restarted.LastAdmission.ProvisionalServing!.FrozenIncumbentMixture);
         Assert.Null(restarted.GetDiagnosticsSnapshot().ProvisionalFrozenMixtureCalibrationLoss);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(.1, false)]
+    public void FrozenPositiveNeuralShareRequiresItsComponentMeasurement(double share, bool valid)
+    {
+        using var ensemble = CreateFixedMixtureEnsemble(Path.Join(_directory, "frozen-component.json"));
+        Assert.True(ensemble.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken));
+        var original = ensemble.LastAdmission!.ProvisionalServing!;
+        var measured = original.AttemptedCalibration with { NeuralLoss = null };
+        var trace = original with
+        {
+            AttemptedCalibration = measured,
+            FrozenIncumbentMixture = new AdmissionMixture(.6, share),
+            FrozenIncumbentCalibration = measured
+        };
+        Assert.Equal(valid, trace.Valid());
     }
 
     [Theory]
@@ -2238,7 +2370,84 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void RetainedProvisionalParametersSurviveClockRollbackWithoutInventingAFittingTime(bool legacyRetirement)
+    public void TimestampRetirementMigrationIsDurableBeforeCheckpointReplacement(bool failAfterReplacement)
+    {
+        var statePath = Path.Join(_directory, "timestamp-migration.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath)) Assert.True(seed.HasOwnOperatingModel);
+        var store = new AcceptedModelStore(statePath);
+        var old = store.Read()!;
+        old.Revision = 9;
+        Assert.True(store.Commit(old));
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var oldBytes = File.ReadAllBytes(bundlePath);
+        var assessmentPath = statePath + ".assessment.json";
+        var journal = JsonNode.Parse(File.ReadAllText(assessmentPath))!;
+        journal["RetiredAtUtc"] = DateTime.UtcNow.AddDays(1);
+        journal["RetiredThroughModelRevision"] = null;
+        journal["ModelRetired"] = true;
+        journal["AcceptedModelRevision"] = 0;
+        journal["HighestSeenAcceptedModelRevision"] = 0;
+        journal["Decision"] = null;
+        File.WriteAllText(assessmentPath, journal.ToJsonString());
+        File.Delete(bundlePath);
+        using (var ensemble = Create(statePath, (path, text) =>
+        {
+            var replaced = File.Exists(bundlePath);
+            var migration = JsonNode.Parse(text)!["RetiredThroughModelRevision"] is not null;
+            if ((failAfterReplacement && replaced) || (!failAfterReplacement && migration)) throw new IOException("Injected migration crash boundary.");
+            File.WriteAllText(path, text);
+        }))
+        {
+            Assert.True(ensemble.TrainValidated(CurrentRows(520, 4), CurrentHoldout(), false, TestContext.Current.CancellationToken));
+            Assert.Equal(failAfterReplacement, File.Exists(bundlePath));
+        }
+        if (failAfterReplacement)
+        {
+            using var restarted = Create(statePath);
+            Assert.True(restarted.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+            Assert.Equal(1, store.Read()!.Revision);
+        }
+        File.WriteAllBytes(bundlePath, oldBytes);
+        using var copiedBack = Create(statePath);
+        Assert.Equal(0, copiedBack.GetDiagnosticsSnapshot().EffectiveAlpha);
+    }
+
+    [Fact]
+    public void PreparingRetirementMigrationPreservesTheLiveIncumbentUntilReplacementActuallyCommits()
+    {
+        var statePath = Path.Join(_directory, "migration-incumbent.json");
+        using (var seed = CreateFixedMixtureEnsemble(statePath)) Assert.True(seed.HasOwnOperatingModel);
+        var store = new AcceptedModelStore(statePath);
+        var incumbent = store.Read()!;
+        var retiredAt = DateTime.UtcNow.AddDays(-1);
+        incumbent.TrainedAtUtc = retiredAt.AddDays(-1);
+        incumbent.PublishedAtUtc = incumbent.TrainedAtUtc;
+        Assert.True(store.Commit(incumbent));
+        var path = statePath + ".assessment.json";
+        var journal = JsonNode.Parse(File.ReadAllText(path))!;
+        journal["RetiredAtUtc"] = retiredAt;
+        journal["RetiredThroughModelRevision"] = incumbent.Revision - 1;
+        File.WriteAllText(path, journal.ToJsonString());
+        using (var ensemble = Create(statePath))
+        {
+            Assert.True(ensemble.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+            var candidate = JsonSerializer.Deserialize<AcceptedModelBundle>(JsonSerializer.Serialize(incumbent))!;
+            candidate.Revision++;
+            candidate.PublishedAtUtc = DateTime.UtcNow;
+            var migrate = typeof(EnsembleScoringStrategy).GetMethod("PersistRetirementBoundaryBeforeReplacement", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.True((bool)migrate.Invoke(ensemble, [candidate])!);
+        }
+        using var restarted = Create(statePath);
+        Assert.True(restarted.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+        Assert.Equal(incumbent.Revision, store.Read()!.Revision);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void RetainedProvisionalParametersSurviveClockRollbackWithoutInventingAFittingTime(bool legacyRetirement, bool refreshBorrowedNeural)
     {
         var statePath = Path.Join(_directory, "retained-clock-rollback.json");
         using (var seed = CreateFixedMixtureEnsemble(statePath)) Assert.True(seed.HasOwnOperatingModel);
@@ -2259,15 +2468,25 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         }
 
         using var ensemble = Create(statePath);
-        ensemble.SetPinnedNeuralTrainingPrior(new NeuralScoringStrategy.PredictionSnapshot(original.Neural!, original.NeuralFeatureDerivationVersion));
+        var incoming = new NeuralScoringStrategy.PredictionSnapshot(original.Neural!, original.NeuralFeatureDerivationVersion).ExportParameters();
+        if (refreshBorrowedNeural)
+        {
+            incoming.BiasOutput += .1;
+            incoming.TrainingGeneration++;
+        }
+        ensemble.SetPinnedNeuralTrainingPrior(new NeuralScoringStrategy.PredictionSnapshot(incoming, original.NeuralFeatureDerivationVersion));
         var fit = CurrentRows(520, 4);
         foreach (var row in fit) row.Label = .70;
         Assert.True(ensemble.TrainValidated(fit, CurrentHoldout(), false, TestContext.Current.CancellationToken));
-        Assert.Equal("ProvisionalParametersRetained", ensemble.LastAdmission!.Reason);
+        Assert.Equal(refreshBorrowedNeural ? "ProvisionalFixedMixtureRefresh" : "ProvisionalParametersRetained", ensemble.LastAdmission!.Reason);
         var retained = store.Read()!;
         Assert.Equal(original.TrainedAtUtc, retained.TrainedAtUtc);
         Assert.Equal(original.State.UpdatedAt, retained.State.UpdatedAt);
         Assert.Equal(original.Learned.Weights, retained.Learned.Weights);
+        Assert.Equal(original.Learned.TrainingGeneration, retained.Learned.TrainingGeneration);
+        Assert.Equal(incoming.TrainingGeneration, retained.Neural!.TrainingGeneration);
+        Assert.Equal(incoming.BiasOutput, retained.Neural.BiasOutput);
+        Assert.True(ensemble.LastAdmission.ProvisionalServing!.SelectedCalibration.NeuralLoss <= EnsembleScoringStrategy.ValidationLossThreshold);
         Assert.True(retained.PublishedAtUtc < retained.TrainedAtUtc);
         Assert.True(retained.Revision > original.Revision);
         using var restarted = Create(statePath);
@@ -2473,6 +2692,9 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
             case "learned-shape": model["Learned"]!["Weights"] = new JsonArray(1); break;
             case "learned-bias": model["Learned"]!["Bias"] = "NaN"; break;
             case "learned-normalization": model["Learned"]!["FeatureStdDevs"] = null; break;
+            case "unknown-learned-field": model["Learned"]!["FeatureMean"] = new JsonArray(JsonValue.Create(1)); break;
+            case "unknown-neural-field": model["Neural"]!["FeatureStdDev"] = new JsonArray(JsonValue.Create(1)); break;
+            case "invalid-publication": model["PublishedAtUtc"] = new DateTime(2026, 11, 13, 0, 0, 0, DateTimeKind.Utc); break;
             case "learned-imputation": model["Learned"]!["ImputationMeans"] = new JsonArray(1); break;
             case "learned-limits": model["Learned"]!["WeightLimits"] = new JsonArray(1); break;
             case "learned-unfitted": model["Learned"]!["TrainingGeneration"] = 0; break;
@@ -2517,9 +2739,12 @@ public sealed class SchemaUpgradeAdmissionTests : IDisposable
         File.WriteAllText(assessmentPath, assessment.ToJsonString());
     }
 
-    private static EnsembleScoringStrategy Create(string statePath)
+    private static EnsembleScoringStrategy Create(string statePath, Action<string, string>? assessmentWriter = null)
     {
-        var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 }, ownsNeural: false);
+        var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), statePath: statePath, blendBounds: EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 }, ownsNeural: false)
+        {
+            AssessmentWriter = assessmentWriter ?? ((path, json) => AtomicFile.WriteAllText(path, json))
+        };
         ensemble.SetSharedPredictionProvider(() => null);
         return ensemble;
     }

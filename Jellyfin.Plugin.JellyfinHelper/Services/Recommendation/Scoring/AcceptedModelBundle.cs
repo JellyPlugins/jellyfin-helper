@@ -27,6 +27,10 @@ internal sealed class AcceptedModelBundle
     /// <summary>Gets or sets calibration-only loss for provisional serving; never substituted for acceptance utility.</summary>
     public double? CalibrationLoss { get; set; }
 
+    /// <summary>Gets or sets the independently calibrated borrowed Neural loss when Learned fitting lineage is retained; absent metadata requires full predictor retention.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BorrowedNeuralCalibrationLoss { get; set; }
+
     /// <summary>Gets or sets the unique observed calibration support for provisional serving.</summary>
     public int CalibrationTitleCount { get; set; }
 
@@ -57,7 +61,7 @@ internal sealed class AcceptedModelBundle
     /// <summary>Gets or sets fresh serving approval time, including restoration of historically fitted parameters.</summary>
     public DateTime? PublishedAtUtc { get; set; }
 
-    /// <summary>Gets or sets the trusted historical parameter revision republished after fresh independent approval.</summary>
+    /// <summary>Gets or sets the source revision for historical fresh approval or provisional parameter retention; lineage alone is never acceptance proof.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? RestoredFromRevision { get; set; }
 

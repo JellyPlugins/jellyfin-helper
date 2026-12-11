@@ -100,15 +100,16 @@ internal sealed class ContentFitProfile
     /// <param name="sourceCache">Optional metadata-only memo shared across historical views of one feature-building cycle.</param>
     /// <param name="metadataCutoff">Optional historical acquisition cutoff; later provider observations remain unavailable.</param>
     /// <param name="referenceTimeUtc">Optional captured scoring clock for interest age, independent of the historical metadata cutoff.</param>
+    /// <param name="recordedTags">Optional original prediction tag captures; their own timestamps must satisfy the historical cutoff.</param>
     /// <returns>Detached semantic inputs, without retaining the caller's rows or collections.</returns>
-    internal static ContentFitProfile Create(UserWatchProfile? profile, Func<Guid, IReadOnlyList<string>?>? lookup = null, IReadOnlySet<Guid>? excluded = null, SourceCache? sourceCache = null, DateTime? metadataCutoff = null, DateTime? referenceTimeUtc = null)
+    internal static ContentFitProfile Create(UserWatchProfile? profile, Func<Guid, IReadOnlyList<string>?>? lookup = null, IReadOnlySet<Guid>? excluded = null, SourceCache? sourceCache = null, DateTime? metadataCutoff = null, DateTime? referenceTimeUtc = null, IReadOnlyDictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)>? recordedTags = null)
     {
         if (profile is null)
         {
             return Empty;
         }
 
-        var titles = BuildTitleKeywords(profile, lookup ?? (_ => null), excluded, sourceCache ?? new SourceCache(), metadataCutoff, referenceTimeUtc);
+        var titles = BuildTitleKeywords(profile, lookup ?? (_ => null), excluded, sourceCache ?? new SourceCache(), metadataCutoff, referenceTimeUtc, recordedTags);
         var positiveTitles = titles.Values.Where(title => title.HasPositiveInteraction && (title.Ratings.Count == 0 || title.Ratings.Order().Average() > 5)).ToArray();
         var documents = positiveTitles.Where(title => title.Terms.Count > 0).Select(title => title.Terms).ToArray();
         var weights = BuildTermWeights(documents);
@@ -220,10 +221,14 @@ internal sealed class ContentFitProfile
         return terms;
     }
 
-    private static Dictionary<Guid, TitleKeywords> BuildTitleKeywords(UserWatchProfile profile, Func<Guid, IReadOnlyList<string>?> lookup, IReadOnlySet<Guid>? excluded, SourceCache cache, DateTime? metadataCutoff, DateTime? referenceTimeUtc)
+    private static Dictionary<Guid, TitleKeywords> BuildTitleKeywords(UserWatchProfile profile, Func<Guid, IReadOnlyList<string>?> lookup, IReadOnlySet<Guid>? excluded, SourceCache cache, DateTime? metadataCutoff, DateTime? referenceTimeUtc, IReadOnlyDictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)>? recordedTags)
     {
         var titles = new Dictionary<Guid, TitleKeywords>();
         var referenceTime = DateTimeNormalization.ToUtc(referenceTimeUtc ?? metadataCutoff ?? DateTime.UtcNow);
+        var tagLookup = ResolveTagLookup(lookup, metadataCutoff, recordedTags);
+        Func<WatchedItemInfo, (IReadOnlyList<string> Combined, IReadOnlyList<string>? Own, IReadOnlyList<string>? Parent)> tagSnapshot = metadataCutoff.HasValue
+            ? _ => (Array.Empty<string>(), null, null)
+            : row => (row.Tags, row.OwnTags, row.SeriesTags);
         foreach (var row in profile.WatchedItems.Where(PreferenceBuilder.IsEligibleForPreferenceWeighting))
         {
             if (IsExcludedTitle(row, excluded))
@@ -249,22 +254,51 @@ internal sealed class ContentFitProfile
 
             CaptureRating(title, row.UserRating);
 
-            var tags = PreferenceBuilder.ResolveMetadataPreferenceValues(row, lookup, value => (value.Tags, value.OwnTags, value.SeriesTags));
+            var tags = PreferenceBuilder.ResolveMetadataPreferenceValues(historicalRow, tagLookup, tagSnapshot);
             title.Terms.UnionWith(Keywords(tags, cache.Normalized));
             CaptureLatestMetadata(title, historicalRow.TitleMetadata);
         }
 
-        foreach (var title in titles.Values)
+        CompleteTitleKeywords(titles.Values, cache.Normalized, referenceTime);
+        return titles;
+    }
+
+    private static Func<Guid, IReadOnlyList<string>?> ResolveTagLookup(Func<Guid, IReadOnlyList<string>?> lookup, DateTime? metadataCutoff, IReadOnlyDictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)>? recordedTags)
+    {
+        if (!metadataCutoff.HasValue)
         {
-            AddProviderEvidence(title, cache.Normalized);
+            return lookup;
+        }
+
+        if (recordedTags is not { Count: > 0 })
+        {
+            return _ => null;
+        }
+
+        var cutoff = DateTimeNormalization.ToUtc(metadataCutoff.Value);
+        return id =>
+        {
+            if (recordedTags.TryGetValue(id, out var capture) && capture.CapturedAtUtc.Kind == DateTimeKind.Utc
+                && capture.CapturedAtUtc > DateTime.UnixEpoch && capture.CapturedAtUtc <= cutoff && capture.Tags is not null)
+            {
+                return capture.Tags;
+            }
+
+            return null;
+        };
+    }
+
+    private static void CompleteTitleKeywords(IEnumerable<TitleKeywords> titles, Dictionary<string, string?> normalized, DateTime referenceTime)
+    {
+        foreach (var title in titles)
+        {
+            AddProviderEvidence(title, normalized);
             // Metadata refresh is not renewed interest. Current explicit favorites
             // remain affirmative; dated playback confidence ages at the prediction boundary.
             title.InterestConfidence = title.HasFavorite || title.HasUndatedPositivePlayback || title.Ratings.Count > 0 || !title.LatestPositiveAtUtc.HasValue
                 ? 1.0
                 : Math.Exp(-Math.Log(2) * Math.Max(0, (referenceTime - title.LatestPositiveAtUtc.Value).TotalDays) / EngineConstants.GenreDecayHalfLifeDays);
         }
-
-        return titles;
     }
 
     private static bool IsExcludedTitle(WatchedItemInfo row, IReadOnlySet<Guid>? excluded)
@@ -272,14 +306,15 @@ internal sealed class ContentFitProfile
 
     private static void CapturePositiveInteraction(TitleKeywords title, WatchedItemInfo row, DateTime? referenceTimeUtc)
     {
-        var observedPlayback = row.Played && (!referenceTimeUtc.HasValue || !row.LastPlayedDate.HasValue || DateTimeNormalization.ToUtc(row.LastPlayedDate.Value) <= referenceTimeUtc.Value);
+        var playedAt = row.LastPlayedDate is { } date ? DateTimeNormalization.ToUtc(date) : (DateTime?)null;
+        var observedPlayback = row.Played && (!referenceTimeUtc.HasValue || !playedAt.HasValue || playedAt.Value <= referenceTimeUtc.Value);
         title.HasPositiveInteraction |= observedPlayback || row.IsFavorite || (row.UserRating is > 5 && double.IsFinite(row.UserRating.Value));
         title.HasFavorite |= row.IsFavorite;
         title.HasUndatedPositivePlayback |= observedPlayback && !row.LastPlayedDate.HasValue;
-        if (observedPlayback && row.LastPlayedDate is { } playedAt
-            && (!title.LatestPositiveAtUtc.HasValue || playedAt > title.LatestPositiveAtUtc.Value))
+        if (observedPlayback && playedAt.HasValue
+            && (!title.LatestPositiveAtUtc.HasValue || playedAt.Value > title.LatestPositiveAtUtc.Value))
         {
-            title.LatestPositiveAtUtc = DateTimeNormalization.ToUtc(playedAt);
+            title.LatestPositiveAtUtc = playedAt.Value;
         }
     }
 

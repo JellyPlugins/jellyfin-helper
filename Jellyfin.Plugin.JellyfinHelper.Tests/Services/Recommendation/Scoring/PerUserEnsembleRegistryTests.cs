@@ -62,6 +62,89 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
     }
 
     [Fact]
+    public void ReconfigurationInFactoryPublicationGapAppliesToTheFirstReturnedOwner()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        PerUserEnsembleRegistry? registry = null;
+        registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new EnsembleBlendBounds(.3, .75, .15), _pluginLog.Object)
+        {
+            BeforeModelPublication = () => registry!.Reconfigure(new EnsembleBlendBounds(0, 0, .15))
+        };
+        using (registry)
+        {
+            var personal = registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
+            Assert.Equal(0, personal.CaptureEvaluationConfiguration().Maximum);
+        }
+    }
+
+    [Fact]
+    public void ClosedRegistryRejectsBothTrainingAndScoringAdmissionWithoutConstructingModels()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        using var registry = BuildRegistry(global, neural);
+        registry.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
+        Assert.Throws<ObjectDisposedException>(() => registry.GetEnsembleForUser(Guid.NewGuid()));
+        Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.Empty));
+        Assert.Equal(0, registry.ResidentModelCount);
+        Assert.NotNull(neural.CapturePredictionSnapshot());
+    }
+
+    [Fact]
+    public void EvictionDuringFactoryHandoffDoesNotReturnADisposedTrainableOwner()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        PerUserEnsembleRegistry? registry = null;
+        registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new EnsembleBlendBounds(.3, .75, .15), _pluginLog.Object)
+        {
+            BeforeModelPublication = () => registry!.EvictPerUserModel(id)
+        };
+        using (registry)
+        {
+            Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(id));
+            Assert.Equal(0, registry.ResidentModelCount);
+        }
+    }
+
+    [Fact]
+    public async Task DisposalClosesAdmissionWhileAnInFlightFactoryOwnsItsHandoff()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new(.3, .75, .15), _pluginLog.Object)
+        {
+            BeforeModelPublication = () =>
+            {
+                entered.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
+            }
+        };
+        var materializing = Task.Run(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()), TestContext.Current.CancellationToken);
+        Task? closing = null;
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            closing = Task.Run(registry.Dispose, TestContext.Current.CancellationToken);
+            Assert.True(SpinWait.SpinUntil(() => (int)typeof(PerUserEnsembleRegistry).GetField("_disposed", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(registry)! != 0, TimeSpan.FromSeconds(5)));
+            Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
+        }
+        finally
+        {
+            release.Set();
+            if (closing is not null) await closing.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await materializing.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Equal(0, registry.ResidentModelCount);
+        Assert.NotNull(neural.CapturePredictionSnapshot());
+    }
+
+    [Fact]
     public void GetScoringStrategyForUser_EmptyUserId_ReturnsGlobal()
     {
         using var neural = new NeuralScoringStrategy();
@@ -361,8 +444,11 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
     {
         using var neural = new NeuralScoringStrategy();
         using var global = BuildGlobal(neural);
-        var registry = BuildRegistry(global, neural);
-        registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
+        using var registry = BuildRegistry(global, neural);
+        var personal = registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
+        var snapshot = personal.CaptureServingSnapshot(0);
+        var features = new CandidateFeatures { GenreSimilarity = .5 };
+        var pinnedScore = snapshot.Strategy.Score(features);
 
         registry.Dispose();
 
@@ -370,6 +456,7 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         // (a disposed ReaderWriterLockSlim would throw ObjectDisposedException here).
         var score = neural.Score(new CandidateFeatures { GenreSimilarity = 0.5 });
         Assert.InRange(score, 0.0, 1.0);
+        Assert.Equal(pinnedScore, snapshot.Strategy.Score(features));
     }
 
     [Fact]
@@ -1000,8 +1087,19 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
             Assert.True(new AcceptedModelStore(statePath).ReadSpentAcceptanceIds(null, true).IsSupersetOf(legacy.AcceptanceObservationIds));
             Assert.False(File.Exists(bundlePath));
             File.WriteAllBytes(bundlePath, before);
-            using var restarted = BuildRegistry(global, neural);
-            Assert.Equal(0, restarted.GetDiagnostics(id).EffectiveAlpha);
+            using (var restarted = BuildRegistry(global, neural)) Assert.Equal(0, restarted.GetDiagnostics(id).EffectiveAlpha);
+            var compatible = JsonSerializer.Deserialize<AcceptedModelBundle>(before)!;
+            compatible.Learned.Version = LearnedScoringStrategy.CurrentWeightsVersion;
+            compatible.Learned.Weights = new double[CandidateFeatures.FeatureCount];
+            compatible.Learned.Bias = .85;
+            var compatibleBytes = JsonSerializer.SerializeToUtf8Bytes(compatible);
+            var control = Guid.NewGuid();
+            var controlStatePath = Path.Join(_dataPath, $"ensemble_state_{control:N}.json");
+            File.WriteAllBytes(AcceptedModelStore.GetBundlePath(controlStatePath)!, compatibleBytes);
+            File.WriteAllBytes(bundlePath, compatibleBytes);
+            using var replay = BuildRegistry(global, neural);
+            Assert.True(replay.GetDiagnostics(control).EffectiveAlpha > 0);
+            Assert.Equal(0, replay.GetDiagnostics(id).EffectiveAlpha);
         }
         finally
         {
@@ -1086,11 +1184,11 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0L, 0L, null, 0L)]
+    [InlineData(0L, 0L, null, null)]
     [InlineData(5L, 0L, null, 5L)]
     [InlineData(0L, 12L, 12L, 12L)]
     [InlineData(0L, 12L, 17L, 17L)]
-    public void RetirementWithoutAFreshPublicationPreservesTheCumulativeRevisionBoundary(long acceptedRevision, long highestRevision, long? existingBoundary, long expectedBoundary)
+    public void RetirementWithoutAFreshPublicationPreservesTheCumulativeRevisionBoundary(long acceptedRevision, long highestRevision, long? existingBoundary, long? expectedBoundary)
     {
         using var neural = new NeuralScoringStrategy();
         using var global = BuildGlobal(neural);
@@ -1117,6 +1215,42 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         Assert.Equal(0, assessment.AcceptedModelRevision);
         Assert.NotNull(assessment.RetiredAtUtc);
         Assert.False(File.Exists(weightsPath));
+    }
+
+    [Fact]
+    public void PartialLegacyDeletionRetryPreservesAnUnknownTimestampRetirementBoundary()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var statePath = Path.Join(_dataPath, $"ensemble_state_{id:N}.json");
+        var weightsPath = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        File.WriteAllText(weightsPath, JsonSerializer.Serialize(new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters()));
+        var retiredAt = DateTime.UtcNow.AddDays(-1);
+        File.WriteAllText(statePath + ".assessment.json", JsonSerializer.Serialize(new ModelTrainingAssessment
+        {
+            ModelRetired = true, RetiredAtUtc = retiredAt, IndependentAdmissionEnabled = true
+        }));
+        var blocked = true;
+        var files = new Mock<IFile>();
+        files.Setup(file => file.Exists(It.IsAny<string>())).Returns((string path) => File.Exists(path));
+        files.Setup(file => file.Delete(It.IsAny<string>())).Callback((string path) =>
+        {
+            if (blocked && path == weightsPath) throw new IOException("Injected partial deletion.");
+            File.Delete(path);
+        });
+        var fileSystem = new Mock<IFileSystem>();
+        fileSystem.SetupGet(system => system.File).Returns(files.Object);
+        using var registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new(.3, .75, .15), _pluginLog.Object, fileSystem: fileSystem.Object);
+        Assert.False(registry.EvictPerUserModel(id));
+        var first = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.Null(first.RetiredThroughModelRevision);
+        Assert.Equal(retiredAt, first.RetiredAtUtc);
+        blocked = false;
+        Assert.True(registry.EvictPerUserModel(id));
+        var second = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.Null(second.RetiredThroughModelRevision);
+        Assert.Equal(retiredAt, second.RetiredAtUtc);
     }
 
     [Fact]

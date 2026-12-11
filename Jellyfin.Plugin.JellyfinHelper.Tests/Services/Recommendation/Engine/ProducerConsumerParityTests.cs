@@ -108,7 +108,7 @@ public sealed class ProducerConsumerParityTests
         var heuristic = new HeuristicScoringStrategy();
         var registry = new Mock<IPerUserEnsembleRegistry>();
         registry.Setup(service => service.GetScoringStrategyForUser(profile.UserId)).Returns(heuristic);
-        using var engine = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine(history.Object, library.Object, configuration.Object, new Mock<IPluginLogService>().Object, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine>.Instance, heuristic, new Mock<IStrategySelector>().Object, registry.Object, new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.IDiscoveryFeedbackStore>().Object, titleMetadataCache: cache);
+        using var engine = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine(history.Object, library.Object, configuration.Object, new Mock<IPluginLogService>().Object, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine>.Instance, heuristic, new Mock<IStrategySelector>().Object, registry.Object, new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.IDiscoveryFeedbackStore>().Object, titleMetadataCache: cache);
         var serving = Assert.Single(engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)!.Recommendations);
         Assert.Equal(matches, serving.ScoringFeatures!.StudioMatch);
         var liveMetadata = engine.BuildTrainingLibraryMetadata([watched, candidate], []);

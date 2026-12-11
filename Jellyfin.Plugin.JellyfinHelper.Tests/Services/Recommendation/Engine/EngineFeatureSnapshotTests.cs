@@ -21,6 +21,425 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 public sealed class EngineFeatureSnapshotTests
 {
     [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void MismatchedOperatingPriorCannotClaimMlCoverageForCurrentEngineInputs(int priorDerivation)
+    {
+        var learned = new LearnedScoringStrategy();
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), blendBounds: new(.6, .75, 1));
+        ensemble.InitializeOperatingPrior(new AcceptedPrediction(ensemble.HeuristicStrategy, learned.CapturePredictionSnapshot(), null, new AdmissionMixture(.6, 0), 0, priorDerivation));
+        var coverage = new MetadataCoverage();
+        var harness = EngineTestFactory.CreateWithCoverage(coverage, ensemble);
+        using var lifetime = harness.Engine;
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/legacy-prior-coverage.mkv", Genres = ["Drama"] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+        Assert.Single(Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)).Recommendations);
+        Assert.Equal("library-selection:heuristic", Assert.Single(coverage.Capture()).Stage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SourceLanguageChangeDuringScoringCannotPublishCoverageForRejectedDelivery(bool batch)
+    {
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://scoring-language.example.test", SeerrApiKey = "key" };
+        var server = new Mock<MediaBrowser.Controller.Configuration.IServerConfigurationManager>();
+        var serverConfiguration = new MediaBrowser.Model.Configuration.ServerConfiguration { PreferredMetadataLanguage = "en" };
+        server.SetupGet(manager => manager.Configuration).Returns(serverConfiguration);
+        var titles = new TitleMetadataCache(server.Object);
+        foreach (var language in new[] { "en", "de" })
+        {
+            titles.Store(configuration, new() { TmdbId = 101, MediaType = "movie", Source = "seerr", Keywords = [language], FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) }, language);
+        }
+
+        var coverage = new MetadataCoverage();
+        var harness = EngineTestFactory.CreateWithCoverage(coverage, titleMetadataCache: titles);
+        using var lifetime = harness.Engine;
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(configuration);
+        var movie = new Mock<Movie> { CallBase = true };
+        movie.Object.Id = Guid.NewGuid();
+        movie.Object.Path = "/media/scoring-language.mkv";
+        movie.Object.Genres = ["Drama"];
+        movie.Object.ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = "101" };
+        movie.Setup(item => item.GetMediaStreams()).Callback(() => serverConfiguration.PreferredMetadataLanguage = "de").Returns([]);
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie.Object] : []);
+        Assert.Throws<InvalidOperationException>(() =>
+        {
+            if (batch) harness.Engine.GetAllRecommendations(1, TestContext.Current.CancellationToken);
+            else harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken);
+        });
+        Assert.Empty(coverage.Capture());
+        var restored = Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken));
+        Assert.Contains("de", Assert.Single(restored.Recommendations).TitleMetadata!.Keywords!.Value);
+        Assert.Equal("library-selection:heuristic", Assert.Single(coverage.Capture()).Stage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RealHeuristicAndColdStartSelectionsNeverClaimModelImputation(bool cold)
+    {
+        var coverage = new MetadataCoverage();
+        var harness = EngineTestFactory.CreateWithCoverage(coverage);
+        using var lifetime = harness.Engine;
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid() };
+        if (!cold) profile.WatchedItems.Add(new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] });
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/heuristic-coverage.mkv", Genres = ["Drama"] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+        Assert.Single(Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)).Recommendations);
+        var frame = Assert.Single(coverage.Capture());
+        Assert.Equal("library-selection:heuristic", frame.Stage);
+        Assert.Equal(cold ? 0 : 1, frame.Vectors);
+        Assert.All(frame.Raw, count => Assert.Equal(cold ? 0 : 1, count));
+        Assert.All(frame.Imputed, count => Assert.Equal(0, count));
+    }
+
+    [Fact]
+    public void ProductionProviderCaptureReadsLanguageOnceAndPinsItsSourceScopeAndUtcClock()
+    {
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://captured-language.example.test", SeerrApiKey = "key" };
+        var server = new Mock<MediaBrowser.Controller.Configuration.IServerConfigurationManager>();
+        var languageReads = 0;
+        server.SetupGet(manager => manager.Configuration).Returns(() => new MediaBrowser.Model.Configuration.ServerConfiguration { PreferredMetadataLanguage = ++languageReads == 1 ? "en" : "de" });
+        var titles = new TitleMetadataCache(server.Object);
+        var harness = EngineTestFactory.Create(titleMetadataCache: titles);
+        using var lifetime = harness.Engine;
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(configuration);
+        var before = DateTime.UtcNow;
+        var capture = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("CaptureProviderLookup", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(harness.Engine, null)!;
+        var after = DateTime.UtcNow;
+        var language = Assert.IsType<string>(capture.GetType().GetProperty("Language")!.GetValue(capture));
+        var scope = Assert.IsType<string>(capture.GetType().GetProperty("Scope")!.GetValue(capture));
+        var reference = Assert.IsType<DateTime>(capture.GetType().GetProperty("ReferenceTimeUtc")!.GetValue(capture));
+        Assert.Equal(1, languageReads);
+        Assert.Equal("en", language);
+        Assert.Equal(titles.ProducerScope(configuration, "en"), scope);
+        Assert.Equal(DateTimeKind.Utc, reference.Kind);
+        Assert.InRange(reference, before, after);
+        configuration.SeerrUrl = "https://changed-language.example.test";
+        Assert.NotEqual(titles.ProducerScope(configuration, language), scope);
+        var capturedConfiguration = Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration>(capture.GetType().GetProperty("Configuration")!.GetValue(capture));
+        var fetched = DateTime.UtcNow;
+        Assert.True(fetched > reference);
+        titles.Store(capturedConfiguration, new() { TmdbId = 101, MediaType = "movie", Source = "seerr", Keywords = ["acquired after capture"], FetchedAtUtc = fetched }, "en");
+        var movie = new Movie { Id = Guid.NewGuid(), ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = "101" } };
+        var lookup = Assert.IsType<System.Collections.IDictionary>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("BuildCandidateContentAffinityLookup", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(harness.Engine, [new List<BaseItem> { movie }, new Dictionary<Guid, int>(), capture]), exactMatch: false);
+        var content = lookup[movie.Id]!;
+        Assert.Null(content.GetType().GetProperty("TitleMetadata")!.GetValue(content));
+        Assert.Equal(1, languageReads);
+    }
+
+    [Theory]
+    [InlineData(0, 0, true, false)]
+    [InlineData(1, 1, true, false)]
+    [InlineData(0, 1, true, false)]
+    [InlineData(1, 0, true, false)]
+    [InlineData(1, 1, false, false)]
+    [InlineData(0, 0, true, true)]
+    [InlineData(1, 1, true, true)]
+    [InlineData(0, 1, true, true)]
+    [InlineData(1, 0, true, true)]
+    [InlineData(1, 1, false, true)]
+    public void ProductionCoverageUsesPinnedParticipatingComponentPoliciesDespiteMidRankingReconfiguration(int learnedPolicy, int neuralPolicy, bool active, bool batch)
+    {
+        var learnedParameters = new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters();
+        learnedParameters.ModelInputPolicyVersion = learnedPolicy;
+        var learned = LearnedScoringStrategy.FromAcceptedParameters(learnedParameters);
+        using var seed = new NeuralScoringStrategy();
+        var neuralParameters = seed.CaptureTrainingCheckpoint();
+        neuralParameters.ModelInputPolicyVersion = neuralPolicy;
+        neuralParameters.TrainingGeneration = 1;
+        using var neural = NeuralScoringStrategy.FromParameters(neuralParameters)!;
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), neural, blendBounds: new(.6, .75, 1), ownsNeural: false);
+        ensemble.InitializeOperatingPrior(new AcceptedPrediction(ensemble.HeuristicStrategy, learned.CapturePredictionSnapshot(), neural.CapturePredictionSnapshot(CandidateFeatures.CurrentFeatureDerivationVersion), new AdmissionMixture(.4, .2), .3, CandidateFeatures.CurrentFeatureDerivationVersion));
+        if (!active) ensemble.Reconfigure(0, 0, 1);
+        var coverage = new MetadataCoverage();
+        var harness = EngineTestFactory.CreateWithCoverage(coverage, ensemble);
+        using var lifetime = harness.Engine;
+        var user = Guid.NewGuid();
+        var movie = new Mock<Movie> { CallBase = true };
+        movie.Object.Id = Guid.NewGuid();
+        movie.Object.Path = "/media/pinned-policy.mkv";
+        movie.Object.Genres = ["Drama"];
+        movie.Setup(item => item.GetMediaStreams()).Callback(() => ensemble.Reconfigure(0, 0, 1)).Returns([]);
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie.Object] : []);
+        var result = batch ? Assert.Single(harness.Engine.GetAllRecommendations(1, TestContext.Current.CancellationToken)) : Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(user, 1, TestContext.Current.CancellationToken));
+        var features = Assert.Single(result.Recommendations).ScoringFeatures!;
+        var frames = coverage.Capture();
+        Assert.Equal(active ? 2 : 1, frames.Count);
+        if (!active)
+        {
+            var frame = Assert.Single(frames);
+            Assert.Equal("library-selection:heuristic", frame.Stage);
+            Assert.All(frame.Imputed, count => Assert.Equal(0, count));
+            return;
+        }
+
+        foreach (var component in new[] { (Name: "learned", Policy: learnedPolicy), (Name: "neural", Policy: neuralPolicy) })
+        {
+            var frame = Assert.Single(frames, frame => frame.Stage == "library-selection:" + component.Name + "-policy" + component.Policy);
+            Assert.Equal(1, frame.Vectors);
+            var lower = new double[CandidateFeatures.FeatureCount];
+            var upper = new double[CandidateFeatures.FeatureCount];
+            features.WriteForModel(lower, Enumerable.Repeat(.25, CandidateFeatures.FeatureCount).ToArray(), component.Policy);
+            features.WriteForModel(upper, Enumerable.Repeat(.75, CandidateFeatures.FeatureCount).ToArray(), component.Policy);
+            var index = (int)FeatureIndex.PopularityScore;
+            Assert.Equal(Math.Abs(lower[index] - upper[index]) > 1e-12 ? 1 : 0, frame.Imputed[index]);
+            Assert.Equal(1 - frame.Imputed[index], frame.Raw[index]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FinalDeliveryRevalidatesInheritedRatingAfterCaptureInColdAndWarmPaths(bool cold)
+    {
+        var harness = EngineTestFactory.Create();
+        using var lifetime = harness.Engine;
+        var user = Guid.NewGuid();
+        var movie = new Mock<Movie> { CallBase = true };
+        movie.Object.Id = Guid.NewGuid();
+        movie.Object.Path = "/media/final-rating.mkv";
+        movie.Object.Genres = ["Drama"];
+        movie.Object.InheritedParentalRatingValue = 0;
+        var profile = new UserWatchProfile { UserId = user, MaxParentalRating = 6, AccessibleItemIds = new HashSet<Guid> { movie.Object.Id } };
+        if (!cold) profile.WatchedItems.Add(new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] });
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie.Object] : []);
+        movie.Setup(item => item.GetMediaStreams()).Callback(() => movie.Object.InheritedParentalRatingValue = 18).Returns([]);
+        var result = Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(user, 1, TestContext.Current.CancellationToken));
+        Assert.Empty(result.Recommendations);
+        Assert.Empty(result.TrainingContrasts ?? []);
+        Assert.Empty(result.PlaylistCandidates ?? []);
+        Assert.DoesNotContain(result.RankingDiagnostics?.Entries ?? [], row => row.ItemId == movie.Object.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FinalDeliveryWithholdsTitlesWhenCurrentOwnerOrPhysicalAccessChanges(bool disabled)
+    {
+        var harness = EngineTestFactory.Create();
+        using var lifetime = harness.Engine;
+        var user = Guid.NewGuid();
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/final-access.mkv", Genres = ["Drama"] };
+        var initial = new UserWatchProfile { UserId = user, AccessibleItemIds = new HashSet<Guid> { movie.Id }, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        var final = disabled ? null : new UserWatchProfile { UserId = user, AccessibleItemIds = new HashSet<Guid>() };
+        harness.WatchHistory.SetupSequence(history => history.GetUserWatchProfile(user)).Returns(initial).Returns(final);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([initial]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+        var result = Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(user, 1, TestContext.Current.CancellationToken));
+        Assert.Empty(result.Recommendations);
+        Assert.Empty(result.TrainingContrasts ?? []);
+        Assert.Empty(result.PlaylistCandidates ?? []);
+        Assert.Empty(result.RankingDiagnostics?.Entries ?? []);
+    }
+
+    [Fact]
+    public void RealEnginePopularityProducerRemainsRawInPolicyOneAndCoverage()
+    {
+        var harness = EngineTestFactory.Create();
+        using var lifetime = harness.Engine;
+        var user = Guid.NewGuid();
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/local-popularity.mkv", Genres = ["Drama"], CommunityRating = 0, CriticRating = 0 };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+        var features = Assert.Single(Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(user, 1, TestContext.Current.CancellationToken)).Recommendations).ScoringFeatures!;
+        Assert.True(features.HasPopularityMetadata);
+        var vector = new double[41];
+        features.WriteForModel(vector, Enumerable.Repeat(.71, 41).ToArray(), 1);
+        Assert.Equal(features.PopularityScore, vector[(int)FeatureIndex.PopularityScore]);
+        var coverage = new MetadataCoverage();
+        coverage.RecordLibrary([features]);
+        Assert.Equal(1, Assert.Single(coverage.Capture()).Raw[(int)FeatureIndex.PopularityScore]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchPublicAndPrivateCollectionsCannotMutateAnotherUsersSameCandidateSnapshot(bool cold)
+    {
+        var harness = EngineTestFactory.Create();
+        using var lifetime = harness.Engine;
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/shared-candidate.mkv", Genres = ["Drama"], Tags = ["courtroom"] };
+        var profiles = new[] { Guid.NewGuid(), Guid.NewGuid() }.Select(user => new UserWatchProfile { UserId = user, AccessibleItemIds = new HashSet<Guid> { movie.Id } }).ToArray();
+        foreach (var profile in profiles)
+        {
+            if (!cold) profile.WatchedItems.Add(new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] });
+            harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        }
+
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns(new System.Collections.ObjectModel.Collection<UserWatchProfile>(profiles));
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SyncRecommendationsToPlaylist = true });
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+        var results = harness.Engine.GetAllRecommendations(1, TestContext.Current.CancellationToken);
+        var first = results.Single(result => result.UserId == profiles[0].UserId);
+        var second = results.Single(result => result.UserId == profiles[1].UserId);
+        var secondFeatures = Assert.Single(second.Recommendations).ScoringFeatures?.ToVector();
+        ((string[])Assert.Single(first.Recommendations).Genres)[0] = "Horror";
+        ((string[])Assert.Single(first.PlaylistCandidates!).Tags)[0] = "preschool";
+        Assert.Equal("Drama", Assert.Single(Assert.Single(second.Recommendations).Genres));
+        Assert.Equal("courtroom", Assert.Single(Assert.Single(second.PlaylistCandidates!).Tags));
+        Assert.Equal("Drama", Assert.Single(movie.Genres));
+        Assert.Equal("courtroom", Assert.Single(movie.Tags));
+        Assert.Equal(secondFeatures, Assert.Single(second.Recommendations).ScoringFeatures?.ToVector());
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public void CanonicalTvDedupSelectsOnlyPermittedCopiesAndVerifiedAliases(bool alias, bool deniedFirst, bool cold)
+    {
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://tv-copy.example.test", SeerrApiKey = "key" };
+        var metadata = new TitleMetadataCache();
+        metadata.Store(configuration, new() { TmdbId = 900, ImdbId = "tt900", MediaType = "tv", Source = "seerr", Keywords = ["courtroom"], FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) });
+        var harness = EngineTestFactory.Create(titleMetadataCache: metadata);
+        using var lifetime = harness.Engine;
+        var first = new Series { Id = new Guid(1, 0, 0, new byte[8]), Path = "/media/tv-first", Genres = ["Drama"], ProviderIds = new(StringComparer.OrdinalIgnoreCase) { [alias ? "Imdb" : "Tmdb"] = alias ? "tt900" : "900" } };
+        var duplicate = new Series { Id = new Guid(2, 0, 0, new byte[8]), Path = "/media/tv-second", Genres = ["Drama"], ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = "900" } };
+        var independent = new Series { Id = new Guid(3, 0, 0, new byte[8]), Path = "/media/tv-independent", Genres = ["Drama"], ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = "901" } };
+        var series = new[] { first, duplicate, independent };
+        var episodes = series.Select(item => new Episode { Id = Guid.NewGuid(), SeriesId = item.Id, Path = item.Path + "/1.mkv" }).ToArray();
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), AccessibleItemIds = series.Where(item => !deniedFirst || item.Id != first.Id).Select(item => item.Id).ToHashSet() };
+        if (!cold) profile.WatchedItems.Add(new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] });
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(configuration);
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Series)) return series;
+            return query.IncludeItemTypes.Contains(BaseItemKind.Episode) ? episodes : [];
+        });
+        var result = Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 2, TestContext.Current.CancellationToken));
+        Assert.Equal(2, result.Recommendations.Count);
+        Assert.Contains(result.Recommendations, item => item.ItemId == independent.Id);
+        var representative = Assert.Single(result.Recommendations, item => item.ItemId != independent.Id);
+        Assert.Equal(deniedFirst ? duplicate.Id : first.Id, representative.ItemId);
+        Assert.Equal(900, representative.TmdbId);
+    }
+
+    [Fact]
+    public void EngineWriterReasonUsesMatchedSamInsteadOfAnUnmatchedHomonymousAlex()
+    {
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("qualified writer");
+        strategy.SetupGet(value => value.NameKey).Returns("qualified writer");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns(.9);
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(new ScoreExplanation { FinalScore = .9, DominantSignal = "Interaction", InteractionContribution = .9 });
+        var harness = EngineTestFactory.Create(strategy.Object);
+        using var lifetime = harness.Engine;
+        var prior = Guid.NewGuid();
+        var profile = new UserWatchProfile
+        {
+            UserId = Guid.NewGuid(),
+            WatchedItems = [new()
+            {
+                ItemId = prior, ItemType = "Movie", Played = true, Genres = ["Drama"], WriterNames = ["Alex", "Sam"],
+                Credits = new CreditMetadataSnapshot
+                {
+                    SourceItemId = prior,
+                    Crew = new() { Complete = true, AcquiredAtUtc = DateTime.UtcNow.AddDays(-1), People = [new() { Name = "Alex", Kind = PersonKind.Writer, Identities = [new("tmdb", "10")] }, new() { Name = "Sam", Kind = PersonKind.Writer, Identities = [new("tmdb", "20")] }] }
+                }
+            }]
+        };
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/writer-match.mkv", Genres = ["Drama"] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+        harness.LibraryManager.Setup(manager => manager.GetPeople(movie)).Returns([new PersonInfo { Name = "Alex", Type = PersonKind.Writer, ProviderIds = new() { ["Tmdb"] = "11" } }, new PersonInfo { Name = "Sam", Type = PersonKind.Writer, ProviderIds = new() { ["Tmdb"] = "20" } }]);
+        var card = Assert.Single(Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)).Recommendations);
+        Assert.Equal("reasonWriterNamed", card.ReasonKey);
+        Assert.Equal("Sam", card.RelatedItemName);
+        Assert.DoesNotContain("Alex", card.Reason, StringComparison.Ordinal);
+        Assert.True(card.ScoringFeatures!.WriterAffinity > 0);
+    }
+
+    [Fact]
+    public void DeliveredTagsRemainTheCapturedScoringInputsAfterNativeMetadataChangesDuringRanking()
+    {
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/tag-snapshot.mkv", Genres = ["Drama"], Tags = ["courtroom", "justice"] };
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("tag capture");
+        strategy.SetupGet(value => value.NameKey).Returns("tag capture");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Callback(() => movie.Tags = ["late overlay"]).Returns(.9);
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(new ScoreExplanation { FinalScore = .9 });
+        var harness = EngineTestFactory.Create(strategy.Object);
+        using var lifetime = harness.Engine;
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"], Tags = ["courtroom", "justice"] }] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+        var card = Assert.Single(Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)).Recommendations);
+        Assert.Equal(1, card.ScoringFeatures!.TagSimilarity);
+        Assert.Equal(new[] { "courtroom", "justice" }, card.Tags);
+        Assert.Equal("late overlay", Assert.Single(movie.Tags));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CachedOnlyProviderMutationCannotPublishOrReturnAMixedGeneration(bool changeLanguage)
+    {
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://source-a.example.test", SeerrApiKey = "key" };
+        var second = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://source-b.example.test", SeerrApiKey = "key" };
+        var server = new Mock<MediaBrowser.Controller.Configuration.IServerConfigurationManager>();
+        var serverConfiguration = new MediaBrowser.Model.Configuration.ServerConfiguration { PreferredMetadataLanguage = "en" };
+        server.SetupGet(manager => manager.Configuration).Returns(serverConfiguration);
+        var titles = new TitleMetadataCache(server.Object);
+        foreach (var id in new[] { 101, 102 })
+        {
+            titles.Store(configuration, new() { TmdbId = id, MediaType = "movie", Source = "seerr", Keywords = ["source a"], FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) });
+            titles.Store(changeLanguage ? configuration : second, new() { TmdbId = id, MediaType = "movie", Source = "seerr", Keywords = ["source b"], FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) }, changeLanguage ? "de" : "en");
+        }
+
+        var coverage = new MetadataCoverage();
+        var harness = EngineTestFactory.CreateWithCoverage(coverage, titleMetadataCache: titles);
+        using var lifetime = harness.Engine;
+        var user = Guid.NewGuid();
+        var profile = new UserWatchProfile { UserId = user };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(configuration);
+        var movies = new[] { 101, 102 }.Select(id => new Movie { Id = Guid.NewGuid(), Path = "/media/" + id + ".mkv", Genres = ["Drama"], ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }).ToArray();
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? movies : []);
+        var reads = 0;
+        harness.LibraryManager.Setup(manager => manager.GetPeople(It.IsAny<BaseItem>())).Callback(() =>
+        {
+            if (++reads == 3)
+            {
+                if (changeLanguage) serverConfiguration.PreferredMetadataLanguage = "de";
+                else configuration.SeerrUrl = second.SeerrUrl;
+            }
+        }).Returns([]);
+        Assert.Throws<InvalidOperationException>(() => harness.Engine.GetRecommendations(user, 2, TestContext.Current.CancellationToken));
+        Assert.Empty(coverage.Capture());
+        var restored = Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(user, 2, TestContext.Current.CancellationToken));
+        Assert.Equal(2, restored.Recommendations.Count);
+        Assert.All(restored.Recommendations, item => Assert.Contains("source b", item.TitleMetadata!.Keywords!.Value));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void ObservedAccessWithoutAnEligibleStreamSampleRemainsUnknown(bool seriesCandidate)

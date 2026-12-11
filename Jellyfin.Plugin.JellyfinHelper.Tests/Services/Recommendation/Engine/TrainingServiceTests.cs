@@ -192,6 +192,30 @@ public class TrainingServiceTests
         => new(_watchHistoryMock.Object, _feedbackStoreMock.Object, _pluginLogMock.Object, _loggerMock.Object);
 
     [Theory]
+    [InlineData("homogeneous")]
+    [InlineData("unknown-age")]
+    [InlineData("over-limit")]
+    [InlineData("refused")]
+    public void ValidatedTrainingLogsOnlyItsMeasuredAssessmentNotUnreservedHoldoutMetrics(string evidence)
+    {
+        using var service = CreateSut();
+        using var ensemble = new EnsembleScoringStrategy();
+        var fit = QuotaRows(Guid.NewGuid());
+        var holdout = Enumerable.Range(0, evidence == "over-limit" ? 5000 : 100).Select(_ => new TrainingExample
+        {
+            UserId = fit[0].UserId, ObservationId = Guid.NewGuid(), HasStableObservationId = true,
+            IsObserved = true, HasUnknownOutcomeAge = evidence == "unknown-age", Label = .85, GeneratedAtUtc = DateTime.UtcNow.AddDays(-1),
+            Features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .9 }
+        }).ToList();
+        if (evidence == "refused") ensemble.SetSeedAcceptanceObservations(holdout.Select(row => row.ObservationId).ToArray());
+        var train = typeof(TrainingService).GetMethod("TrainStrategyOnExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.True((bool)train.Invoke(service, [ensemble, fit, false, TestContext.Current.CancellationToken, holdout])!);
+        Assert.NotNull(ensemble.LastAdmission);
+        _pluginLogMock.Verify(log => log.LogInfo(It.IsAny<string>(), It.Is<string>(message => message.Contains("validated assessment", StringComparison.Ordinal)), _loggerMock.Object), Times.Once);
+        _pluginLogMock.Verify(log => log.LogInfo(It.IsAny<string>(), It.Is<string>(message => message.Contains("P@", StringComparison.Ordinal) || message.Contains("validation-set", StringComparison.Ordinal)), _loggerMock.Object), Times.Never);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(2)]
     public void LegacyConfirmedDiscoveryActionsReachTheCurrentCohortWithoutMovingPermanentHoldouts(int version)
@@ -646,7 +670,7 @@ public class TrainingServiceTests
             harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(() => restored.LoadForUser(user));
             harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlySet<(int, string)> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
             harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), DateTime>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlyDictionary<(int, string), DateTime> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
-            var update = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("UpdateDiscoveryWatchedStatus", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var update = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("UpdateDiscoveryWatchedStatus", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Assert.False((bool)update.Invoke(engine, [TestContext.Current.CancellationToken])!);
             harness.FeedbackStore.Verify(store => store.LoadForUser(user), Times.Once);
             harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlySet<(int, string)>>(titles => titles.Contains(new ValueTuple<int, string>(700, "movie"))), It.IsAny<CancellationToken>()), Times.Once);

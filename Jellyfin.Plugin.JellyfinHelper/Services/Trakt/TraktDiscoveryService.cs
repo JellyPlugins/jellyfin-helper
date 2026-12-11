@@ -2,11 +2,14 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,6 +36,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // Items fetched per Trakt list. A fixed value, not configurable: the ceiling is never reached in practice
     // and there is no UI to set it, so a serialized config field would be dead weight.
     private const int TraktLimit = 20;
+    private static readonly byte[] SourceIdentityKey = RandomNumberGenerator.GetBytes(32);
 
     // Caches are warmed by the scheduled task; request-time serves a fresh entry or does a lazy live fetch.
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(12);
@@ -105,6 +109,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     /// <summary>Gets optional shared provider metadata persistence configured by the registration factory.</summary>
     internal Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataCache? MetadataCache { get; init; }
 
+    // The official plugin exposes no stable account id. Renewal therefore revokes the old lease too;
+    // hashing with a process-local key keeps cache producer identities opaque without retaining credentials.
+    internal static string CurrentSourceBinding(TraktPersonalSource source)
+        => Convert.ToHexString(HMACSHA256.HashData(SourceIdentityKey, Encoding.UTF8.GetBytes(source.ClientId + "\0" + source.AccessToken)));
+
     /// <inheritdoc />
     public async Task<DiscoveryResult?> GetPersonalAsync(Guid userId, CancellationToken cancellationToken)
     {
@@ -133,9 +142,24 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         var expectedSource = await _personalSources.ResolveAsync(userId, config, cancellationToken).ConfigureAwait(false);
+        if (expectedSource is null)
+        {
+            InvalidatePersonal(userId);
+            LogPersonalOutcome(userId, Stopwatch.GetTimestamp(), fetched: 0, final: 0, "source unresolvable at fetch time");
+            return null;
+        }
+
+        var binding = CurrentSourceBinding(expectedSource);
+        BindPersonalSource(userId, binding);
+
         var cached = _cache.GetPredictionLease(userId, personal: true, CacheTtl);
         if (cached is not null)
         {
+            if (cached.ProducerIdentity != binding)
+            {
+                return null;
+            }
+
             return await ServeCachedPostersAsync(userId, cached, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false);
         }
 
@@ -154,9 +178,61 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // others; each caller still observes its own cancellation on the WaitAsync below.
         cancellationToken.ThrowIfCancellationRequested();
 
-        Task<PersonalScoredResult?> fetch;
+        if (!TryGetOrStartPersonalFlight(userId, config, expectedSource, binding, out var fetch))
+        {
+            return null;
+        }
+
+        var result = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (result is not null && result.Lease.ProducerIdentity != binding)
+        {
+            return null;
+        }
+
+        if (result is null)
+        {
+            return null;
+        }
+
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false))
+        {
+            _cache.InvalidatePrediction(userId, personal: true, result.Lease);
+            return null;
+        }
+
+        var response = BindResponsePosterPolicy(userId, personal: true, result.Lease, result.Response);
+        if (!_cache.IsCurrentPrediction(userId, personal: true, result.Lease, CacheTtl))
+        {
+            _cache.InvalidatePrediction(userId, personal: true, result.Lease);
+            return null;
+        }
+
+        return response;
+    }
+
+    private void BindPersonalSource(Guid userId, string binding)
+    {
         lock (_personalFlightLock)
         {
+            if (_inflightPersonal.TryGetValue(userId, out var previous) && previous.SourceIdentity != binding)
+            {
+                RevokePersonalFlight(userId, previous);
+            }
+
+            _cache.InvalidateMismatchedPersonalSource(userId, binding);
+        }
+    }
+
+    private bool TryGetOrStartPersonalFlight(Guid userId, PluginConfiguration config, TraktPersonalSource expectedSource, string binding, [NotNullWhen(true)] out Task<PersonalScoredResult?>? fetch)
+    {
+        fetch = null;
+        lock (_personalFlightLock)
+        {
+            if (_inflightPersonal.TryGetValue(userId, out var currentFlight) && !currentFlight.Task.IsCompleted && currentFlight.SourceIdentity != binding)
+            {
+                return false;
+            }
+
             // Reuse only an in-flight (not completed) task; start one otherwise. GetOrAdd could run the factory
             // more than once under contention, double-fetching the same user; the lock plus this check makes the
             // start exactly-once per burst.
@@ -165,19 +241,19 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 if (_cache.ReservePersonal(userId) is not { } reservation)
                 {
                     _pluginLog.LogDebug(LogSource, "Personal discovery deferred: bounded active-fetch/backoff capacity is full.", _logger);
-                    return null;
+                    return false;
                 }
 
                 // The flight's own cancellation source represents its validity: an invalidation cancels it so the
                 // surviving fetch skips its cache/backoff write. The completion continuation (wired below under
                 // this same lock) owns and disposes the source once the shared task settles.
                 var flightCts = new CancellationTokenSource();
-                fetch = FetchAndScorePersonalAsync(userId, config, flightCts);
+                fetch = FetchAndScorePersonalAsync(userId, config, expectedSource, flightCts);
 
                 // Publish the slot and wire the cleanup continuation while still holding the lock. The continuation
                 // also takes this lock, so even a synchronously-completing fetch cannot run its slot-cleanup until
                 // this block releases the lock, by which point the slot is published.
-                _inflightPersonal[userId] = new PersonalFlight(flightCts, fetch);
+                _inflightPersonal[userId] = new PersonalFlight(flightCts, fetch, binding);
                 WirePersonalFlightCleanup(userId, fetch, flightCts, reservation);
             }
             else
@@ -186,15 +262,13 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             }
         }
 
-        var result = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
-        if (result is not null && (!await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false)
-            || !_cache.IsCurrentPrediction(userId, personal: true, result.Lease, CacheTtl)))
-        {
-            _cache.InvalidatePrediction(userId, personal: true, result.Lease);
-            return null;
-        }
+        return true;
+    }
 
-        return result?.Response;
+    private void RevokePersonalFlight(Guid userId, PersonalFlight previous)
+    {
+        _inflightPersonal.TryRemove(userId, out _);
+        previous.Cts.Cancel();
     }
 
     // Clears the flight's slot and disposes its cancellation source once the shared task settles, mirroring the
@@ -229,48 +303,48 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // to cancel the flight, so a cancel cannot land between the check and the write. The lock is reentrant, so a
     // synchronously-completing fetch that writes while GetPersonalAsync still holds the lock is fine. Logging is
     // intentionally not guarded: an outcome line is always recorded.
-    private TraktCacheService.PredictionLease? CachePersonalIfValid(Guid userId, CancellationTokenSource flightCts, DiscoveryResult result)
+    private TraktCacheService.PredictionLease? CachePersonalIfValid(Guid userId, CancellationTokenSource flightCts, DiscoveryResult result, string sourceIdentity, bool posterPolicy)
     {
         lock (_personalFlightLock)
         {
             if (!flightCts.IsCancellationRequested)
             {
-                return _cache.SetPersonalWithLease(userId, result);
+                return _cache.SetPersonalWithLease(userId, result, sourceIdentity, posterPolicy);
             }
 
             return null;
         }
     }
 
-    private void MarkPersonalFailedIfValid(Guid userId, CancellationTokenSource flightCts, TimeSpan? retryAfter)
+    private void MarkPersonalFailedIfValid(Guid userId, CancellationTokenSource flightCts, TimeSpan? retryAfter, string sourceIdentity)
     {
         lock (_personalFlightLock)
         {
             if (!flightCts.IsCancellationRequested)
             {
-                _cache.MarkPersonalFailed(userId, retryAfter);
+                _cache.MarkPersonalFailed(userId, retryAfter, sourceIdentity);
             }
         }
     }
 
-    private void DeferPersonalIfValid(Guid userId, CancellationTokenSource flightCts, TimeSpan retryAfter)
+    private void DeferPersonalIfValid(Guid userId, CancellationTokenSource flightCts, TimeSpan retryAfter, string sourceIdentity)
     {
         lock (_personalFlightLock)
         {
             if (!flightCts.IsCancellationRequested)
             {
-                _cache.DeferPersonal(userId, retryAfter);
+                _cache.DeferPersonal(userId, retryAfter, sourceIdentity);
             }
         }
     }
 
-    private void MarkPersonalEmptyIfValid(Guid userId, CancellationTokenSource flightCts)
+    private void MarkPersonalEmptyIfValid(Guid userId, CancellationTokenSource flightCts, string sourceIdentity)
     {
         lock (_personalFlightLock)
         {
             if (!flightCts.IsCancellationRequested)
             {
-                _cache.MarkPersonalEmpty(userId);
+                _cache.MarkPersonalEmpty(userId, sourceIdentity);
             }
         }
     }
@@ -281,17 +355,17 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // pending write. A non-fatal fault or the timeout degrades to null for every waiter (never a 500) and marks a
     // short failure backoff (unless the flight was cancelled, so a re-linked user is not suppressed).
     // Explicit local deferrals are not failures and retain only their own retry deadline.
-    private async Task<PersonalScoredResult?> FetchAndScorePersonalAsync(Guid userId, PluginConfiguration config, CancellationTokenSource flightCts)
+    private async Task<PersonalScoredResult?> FetchAndScorePersonalAsync(Guid userId, PluginConfiguration config, TraktPersonalSource expectedSource, CancellationTokenSource flightCts)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(flightCts.Token);
         linked.CancelAfter(PersonalFetchTimeout);
         try
         {
-            return await FetchAndScorePersonalCoreAsync(userId, config, flightCts, linked.Token).ConfigureAwait(false);
+            return await FetchAndScorePersonalCoreAsync(userId, config, expectedSource, flightCts, linked.Token).ConfigureAwait(false);
         }
         catch (ProviderDeferredException exception)
         {
-            DeferPersonalIfValid(userId, flightCts, exception.RetryAfter);
+            DeferPersonalIfValid(userId, flightCts, exception.RetryAfter, CurrentSourceBinding(expectedSource));
             _pluginLog.LogDebug(LogSource, $"Personal discovery deferred for {DescribeUser(userId)}; local retry in {Math.Max(0, exception.RetryAfter.TotalSeconds):0.###}s.", _logger);
             return null;
         }
@@ -300,27 +374,31 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             // Covers the overall-timeout cancellation and any non-fatal fault from resolve/fetch/scoring. Waiters
             // get null, not an exception; a short backoff absorbs the retry storm the failure would otherwise draw.
             // The guarded write skips the backoff if the flight was invalidated, so a re-linked user is not suppressed.
-            MarkPersonalFailedIfValid(userId, flightCts, null);
+            MarkPersonalFailedIfValid(userId, flightCts, null, CurrentSourceBinding(expectedSource));
             _pluginLog.LogWarning(LogSource, $"Personal fetch failed for {DescribeUser(userId)}.", ex, _logger);
             return null;
         }
     }
 
-    private async Task<PersonalScoredResult?> FetchAndScorePersonalCoreAsync(Guid userId, PluginConfiguration config, CancellationTokenSource flightCts, CancellationToken cancellationToken)
+    private async Task<PersonalScoredResult?> FetchAndScorePersonalCoreAsync(Guid userId, PluginConfiguration config, TraktPersonalSource expectedSource, CancellationTokenSource flightCts, CancellationToken cancellationToken)
     {
         // Resolve this user's personal source from the official Trakt plugin's token (strictly read-only;
         // the sole Trakt source). Resolution is per user, not cached globally.
         var startedAt = Stopwatch.GetTimestamp();
+        var posterPolicy = config.SeerrSkipCertificateValidation;
         var source = await _personalSources.ResolveAsync(userId, config, cancellationToken).ConfigureAwait(false);
         if (source is null)
         {
-            // Linked at the gate but unresolvable now (a transient refresh failure): serve nothing, back off
-            // briefly so the next request retries after the outage rather than hammering it.
-            MarkPersonalFailedIfValid(userId, flightCts, null);
             LogPersonalOutcome(userId, startedAt, fetched: 0, final: 0, "source unresolvable at fetch time");
             return null;
         }
 
+        if (source != expectedSource)
+        {
+            return null;
+        }
+
+        var sourceIdentity = CurrentSourceBinding(source);
         var candidates = new List<ExternalDiscoveryCandidate>();
         var movieFetch = await FetchPersonalAsync("/recommendations/movies", MediaTypeMovie, source, TraktLimit, rankOffset: 0, userId, cancellationToken).ConfigureAwait(false);
         candidates.AddRange(movieFetch.Items);
@@ -334,7 +412,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             var reason = PersonalFailureReason(movieFetch);
             // A failed fetch backs off further live attempts (Retry-After when given, else the default) so a
             // dead token or a rate limit is not re-hit on every tab load.
-            MarkPersonalFailedIfValid(userId, flightCts, movieFetch.RetryAfter);
+            MarkPersonalFailedIfValid(userId, flightCts, movieFetch.RetryAfter, sourceIdentity);
             LogPersonalOutcome(userId, startedAt, candidates.Count, final: 0, reason);
             return null;
         }
@@ -345,7 +423,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         {
             // No cache entry exists to drop here (a hit would have returned earlier), and this failing fetch
             // never writes one, so a plain failure backoff is enough.
-            MarkPersonalFailedIfValid(userId, flightCts, null);
+            MarkPersonalFailedIfValid(userId, flightCts, null, sourceIdentity);
             LogPersonalOutcome(userId, startedAt, candidates.Count, final: 0, "source lost before shows fetch");
             return null;
         }
@@ -360,7 +438,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         var showFetch = await FetchPersonalAsync("/recommendations/shows", MediaTypeTv, showsSource, TraktLimit, TraktMapper.NextRankOffset(candidates), userId, cancellationToken).ConfigureAwait(false);
         if (!showFetch.Succeeded)
         {
-            MarkPersonalFailedIfValid(userId, flightCts, showFetch.RetryAfter);
+            MarkPersonalFailedIfValid(userId, flightCts, showFetch.RetryAfter, sourceIdentity);
             LogPersonalOutcome(userId, startedAt, candidates.Count, final: 0, $"shows fetch unavailable (HTTP {(int)showFetch.Status}); incomplete result not published");
             return null;
         }
@@ -375,7 +453,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         {
             // Trakt itself returned nothing: a stable empty result, so a short dampener absorbs duplicate tab
             // loads. The ambiguous scoring-null path below sets no backoff; only this definite emptiness does.
-            MarkPersonalEmptyIfValid(userId, flightCts);
+            MarkPersonalEmptyIfValid(userId, flightCts, sourceIdentity);
             LogPersonalOutcome(userId, startedAt, fetched: 0, final: 0, "Trakt returned no personal recommendations");
             return null;
         }
@@ -388,7 +466,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 return null;
             }
 
-            var lease = CachePersonalIfValid(userId, flightCts, result);
+            var lease = CachePersonalIfValid(userId, flightCts, result, sourceIdentity, posterPolicy);
             if (lease is null)
             {
                 return null;
@@ -495,13 +573,31 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
+        return await ServeScoredTrendingAsync(userId, pool, scored, config, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<DiscoveryResult?> ServeScoredTrendingAsync(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool, DiscoveryResult scored, PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        var response = _discoveryService.FilterConsumedItems(userId, scored);
         if (!await IsCurrentSourceAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false))
         {
             _cache.InvalidatePrediction(userId, personal: false, scored);
             return null;
         }
 
-        return _discoveryService.FilterConsumedItems(userId, scored);
+        var scoredLease = _cache.GetLastGoodTrendingLease(userId, CacheTtl, pool);
+        if (scoredLease is null || !_cache.IsCurrentPrediction(userId, personal: false, scored, CacheTtl))
+        {
+            return null;
+        }
+
+        response = BindResponsePosterPolicy(userId, personal: false, scoredLease, response);
+        if (!_cache.IsCurrentPrediction(userId, personal: false, scoredLease, CacheTtl))
+        {
+            return null;
+        }
+
+        return response;
     }
 
     private async Task<DiscoveryResult?> ServeCachedPostersAsync(Guid userId, TraktCacheService.PredictionLease lease, PluginConfiguration config, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
@@ -512,21 +608,78 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
-        var cached = lease.Result;
-        var visible = _discoveryService.FilterConsumedItems(userId, cached);
-        if (visible.Recommendations.Any(item => string.IsNullOrEmpty(item.PosterPath)))
+        var posterPolicy = config.SeerrSkipCertificateValidation;
+        var policyChanged = lease.PosterPolicy != posterPolicy;
+        var policyLease = _cache.BindPosterPolicy(userId, personal, lease, posterPolicy);
+        if (policyLease is null)
         {
-            cached = await _cache.HydratePostersAsync(userId, personal, lease, (prediction, token) => _discoveryService.HydratePosterPathsAsync(userId, prediction, token), cancellationToken).ConfigureAwait(false);
+            return null;
         }
 
-        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false)
-            || !_cache.IsCurrentPrediction(userId, personal, lease, CacheTtl))
+        lease = policyLease;
+        var cached = lease.Result;
+        var visible = _discoveryService.FilterConsumedItems(userId, cached);
+        if (!policyChanged && visible.Recommendations.Any(item => string.IsNullOrEmpty(item.PosterPath)))
+        {
+            cached = await _cache.HydratePostersAsync(
+                userId,
+                personal,
+                lease,
+                async (prediction, token) =>
+                {
+                    var hydrated = await _discoveryService.HydratePosterPathsAsync(userId, prediction, posterPolicy, token).ConfigureAwait(false);
+                    if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, token).ConfigureAwait(false)
+                        || !_cache.IsCurrentPrediction(userId, personal, lease, CacheTtl))
+                    {
+                        _cache.InvalidatePrediction(userId, personal, lease);
+                    }
+                    else if (GetConfig()?.SeerrSkipCertificateValidation is { } currentPolicy && currentPolicy != posterPolicy)
+                    {
+                        _cache.BindPosterPolicy(userId, personal, lease, currentPolicy);
+                    }
+
+                    return hydrated;
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        var response = _discoveryService.FilterConsumedItems(userId, cached);
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false))
         {
             _cache.InvalidatePrediction(userId, personal, lease);
             return null;
         }
 
-        return _discoveryService.FilterConsumedItems(userId, cached);
+        response = BindResponsePosterPolicy(userId, personal, lease, response);
+        if (!_cache.IsCurrentPrediction(userId, personal, lease, CacheTtl))
+        {
+            _cache.InvalidatePrediction(userId, personal, lease);
+            return null;
+        }
+
+        return response;
+    }
+
+    private DiscoveryResult BindResponsePosterPolicy(Guid userId, bool personal, TraktCacheService.PredictionLease lease, DiscoveryResult response)
+    {
+        var policy = GetConfig()?.SeerrSkipCertificateValidation;
+        if (policy == lease.PosterPolicy && policy.HasValue)
+        {
+            return response;
+        }
+
+        if (policy is { } currentPolicy)
+        {
+            _cache.BindPosterPolicy(userId, personal, lease, currentPolicy);
+        }
+
+        var detached = response.Clone();
+        foreach (var item in detached.Recommendations)
+        {
+            item.PosterPath = null;
+        }
+
+        return detached;
     }
 
     private async Task<bool> IsCurrentSourceAsync(Guid userId, PluginConfiguration originalConfig, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
@@ -607,6 +760,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
+        var posterPolicy = config.SeerrSkipCertificateValidation;
         try
         {
             var scored = await _discoveryService.ScoreExternalCandidatesAsync(userId, pool, timeout.Token).ConfigureAwait(false);
@@ -622,7 +776,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             }
 
             // The scored ranking is cached per user and never served across users.
-            return _cache.TrySetTrending(userId, scored, pool, CacheTtl) ? scored : null;
+            return _cache.TrySetTrending(userId, scored, pool, CacheTtl, posterPolicy) ? scored : null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
@@ -1065,5 +1219,5 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     // A personal single-flight slot: the shared fetch task plus the cancellation source that represents its
     // validity. Invalidation (switch-off or unlink on a concurrent call) cancels the source, so the surviving
     // fetch sees cancellation and skips its stale cache/backoff write without depending on slot-publish timing.
-    private sealed record PersonalFlight(CancellationTokenSource Cts, Task<PersonalScoredResult?> Task);
+    private sealed record PersonalFlight(CancellationTokenSource Cts, Task<PersonalScoredResult?> Task, string SourceIdentity);
 }

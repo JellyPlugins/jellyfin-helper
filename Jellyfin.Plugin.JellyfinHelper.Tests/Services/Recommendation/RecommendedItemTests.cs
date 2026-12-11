@@ -9,6 +9,37 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation;
 public sealed class RecommendedItemTests
 {
     [Fact]
+    public void EveryCollectionDetachesCandidateStateAndOtherUsersIncludingDowncastMutation()
+    {
+        var first = new RecommendedItem();
+        var second = new RecommendedItem();
+        foreach (var property in typeof(RecommendedItem).GetProperties().Where(property => property.PropertyType.IsGenericType && property.PropertyType.GetGenericTypeDefinition() == typeof(IReadOnlyList<>)))
+        {
+            var element = property.PropertyType.GetGenericArguments()[0];
+            var source = Array.CreateInstance(element, 1);
+            object value = element switch
+            {
+                var type when type == typeof(string) => "original",
+                var type when type == typeof(Guid) => Guid.NewGuid(),
+                _ => .7
+            };
+            source.SetValue(value, 0);
+            property.SetValue(first, source);
+            property.SetValue(second, source);
+            var firstValues = Assert.IsType<Array>(property.GetValue(first), exactMatch: false);
+            object mutation = element switch
+            {
+                var type when type == typeof(string) => "mutated",
+                var type when type == typeof(Guid) => Guid.Empty,
+                _ => 0.0
+            };
+            firstValues.SetValue(mutation, 0);
+            Assert.Equal(value, source.GetValue(0));
+            Assert.Equal(value, Assert.IsType<Array>(property.GetValue(second), exactMatch: false).GetValue(0));
+        }
+    }
+
+    [Fact]
     public void Genres_NullAssignment_CoalescedToEmpty()
     {
         var sut = new RecommendedItem { Genres = null! };
@@ -17,11 +48,12 @@ public sealed class RecommendedItemTests
     }
 
     [Fact]
-    public void Genres_NonNullAssignment_PreservesReference()
+    public void Genres_NonNullAssignment_DetachesReference()
     {
         string[] input = ["Action", "Drama"];
         var sut = new RecommendedItem { Genres = input };
-        Assert.Same(input, sut.Genres);
+        Assert.NotSame(input, sut.Genres);
+        Assert.Equal(input, sut.Genres);
     }
 
     [Fact]
@@ -33,11 +65,11 @@ public sealed class RecommendedItemTests
     }
 
     [Fact]
-    public void PeopleNames_NonNullAssignment_PreservesReference()
+    public void PeopleNames_NonNullAssignment_DetachesReference()
     {
         string[] input = ["Actor One", "Director X"];
         var sut = new RecommendedItem { PeopleNames = input };
-        Assert.Same(input, sut.PeopleNames);
+        Assert.NotSame(input, sut.PeopleNames);
     }
 
     [Fact]
@@ -49,11 +81,11 @@ public sealed class RecommendedItemTests
     }
 
     [Fact]
-    public void Studios_NonNullAssignment_PreservesReference()
+    public void Studios_NonNullAssignment_DetachesReference()
     {
         string[] input = ["A24"];
         var sut = new RecommendedItem { Studios = input };
-        Assert.Same(input, sut.Studios);
+        Assert.NotSame(input, sut.Studios);
     }
 
     [Fact]
@@ -65,11 +97,11 @@ public sealed class RecommendedItemTests
     }
 
     [Fact]
-    public void Tags_NonNullAssignment_PreservesReference()
+    public void Tags_NonNullAssignment_DetachesReference()
     {
         string[] input = ["dark", "noir"];
         var sut = new RecommendedItem { Tags = input };
-        Assert.Same(input, sut.Tags);
+        Assert.NotSame(input, sut.Tags);
     }
 
     [Fact]
@@ -81,11 +113,11 @@ public sealed class RecommendedItemTests
     }
 
     [Fact]
-    public void AudioLanguages_NonNullAssignment_PreservesReference()
+    public void AudioLanguages_NonNullAssignment_DetachesReference()
     {
         string[] input = ["eng", "deu"];
         var sut = new RecommendedItem { AudioLanguages = input };
-        Assert.Same(input, sut.AudioLanguages);
+        Assert.NotSame(input, sut.AudioLanguages);
     }
 
     [Fact]
@@ -97,11 +129,11 @@ public sealed class RecommendedItemTests
     }
 
     [Fact]
-    public void SubtitleLanguages_NonNullAssignment_PreservesReference()
+    public void SubtitleLanguages_NonNullAssignment_DetachesReference()
     {
         string[] input = ["eng"];
         var sut = new RecommendedItem { SubtitleLanguages = input };
-        Assert.Same(input, sut.SubtitleLanguages);
+        Assert.NotSame(input, sut.SubtitleLanguages);
     }
 
     [Fact]
@@ -113,11 +145,11 @@ public sealed class RecommendedItemTests
     }
 
     [Fact]
-    public void BoxSetIds_NonNullAssignment_PreservesReference()
+    public void BoxSetIds_NonNullAssignment_DetachesReference()
     {
         Guid[] input = [Guid.NewGuid(), Guid.NewGuid()];
         var sut = new RecommendedItem { BoxSetIds = input };
-        Assert.Same(input, sut.BoxSetIds);
+        Assert.NotSame(input, sut.BoxSetIds);
     }
 
     [Fact]

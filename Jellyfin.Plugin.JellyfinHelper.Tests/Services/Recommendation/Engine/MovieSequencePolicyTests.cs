@@ -13,6 +13,23 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 public sealed class MovieSequencePolicyTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BackfillTiesUseVerifiedCapturedTitleAliasesWithoutInventingDependencies(bool reverse)
+    {
+        var alias = new Movie { Id = Guid.NewGuid(), ProviderIds = new() { ["Imdb"] = "tt902" } };
+        var canonical = new Movie { Id = Guid.NewGuid(), ProviderIds = new() { ["Tmdb"] = "901" } };
+        var pool = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> { (alias, .8, "alias", "own", null), (canonical, .8, "canonical", "own", null) };
+        if (reverse) pool.Reverse();
+        var identity = new MovieSequencePolicy.SelectionIdentity(_ => 0, item => item.Id == alias.Id ? 902 : 901);
+        var selected = MovieSequencePolicy.Apply([], pool, null, 1, identity, TestContext.Current.CancellationToken);
+        Assert.Equal(canonical.Id, Assert.Single(selected).Item.Id);
+        Assert.Equal(.8, Assert.Single(selected).Score);
+        Assert.False(alias.ProviderIds.ContainsKey("Tmdb"));
+        Assert.All(pool, row => Assert.Equal(.8, row.Score));
+    }
+
     [Fact]
     public void StandaloneMovieCopiesUseOneTitleSlotAndBackfillWithoutDiscardingTheFirstSelectedCopy()
     {

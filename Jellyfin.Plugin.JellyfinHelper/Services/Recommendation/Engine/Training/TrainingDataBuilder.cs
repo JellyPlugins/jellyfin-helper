@@ -19,6 +19,7 @@ using PerUserArtifacts = (
     System.Collections.Generic.IReadOnlyDictionary<string, double> PreferredCountries,
     System.Collections.Generic.HashSet<string> PreferredInheritedTags,
     System.Collections.Generic.IReadOnlyDictionary<string, double> PreferredWriterWeights);
+using RecordedTagSnapshot = (System.Guid ItemId, System.DateTime CapturedAtUtc, System.Collections.Generic.IReadOnlyList<string> Tags);
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
 
@@ -28,6 +29,9 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training
 internal static class TrainingDataBuilder
 {
     private const string SeriesItemType = "Series";
+
+    private static readonly Dictionary<Guid, IReadOnlyList<string>> NoRecordedTagValues = new();
+    private static readonly Dictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)> NoRecordedTagCaptures = new();
 
     /// <summary>
     ///     Builds all training examples from previous results and user profiles.
@@ -165,7 +169,8 @@ internal static class TrainingDataBuilder
             Continuation = libraryItemMetadata?.Continuation ?? CollectionContinuationCatalog.Empty,
             BoxSetProviderIds = libraryItemMetadata?.BoxSetProviderIds,
             AllowedCollectionItems = CollectionItemScope(libraryItemMetadata),
-            Credits = BuildCreditMetadataLookup(previousResults, allProfiles, libraryItemMetadata)
+            Credits = BuildCreditMetadataLookup(previousResults, allProfiles, libraryItemMetadata),
+            RecordedTags = BuildRecordedTags(previousResults, allProfiles)
         };
 
         var examples = new List<TrainingExample>();
@@ -216,7 +221,8 @@ internal static class TrainingDataBuilder
                 profileById,
                 seriesEpisodeCounts,
                 featureMeans,
-                cancellationToken);
+                cancellationToken,
+                lookups.RecordedTags);
 
             if (discoveryExamples.Count > 0)
             {
@@ -448,6 +454,7 @@ internal static class TrainingDataBuilder
         TrainingLookups lookups,
         IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts,
         DateTime predictionTimeUtc,
+        Dictionary<Guid, IReadOnlyList<string>> historicalTags,
         IEnumerable<WatchedItemInfo>? countryRows = null)
     {
         var genres = PreferenceBuilder.BuildGenrePreferenceVector(profile, seriesEpisodeCounts);
@@ -457,12 +464,46 @@ internal static class TrainingDataBuilder
             PreferenceBuilder.BuildGenreExposureAnalysis(genres, profile),
             lookups.CachedPeopleLookup.Count == 0 && profile.PeopleProfile.Count == 0 ? new Dictionary<string, double>() : PreferenceBuilder.BuildPeoplePreferenceWeights(profile, lookups.CachedPeopleLookup, seriesEpisodeCounts),
             TrainingFeatureComputer.BuildStudioPreferenceSetFromCache(profile, [], lookups.ItemStudiosLookup, predictionTimeUtc),
-            TrainingFeatureComputer.BuildTagPreferenceSetFromCache(profile, lookups.ItemTagsLookup),
+            TrainingFeatureComputer.BuildTagPreferenceSetFromCache(profile, historicalTags),
             available.Franchises ? PreferenceBuilder.BuildFranchisePreferenceVector(profile, predictionTimeUtc) : new Dictionary<string, double>(),
             available.Countries ? PreferenceBuilder.BuildProductionCountryPreferenceVector(profile, predictionTimeUtc, countryRows) : new Dictionary<string, double>(),
             available.InheritedTags ? PreferenceBuilder.BuildInheritedTagPreferenceSet(profile) : new HashSet<string>(StringComparer.OrdinalIgnoreCase),
             available.Writers ? PreferenceBuilder.BuildWriterPreferenceWeights(profile, predictionTimeUtc) : new Dictionary<string, double>());
     }
+
+    private static Dictionary<Guid, RecordedTagSnapshot[]> BuildRecordedTags(IReadOnlyList<RecommendationResult> previous, Collection<UserWatchProfile> profiles)
+    {
+        if (!previous.Any(result => result.Recommendations.Any(item => item.Tags.Count > 0))
+            && !profiles.Any(profile => profile.WatchedItems.Any(row => row.Tags.Count > 0 || row.OwnTags is { Count: > 0 } || row.SeriesTags is { Count: > 0 })))
+        {
+            return new();
+        }
+
+        var byUser = new Dictionary<Guid, List<RecordedTagSnapshot>>();
+        foreach (var result in previous)
+        {
+            if (result.GeneratedAt.Kind != DateTimeKind.Utc || result.GeneratedAt <= DateTime.UnixEpoch)
+            {
+                continue;
+            }
+
+            foreach (var item in result.Recommendations)
+            {
+                if (!byUser.TryGetValue(result.UserId, out var captures))
+                {
+                    captures = [];
+                    byUser.Add(result.UserId, captures);
+                }
+
+                captures.Add((item.ItemId, result.GeneratedAt, item.Tags.ToArray()));
+            }
+        }
+
+        return byUser.ToDictionary(pair => pair.Key, pair => pair.Value.OrderByDescending(capture => capture.CapturedAtUtc).ThenBy(capture => capture.ItemId).ToArray());
+    }
+
+    private static Dictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)> HistoricalTagCaptures(TrainingLookups lookups, Guid user, DateTime cutoff)
+        => TrainingHistory.OriginalTagCaptures(lookups.RecordedTags, user, cutoff);
 
     private static Dictionary<Guid, CreditMetadataSnapshot> BuildCreditMetadataLookup(
         IReadOnlyList<RecommendationResult> previous, Collection<UserWatchProfile> profiles, LibraryItemMetadata? library)
@@ -508,17 +549,32 @@ internal static class TrainingDataBuilder
         TrainingContext ctx, Guid userId, DateTime beforeUtc, HashSet<Guid> excluded)
     {
         var predictionTime = DateTimeNormalization.ToUtc(beforeUtc);
+        var source = ctx.AllProfiles.First(profile => profile.UserId == userId);
+        var targetTitles = excluded.Any(id => ctx.Lookups.TmdbIds.GetValueOrDefault(id) > 0)
+            ? ctx.PreviousResults.Where(result => result.UserId == userId).SelectMany(result => result.Recommendations)
+                .Where(item => excluded.Contains(item.ItemId)).Select(item => (ctx.Lookups.TmdbIds.GetValueOrDefault(item.ItemId, item.TmdbId), string.Equals(item.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase))).ToHashSet()
+            : null;
+        var expanded = TrainingHistory.ExpandTargetExclusions(source, excluded, targetTitles, ctx.Lookups.TmdbIds) ?? excluded;
+        excluded = expanded as HashSet<Guid> ?? expanded.ToHashSet();
         var history = ctx.HistoryCache.Get(userId, predictionTime, excluded);
         var profile = history.Profile;
+        var tagCaptures = HistoricalTagCaptures(ctx.Lookups, userId, predictionTime);
+        var historicalTags = tagCaptures.Count == 0 ? NoRecordedTagValues : tagCaptures.ToDictionary(pair => pair.Key, pair => pair.Value.Tags);
+        if (tagCaptures.Count > 0)
+        {
+            profile = TrainingHistory.BeforePlaybackSnapshot(profile, predictionTime, recordedTags: tagCaptures);
+        }
+
         var scoped = HistoricalCollectionRows(ctx, userId, profile, excluded);
-        var artifacts = BuildArtifacts(profile, CollaborativeFilter.BuildCollaborativeMap(profile.UserId, history.Collaborative), ctx.Lookups, ctx.SeriesEpisodeCounts, predictionTime, scoped);
+        var artifacts = BuildArtifacts(profile, CollaborativeFilter.BuildCollaborativeMap(profile.UserId, history.Collaborative), ctx.Lookups, ctx.SeriesEpisodeCounts, predictionTime, historicalTags, scoped);
         var credits = CreditPreferenceProfile.Create(profile, ctx.Lookups.Credits, predictionTime);
         var sets = BuildWatchedContentSets(profile, ctx.Lookups, credits, predictionTime);
         var boxes = BuildWatchedBoxSetCounts(scoped, ctx.Lookups.ItemBoxSetIdsLookup, ctx.Lookups.BoxSetProviderIds);
 
         return (profile, artifacts, new WatchedContentSets(sets.Genre, sets.People, sets.Studio, boxes)
         {
-            ContentFit = ContentFitProfile.Create(profile, ctx.Lookups.ItemTagsLookup.GetValueOrDefault, sourceCache: ctx.Lookups.ContentSources, metadataCutoff: beforeUtc, referenceTimeUtc: predictionTime),
+            ContentFit = ContentFitProfile.Create(profile, sourceCache: ctx.Lookups.ContentSources, metadataCutoff: beforeUtc, referenceTimeUtc: predictionTime, recordedTags: tagCaptures),
+            RecordedTags = tagCaptures,
             CreditPreferences = credits,
             ProducerPreferences = ProducerPreferenceProfile.Create(profile, ctx.Lookups.ItemStudiosLookup, predictionTime),
             TypedPeopleLookup = ctx.Lookups.Credits.ToDictionary(pair => pair.Key, pair => credits.Keys(pair.Value.At(predictionTime))),
@@ -927,7 +983,7 @@ internal static class TrainingDataBuilder
 
         var candidateProducer = lookups.ItemStudiosLookup.TryGetValue(rec.ItemId, out var producers) ? producers : rec.TitleMetadata;
         var candidateStudios = ProducerEvidence.Keys(candidateProducer, predictionTime) ?? [];
-        var candidateTags = lookups.ItemTagsLookup.GetValueOrDefault(rec.ItemId) ?? rec.Tags;
+        var candidateTags = rec.Tags;
         // Context affinity must use the original prediction's tags. The shared
         // library overlay has no acquisition time and cannot establish past themes.
         var candidateCollections = lookups.ItemBoxSetIdsLookup.GetValueOrDefault(rec.ItemId) ?? rec.BoxSetIds;
@@ -998,7 +1054,7 @@ internal static class TrainingDataBuilder
         features.HasProducerMetadata = features.ProducerAffinity.HasValue;
         contentSets.CreditPreferences.Apply(features, candidateCredits, rec.Genres, rec.TitleMetadata, rec.Tags);
 
-        contentSets.ContentFit.Apply(features, rec.Genres, candidateTags, rec.OfficialRating, genrePreferences, rec.TitleMetadata);
+        contentSets.ContentFit.Apply(features, rec.Genres, rec.Tags, rec.OfficialRating, genrePreferences, rec.TitleMetadata?.At(predictionTime));
         features.CollectionContinuationSupport = contentSets.CollectionContinuation.TryGetValue(rec.ItemId, out var continuation) ? continuation : null;
 
         return new TrainingExample
@@ -1311,7 +1367,8 @@ internal static class TrainingDataBuilder
                     history.Content.CreditPreferences,
                     CandidateCredits(seriesId, episodes.Select(episode => episode.SeriesCredits).FirstOrDefault(snapshot => snapshot is not null), ctx.Lookups, DateTimeNormalization.ToUtc(before)),
                     new TrainingFeatureComputer.NeighborInputs(history.Content.WatchedGenreSets, history.Content.WatchedPeopleSets, history.Content.WatchedStudioSets),
-                    history.Content.ProducerPreferences)
+                    history.Content.ProducerPreferences,
+                    history.Content.RecordedTags.TryGetValue(seriesId, out var originalTags) ? originalTags : null)
             });
         return 1;
     }
@@ -1363,7 +1420,10 @@ internal static class TrainingDataBuilder
             studioMatch = organicStudios.Any(preferredStudiosOrganic.Contains);
         }
 
-        if (lookups.ItemTagsLookup.TryGetValue(w.ItemId, out var organicTags) && organicTags.Count > 0)
+        IReadOnlyList<string> organicTags = w.LastPlayedDate.HasValue
+            ? history.Content.RecordedTags.GetValueOrDefault(w.ItemId).Tags ?? []
+            : w.OwnTags ?? w.Tags;
+        if (organicTags.Count > 0)
         {
             tagSimilarity = TrainingFeatureComputer.ComputeTagSimilarityFromCache(organicTags, preferredTagsOrganic);
         }
@@ -1428,15 +1488,15 @@ internal static class TrainingDataBuilder
         features.GenreDominanceRatio = organicDomRatio;
         features.GenreAffinityGap = organicAffGap;
         var organicCredits = CandidateCredits(w.ItemId, w.Credits, lookups, predictionTime);
-        history.Content.CreditPreferences.Apply(features, organicCredits, wGenres, w.TitleMetadata, w.Tags);
+        history.Content.CreditPreferences.Apply(features, organicCredits, wGenres, w.TitleMetadata, organicTags);
         features.ProducerAffinity = history.Content.ProducerPreferences.Affinity(
-            organicProducer, metadataTime, wGenres, w.Tags);
+            organicProducer, metadataTime, wGenres, organicTags);
         features.HasProducerMetadata = features.ProducerAffinity.HasValue;
         features.ContentNearestNeighborScore = TrainingFeatureComputer.ComputeContentNearestNeighborFromCache(
             wGenres, history.Content.CreditPreferences.Keys(organicCredits).ToArray(), organicStudios ?? [], history.Content.WatchedGenreSets, history.Content.WatchedPeopleSets, history.Content.WatchedStudioSets);
 
-        var metadataAtPrediction = w.TitleMetadata is { } metadata && metadata.FetchedAtUtc <= metadataTime ? metadata : null;
-        history.Content.ContentFit.Apply(features, wGenres, organicTags ?? w.Tags, w.OfficialRating, genrePreferences, metadataAtPrediction);
+        var metadataAtPrediction = w.TitleMetadata?.At(metadataTime);
+        history.Content.ContentFit.Apply(features, wGenres, organicTags, w.OfficialRating, genrePreferences, metadataAtPrediction);
         features.CollectionContinuationSupport = history.Content.CollectionContinuation.TryGetValue(w.ItemId, out var continuation) ? continuation : null;
 
         // Organic watches are positives. Favorites without playback get a fixed positive label.
@@ -1646,7 +1706,7 @@ internal static class TrainingDataBuilder
         var negGenres = neg.Genres ?? Array.Empty<string>();
         var negativeProducer = lookups.ItemStudiosLookup.TryGetValue(neg.ItemId, out var negativeProducers) ? negativeProducers : neg.TitleMetadata;
         var negStudios = ProducerEvidence.Keys(negativeProducer, predictionTime) ?? [];
-        var negTags = lookups.ItemTagsLookup.GetValueOrDefault(neg.ItemId) ?? neg.Tags;
+        var negTags = neg.Tags;
         var negStudioMatch = negStudios.Count > 0
                              && negStudios.Any(preferredStudiosNeg.Contains);
         var negTagSimilarity = TrainingFeatureComputer.ComputeTagSimilarityFromCache(negTags, preferredTagsNeg);
@@ -1783,6 +1843,9 @@ internal static class TrainingDataBuilder
         /// <summary>Gets already observed credits, independent of recommendation publication.</summary>
         public Dictionary<Guid, CreditMetadataSnapshot> Credits { get; init; } = [];
 
+        /// <summary>Gets detached original prediction tags and their real publication times, never live-library overlays.</summary>
+        public Dictionary<Guid, RecordedTagSnapshot[]> RecordedTags { get; init; } = [];
+
         /// <summary>Gets bounded build-owned transforms only for rows without time-varying credit or producer metadata.</summary>
         public Dictionary<WatchedItemInfo, CachedContentSets> ContentByRow { get; } = [];
 
@@ -1807,6 +1870,9 @@ internal static class TrainingDataBuilder
     {
         /// <summary>Gets semantic evidence from this historical, self-excluded user view.</summary>
         public ContentFitProfile ContentFit { get; init; } = ContentFitProfile.Empty;
+
+        /// <summary>Gets original tag inputs accepted at this historical boundary, including empty input captures.</summary>
+        public Dictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)> RecordedTags { get; init; } = NoRecordedTagCaptures;
 
         /// <summary>Gets this historical self-excluded user's person identity context.</summary>
         public CreditPreferenceProfile CreditPreferences { get; init; } = CreditPreferenceProfile.Empty;

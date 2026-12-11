@@ -13,6 +13,32 @@ public sealed class TrainingHistoryCacheTests(ITestOutputHelper output)
 {
     private static readonly DateTime Prediction = new(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TypedTargetExclusionRemovesEveryPhysicalCopyButNotOtherNamespaces(bool series)
+    {
+        var user = Guid.NewGuid();
+        var target = Guid.NewGuid();
+        var duplicate = Guid.NewGuid();
+        var independent = Guid.NewGuid();
+        static WatchedItemInfo Row(Guid id, bool tv, int tmdb) => new()
+        {
+            ItemId = id, ItemType = tv ? "Episode" : "Movie", SeriesId = tv ? Guid.NewGuid() : null,
+            TmdbId = tv ? 0 : tmdb, SeriesTmdbId = tv ? tmdb : 0,
+            Played = true, LastPlayedDate = Prediction.AddDays(-1), Genres = ["Drama"], Tags = ["courtroom"]
+        };
+        var source = new UserWatchProfile { UserId = user, WatchedItems = [Row(target, series, 123), Row(duplicate, series, 123), Row(independent, !series, 123), Row(Guid.NewGuid(), series, 0)] };
+        var cache = new TrainingHistoryCache([source], CancellationToken.None);
+        var history = cache.Get(user, Prediction, new HashSet<Guid> { target });
+        Assert.DoesNotContain(history.Profile.WatchedItems, row => row.ItemId == target || row.ItemId == duplicate);
+        Assert.Contains(history.Profile.WatchedItems, row => row.ItemId == independent);
+        Assert.Equal(2, history.Profile.WatchedItems.Count);
+        Assert.DoesNotContain(duplicate, history.Collaborative.UserSets[user]);
+        Assert.Equal(4, cache.Get(user, Prediction, new HashSet<Guid>()).Profile.WatchedItems.Count);
+        Assert.Equal(history.Profile.WatchedItems.Select(row => row.ItemId), TrainingHistory.Before(source, Prediction, new HashSet<Guid> { target }).WatchedItems.Select(row => row.ItemId));
+    }
+
     [Fact]
     public void SameCutoff_ReusesNeighbourInputsAndNormalizesTheInstant()
     {
@@ -261,7 +287,7 @@ public sealed class TrainingHistoryCacheTests(ITestOutputHelper output)
             }
 
             profiles.Add(profile);
-            for (var i = 0; i < 5; i++) result.TrainingContrasts!.Add(new RecommendedItem { ItemId = new Guid(i + 100, (short)(u + 80), 0, new byte[8]), ItemType = "Movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = 0.7 } });
+            for (var i = 0; i < 5; i++) result.TrainingContrasts.Add(new RecommendedItem { ItemId = new Guid(i + 100, (short)(u + 80), 0, new byte[8]), ItemType = "Movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = 0.7 } });
             previous.Add(result);
         }
 

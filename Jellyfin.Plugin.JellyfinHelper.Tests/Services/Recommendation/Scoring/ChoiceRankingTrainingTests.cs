@@ -29,7 +29,14 @@ public sealed class ChoiceRankingTrainingTests
             Features = Features(index % 2 == 0)
         }).ToArray();
         var holdout = Enumerable.Range(0, 48).Select(index => Choice(user, now, acceptance: index >= 24)).ToArray();
+        Assert.All(holdout, row => Assert.True(row.IsPermanentHoldout));
+        var calibrationPartition = holdout.Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        var calibration = Assert.IsType<TrainingExample[]>(LearnedScoringStrategy.CapturePermanentCalibration(fitting, calibrationPartition, now));
+        Assert.Equal(24, calibration.Length);
+        Assert.All(calibration, row => Assert.Equal(0, SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1));
         Assert.True(ensemble.TrainValidated(fitting, holdout, trainNeural: false, TestContext.Current.CancellationToken));
+        var checkpoint = Assert.IsType<LearnedScoringStrategy.FinalCalibrationResult>(ensemble.LearnedStrategy.GetFinalCalibrationResult());
+        Assert.True(double.IsFinite(checkpoint.BestLoss));
         Assert.True(ensemble.LastAdmission!.Accepted);
         Assert.Equal("AcceptedChoiceRanking", ensemble.LastAdmission.Reason);
         Assert.Equal("ChoiceRanking", ensemble.GetDiagnosticsSnapshot().ValidationLevel);
@@ -40,7 +47,8 @@ public sealed class ChoiceRankingTrainingTests
     private static TrainingExample Choice(Guid user, DateTime now, bool acceptance)
     {
         Guid id;
-        do { id = Guid.NewGuid(); } while (((SHA256.HashData(id.ToByteArray())[0] & 1) != 0) != acceptance);
+        do { id = Guid.NewGuid(); } while (!new TrainingExample { Features = new CandidateFeatures(), HasStableObservationId = true, ObservationId = id }.IsPermanentHoldout
+            || (((SHA256.HashData(id.ToByteArray())[0] & 1) != 0) != acceptance));
         var features = Features(chosen: true);
         return new TrainingExample
         {

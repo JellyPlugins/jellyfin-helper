@@ -58,6 +58,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     private readonly Queue<PendingWrite> _retryWrites = new();
     private readonly Dictionary<ReceiptKey, DateTime> _rejectedReceipts = new();
     private readonly Dictionary<ReceiptKey, PredictionReplay> _predictionReplays = new();
+    private readonly Dictionary<ReceiptKey, Receipt> _completionReplays = new();
     private readonly Lock _recoveryInitializationGate = new();
     private readonly Lock _preparedRequestGate = new();
     private readonly HashSet<Guid> _activeRecoveryTickets = [];
@@ -84,6 +85,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     private long _replayPayloadBytes;
     private long _servingRevision;
     private bool _recoveryBlocked;
+    private bool _initialAbsence;
     private Task<bool>? _pendingGeneration;
     private bool _writerRunning;
     private int _pendingObservedWrites;
@@ -587,7 +589,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
-                    _pluginLog.LogWarning(LogSource, "Legacy prepared originals remain retained because their independent storage migration is deferred.", exception, _logger);
+                    _pluginLog.LogWarning(LogSource, $"Legacy prepared originals remain retained because their independent storage migration is deferred (HResult: {exception.HResult}).", null, _logger);
                     break;
                 }
             }
@@ -852,6 +854,12 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             }
 
             _rejectedReceipts[receipt.Key] = RetainedReceiptTime(receipt);
+            if (receipt.Key.Kind == ReceiptKind.ConfirmedWatch)
+            {
+                // Later snapshots cannot reconstruct this exact event; the bounded ledger owns its retry inputs.
+                _completionReplays.TryAdd(receipt.Key, receipt);
+            }
+
             if (receipt.Key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
             {
                 RetainRejectedWatchTime(receipt);
@@ -979,6 +987,22 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         }
 
         PromoteRecoveryTickets(PublishedRecoveryJournals());
+        foreach (var receipt in _completionReplays.Values.ToArray())
+        {
+            if (_writes.Count + _retryWrites.Count >= MaximumPendingWrites || !TryReserveWriteSlot())
+            {
+                break;
+            }
+
+            var title = receipt.Key.Title;
+            var evidence = new Dictionary<(int, string), ConfirmedCompletionEvidence> { [(title.TmdbId, title.MediaType)] = receipt.Completion!.Value };
+            var dates = evidence.ToDictionary(pair => pair.Key, pair => pair.Value.CompletedAtUtc);
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _writes.Enqueue(new PendingWrite(() => MarkDatedWatchedCore(title.User, dates, receipt.Acquired, evidence), true, completion, [receipt], PendingRequestDependencies([receipt])));
+            _completionReplays.Remove(receipt.Key);
+            Interlocked.Increment(ref _pendingObservedWrites);
+            AddPendingActions([receipt]);
+        }
 
         StartWriterIfNeeded();
     }
@@ -1108,7 +1132,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             }
         }
 
-        return RecordActionCore(receipt.Key.Title.User, receipt.Key.Title.TmdbId, receipt.Key.Title.MediaType, receipt.Key.Kind == ReceiptKind.Request, item, generatedAt, new ActionTiming(receipt.Acquired, outcomeAt, receipt.RecoveryTicket?.AdmissionEpoch ?? Guid.Empty, receipt.RecoveryTicket?.AdmissionOrder ?? 0, receipt.Baseline));
+        return RecordActionCore(receipt.Key.Title.User, receipt.Key.Title.TmdbId, receipt.Key.Title.MediaType, receipt.Key.Kind == ReceiptKind.Request, item, generatedAt, new ActionTiming(receipt.Acquired, outcomeAt, receipt.RecoveryTicket?.AdmissionEpoch ?? Guid.Empty, receipt.RecoveryTicket?.AdmissionOrder ?? 0, receipt.Baseline, receipt.RecoveryTicket?.RequestSourceScope is not null));
     }
 
     private DateTime RetainedReceiptTime(Receipt receipt)
@@ -1354,7 +1378,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     }
 
     private bool HasRunnableRetainedWrites()
-        => _retainedPriorityRecovery is not null || _retryWrites.Any(write => !HasUndurableDependency(write))
+        => _retainedPriorityRecovery is not null || _completionReplays.Count > 0 || _retryWrites.Any(write => !HasUndurableDependency(write))
             || PublishedRecoveryJournals().Any(journal => journal.Pending().Any(IsRunnableRecoveryTicket));
 
     private void RetryRetainedWrites(long generation)
@@ -1438,6 +1462,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         }
 
         _rejectedReceipts.Remove(receipt.Key);
+        _completionReplays.Remove(receipt.Key);
         if (receipt.Key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch
             && !_rejectedReceipts.Keys.Any(key => key.Title == receipt.Key.Title && key.Kind is ReceiptKind.Watched or ReceiptKind.DatedWatch or ReceiptKind.ConfirmedWatch)
             && _rejectedWatchTimes.Remove(receipt.Key.Title, out var watchTimes))
@@ -1542,8 +1567,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
     private static bool CoversConfirmedCompletion(Receipt receipt, DiscoveryFeedbackEntry? entry)
         => receipt.Processing?.CompletionProcessed == true || (receipt.Completion is { } completion && entry is not null
-            && ((entry.ObservedCompletionAtUtc == completion.CompletedAtUtc && entry.ObservedCompletionEpoch == completion.Epoch && entry.ObservedCompletionSequence == completion.Sequence)
-                || (entry.HasProvenPostRequestPlayback && entry.CompletionEpoch == completion.Epoch && entry.CompletionSequence <= completion.Sequence)));
+            && entry.ObservedCompletionAtUtc == completion.CompletedAtUtc && entry.ObservedCompletionEpoch == completion.Epoch && entry.ObservedCompletionSequence == completion.Sequence);
 
     private static bool? CoversPredictionReceipt(Receipt receipt, PredictionReplay prediction)
     {
@@ -1916,8 +1940,19 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         mediaType = NormalizeMediaType(mediaType);
         var key = new ReceiptKey(new TitleKey(userId, tmdbId, mediaType), ReceiptKind.Request);
         acquired = FirstRequestTime(key, acquired);
-        var receipt = new Receipt(key, acquired) { Baseline = CompletionHistory?.CaptureCompletionBaseline(userId) };
-        return RunWriteAsync(() => RecordReceiptActionCore(receipt, null, null), [receipt], observed: true, cancellationToken, canAdmit);
+        var receipt = new Receipt(key, acquired);
+        var captured = false;
+        Func<bool> operation = () =>
+        {
+            if (!captured)
+            {
+                captured = true;
+                receipt = receipt with { Baseline = CompletionHistory?.CaptureCompletionBaseline(userId) };
+            }
+
+            return RecordReceiptActionCore(receipt, null, null);
+        };
+        return RunWriteAsync(operation, [receipt], observed: true, cancellationToken, canAdmit);
     }
 
     private DateTime FirstRequestTime(ReceiptKey key, DateTime acquired)
@@ -2084,6 +2119,17 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             var normalizedType = NormalizeMediaType(mediaType);
             var entry = GetOrCreateEntry(userResult, tmdbId, normalizedType);
             var previousRequest = entry.RequestedAtUtc;
+            if (requested && timing.PreserveActiveRequest && previousRequest is { } originalAt && originalAt <= timing.OutcomeAt)
+            {
+                if (!entry.HasConfirmedPrediction)
+                {
+                    UpdateActionPrediction(entry, item, generatedAtUtc, timing, requested);
+                    entry.CardRequestedAtUtc = originalAt;
+                }
+
+                return SaveInternal(data);
+            }
+
             UpdateActionPrediction(entry, item, generatedAtUtc, timing, requested);
             RecordActionTimestamp(entry, requested, timing.OutcomeAt);
             if (requested && entry.RequestedAtUtc != previousRequest)
@@ -2663,19 +2709,24 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     /// </summary>
     private List<DiscoveryFeedbackResult> LoadInternal()
     {
-        if (_memoryCache != null)
+        // Initial absence is provisional: a displaced directory may return
+        // before the first write, so that write must revalidate the original.
+        if (_memoryCache != null && !_initialAbsence)
         {
             return _memoryCache.Select(CloneResult).ToList();
         }
 
+        var observedExistingFile = false;
         try
         {
             var fileInfo = new FileInfo(_filePath);
-            if (fileInfo.Length > MaxRecoveryFileSizeBytes)
+            var fileLength = fileInfo.Length;
+            observedExistingFile = true;
+            if (fileLength > MaxRecoveryFileSizeBytes)
             {
                 _pluginLog.LogWarning(
                     LogSource,
-                    $"Feedback file exceeds the bounded recovery limit ({fileInfo.Length} bytes); preserving it and blocking writes.",
+                    $"Feedback file exceeds the bounded recovery limit ({fileLength} bytes); preserving it and blocking writes.",
                     null,
                     _logger);
                 _recoveryBlocked = true;
@@ -2691,10 +2742,11 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             // A repaired replacement has now been read and validated under the
             // file lock. Compaction and retained writes may proceed again.
             _recoveryBlocked = false;
+            _initialAbsence = false;
 
-            if (fileInfo.Length > _sizeLimit)
+            if (fileLength > _sizeLimit)
             {
-                _pluginLog.LogWarning(LogSource, $"Feedback file exceeds the size limit ({fileInfo.Length} bytes); recovering and compacting valid feedback.", null, _logger);
+                _pluginLog.LogWarning(LogSource, $"Feedback file exceeds the size limit ({fileLength} bytes); recovering and compacting valid feedback.", null, _logger);
                 if (!SaveInternal(recovered))
                 {
                     Volatile.Write(ref _memoryCache, recovered);
@@ -2707,10 +2759,11 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
             return (_memoryCache ?? recovered).Select(CloneResult).ToList();
         }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        catch (Exception ex) when ((ex is FileNotFoundException or DirectoryNotFoundException) && !observedExistingFile && !_recoveryBlocked)
         {
-            // A confirmed absent file is an empty store, unlike an unavailable read.
-            _recoveryBlocked = false;
+            // First-start absence may include a not-yet-created data directory.
+            // After an observed failure, disappearance cannot acknowledge the lost original.
+            _initialAbsence = true;
             Volatile.Write(ref _memoryCache, []);
             return [];
         }
@@ -2718,22 +2771,14 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         {
             _pluginLog.LogWarning(
                 LogSource,
-                $"Could not load discovery feedback from {_filePath}: {ex.Message}",
-                ex,
+                $"Could not load discovery feedback (HResult: {ex.HResult}).",
+                null,
                 _logger);
-            if (ex is JsonException)
-            {
-                TryDeleteFile();
-            }
-            else
-            {
-                // Unknown is not empty. Leave the cache unpublished so retained
-                // writes retry the existing file rather than overwrite other users.
-                throw new IOException("Discovery feedback could not be loaded; its durable state remains unknown.", ex);
-            }
-
-            Volatile.Write(ref _memoryCache, []);
-            return [];
+            // Damaged or unavailable originals may contain unmigrated exclusions
+            // and native outcomes. Only a successful reread can unblock writes.
+            _recoveryBlocked = true;
+            Volatile.Write(ref _memoryCache, null);
+            throw new IOException("Discovery feedback could not be loaded; its durable state remains unknown.", ex);
         }
     }
 
@@ -2807,6 +2852,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             WriteFeedback(_filePath, Encoding.UTF8.GetString(bytes));
 
             // Atomically replace the live cache with the post-eviction copy.
+            _initialAbsence = false;
             Volatile.Write(ref _memoryCache, workingCopy);
             Interlocked.Increment(ref _servingRevision);
             return true;
@@ -2825,8 +2871,8 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
             // Pending receipts separately withhold fitting and retain their retry inputs.
             _pluginLog.LogWarning(
                 LogSource,
-                $"Could not save discovery feedback to {_filePath}: {ex.Message}",
-                ex,
+                $"Could not save discovery feedback (HResult: {ex.HResult}).",
+                null,
                 _logger);
         }
 
@@ -2977,25 +3023,13 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         {
             if (_logger.IsEnabled(LogLevel.Debug))
             {
-                _logger.LogDebug("Unexpected mediaType value '{Value}' normalized to 'movie'.", mediaType.Replace('\r', ' ').Replace('\n', ' ').Replace('\0', ' '));
+                _logger.LogDebug("Unexpected mediaType normalized to 'movie'.");
             }
 
             return "movie";
         }
 
         return normalized;
-    }
-
-    private void TryDeleteFile()
-    {
-        try
-        {
-            File.Delete(_filePath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best effort
-        }
     }
 
     /// <summary>Stops future retry work without blocking already-admitted atomic persistence.</summary>
@@ -3022,7 +3056,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         internal ConfirmedCompletionEvidence? Completion { get; init; }
     }
 
-    private readonly record struct ActionTiming(DateTime PredictionAt, DateTime OutcomeAt, Guid Epoch = default, long Order = 0, CompletionBaseline? Baseline = null);
+    private readonly record struct ActionTiming(DateTime PredictionAt, DateTime OutcomeAt, Guid Epoch = default, long Order = 0, CompletionBaseline? Baseline = null, bool PreserveActiveRequest = false);
 
     private readonly record struct PredictionConfirmation(DateTime Acquired, bool Action, bool Requested, Guid Epoch, long Order);
 

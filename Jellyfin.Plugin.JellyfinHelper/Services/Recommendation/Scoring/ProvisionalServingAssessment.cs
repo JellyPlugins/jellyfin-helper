@@ -35,6 +35,7 @@ internal sealed record ProvisionalServingAssessment(
             && ValidCalibration(MaturityTargetCalibration) && ValidCalibration(AttemptedCalibration) && ValidCalibration(SelectedCalibration)
             && ((FrozenIncumbentMixture is null && FrozenIncumbentCalibration is null)
                 || (FrozenIncumbentMixture is { } mixture && ValidMixture(mixture) && ValidCalibration(FrozenIncumbentCalibration)
+                    && (mixture.Neural <= 0 || FrozenIncumbentCalibration!.NeuralLoss is not null)
                     && FrozenIncumbentCalibration!.Titles == AttemptedCalibration.Titles
                     && FrozenIncumbentCalibration.IncumbentLoss.Equals(AttemptedCalibration.IncumbentLoss)
                     && EqualityComparer<double>.Default.Equals(FrozenIncumbentCalibration.LearnedLoss, AttemptedCalibration.LearnedLoss)

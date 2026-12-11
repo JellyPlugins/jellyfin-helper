@@ -273,12 +273,12 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton(sp => new TrainingObservationIdentityStore(
             Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "training-observation-identities.json"),
             sp.GetRequiredService<IFileSystem>()));
-        serviceCollection.AddSingleton<IRecommendationEngine>(sp => new Engine(
+        serviceCollection.AddSingleton<IRecommendationEngine>(sp => new RecommendationEngine(
             sp.GetRequiredService<IWatchHistoryService>(),
             sp.GetRequiredService<ILibraryManager>(),
             sp.GetRequiredService<IPluginConfigurationService>(),
             sp.GetRequiredService<IPluginLogService>(),
-            sp.GetRequiredService<ILogger<Engine>>(),
+            sp.GetRequiredService<ILogger<RecommendationEngine>>(),
             sp.GetRequiredService<IScoringStrategy>(),
             sp.GetRequiredService<IStrategySelector>(),
             sp.GetRequiredService<IPerUserEnsembleRegistry>(),

@@ -233,5 +233,5 @@ public sealed class LanguageAffinityTests
         Assert.Equal("xyz", WatchHistoryService.NormalizeLanguage("xyz"));
     }
 
-    // ComputeLanguageAffinity Tests (via Engine static method) Note: ComputeLanguageAffinity requires BaseItem.GetMediaStreams() which needs Jellyfin infrastructure.
+    // ComputeLanguageAffinity Tests (via RecommendationEngine static method) Note: ComputeLanguageAffinity requires BaseItem.GetMediaStreams() which needs Jellyfin infrastructure.
 }

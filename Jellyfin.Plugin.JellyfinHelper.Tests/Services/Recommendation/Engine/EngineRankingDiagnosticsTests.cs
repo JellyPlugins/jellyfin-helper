@@ -87,7 +87,12 @@ public sealed class EngineRankingDiagnosticsTests
         var movies = Enumerable.Range(0, count).Select(index => (BaseItem)new Movie
         {
             Id = Guid.NewGuid(), Name = "Candidate " + index, Path = "/media/" + index + ".mkv", Genres = ["Drama"],
-            CommunityRating = index >= EngineConstants.MaximumRankingTraceCandidates ? 10 : 1,
+            CommunityRating = index switch
+            {
+                < EngineConstants.MaximumRankingTraceCandidates => 1,
+                EngineConstants.MaximumRankingTraceCandidates => 10,
+                _ => 9f - ((index - EngineConstants.MaximumRankingTraceCandidates) / (float)count)
+            },
             ProductionYear = 2020, DateCreated = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)
         }).ToArray();
         harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>()))
@@ -100,13 +105,17 @@ public sealed class EngineRankingDiagnosticsTests
         Assert.Equal(count, trace.ScoredCandidateCount);
         Assert.Contains(result.Recommendations, item => item.ItemId == movies[EngineConstants.MaximumRankingTraceCandidates].Id);
         Assert.Equal(result.Recommendations.Select(item => item.ItemId).Order(), trace.Entries.Where(entry => entry.SelectionStage == "Selected").Select(entry => entry.ItemId).Order());
+        var expectedRanks = movies.OrderByDescending(movie => movie.CommunityRating)
+            .ThenBy(movie => movie.Id.ToString("N"), StringComparer.Ordinal)
+            .Select((movie, index) => (movie.Id, Rank: index + 1)).ToDictionary(item => item.Id, item => item.Rank);
         foreach (var selected in result.Recommendations)
         {
             var entry = Assert.Single(trace.Entries, entry => entry.ItemId == selected.ItemId);
             Assert.Equal(strategy.Score(selected.ScoringFeatures!), entry.InitialScore);
             Assert.Equal(selected.Score, Math.Round(entry.InitialScore!.Value, 4));
-            Assert.InRange(entry.InitialRank, 1, count);
+            Assert.Equal(expectedRanks[selected.ItemId], entry.InitialRank);
         }
+        Assert.Equal(1, Assert.Single(trace.Entries, entry => entry.ItemId == movies[EngineConstants.MaximumRankingTraceCandidates].Id).InitialRank);
         if (results == 1) Assert.Equal(1, Assert.Single(trace.Entries, entry => entry.SelectionStage == "Selected").InitialRank);
     }
 }

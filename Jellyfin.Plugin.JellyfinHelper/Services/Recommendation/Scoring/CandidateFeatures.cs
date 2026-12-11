@@ -564,7 +564,7 @@ public sealed class CandidateFeatures
     ///     Gets or sets the collection/BoxSet progression boost (0-1). Rewards items belonging to a collection where the user has watched other entries.
     /// </summary>
     /// <remarks>
-    ///     Live scoring (Engine.ScoreCandidate) pre-computes BoxSet membership counts for all watched items once per user, then performs an O(1) lookup per candidate via the candidate's resolved BoxSet IDs.
+    ///     Live scoring (RecommendationEngine.ScoreCandidate) pre-computes BoxSet membership counts for all watched items once per user, then performs an O(1) lookup per candidate via the candidate's resolved BoxSet IDs.
     /// </remarks>
     public double CollectionProgressionBoost
     {

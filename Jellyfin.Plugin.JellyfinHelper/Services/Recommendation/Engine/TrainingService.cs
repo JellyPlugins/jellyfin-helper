@@ -694,15 +694,7 @@ internal sealed class TrainingService : IDisposable
 
         var canUseLibraryItem = ReplayItemPermission(profilesByUser, libraryItemMetadata);
         var originalPermission = CapturedItemPermission(profilesByUser, libraryItemMetadata, cancellationToken);
-        var canUseCapturedItem = originalPermission;
-        if (ObservationIdentities is not null)
-        {
-            var currentTitles = ReplayTitleKeys(libraryItemMetadata, cancellationToken);
-            canUseCapturedItem = (user, item, observation) => originalPermission?.Invoke(user, item, observation) == true
-                || ObservationIdentities.Matches(user, item, observation, currentTitles?.TryGetValue(item, out var title) == true
-                    ? TrainingExample.CreateProviderObservationId(user, title.TmdbId, title.MediaType)
-                    : TrainingExample.CreateLibraryObservationId(user, item));
-        }
+        var canUseCapturedItem = RetainedCapturedPermission(originalPermission, libraryItemMetadata, cancellationToken);
 
         var eligible = libraryItemMetadata?.AllowedItemIds is not null && libraryItemMetadata.Value.AllowedTitleKeys is not null
             ? ChoiceHistory.CaptureEligibleReplayTitles(examples, activeUserIds, canUseLibraryItem!, canUseCapturedItem ?? ((user, item, observation) => observation == TrainingExample.CreateLibraryObservationId(user, item)), cancellationToken)
@@ -715,6 +707,40 @@ internal sealed class TrainingService : IDisposable
         }
 
         return examples;
+    }
+
+    private Func<Guid, Guid, Guid, bool>? RetainedCapturedPermission(Func<Guid, Guid, Guid, bool>? originalPermission, LibraryItemMetadata? metadata, CancellationToken cancellationToken)
+    {
+        if (ObservationIdentities is null)
+        {
+            return originalPermission;
+        }
+
+        var currentTitles = ReplayTitleKeys(metadata, cancellationToken);
+        return (user, item, observation) => CanUseRetainedCapture(user, item, observation, currentTitles, metadata, originalPermission);
+    }
+
+    private bool CanUseRetainedCapture(Guid user, Guid item, Guid observation, IReadOnlyDictionary<Guid, (int TmdbId, string MediaType)>? currentTitles, LibraryItemMetadata? metadata, Func<Guid, Guid, Guid, bool>? originalPermission)
+    {
+        var currentAlias = TrainingExample.CreateLibraryObservationId(user, item);
+        if (currentTitles is not null && currentTitles.TryGetValue(item, out var title))
+        {
+            if (title.TmdbId <= 0 || title.MediaType is not ("movie" or "tv") || metadata?.ExcludedTitleKeys?.Contains(title) == true)
+            {
+                return false;
+            }
+
+            currentAlias = TrainingExample.CreateProviderObservationId(user, title.TmdbId, title.MediaType);
+        }
+
+        // Transient provider absence cannot bypass typed exclusion or separate physical access.
+        if (metadata?.ExcludedTitleKeys?.Any(excluded => ObservationIdentities!.Matches(
+            user, item, TrainingExample.CreateProviderObservationId(user, excluded.TmdbId, excluded.MediaType), currentAlias)) == true)
+        {
+            return false;
+        }
+
+        return originalPermission?.Invoke(user, item, observation) == true || ObservationIdentities!.Matches(user, item, observation, currentAlias);
     }
 
     private static Func<Guid, Guid, bool>? ReplayItemPermission(Dictionary<Guid, UserWatchProfile> profiles, LibraryItemMetadata? metadata)
@@ -905,7 +931,22 @@ internal sealed class TrainingService : IDisposable
             _ => false
         };
 
-        if (trained)
+        if (trained && strategy is EnsembleScoringStrategy validated)
+        {
+            // The assessment is already measured and reserved; logging must not examine another holdout row.
+            var assessment = validated.LastAdmission;
+            _pluginLog.LogInfo(
+                LogSource,
+                $"Strategy '{strategy.Name}' training completed (validated assessment) - " +
+                $"reason: {assessment?.Reason ?? "Unavailable"}, " +
+                $"calibration titles: {assessment?.Evidence.CalibrationTitles ?? 0}, " +
+                $"acceptance titles: {assessment?.Evidence.AcceptanceTitles ?? 0}, " +
+                $"candidate loss: {assessment?.Utility.CandidateLoss}, " +
+                $"calibration-only loss: {assessment?.ProvisionalServing?.SelectedCalibration.MixtureLoss} " +
+                $"(trained on {trainSplit.Count} examples).",
+                _logger);
+        }
+        else if (trained)
         {
             // Compute ranking metrics on the held-out set for honest generalization assessment.
             // When no held-out split is available (small dataset), fall back to training-set metrics.
@@ -1007,7 +1048,7 @@ internal sealed class TrainingService : IDisposable
             1,
             oldExamples.Count);
 
-        var sampledOld = SelectReplayExamples(oldExamples, sampleCount, Engine.ComputeStableSeed(Guid.Empty, batchSeed));
+        var sampledOld = SelectReplayExamples(oldExamples, sampleCount, RecommendationEngine.ComputeStableSeed(Guid.Empty, batchSeed));
         var combined = new List<TrainingExample>(newExamples.Count + sampleCount);
         combined.AddRange(newExamples);
         combined.AddRange(sampledOld);

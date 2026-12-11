@@ -18,6 +18,16 @@ public sealed class PluginDataManifestTests : IDisposable
     [InlineData("title-metadata-v1.tmp", true)]
     [InlineData("title-metadata-v1.{N}.tmp", true)]
     [InlineData("title-metadata-v1.json.{N}.tmp", true)]
+    [InlineData("confirmed-completions-v2.json", true)]
+    [InlineData("confirmed-completions-v2.json.tmp", true)]
+    [InlineData("confirmed-completions-v2.json.{N}.tmp", true)]
+    [InlineData("confirmed-completions-v2.tmp", true)]
+    [InlineData("confirmed-completions-v2.{N}.tmp", true)]
+    [InlineData("confirmed-completions-v2.json.invalid.tmp", false)]
+    [InlineData("confirmed-completions-v2.json.{D}.tmp", false)]
+    [InlineData("confirmed-completions-v2.json.user-export.json", false)]
+    [InlineData("confirmed-completions-v2-foreign.json", false)]
+    [InlineData("confirmed-completions-v3.json", false)]
     [InlineData("ml_weights_{N}.json", true)]
     [InlineData("ensemble_state_{N}.json.accepted-model.json", true)]
     [InlineData("ensemble_state_{N}.json.accepted-model.json.history.1.json", true)]
@@ -68,6 +78,7 @@ public sealed class PluginDataManifestTests : IDisposable
     public void SharedDataOwnershipRejectsForeignKeysMediaAndRelativeOrSiblingPaths()
     {
         Assert.True(PluginDataManifest.IsOwnedDataPath(Path.Join(_root, "title-metadata-v1.json"), _root));
+        Assert.True(PluginDataManifest.IsOwnedDataPath(Path.Join(_root, "confirmed-completions-v2.json"), _root));
         Assert.True(PluginDataManifest.IsOwnedDataPath(Path.Join(_root, "jellyfin-helper-feedback-recovery", ".admission-order"), _root));
         Assert.False(PluginDataManifest.IsOwnedDataPath(Path.Join(_root, "keys", Name("key-{D}.xml")), _root));
         Assert.False(PluginDataManifest.IsOwnedDataPath(Path.Join(_root, "movie.mkv"), _root));

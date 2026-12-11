@@ -16,6 +16,88 @@ public sealed class ExternalCandidateFeatureBuilderExtendedTests
     private const string ActionGenre = "Action";
 
     [Fact]
+    public void FranchisePreferencesUseTheCapturedServingDecayClock()
+    {
+        var reference = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var profile = new UserWatchProfile { WatchedItems = [
+            new() { ItemId = Guid.NewGuid(), Played = true, LastPlayedDate = reference, TmdbCollectionId = 1 },
+            new() { ItemId = Guid.NewGuid(), Played = true, IsFavorite = true, LastPlayedDate = reference.AddDays(-100), TmdbCollectionId = 2 }
+        ] };
+        var expected = PreferenceBuilder.BuildFranchisePreferenceVector(profile, reference);
+        Assert.Equal(expected.OrderBy(pair => pair.Key), ExternalCandidateFeatureBuilder.PrepareUserContext(profile, reference).Franchises.OrderBy(pair => pair.Key));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RawKeywordAndGenreProjectionsRequireTheirOwnTransportFields(bool witnessed)
+    {
+        var reference = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
+        var profile = new UserWatchProfile();
+        var metadata = new TitleMetadataSnapshot { TmdbId = 73, FetchedAtUtc = reference.AddSeconds(1), ObservationScope = "scope", Keywords = ["theme"], GenreIds = [28] };
+        var receipt = metadata with { Keywords = witnessed ? metadata.Keywords : null, GenreIds = witnessed ? metadata.GenreIds : null };
+        var genres = new Dictionary<string, double> { [ActionGenre] = 1 };
+        var context = new ExternalCandidateFeatureBuilder.Context
+        {
+            ReferenceTimeUtc = reference, MetadataObservedThroughUtc = reference.AddSeconds(2), MetadataObservationScope = "scope",
+            MetadataAtReference = new Dictionary<(int, string), TitleMetadataSnapshot?> { [(73, "movie")] = null },
+            MetadataAcquisitions = new HashSet<TitleMetadataSnapshot> { receipt },
+            GenrePreferences = genres, PreferredPeople = [], GenreExposure = PreferenceBuilder.BuildGenreExposureAnalysis(genres, profile),
+            User = ExternalCandidateFeatureBuilder.PrepareUserContext(profile, reference) with { Tags = new(StringComparer.OrdinalIgnoreCase) { "theme" } }
+        };
+        var candidate = new TmdbDiscoverItem { Id = 73, TitleMetadata = metadata, KnownKeywords = ["theme"] };
+        candidate.ProjectGenreIds([28]);
+        var features = ExternalCandidateFeatureBuilder.Build(candidate, context);
+        Assert.Equal(witnessed, features.HasGenreEvidence);
+        Assert.Equal(witnessed, features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
+        Assert.Equal(witnessed ? 1 : 0, features.TagSimilarity);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OmittedAndWitnessedEmptyKeywordsRemainDistinctDespiteAnUnwitnessedCacheProjection(bool observedEmpty)
+    {
+        var reference = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
+        var profile = new UserWatchProfile();
+        var initial = new TitleMetadataSnapshot { TmdbId = 73, FetchedAtUtc = reference.AddMinutes(-1), Keywords = observedEmpty ? [] : null };
+        var candidate = new TmdbDiscoverItem { Id = 73, KnownKeywords = ["future"], TitleMetadata = initial with { FetchedAtUtc = reference.AddSeconds(1), Keywords = ["future"] } };
+        var context = new ExternalCandidateFeatureBuilder.Context
+        {
+            ReferenceTimeUtc = reference, MetadataAtReference = new Dictionary<(int, string), TitleMetadataSnapshot?> { [(73, "movie")] = initial },
+            GenrePreferences = [], PreferredPeople = [], GenreExposure = PreferenceBuilder.BuildGenreExposureAnalysis([], profile),
+            User = ExternalCandidateFeatureBuilder.PrepareUserContext(profile, reference) with { Tags = new(StringComparer.OrdinalIgnoreCase) { "future" } }
+        };
+        var features = ExternalCandidateFeatureBuilder.Build(candidate, context);
+        Assert.Equal(observedEmpty, features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
+        Assert.Equal(0, features.TagSimilarity);
+    }
+
+    [Fact]
+    public void IndependentSupplierGenresAndTagsSurviveRejectedMetadataProjections()
+    {
+        var reference = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
+        var profile = new UserWatchProfile();
+        var candidate = new TmdbDiscoverItem { Id = 73, GenreIds = [28], SourceGenres = ["Action"], KnownKeywords = ["supplier"] };
+        ExternalCandidateFeatureBuilder.CaptureSupplierInputs(candidate);
+        candidate.ProjectGenreIds([16]);
+        candidate.ProjectSourceGenres(["Animation"]);
+        candidate.KnownKeywords = ["future"];
+        candidate.TitleMetadata = new() { TmdbId = 73, FetchedAtUtc = reference.AddSeconds(1), GenreIds = [16], Keywords = ["future"] };
+        var genres = new Dictionary<string, double> { [ActionGenre] = 1 };
+        var context = new ExternalCandidateFeatureBuilder.Context
+        {
+            ReferenceTimeUtc = reference, MetadataAtReference = new Dictionary<(int, string), TitleMetadataSnapshot?> { [(73, "movie")] = null },
+            GenrePreferences = genres, PreferredPeople = [], GenreExposure = PreferenceBuilder.BuildGenreExposureAnalysis(genres, profile),
+            User = ExternalCandidateFeatureBuilder.PrepareUserContext(profile, reference) with { Tags = new(StringComparer.OrdinalIgnoreCase) { "supplier" } }
+        };
+        var features = ExternalCandidateFeatureBuilder.Build(candidate, context);
+        Assert.Equal(1, features.GenreCount);
+        Assert.Equal(1, features.GenreSimilarity);
+        Assert.Equal(1, features.TagSimilarity);
+    }
+
+    [Fact]
     public void PartialSamePassEnrichmentCannotExpirePinnedProducerEvidenceOrAdmitAnUnwitnessedFutureCompany()
     {
         var reference = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);

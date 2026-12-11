@@ -27,7 +27,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// <summary>
 ///     Coverage for the live-library metadata pipeline (BuildLibraryItemMetadata /
 ///     AddLibraryItemMetadata, driven by TrainStrategy) and the GetEnsembleDiagnostics accessor on the
-///     recommendation Engine.
+///     RecommendationEngine.
 /// </summary>
 public sealed class EngineLibraryMetadataTests : IDisposable
 {
@@ -113,7 +113,7 @@ public sealed class EngineLibraryMetadataTests : IDisposable
         var movie = new Movie { Id = Guid.NewGuid(), Path = "/synthetic/credits.mkv" };
         Exception failure = cancelled ? new OperationCanceledException() : new IOException("credit source unavailable");
         harness.LibraryManager.Setup(manager => manager.GetPeople(movie)).Throws(failure);
-        var capture = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("BuildTrainingLibraryMetadata", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var capture = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("BuildTrainingLibraryMetadata", BindingFlags.Instance | BindingFlags.NonPublic)!;
         if (cancelled)
         {
             Assert.IsType<OperationCanceledException>(Assert.Throws<TargetInvocationException>(() => capture.Invoke(engine, [new BaseItem[] { movie }, Array.Empty<BaseItem>()])).InnerException);
@@ -167,7 +167,7 @@ public sealed class EngineLibraryMetadataTests : IDisposable
             new RecommendationResult { UserId = control, Cohort = "control", Recommendations = new Collection<RecommendedItem>(hidden.Select(id => new RecommendedItem { ItemId = id }).ToList()) },
             new RecommendationResult { UserId = high, Cohort = "explore-high", Recommendations = new Collection<RecommendedItem>(visible.Select(id => new RecommendedItem { ItemId = id }).ToList()) }
         };
-        typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("ApplyGlobalCohortFeedback", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [previous]);
+        typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("ApplyGlobalCohortFeedback", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [previous]);
         Assert.Equal(0, global.SigmoidMidpointOffset);
         using var unscoped = new EnsembleScoringStrategy();
         unscoped.ApplyCohortFeedback(previous, new Dictionary<Guid, HashSet<Guid>> { [control] = [], [high] = visible.ToHashSet() });
@@ -202,6 +202,15 @@ public sealed class EngineLibraryMetadataTests : IDisposable
         var all = new BaseItem[] { chosen, unseen, excluded, duplicate, excludedCopy };
         harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? all : []);
         var user = Guid.NewGuid();
+        // This fitting-scope fixture must not randomly become an admission holdout.
+        foreach (var item in new[] { chosen, unseen })
+        {
+            while (new TrainingExample { UserId = user, Features = new CandidateFeatures(), ObservationId = TrainingExample.CreateLibraryObservationId(user, item.Id), HasStableObservationId = true }.IsPermanentHoldout)
+            {
+                item.Id = Guid.NewGuid();
+            }
+        }
+
         var now = DateTime.UtcNow;
         var chosenId = TrainingExample.CreateLibraryObservationId(user, chosen.Id);
         var unseenId = TrainingExample.CreateLibraryObservationId(user, unseen.Id);
@@ -240,11 +249,27 @@ public sealed class EngineLibraryMetadataTests : IDisposable
             TrainingContrasts = [new RecommendedItem { ItemId = excludedCopy.Id, ItemType = "Movie", TmdbId = 800, ScoringFeatures = features.Copy() }]
         };
         engine.TrainStrategy([previous], cancellationToken: TestContext.Current.CancellationToken);
+        harness.PluginLog.Verify(log => log.LogInfo("Recommendations", It.Is<string>(message => message.Contains("2 discovery", StringComparison.Ordinal)), It.IsAny<Microsoft.Extensions.Logging.ILogger>()), Times.Once);
         // Legacy playback has no completion or utility certificate. Its fitting-only
-        // replay must still enforce scope without manufacturing admission evidence.
+        // view must enforce current scope while preserving dormant original comparisons.
         var organic = savedChoice.Copy();
         organic.FittingOpportunity = null;
-        var retained = replay.Merge([organic], new HashSet<Guid> { user }, now);
+        var dormant = replay.Merge([organic], new HashSet<Guid> { user }, now);
+        Assert.Equal(4, Assert.Single(dormant, row => row.FittingOpportunity is not null).FittingOpportunity!.Alternatives.Length);
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var scope = engine.GetType().GetMethod("GetCandidateLibraryScope", flags)!.Invoke(engine, null);
+        var loadArguments = new object?[] { scope, null, null };
+        engine.GetType().GetMethods(flags).Single(method => method.Name == "LoadCandidateItems" && method.GetParameters().Length == 3).Invoke(engine, loadArguments);
+        var movies = Assert.IsType<IReadOnlyList<BaseItem>>(loadArguments[1], exactMatch: false);
+        var series = Assert.IsType<IReadOnlyList<BaseItem>>(loadArguments[2], exactMatch: false);
+        var metadata = engine.BuildTrainingLibraryMetadata(movies, series);
+        var scoped = Assert.IsType<LibraryItemMetadata>(engine.GetType().GetMethod("ScopeTrainingLibraryMetadata", flags)!.Invoke(engine, [metadata, movies.Concat(series).ToArray(), scope, TestContext.Current.CancellationToken]));
+        Assert.Contains(duplicate.Id, scoped.AllowedItemIds!);
+        Assert.DoesNotContain((800, "movie"), scoped.ExcludedTitleKeys!);
+        Assert.Contains((700, "movie"), scoped.ExcludedTitleKeys!);
+        var training = Assert.IsType<TrainingService>(engine.GetType().GetField("_trainingService", flags)!.GetValue(engine));
+        var batch = typeof(TrainingService).GetMethod("BuildTrainingExamples", flags)!.Invoke(training, [harness.PerUserRegistry.Object.GlobalEnsemble, new[] { previous }, null, null, scoped, TestContext.Current.CancellationToken, harness.PerUserRegistry.Object])!;
+        var retained = Assert.IsType<IReadOnlyList<TrainingExample>>(batch.GetType().GetProperty("Examples")!.GetValue(batch), exactMatch: false);
         var retainedOpportunity = Assert.Single(retained, row => row.FittingOpportunity is not null);
         var choice = retainedOpportunity.FittingOpportunity!;
         Assert.Equal(unseenId, Assert.Single(choice.Alternatives).ObservationId);
@@ -254,12 +279,19 @@ public sealed class EngineLibraryMetadataTests : IDisposable
             Assert.False(row.HasRecommendationUtilityProof);
             Assert.Equal(0, row.ChoiceProofVersion);
             Assert.Equal(0, row.CompletionProofVersion);
-            Assert.Null(row.OutcomeAtUtc);
         });
-        Assert.All(retained.Where(row => row.IsObserved), row =>
+        Assert.All(retained.Where(row => !row.Features.IsExternalCandidate), row => Assert.Null(row.OutcomeAtUtc));
+        Assert.All(retained.Where(row => row.IsObserved && !row.Features.IsExternalCandidate), row =>
         {
             Assert.True(row.HasUnknownOutcomeAge);
             Assert.InRange(row.ComputeTemporalWeight(now), .25, .5);
+        });
+        var requests = retained.Where(row => row.Features.IsExternalCandidate).ToArray();
+        Assert.Equal(new[] { TrainingExample.CreateProviderObservationId(user, 700, "tv"), TrainingExample.CreateProviderObservationId(user, 800, "movie") }.Order(), requests.Select(row => row.ObservationId).Order());
+        Assert.All(requests, row =>
+        {
+            Assert.Equal(now.AddDays(-1), row.OutcomeAtUtc);
+            Assert.False(row.HasUnknownOutcomeAge);
         });
         var fittingContrast = Assert.Single(retained, row => row.IsContrastSample);
         Assert.False(fittingContrast.IsObserved);
@@ -267,10 +299,9 @@ public sealed class EngineLibraryMetadataTests : IDisposable
         Assert.Equal(now.AddDays(-3), retainedOpportunity.PredictionAtUtc);
         Assert.Equal(now.AddDays(-3), retainedOpportunity.GeneratedAtUtc);
         Assert.Equal(.9, choice.ChosenFeatures.GenreSimilarity);
-        Assert.Equal(4, savedChoice.FittingOpportunity!.Alternatives.Length);
-        harness.PluginLog.Verify(log => log.LogInfo("Recommendations", It.Is<string>(message => message.Contains("2 discovery", StringComparison.Ordinal)), It.IsAny<Microsoft.Extensions.Logging.ILogger>()), Times.Once);
+        Assert.Equal(4, savedChoice.FittingOpportunity.Alternatives.Length);
         var retainedPrediction = Assert.Single(previous.Recommendations);
-        Assert.Single(previous.TrainingContrasts!);
+        Assert.Single(previous.TrainingContrasts);
         Assert.Equal(.9, retainedPrediction.ScoringFeatures!.GenreSimilarity);
         Assert.Equal(now.AddDays(-3), previous.GeneratedAt);
     }
@@ -494,7 +525,10 @@ public sealed class EngineLibraryMetadataTests : IDisposable
         var examples = TrainingDataBuilder.BuildExamples([previous], profiles, null, null, null, (metadata, null), TestContext.Current.CancellationToken).Examples;
         var features = Assert.Single(examples, example => example.Features.GenreCount == 2).Features;
         Assert.False(features.StudioMatch);
-        Assert.Equal(0, features.TagSimilarity);
+        // Confirmed current emptiness must not rewrite original historical tags.
+        Assert.Equal(1, features.TagSimilarity);
+        Assert.Equal("old tag", Assert.Single(previous.Recommendations[0].Tags));
+        Assert.Empty(metadata.Tags[watched.Id]);
         Assert.Equal(failure == "none" ? 0 : 0.3, features.CollectionProgressionBoost);
     }
 

@@ -9,6 +9,7 @@ internal static class SupersededModelSchema
 {
     private const string VersionField = "Version";
     private const string NeuralField = "Neural";
+    private const string LearnedField = "Learned";
     private const int PreviousFeatureCount = 38;
     private const int PreviousHidden1Size = 76;
 
@@ -17,18 +18,21 @@ internal static class SupersededModelSchema
     /// <param name="root">The original JSON, including field-presence and duplicate checks.</param>
     /// <returns>Whether this is a complete, unambiguous known legacy file.</returns>
     internal static bool IsIntactLearnedFile(LearnedScoringStrategy.WeightsData data, JsonElement root)
-        => HasUniqueFields(root) && HasFields(root, VersionField, "Weights", "Bias", "TrainingGeneration") && IntactLearned(data);
+        => HasUniqueFields(root) && HasKnownParameterFields<LearnedScoringStrategy.WeightsData>(root)
+            && HasFields(root, VersionField, "Weights", "Bias", "TrainingGeneration") && IntactLearned(data);
 
     internal static bool IsIntact(AcceptedModelBundle bundle, JsonElement root)
-        => HasUniqueFields(root) && HasFields(root, VersionField, "IsProvisional", "Revision", "TrainedAtUtc", "Learned", NeuralField, "Mixture", "AlphaCap", "NeuralCap", "AcceptanceObservationIds", "AcceptanceLedgerRequired", "State", "Retired")
+        => HasUniqueFields(root) && HasFields(root, VersionField, "IsProvisional", "Revision", "TrainedAtUtc", LearnedField, NeuralField, "Mixture", "AlphaCap", "NeuralCap", "AcceptanceObservationIds", "AcceptanceLedgerRequired", "State", "Retired")
             && !bundle.Retired && bundle.Revision < long.MaxValue
-            && HasFields(root.GetProperty("Mixture"), "Learned", NeuralField)
+            && HasFields(root.GetProperty("Mixture"), LearnedField, NeuralField)
             && HasFields(root.GetProperty("State"), "SchemaVersion", "Alpha", "NeuralBeta", "QualityGateFrozen", "ObservedTrainingIds", "TrainingExampleCount", "MetricsHistory")
             && bundle.State.ObservedTrainingIds is { } ids && ids.All(id => id != Guid.Empty)
             && ids.Distinct().Count() == ids.Length && bundle.State.TrainingExampleCount == ids.Length && ids.Length <= EnsembleScoringStrategy.MaxTrackedObservations
-            && HasFields(root.GetProperty("Learned"), VersionField, "Weights", "Bias", "TrainingGeneration")
+            && HasFields(root.GetProperty(LearnedField), VersionField, "Weights", "Bias", "TrainingGeneration")
+            && HasKnownParameterFields<LearnedScoringStrategy.WeightsData>(root.GetProperty(LearnedField))
             && IntactLearned(bundle.Learned)
             && (bundle.Neural is null || (HasFields(root.GetProperty(NeuralField), VersionField, "WeightsIH", "BiasH1", "WeightsH1H2", "BiasH2", "WeightsH2H3", "BiasH3", "WeightsH3H4", "BiasH4", "WeightsH4O", "BiasOutput", "TrainingGeneration")
+                && HasKnownParameterFields<NeuralScoringStrategy.NeuralWeightsData>(root.GetProperty(NeuralField))
                 && IntactNeural(bundle.Neural) && IntactOptimizerFields(root.GetProperty(NeuralField))))
             && (!bundle.IsProvisional || HasFields(root, "CalibrationLoss", "CalibrationTitleCount", "OperatingInputDigest", "Utility"))
             && (!bundle.IsProvisional || (bundle.OperatingInputDigest is { Length: 64 } digest && digest.All(Uri.IsHexDigit)));
@@ -63,6 +67,12 @@ internal static class SupersededModelSchema
             && (data.TrainingState is null || data.TrainingState.Valid(PreviousFeatureCount, PreviousHidden1Size));
 
     private static bool FiniteArray(double[]? values, int length) => values is not null && values.Length == length && values.All(double.IsFinite);
+
+    private static bool HasKnownParameterFields<T>(JsonElement element)
+    {
+        var supported = typeof(T).GetProperties().Select(property => property.Name).ToHashSet(StringComparer.Ordinal);
+        return element.ValueKind == JsonValueKind.Object && element.EnumerateObject().All(property => supported.Contains(property.Name));
+    }
 
     private static bool IntactOptimizerFields(JsonElement neural)
         => !neural.TryGetProperty("TrainingState", out var state) || state.ValueKind == JsonValueKind.Null

@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
@@ -83,6 +84,177 @@ public sealed class EnsembleAdmissionEvaluatorTests
             HasStableObservationId = true, IsObserved = true, GeneratedAtUtc = ReferenceTime, PredictionAtUtc = ReferenceTime,
             HasUnknownOutcomeAge = true
         }).ToArray();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ManagedCalibrationReceiptFiltersUnknownAgeBeforeTheBoundedBlockAndStabilizes(bool includeKnown)
+    {
+        var now = DateTime.UtcNow;
+        var candidates = Examples(10000, 970).Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0)
+            .OrderBy(row => row.ObservationId).Take(EnsembleAdmissionEvaluator.MaximumEvaluationTitles + 80)
+            .Select((row, index) => CalibrationReceiptObservation(row, index, includeKnown, now)).ToArray();
+        Assert.Equal(EnsembleAdmissionEvaluator.MaximumEvaluationTitles + 80, candidates.Length);
+        var fitting = UnknownAgePreferences(160, 990);
+        foreach (var row in fitting)
+        {
+            row.GeneratedAtUtc = now.AddDays(-1);
+            row.PredictionAtUtc = now.AddDays(-2);
+            row.Label = .85;
+            row.Features.CombinedCriticScore = .85;
+            row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        }
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1));
+        Assert.True(ensemble.TrainValidated(fitting, candidates, false, TestContext.Current.CancellationToken));
+        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.Null(ensemble.LastAdmission.Utility.CandidateLoss);
+        Assert.Empty(ensemble.LastAdmission.ExaminedObservationIds);
+        Assert.Equal(includeKnown ? 80 : 0, ensemble.LastAdmission.Evidence.CalibrationTitles);
+        var selected = ensemble.LastAdmission.Candidate;
+        ensemble.TrainValidated(fitting, candidates, false, TestContext.Current.CancellationToken);
+        Assert.Equal(includeKnown ? 80 : 0, ensemble.LastAdmission.Evidence.CalibrationTitles);
+        Assert.Equal(selected, ensemble.LastAdmission.Candidate);
+        Assert.False(ensemble.LastAdmission.Accepted);
+        Assert.Empty(ensemble.LastAdmission.ExaminedObservationIds);
+        Assert.All(fitting, row => Assert.True(row.HasUnknownOutcomeAge));
+        Assert.All(candidates, row => Assert.Equal(.85, row.Label));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectedSourceSafetyReceiptRoundTripsWithExactNestedValueEquality(bool incumbentRegression)
+    {
+        var measured = RefreshCalibration() with
+        {
+            SupportedDomains = RefreshCalibration().SupportedDomains.Select(row => row with
+            {
+                CandidateLoss = .2, HeuristicLoss = incumbentRegression ? .3 : .1,
+                IncumbentLoss = incumbentRegression ? .1 : .3
+            }).ToArray()
+        };
+        Assert.True(measured.HasValidDomainEvidence());
+        Assert.False(measured.RankingSafe);
+        var original = RefreshDecision(measured) with { ExaminedObservationIds = [Id(1)], FeatureDerivationVersion = 4 };
+        var clone = JsonSerializer.Deserialize<AdmissionDecision>(JsonSerializer.Serialize(original))!;
+        Assert.False(clone.Accepted);
+        Assert.False(clone.ProvisionalServing!.SelectedCalibration.RankingSafe);
+        Assert.Equal(measured.SupportedDomains, clone.ProvisionalServing.SelectedCalibration.SupportedDomains);
+        Assert.Equal(original, clone);
+        Assert.True(original == clone);
+        Assert.Equal(original.GetHashCode(), clone.GetHashCode());
+        Assert.Equal(measured, measured with { RankingSafe = false });
+        Assert.Equal(measured.GetHashCode(), (measured with { RankingSafe = false }).GetHashCode());
+        var changed = measured with { SupportedDomains = measured.SupportedDomains.Select(row => row with { CandidateLoss = Math.BitIncrement(row.CandidateLoss) }).ToArray() };
+        Assert.NotEqual(measured, changed);
+        Assert.NotEqual(original, RefreshDecision(changed) with { ExaminedObservationIds = [Id(1)], FeatureDerivationVersion = 4 });
+    }
+
+    [Theory]
+    [InlineData(false, 0, double.NaN)]
+    [InlineData(false, 12, double.NaN)]
+    [InlineData(true, 0, double.NaN)]
+    [InlineData(true, 12, double.NaN)]
+    [InlineData(false, 0, double.PositiveInfinity)]
+    [InlineData(false, 12, double.PositiveInfinity)]
+    [InlineData(true, 0, double.PositiveInfinity)]
+    [InlineData(true, 12, double.PositiveInfinity)]
+    public void InvalidOrdinaryRankingReceiptExcludesUnscoredReservedSourceTitles(bool baseline, int index, double invalid)
+    {
+        var calibration = Examples(40, 940, origin: PredictionOrigin.Library);
+        var ranking = Examples(40, 941, origin: PredictionOrigin.Library);
+        var source = PositiveSourceRows(942, 2).Where(row => row.Features.IsExternalCandidate).ToArray();
+        var acceptance = ranking.Concat(source).ToArray();
+        foreach (var row in calibration.Concat(acceptance)) row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        foreach (var row in acceptance) row.Features.IsSeries = true;
+        ranking.OrderBy(row => row.ObservationId).ElementAt(index).Features.RecencyScore = 1;
+        var reserved = new HashSet<Guid>();
+        var scored = new HashSet<Guid>();
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance,
+            OrdinaryReceiptModels(acceptance, baseline, invalid, reserved, scored), ReferenceTime, .75, 0,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.False(decision.Accepted);
+        Assert.Equal("InvalidPrediction", decision.Reason);
+        Assert.Null(decision.Utility.CandidateLoss);
+        Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), reserved.Order());
+        Assert.Equal(ranking.Select(row => row.ObservationId).Order(), scored.Order());
+        Assert.Equal(scored.Order(), decision.ExaminedObservationIds.Order());
+        Assert.All(source, row => Assert.DoesNotContain(row.ObservationId, decision.ExaminedObservationIds));
+    }
+
+    [Theory]
+    [InlineData(false, 0, double.NaN)]
+    [InlineData(false, 3, double.NaN)]
+    [InlineData(true, 0, double.NaN)]
+    [InlineData(true, 3, double.NaN)]
+    [InlineData(false, 0, double.PositiveInfinity)]
+    [InlineData(false, 3, double.PositiveInfinity)]
+    [InlineData(true, 0, double.PositiveInfinity)]
+    [InlineData(true, 3, double.PositiveInfinity)]
+    public void InvalidOrdinarySourceReceiptRetainsOnlyActuallyScoredReservedTitles(bool baseline, int index, double invalid)
+    {
+        var calibration = Examples(40, 943, origin: PredictionOrigin.Library);
+        var ranking = Examples(40, 944, origin: PredictionOrigin.Library);
+        var source = PositiveSourceRows(945, 2).Where(row => row.Features.IsExternalCandidate).ToArray();
+        var acceptance = ranking.Concat(source).ToArray();
+        foreach (var row in calibration.Concat(acceptance)) row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        foreach (var row in acceptance) row.Features.IsSeries = true;
+        source.OrderBy(row => row.ObservationId).ElementAt(index).Features.RecencyScore = 1;
+        var reserved = new HashSet<Guid>();
+        var scored = new HashSet<Guid>();
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance,
+            OrdinaryReceiptModels(acceptance, baseline, invalid, reserved, scored), ReferenceTime, .75, 0,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.False(decision.Accepted);
+        Assert.Equal("InvalidPrediction", decision.Reason);
+        Assert.Null(decision.Utility.CandidateLoss);
+        Assert.Equal(reserved.Order(), scored.Order());
+        Assert.Equal(scored.Order(), decision.ExaminedObservationIds.Order());
+    }
+
+    [Fact]
+    public void InvalidOrdinaryRankingReceiptSpendsSourceOnlyTitlesDurablyWithoutExaminingOrReplayingThem()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jellyfin-source-receipt-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var ledgerPath = Path.Join(directory, "spent.txt");
+            var prior = Id(976);
+            new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Spend([prior], [], false);
+            var calibration = Examples(40, 977, origin: PredictionOrigin.Library);
+            var ranking = Examples(40, 978, origin: PredictionOrigin.Library);
+            var source = PositiveSourceRows(979, 2).Where(row => row.Features.IsExternalCandidate).ToArray();
+            var acceptance = ranking.Concat(source).ToArray();
+            foreach (var row in calibration.Concat(acceptance)) row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+            foreach (var row in acceptance) row.Features.IsSeries = true;
+            var calls = 0;
+            var learned = Scorer(features =>
+            {
+                if (!features.IsSeries) return features.CombinedCriticScore;
+                calls++;
+                Assert.False(features.IsExternalCandidate);
+                return double.NaN;
+            });
+            AdmissionDecision Assess() => EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance,
+                new(Constant(.5), learned), ReferenceTime, .75, 0, ids => ReserveFailureEvidence(ledgerPath, "nan", ids));
+            var decision = Assess();
+            Assert.Equal("InvalidPrediction", decision.Reason);
+            Assert.Equal(ranking.Select(row => row.ObservationId).Order(), decision.ExaminedObservationIds.Order());
+            var spent = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Read([], true);
+            Assert.Equal(acceptance.Select(row => row.ObservationId).Append(prior).Order(), spent.Order());
+            var beforeReplay = calls;
+            var replay = Assess();
+            Assert.Equal("AcceptanceEvidenceAlreadySpent", replay.Reason);
+            Assert.Empty(replay.ExaminedObservationIds);
+            Assert.Equal(beforeReplay, calls);
+            Assert.Equal(spent.Order(), new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Read([], true).Order());
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 
     [Fact]
     public void AdmissionDecisionReceiptAndNestedDiagnosticGraphHaveDetachedJsonValueEquality()
@@ -1199,6 +1371,36 @@ public sealed class EnsembleAdmissionEvaluatorTests
 
     private static AdmissionDecision Evaluate(IReadOnlyList<TrainingExample> cal, IReadOnlyList<TrainingExample> test, AdmissionModels models)
         => EnsembleAdmissionEvaluator.Evaluate(cal, test, models, ReferenceTime, .75, .3);
+
+    private static AdmissionModels OrdinaryReceiptModels(TrainingExample[] acceptance, bool baseline, double invalid, HashSet<Guid> reserved, HashSet<Guid> scored)
+    {
+        IScoringStrategy Watch(bool fail, bool heuristic) => Scorer(features =>
+        {
+            if (features.IsSeries)
+            {
+                Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), reserved.Order());
+                scored.Add(acceptance.Single(row => ReferenceEquals(row.Features, features)).ObservationId);
+                if (fail && features.RecencyScore > .5) return invalid;
+            }
+
+            return heuristic ? .5 : features.CombinedCriticScore;
+        });
+        return new AdmissionModels(Watch(baseline, true), Watch(!baseline, false));
+    }
+
+    private static TrainingExample CalibrationReceiptObservation(TrainingExample row, int index, bool includeKnown, DateTime now)
+    {
+        var known = includeKnown && index >= EnsembleAdmissionEvaluator.MaximumEvaluationTitles;
+        var features = row.Features.Copy();
+        features.CombinedCriticScore = .85;
+        features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        return new TrainingExample
+        {
+            Features = features, Label = .85, UserId = row.UserId, ObservationId = row.ObservationId,
+            HasStableObservationId = true, IsObserved = true, GeneratedAtUtc = now.AddDays(-1), PredictionAtUtc = now.AddDays(-2),
+            OutcomeAtUtc = known ? now.AddDays(-1) : null, CompletionProofVersion = known ? 1 : 0, HasUnknownOutcomeAge = !known
+        };
+    }
 
     [Fact]
     public void OrdinaryArchiveAssessmentAndReservationsExcludeAcceptanceUsersAbsentFromCalibration()

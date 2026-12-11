@@ -16,6 +16,8 @@ internal static class ExternalCandidateFeatureBuilder
 
     private const double PopularityNormalizationCap = 200.0;
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TmdbDiscoverItem, SupplierInputs> IndependentInputs = new();
+
     /// <summary>
     ///     Builds a feature vector from a TMDb discover item and user preferences.
     /// </summary>
@@ -78,7 +80,10 @@ internal static class ExternalCandidateFeatureBuilder
             preferredPeople = new HashSet<string>(preferredPeople, StringComparer.OrdinalIgnoreCase);
         }
 
-        var genres = ResolveGenres(candidate);
+        var metadata = CurrentMetadata(candidate, context);
+        var genres = ResolveScoringGenres(candidate, context, metadata);
+        var keywords = ResolveScoringKeywords(candidate, context, metadata);
+        var rating = candidate.VoteAverageValue ?? metadata?.CommunityRating;
 
         // Genre-engagement package, computed on the same basis as discovery training so the model
         // scores the signal it was trained on. External candidates are never in the watch set, so no
@@ -98,8 +103,8 @@ internal static class ExternalCandidateFeatureBuilder
             IsExternalCandidate = true,
             HasGenreEvidence = genres.Count > 0 && genrePreferences.Count > 0,
             GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(genres, genrePreferences),
-            CombinedCriticScore = candidate.HasRatingMetadata ? Math.Clamp(candidate.VoteAverage / 10.0, 0.0, 1.0) : 0.5,
-            HasRatingMetadata = candidate.HasRatingMetadata,
+            CombinedCriticScore = rating.HasValue ? Math.Clamp(rating.Value / 10.0, 0.0, 1.0) : 0.5,
+            HasRatingMetadata = rating.HasValue,
             RecencyScore = !candidate.ReleaseDateFromYear && candidate.EffectiveReleaseDate is { } releaseDate && releaseDate != default
                 ? ContentScoring.ComputeRecencyScore(releaseDate, context.ReferenceTimeUtc)
                 : .5,
@@ -145,21 +150,22 @@ internal static class ExternalCandidateFeatureBuilder
         features.GenreDominanceRatio = dominanceRatio;
         features.GenreAffinityGap = affinityGap;
 
-        ApplyAvailableMetadata(features, candidate, userContext, context.WatchedCollections, context);
-        ApplyCreditMetadata(features, candidate, userContext, preferredPeople, genres, context.ReferenceTimeUtc);
-        userContext.ContentFit.Apply(features, genres, candidate.KnownKeywords, null, genrePreferences, CurrentMetadata(candidate, context));
+        ApplyAvailableMetadata(features, candidate, userContext, context.WatchedCollections, context, genres, keywords);
+        ApplyCreditMetadata(features, candidate, context, preferredPeople, genres, keywords, metadata);
+        userContext.ContentFit.Apply(features, genres, keywords, null, genrePreferences, metadata);
         return features;
     }
 
-    private static void ApplyCreditMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlySet<string> preferredPeople, IReadOnlyList<string> genres, DateTime referenceTimeUtc)
+    private static void ApplyCreditMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, Context context, IReadOnlySet<string> preferredPeople, IReadOnlyList<string> genres, IReadOnlyList<string>? keywords, TitleMetadataSnapshot? metadata)
     {
+        var userContext = context.User;
         if (candidate.Credits is { } credits)
         {
             var profile = userContext.CreditProfile;
             var preferences = profile is not null && profile.WatchedItems.Any(row => row.Credits is not null || row.SeriesCredits is not null)
-                ? CreditPreferenceProfile.Create(profile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits }, referenceTimeUtc)
+                ? CreditPreferenceProfile.Create(profile, new Dictionary<Guid, CreditMetadataSnapshot> { [Guid.Empty] = credits }, context.ReferenceTimeUtc)
                 : CreditPreferenceProfile.Legacy(preferredPeople, credits);
-            preferences.Apply(features, credits, genres, candidate.TitleMetadata, candidate.KnownKeywords);
+            preferences.Apply(features, credits, genres, metadata, keywords);
         }
 
         // The normalized score is nonnegative: only the absence of a positive
@@ -179,6 +185,41 @@ internal static class ExternalCandidateFeatureBuilder
     {
         var mapped = GenreNormalizer.Set(TmdbGenreMap.ToJellyfinGenres(candidate.GenreIds)).ToList();
         return mapped.Count > 0 ? mapped : GenreNormalizer.Set(candidate.SourceGenres).ToList();
+    }
+
+    internal static void CaptureSupplierInputs(TmdbDiscoverItem candidate)
+        => IndependentInputs.GetValue(candidate, item => new SupplierInputs(
+            item.HasIndependentGenreIds ? item.GenreIds.ToArray() : [],
+            item.SourceGenres?.ToArray(),
+            item.TitleMetadata?.Keywords is null ? item.KnownKeywords?.ToArray() : null));
+
+    private static List<string> ResolveScoringGenres(TmdbDiscoverItem candidate, Context context, TitleMetadataSnapshot? metadata)
+    {
+        var independent = IndependentInputs.TryGetValue(candidate, out var inputs) ? inputs : null;
+        var ids = metadata?.GenreIds?.ToArray() ?? independent?.GenreIds ?? (candidate.HasIndependentGenreIds ? candidate.GenreIds.ToArray() : []);
+        var mapped = GenreNormalizer.Set(TmdbGenreMap.ToJellyfinGenres(ids)).ToList();
+        var labels = independent?.Genres ?? (context.MetadataAtReference is null ? candidate.SourceGenres : null);
+        return mapped.Count > 0 ? mapped : GenreNormalizer.Set((labels ?? []).Concat(metadata?.SourceGenres?.ToArray() ?? [])).ToList();
+    }
+
+    private static IReadOnlyList<string>? ResolveScoringKeywords(TmdbDiscoverItem candidate, Context context, TitleMetadataSnapshot? metadata)
+    {
+        IReadOnlyList<string>? independent;
+        if (IndependentInputs.TryGetValue(candidate, out var inputs))
+        {
+            independent = inputs.Keywords;
+        }
+        else
+        {
+            independent = context.MetadataAtReference is null ? candidate.KnownKeywords : null;
+        }
+
+        if (metadata?.Keywords is not { } keywords)
+        {
+            return independent;
+        }
+
+        return independent is null ? keywords.ToArray() : independent.Concat(keywords).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     /// <summary>
@@ -272,7 +313,7 @@ internal static class ExternalCandidateFeatureBuilder
         var reference = referenceTimeUtc ?? profile?.CreditMetadataCutoffUtc ?? DateTime.UtcNow;
         var credits = profile is null ? null : CreditPreferenceProfile.Create(profile, referenceTimeUtc: reference);
         return new UserContext(
-            profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildFranchisePreferenceVector(profile),
+            profile is null ? new Dictionary<string, double>() : PreferenceBuilder.BuildFranchisePreferenceVector(profile, reference),
             profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : PreferenceBuilder.BuildTagPreferenceSet(profile, []),
             profile is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : ProducerEvidence.Preferences(profile, atUtc: profile.CreditMetadataCutoffUtc ?? reference, freshnessReferenceUtc: reference),
             profile is null ? null : ContentScoring.BuildGenreEngagementContext(profile))
@@ -286,9 +327,9 @@ internal static class ExternalCandidateFeatureBuilder
         };
     }
 
-    private static void ApplyAvailableMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlyDictionary<int, int>? watchedCollections, Context context)
+    private static void ApplyAvailableMetadata(CandidateFeatures features, TmdbDiscoverItem candidate, UserContext userContext, IReadOnlyDictionary<int, int>? watchedCollections, Context context, IReadOnlyList<string> genres, IReadOnlyList<string>? keywords)
     {
-        if (candidate.HasRatingMetadata)
+        if (features.HasRatingMetadata == true)
         {
             features.MarkExternalFeatureKnown(FeatureIndex.CombinedCriticScore);
         }
@@ -314,10 +355,10 @@ internal static class ExternalCandidateFeatureBuilder
             }
         }
 
-        if (candidate.KnownKeywords is not null)
+        if (keywords is not null)
         {
-            var keywords = new HashSet<string>(candidate.KnownKeywords, StringComparer.OrdinalIgnoreCase);
-            features.TagSimilarity = SimilarityComputer.ComputeJaccardFromSets(keywords, userContext.Tags);
+            var keywordSet = new HashSet<string>(keywords, StringComparer.OrdinalIgnoreCase);
+            features.TagSimilarity = SimilarityComputer.ComputeJaccardFromSets(keywordSet, userContext.Tags);
             features.MarkExternalFeatureKnown(FeatureIndex.TagSimilarity);
         }
 
@@ -326,7 +367,7 @@ internal static class ExternalCandidateFeatureBuilder
         if (ProducerEvidence.Keys(producerMetadata, MetadataBoundary(context), context.ReferenceTimeUtc) is { } producers)
         {
             features.StudioMatch = producers.Any(userContext.Studios.Contains);
-            features.ProducerAffinity = userContext.ProducerPreferences.Affinity(producerMetadata, MetadataBoundary(context), ResolveGenres(candidate), candidate.KnownKeywords, context.ReferenceTimeUtc);
+            features.ProducerAffinity = userContext.ProducerPreferences.Affinity(producerMetadata, MetadataBoundary(context), genres, keywords, context.ReferenceTimeUtc);
             features.HasProducerMetadata = features.ProducerAffinity.HasValue;
             if (features.HasProducerMetadata == true)
             {
@@ -459,6 +500,8 @@ internal static class ExternalCandidateFeatureBuilder
 
         return ComputePeopleSimilarityFromNames(candidate.KnownPeople, preferredPeople);
     }
+
+    private sealed record SupplierInputs(int[] GenreIds, string[]? Genres, string[]? Keywords);
 
     /// <summary>Prepared user metadata shared across all candidates in one scoring pass.</summary>
     /// <param name="Franchises">Stable and legacy franchise preference weights.</param>
