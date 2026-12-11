@@ -7,6 +7,21 @@ and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin
 
 ## [Unreleased]
 
+## [3.1.1.4] - 2026-12-11
+
+### Highlights
+
+- **More reliable recommendation learning.** Original feedback dates and working model snapshots are retained; displayed genres and reasons match the metadata used for scoring. This is not a claim of measured recommendation-quality improvement.
+- **Discovery stays coherent across navigation and user changes.** Accepted requests, dismissals and button state remain consistent when you leave a tab or switch the selected user.
+- **Global Trakt Trending does not require your own Trakt link.** It remains available when the administrator enables the official source; personal Trakt recommendations still require your link.
+- **Metadata and posters respect certificate-validation settings.** Shared observations and recovered images retain the transport policy under which they were acquired.
+- **Safer playlist and playback recovery.** Private playlist updates protect unrelated files and unresolved creation attempts; restored journals and native playback feedback retain their original chronology.
+- **Incomplete Seerr cleanup scans do not delete requests.** Known partial inventories are deferred without increasing provider or page limits.
+- **Private failure details stay out of the corrected logs.** Training and Discovery failure boundaries report useful error categories and numeric codes rather than private paths or raw exception payloads.
+- **Requires Jellyfin 12.4.** No media, watch history or settings reset is required; the V6 model schema is unchanged. Direct .NET integrations should consult the concrete-type/constructor notes in `CONTRIBUTING.md`; user-facing recommendation interfaces remain unchanged.
+
+### Technical details
+
 ### Changed
 
 - **Provisional learning separates parameter updates from mixture changes.** When a joint update fails its calibration checks, the same fresh predictors can be tested at the previous model's fixed mixture. A strictly better, safe result may refresh parameters without increasing model participation, claiming independent ranking approval, or consuming acceptance observations. Worse updates still retain the working model.

@@ -91,6 +91,55 @@ public sealed class UserDiscoveryControllerTraktTests : IDisposable
     private static int Status(ActionResult result) => Assert.IsType<ObjectResult>(result, exactMatch: false).StatusCode ?? 0;
 
     [Fact]
+    public async Task UnlinkedAuthenticatedRecipientGetsTrendingWithoutAPersonalGateAndKeepsOwnPoolFiltering()
+    {
+        var recipient = Guid.NewGuid();
+        var controller = CreateController(recipient);
+        _traktDiscovery.Setup(value => value.IsLinkedForAsync(recipient, It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var personal = await controller.GetMyTrakt(TestContext.Current.CancellationToken);
+        var envelope = Assert.IsType<TraktDiscoveryResponse>(Assert.IsType<OkObjectResult>(personal.Result).Value);
+        Assert.False(envelope.Linked);
+        Assert.Null(envelope.Result);
+        _traktDiscovery.Verify(value => value.GetPersonalAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        _traktDiscovery.Invocations.Clear();
+        var scored = ResultWith(recipient, 2);
+        _cache.Save([new DiscoveryResult { UserId = recipient, Recommendations = [new DiscoveryRecommendation { TmdbId = 1000, MediaType = "movie" }] }]);
+        _traktDiscovery.Setup(value => value.GetTrendingAsync(recipient, It.IsAny<CancellationToken>())).ReturnsAsync(scored);
+        var trending = await controller.GetMyTraktTrending(TestContext.Current.CancellationToken);
+        var visible = Assert.IsType<DiscoveryResult>(Assert.IsType<OkObjectResult>(trending.Result).Value);
+        Assert.Equal(recipient, visible.UserId);
+        Assert.Equal(1001, Assert.Single(visible.Recommendations).TmdbId);
+        Assert.Equal(2, scored.Recommendations.Count);
+        Assert.NotNull(visible.DeliveryId);
+        _traktDiscovery.Verify(value => value.GetTrendingAsync(recipient, It.IsAny<CancellationToken>()), Times.Once);
+        _traktDiscovery.Verify(value => value.IsLinkedForAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        _traktDiscovery.Verify(value => value.GetPersonalAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        _officialPlugin.Verify(value => value.TryGetToken(It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("global-disabled")]
+    [InlineData("official-unavailable")]
+    [InlineData("discovery-access-disabled")]
+    public async Task UnlinkedTrendingStillHonorsEveryGlobalAccessGate(string gate)
+    {
+        if (gate == "global-disabled") _config.TraktSourcingEnabled = false;
+        if (gate == "official-unavailable") _officialPlugin.Setup(value => value.IsPresent()).Returns(false);
+        if (gate == "discovery-access-disabled") _config.DiscoveryUserAccessEnabled = false;
+        var result = await CreateController(Guid.NewGuid()).GetMyTraktTrending(TestContext.Current.CancellationToken);
+        Assert.Equal(403, Status(result.Result!));
+        _traktDiscovery.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task GlobalTrendingStillRequiresAnAuthenticatedJellyfinUser()
+    {
+        var result = await CreateController().GetMyTraktTrending(TestContext.Current.CancellationToken);
+        Assert.IsType<UnauthorizedResult>(result.Result);
+        _traktDiscovery.VerifyNoOtherCalls();
+    }
+
+    [Fact]
     public async Task GetMyTrakt_WhenOfficialPluginAbsent_Returns403()
     {
         // The official plugin is the only Trakt source; absent means Trakt is genuinely unavailable.
@@ -472,7 +521,7 @@ public sealed class UserDiscoveryControllerTraktTests : IDisposable
         var user = Guid.NewGuid();
         _config.RecommendationsTaskMode = TaskMode.Activate;
         var pool = ResultWith(user, 20);
-        _cache.Save([pool]);
+        await _cache.SaveAsync([pool], TestContext.Current.CancellationToken);
         _discoveryMock.Setup(service => service.ReconcileRequestedItemsAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(0);
         var controller = CreateController(user);
         var response = await controller.GetMyDiscoveryResults(TestContext.Current.CancellationToken);

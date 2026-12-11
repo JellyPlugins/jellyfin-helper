@@ -1937,29 +1937,25 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     {
         cancellationToken.ThrowIfCancellationRequested();
         var acquired = ReceiptTimeProvider.GetUtcNow().UtcDateTime;
+        var baseline = CompletionHistory?.GetPublishedCompletionBaseline(userId, acquired);
         mediaType = NormalizeMediaType(mediaType);
         var key = new ReceiptKey(new TitleKey(userId, tmdbId, mediaType), ReceiptKind.Request);
-        acquired = FirstRequestTime(key, acquired);
-        var receipt = new Receipt(key, acquired);
-        var captured = false;
-        Func<bool> operation = () =>
-        {
-            if (!captured)
-            {
-                captured = true;
-                receipt = receipt with { Baseline = CompletionHistory?.CaptureCompletionBaseline(userId) };
-            }
-
-            return RecordReceiptActionCore(receipt, null, null);
-        };
+        acquired = FirstRequestTime(key, acquired, out var retainedOriginal);
+        // A retained original cannot receive later proof, even when the retry uses the same clock tick.
+        var receipt = new Receipt(key, acquired) { Baseline = retainedOriginal ? null : baseline };
+        Func<bool> operation = () => RecordReceiptActionCore(receipt, null, null);
         return RunWriteAsync(operation, [receipt], observed: true, cancellationToken, canAdmit);
     }
 
     private DateTime FirstRequestTime(ReceiptKey key, DateTime acquired)
+        => FirstRequestTime(key, acquired, out _);
+
+    private DateTime FirstRequestTime(ReceiptKey key, DateTime acquired, out bool retainedOriginal)
     {
         lock (_writerGate)
         {
-            if (_rejectedReceipts.TryGetValue(key, out var rejectedAt) && rejectedAt < acquired)
+            retainedOriginal = _rejectedReceipts.TryGetValue(key, out var rejectedAt);
+            if (retainedOriginal && rejectedAt < acquired)
             {
                 acquired = rejectedAt;
             }

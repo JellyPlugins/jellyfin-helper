@@ -96,9 +96,17 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
     /// <inheritdoc />
     public OfficialTraktToken? TryGetToken(Guid jellyfinUserId, DateTimeOffset now)
     {
+        TryReadToken(jellyfinUserId, now, out var token);
+        return token;
+    }
+
+    /// <inheritdoc />
+    public bool TryReadToken(Guid jellyfinUserId, DateTimeOffset now, out OfficialTraktToken? token)
+    {
+        token = null;
         if (jellyfinUserId == Guid.Empty || string.IsNullOrEmpty(_configPath) || !File.Exists(_configPath))
         {
-            return null;
+            return false;
         }
 
         List<(Guid UserId, OfficialTraktToken Token)> users;
@@ -112,23 +120,24 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
             // never throw. FileStream/XmlReader.Create can throw beyond IO/Xml (ArgumentException,
             // NotSupportedException, SecurityException, ...), so catch all non-fatal failures. No token material
             // is logged.
-            _pluginLog.LogWarning(LogSource, "Could not read a token from the official Trakt plugin configuration.", ex, _logger);
-            return null;
+            _pluginLog.LogWarning(LogSource, "Could not read a token from the official Trakt plugin configuration.", logger: _logger);
+            return false;
         }
 
-        foreach (var (userId, token) in users)
+        foreach (var (userId, candidate) in users)
         {
             // Expired tokens are intentionally skipped, not refreshed: the official plugin is the sole owner of
             // the single-use refresh token and rotates it on its own cycle. Refreshing here would invalidate its
             // token. The comparison is between absolute instants, correct no matter which clock the foreign
             // expiry was written against.
-            if (userId == jellyfinUserId && token.AccessTokenExpiration > now)
+            if (userId == jellyfinUserId && candidate.AccessTokenExpiration > now)
             {
-                return token;
+                token = candidate;
+                return true;
             }
         }
 
-        return null;
+        return true;
     }
 
     /// <inheritdoc />
@@ -193,6 +202,7 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
         string? linkedUserId = null;
         string? expiration = null;
         var insideUser = false;
+        var recognizedInventory = false;
 
         // Flush the fields collected for the current <TraktUser> into the result, then clear them for the next.
         void Flush()
@@ -231,6 +241,10 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
 
             switch (reader.LocalName)
             {
+                case "TraktUsers":
+                    recognizedInventory = true;
+                    reader.Read();
+                    break;
                 case "TraktUser":
                     Flush();          // close out any previous user
                     insideUser = true;
@@ -252,6 +266,11 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
         }
 
         Flush(); // capture the final <TraktUser>
+        if (!recognizedInventory)
+        {
+            throw new XmlException("Official Trakt token inventory is not recognized.");
+        }
+
         return result;
     }
 

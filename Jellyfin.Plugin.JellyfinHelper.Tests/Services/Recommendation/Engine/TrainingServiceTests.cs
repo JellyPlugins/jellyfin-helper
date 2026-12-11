@@ -1651,7 +1651,8 @@ public class TrainingServiceTests
         // A configured store withholding observed outcomes defers fitting, while retaining models.
         _watchHistoryMock.Setup(w => w.GetAllUserWatchProfiles())
             .Returns(new Collection<UserWatchProfile>());
-        _feedbackStoreMock.Setup(s => s.LoadAll()).Throws(new IOException("boom"));
+        _feedbackStoreMock.Setup(s => s.LoadAll()).Throws(new IOException("PRIVATE_TRAINING_SENTINEL", new UnauthorizedAccessException("PRIVATE_TRAINING_SENTINEL")));
+        var export = CapturePrivacyWarnings();
 
         using var sut = CreateSut();
         var strategy = new RecordingStrategy { NextTrainReturns = false };
@@ -1660,6 +1661,51 @@ public class TrainingServiceTests
 
         Assert.False(result);
         Assert.Equal(0, strategy.TrainInvocationCount);
+        AssertPrivateWarnings(export);
+    }
+
+    [Fact]
+    public void Train_IdentityPersistenceFailureDefersWithoutExportingPrivateDiagnostics()
+    {
+        var user = Guid.NewGuid();
+        _watchHistoryMock.Setup(history => history.GetAllUserWatchProfiles()).Returns([CreateGuaranteedFittingProfile(user)]);
+        var export = CapturePrivacyWarnings();
+        var files = new MockFileSystem();
+        using var service = CreateSut();
+        service.ObservationIdentities = new(Path.GetFullPath("PRIVATE_TRAINING_SENTINEL.json"), files,
+            (_, _) => throw new IOException("PRIVATE_TRAINING_SENTINEL", new UnauthorizedAccessException("PRIVATE_TRAINING_SENTINEL")));
+        var strategy = new RecordingStrategy();
+
+        Assert.False(service.Train(strategy, [new RecommendationResult { UserId = user }], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(0, strategy.TrainInvocationCount);
+        AssertPrivateWarnings(export);
+    }
+
+    private PluginLogService CapturePrivacyWarnings()
+    {
+        var export = new PluginLogService(Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess.IPluginConfigurationService>()) { TestMinLevelOverride = "DEBUG" };
+        _pluginLogMock.Setup(log => log.LogWarning(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Exception?>(), It.IsAny<ILogger?>()))
+            .Callback<string, string, Exception?, ILogger?>((source, message, exception, logger) => export.LogWarning(source, message, exception, logger));
+        return export;
+    }
+
+    private void AssertPrivateWarnings(PluginLogService export)
+    {
+        var warnings = _pluginLogMock.Invocations.Where(call => call.Method.Name == nameof(IPluginLogService.LogWarning)).ToArray();
+        Assert.NotEmpty(warnings);
+        Assert.All(warnings, warning =>
+        {
+            Assert.Null(warning.Arguments[2]);
+            Assert.DoesNotContain("PRIVATE_TRAINING_SENTINEL", Assert.IsType<string>(warning.Arguments[1]), StringComparison.Ordinal);
+            Assert.Contains("HResult", Assert.IsType<string>(warning.Arguments[1]), StringComparison.Ordinal);
+        });
+        Assert.All(_loggerMock.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)), call =>
+        {
+            Assert.Null(call.Arguments[3]);
+            Assert.DoesNotContain("PRIVATE_TRAINING_SENTINEL", Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+        });
+        Assert.DoesNotContain("PRIVATE_TRAINING_SENTINEL", export.ExportAsText(), StringComparison.Ordinal);
+        Assert.All(export.GetEntries(), entry => Assert.Null(entry.Exception));
     }
 
     /// <summary>

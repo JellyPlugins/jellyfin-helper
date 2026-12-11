@@ -950,6 +950,94 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.NotEmpty(ensemble.GetAcceptedObservationIds()!);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedReservationStaysSpentAndStickyForAnArchiveWithSixPositiveExternalTitles(bool failFirstAssessment)
+    {
+        const string scope = "external-archive-reservation";
+        var statePath = Path.Join(_directory, scope + "-state.json");
+        var store = new AcceptedModelStore(statePath);
+        Assert.True(store.Commit(LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2))));
+        Assert.True(store.Commit(LinearBundle(true, 2, DateTime.UtcNow.AddHours(-1))));
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var before = File.ReadAllBytes(bundlePath);
+        var archivePath = bundlePath + ".history.0.json";
+        var archive = File.ReadAllBytes(archivePath);
+        var failures = 0;
+        var successfulReservedWrites = 0;
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1),
+            new NeuralScoringStrategy(), statePath, EnsembleBlendBounds.FromConfiguration(null) with { GenrePenaltyFloor = 1 })
+        {
+            AssessmentWriter = (path, json) =>
+            {
+                var reserved = System.Text.Json.Nodes.JsonNode.Parse(json)!["ReservedOperatingInputDigests"]!.AsArray().Count > 0;
+                if (failFirstAssessment && failures == 0 && reserved)
+                {
+                    failures++;
+                    throw new IOException("Injected assessment failure after successful ledger spending.");
+                }
+
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, json);
+                if (reserved) successfulReservedWrites++;
+            }
+        };
+        var fitting = Examples(600, 71);
+        foreach (var row in fitting)
+        {
+            row.Features.CombinedCriticScore = row.Label;
+            row.Label = .85 - row.Label;
+        }
+
+        var holdout = Examples(400, 72);
+        foreach (var row in holdout)
+        {
+            row.Features.CombinedCriticScore = row.Label;
+            row.PredictionOrigin = PredictionOrigin.Library;
+        }
+
+        var external = Examples(100, 958).Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) != 0).Take(6).ToArray();
+        Assert.Equal(6, external.Length);
+        foreach (var row in external)
+        {
+            row.UserId = new Guid(958, 1, 1, new byte[8]);
+            row.Label = .85;
+            row.PredictionOrigin = PredictionOrigin.SeerrPersonal;
+            row.Features.IsExternalCandidate = true;
+            row.Features.CombinedCriticScore = row.Label;
+        }
+
+        var calibration = holdout.Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) == 0).ToArray();
+        var acceptance = holdout.Except(calibration).Concat(external).ToArray();
+        var archiveEvidence = EnsembleAdmissionEvaluator.SelectOrdinaryAcceptanceEvidence(calibration, acceptance, DateTime.UtcNow);
+        Assert.All(external, row => Assert.Contains(row, archiveEvidence));
+        Assert.True(EnsembleScoringStrategy.ShouldAssessOrdinaryArchive(AdmissionDecision.Unknown("CheckpointCommitFailed", calibration.Length, acceptance.Length), archiveEvidence, DateTime.UtcNow));
+        Assert.True(ensemble.TrainValidated(fitting, holdout.Concat(external).ToArray(), false, TestContext.Current.CancellationToken));
+        Assert.Equal(failFirstAssessment ? 1 : 0, failures);
+        Assert.True(successfulReservedWrites > 0);
+        var spent = store.ReadSpentAcceptanceIds(null, true);
+        Assert.All(external, row => Assert.Contains(row.ObservationId, spent));
+        if (failFirstAssessment)
+        {
+            Assert.Equal("CheckpointCommitFailed", ensemble.LastAdmission!.Reason);
+            Assert.Null(ensemble.LastAdmission.Utility.CandidateLoss);
+            Assert.Empty(ensemble.LastAdmission.ExaminedObservationIds);
+            Assert.Equal(before, File.ReadAllBytes(bundlePath));
+            Assert.Equal(archive, File.ReadAllBytes(archivePath));
+            Assert.Equal(2, store.Read()!.Revision);
+        }
+        else
+        {
+            Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
+            Assert.Equal(3, store.Read()!.Revision);
+            Assert.All(external, row => Assert.Contains(row.ObservationId, ensemble.LastAdmission.ExaminedObservationIds));
+        }
+
+        using var restarted = Create(scope);
+        Assert.All(external, row => Assert.Contains(row.ObservationId, restarted.GetAcceptedObservationIds()!));
+        Assert.Equal(failFirstAssessment ? 2 : 3, store.Read()!.Revision);
+    }
+
     [Fact]
     public void UnknownAgeCalibrationPrefixCannotConsumeTheDatedCalibrationBlock()
     {

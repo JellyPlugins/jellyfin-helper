@@ -15,19 +15,6 @@ reviews:
     - "!**/node_modules/**"
     - "!docs/**"
     - "!manifest.json"
-    # Temporary comment/XML-only budget exceptions; whole-base diffs are trivia-only.
-    # These files remain in all tests and manual/independent final review.
-    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Engine/EngineEpisodicWatchHistoryTests.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Engine/EngineExclusionTests.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Engine/EngineIdfRarityTests.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Engine/PreferenceBuilderTests.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/Engine/Training/CollectionProgressionBoostTests.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/WatchHistory/LanguageAffinityTests.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper.Tests/Services/Recommendation/RecommendationEngineTests.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Engine/ContentScoring.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Scoring/CandidateFeatures.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Engine/PreferenceBuilder.cs"
-    - "!Jellyfin.Plugin.JellyfinHelper/Services/Recommendation/Scoring/AdmissionDecision.cs"
   auto_review:
     enabled: true
     drafts: false

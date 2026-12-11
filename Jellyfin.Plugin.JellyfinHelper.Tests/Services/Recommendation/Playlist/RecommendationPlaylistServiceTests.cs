@@ -37,7 +37,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     private readonly Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> _createdPlaylists = new();
     private readonly HashSet<Guid> _populatedPlaylists = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, long> _registrationSignals = new();
-    private readonly string _recoveryDirectory = Path.Join(Path.GetTempPath(), "jfh-playlist-recovery-" + Guid.NewGuid().ToString("N"));
+    private readonly string _recoveryDirectory = Path.Join(Path.GetTempPath(), "opencode", "review86-native-recovery-" + Guid.NewGuid().ToString("N"));
     private long _registrationSequence;
 
     public void Dispose()
@@ -660,6 +660,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     {
         var owner = new User("viewer", "test", "test");
         var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        incumbent.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.Id.ToString("N");
         var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
         ArrangeOwnedInventory(owner, inventory, hostPopulatesEntries: false);
         var input = CreateResult(owner.Id, owner.Username, 2);
@@ -1865,6 +1866,151 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Empty(journal.Pending());
         Assert.Equal(0, enumerations);
         Assert.False(Directory.Exists(_recoveryDirectory));
+    }
+
+    [Fact]
+    public async Task ColdAbsentPlaylistJournalDefersRestoredReturnedUnmarkedAttempt()
+    {
+        var owner = new Jellyfin.Database.Implementations.Entities.User("viewer", "test", "test");
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var partial = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = "unproven returned identity" };
+        var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent, [partial.Id] = partial };
+        ArrangeOwnedInventory(owner, inventory);
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner.Id, new HashSet<Guid> { incumbent.Id });
+        original.RecordReturned(owner.Id, attempt.Id, partial.Id);
+        var path = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.json"));
+        var contents = await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken);
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        var service = CreateSut();
+        try
+        {
+            typeof(RecommendationPlaylistService).GetMethod("EnsureCreationRecovery", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(service, null);
+        }
+        finally
+        {
+            Directory.Move(parked, _recoveryDirectory);
+        }
+
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        Assert.Equal(contents, await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+        Assert.Equal(attempt.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(owner.Id)!.Id);
+        Assert.Equal(2, inventory.Count);
+        _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+    }
+
+    [Fact]
+    public void ColdAbsentPlaylistJournalCannotOverwriteRestoredAttemptOnBegin()
+    {
+        var owner = Guid.NewGuid();
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner, new HashSet<Guid> { Guid.NewGuid() });
+        original.RecordReturned(owner, attempt.Id, Guid.NewGuid());
+        var path = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.json"));
+        var contents = File.ReadAllText(path);
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        PlaylistCreationJournal cold;
+        try
+        {
+            cold = new PlaylistCreationJournal(_recoveryDirectory);
+        }
+        finally
+        {
+            Directory.Move(parked, _recoveryDirectory);
+        }
+
+        Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
+        Assert.Equal(contents, File.ReadAllText(path));
+        Assert.Equal(attempt.Id, cold.Get(owner)!.Id);
+    }
+
+    [Fact]
+    public void ColdAbsentPlaylistJournalReloadsRestoredOwnerGuardBeforeAdmission()
+    {
+        var owner = Guid.NewGuid();
+        var incumbent = Guid.NewGuid();
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner, new HashSet<Guid> { incumbent });
+        Assert.True(original.Complete(owner, attempt.Id));
+        var guard = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.guard"));
+        var contents = File.ReadAllText(guard);
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        PlaylistCreationJournal cold;
+        try
+        {
+            cold = new PlaylistCreationJournal(_recoveryDirectory);
+        }
+        finally
+        {
+            Directory.Move(parked, _recoveryDirectory);
+        }
+
+        var foreign = Guid.NewGuid();
+        cold.Begin(owner, new HashSet<Guid> { incumbent, foreign });
+        Assert.True(cold.AllowsLegacyDeletion(owner, incumbent));
+        Assert.False(cold.AllowsLegacyDeletion(owner, foreign));
+        Assert.Equal(contents, File.ReadAllText(guard));
+    }
+
+    [Fact]
+    public void ColdAbsentPlaylistJournalPreservesMalformedReturnedEnvelope()
+    {
+        var owner = Guid.NewGuid();
+        var cold = new PlaylistCreationJournal(_recoveryDirectory);
+        Directory.CreateDirectory(_recoveryDirectory);
+        var path = Path.Join(_recoveryDirectory, owner.ToString("N") + ".json");
+        File.WriteAllText(path, "{");
+        Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
+        Assert.Equal("{", File.ReadAllText(path));
+    }
+
+    [Theory]
+    [InlineData("sync")]
+    [InlineData("disabled")]
+    [InlineData("remove-all")]
+    [InlineData("rollback")]
+    public async Task OrdinaryLifecycleCleanupPreservesMixedPlaylistLocations(string phase)
+    {
+        var owner = new User("viewer", "test", "test");
+        var folder = Path.Join(_recoveryDirectory, "native", "owned");
+        Directory.CreateDirectory(folder);
+        var sentinel = Path.Join(folder, "foreign-media.mkv");
+        await File.WriteAllTextAsync(sentinel, "original media sentinel", TestContext.Current.CancellationToken);
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username), Path = phase == "rollback" ? string.Empty : folder };
+        incumbent.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.Id.ToString("N");
+        var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
+        ArrangeOwnedInventory(owner, inventory);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner.Id)).Returns(new Folder { Path = Path.GetDirectoryName(folder)! });
+        MediaBrowser.Controller.Playlists.Playlist? replacement = null;
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Path = phase == "rollback" ? folder : string.Empty };
+            inventory.Add(replacement.Id, replacement);
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        if (phase == "disabled") owner.SetPermission(Jellyfin.Database.Implementations.Enums.PermissionKind.IsDisabled, true);
+        if (phase == "rollback") _libraryManagerMock.Setup(manager => manager.UpdateItemAsync(It.IsAny<BaseItem>(), It.IsAny<BaseItem>(), It.IsAny<ItemUpdateType>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("marker unavailable"));
+        var service = CreateSut();
+        if (phase == "remove-all")
+        {
+            Assert.Equal(1, await service.RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken));
+        }
+        else
+        {
+            var sync = await service.UpdatePlaylistsForAllUsersAsync(phase == "disabled" ? [] : [CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken);
+            Assert.Equal(phase == "rollback" ? 1 : 0, sync.PlaylistsFailed);
+            if (phase != "rollback") Assert.Equal(1, sync.OldPlaylistsRemoved);
+        }
+
+        var target = phase == "rollback" ? Assert.IsType<MediaBrowser.Controller.Playlists.Playlist>(replacement) : incumbent;
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(target, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(target, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), Times.Once);
+        Assert.Equal("original media sentinel", await File.ReadAllTextAsync(sentinel, TestContext.Current.CancellationToken));
+        if (phase == "rollback") Assert.True(inventory.ContainsKey(incumbent.Id));
     }
 
     [Fact]

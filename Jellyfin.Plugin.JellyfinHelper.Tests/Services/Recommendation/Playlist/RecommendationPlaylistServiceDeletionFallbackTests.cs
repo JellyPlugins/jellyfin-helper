@@ -25,11 +25,11 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
 
     // Real playlists root the SUT treats as the safe base directory.
     private readonly string _playlistsRoot =
-        Path.Join(Path.GetTempPath(), "rec-playlist-fallback-" + Guid.NewGuid().ToString("N"));
+        Path.Join(Path.GetTempPath(), "opencode", "review86-native-fallback-" + Guid.NewGuid().ToString("N"));
 
     // A separate root used to model an out-of-root drifted path.
     private readonly string _outsideRoot =
-        Path.Join(Path.GetTempPath(), "rec-playlist-outside-" + Guid.NewGuid().ToString("N"));
+        Path.Join(Path.GetTempPath(), "opencode", "review86-native-outside-" + Guid.NewGuid().ToString("N"));
 
     public RecommendationPlaylistServiceDeletionFallbackTests()
     {
@@ -76,6 +76,13 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
             Name = RecommendationPlaylistService.BuildPlaylistName(userName),
             Path = path
         };
+
+    private void SetupNativeDeletionIdentity(MediaBrowser.Controller.Playlists.Playlist playlist, Guid owner)
+    {
+        playlist.OwnerUserId = owner;
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        _libraryManagerMock.Setup(manager => manager.GetItemById(playlist.Id)).Returns(playlist);
+    }
 
     [Fact]
     public async Task AReturnedPlaylistWhoseOwnerChangedStillRetainsItsOriginalPendingRecoveryEvidence()
@@ -252,8 +259,11 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
         // Real folder strictly inside the playlists root - the recursive delete must run.
         var folder = Path.Join(_playlistsRoot, "Recommended for Alice");
         Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Join(folder, "playlist.xml"), "native owned artifact", TestContext.Current.CancellationToken);
         var managed = BuildManagedPlaylist("Alice", folder);
+        SetupNativeDeletionIdentity(managed, userId);
         SetupPlaylistLookup(new BaseItem[] { managed });
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.User == null))).Returns([]);
 
         _playlistManagerMock
             .Setup(m => m.GetPlaylistsFolder())
@@ -275,6 +285,81 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
             m => m.DeleteItem(managed, It.Is<DeleteOptions>(o => !o.DeleteFileLocation)), Times.Once);
         // Orphan folder inside the safe root was recursively deleted by our fallback.
         Assert.False(Directory.Exists(folder));
+    }
+
+    [Theory]
+    [InlineData("mixed")]
+    [InlineData("outside")]
+    [InlineData("changed")]
+    [InlineData("identity")]
+    [InlineData("owner")]
+    public async Task OrdinaryCleanupNeverDeletesUntrustedFileLocations(string location)
+    {
+        var owner = Guid.NewGuid();
+        SetupUserManagerSingleUser(owner, "Alice");
+        var folder = Path.Join(location == "outside" ? _outsideRoot : _playlistsRoot, "owned");
+        Directory.CreateDirectory(folder);
+        var sentinel = Path.Join(folder, location == "mixed" ? "movie.mkv" : "playlist.xml");
+        await File.WriteAllTextAsync(sentinel, "preserve original", TestContext.Current.CancellationToken);
+        var playlist = BuildManagedPlaylist("Alice", folder);
+        playlist.OwnerUserId = owner;
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        SetupPlaylistLookup([playlist]);
+        _libraryManagerMock.Setup(manager => manager.GetItemById(playlist.Id)).Returns(location == "identity"
+            ? new MediaBrowser.Controller.Playlists.Playlist { Id = playlist.Id, OwnerUserId = owner, Path = folder, ProviderIds = new(playlist.ProviderIds) }
+            : playlist);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder()).Returns(new Folder { Path = _playlistsRoot });
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner)).Returns(() =>
+        {
+            if (location == "changed") playlist.Path = _outsideRoot;
+            if (location == "owner") playlist.OwnerUserId = Guid.NewGuid();
+            return new Folder { Path = _playlistsRoot };
+        });
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation))).Throws(new IOException("native unavailable"));
+
+        await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken);
+
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+        Assert.Equal("preserve original", await File.ReadAllTextAsync(sentinel, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task OrdinaryCleanupRejectsReparsePlaylistDirectoryWithoutTouchingItsTarget()
+    {
+        var owner = Guid.NewGuid();
+        SetupUserManagerSingleUser(owner, "Alice");
+        var target = Path.Join(_outsideRoot, "target");
+        var link = Path.Join(_playlistsRoot, "linked-playlist");
+        Directory.CreateDirectory(target);
+        var sentinel = Path.Join(target, "playlist.xml");
+        await File.WriteAllTextAsync(sentinel, "intact target", TestContext.Current.CancellationToken);
+        if (OperatingSystem.IsWindows())
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("cmd.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var argument in new[] { "/c", "mklink", "/J", link, target }) start.ArgumentList.Add(argument);
+            using var process = System.Diagnostics.Process.Start(start)!;
+            Assert.True(process.WaitForExit(10000));
+            Assert.Equal(0, process.ExitCode);
+        }
+        else
+        {
+            Directory.CreateSymbolicLink(link, target);
+        }
+        try
+        {
+            var playlist = BuildManagedPlaylist("Alice", link);
+            SetupNativeDeletionIdentity(playlist, owner);
+            SetupPlaylistLookup([playlist]);
+            _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner)).Returns(new Folder { Path = _playlistsRoot });
+            await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken);
+            _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+            Assert.Equal("intact target", await File.ReadAllTextAsync(sentinel, TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            if (Directory.Exists(link)) Directory.Delete(link);
+        }
     }
 
     [Fact]
@@ -322,7 +407,9 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
         var folder = Path.Join(_playlistsRoot, "Recommended for Alice");
         Directory.CreateDirectory(folder);
         var managed = BuildManagedPlaylist("Alice", folder);
+        SetupNativeDeletionIdentity(managed, userId);
         SetupPlaylistLookup(new BaseItem[] { managed });
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.User == null))).Returns([]);
 
         _playlistManagerMock
             .Setup(m => m.GetPlaylistsFolder())
@@ -431,6 +518,7 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
         var folder = Path.Join(_playlistsRoot, "Recommended for Alice");
         Directory.CreateDirectory(folder);
         var managed = BuildManagedPlaylist("Alice", folder);
+        SetupNativeDeletionIdentity(managed, userId);
         SetupPlaylistLookup(new BaseItem[] { managed });
 
         _playlistManagerMock

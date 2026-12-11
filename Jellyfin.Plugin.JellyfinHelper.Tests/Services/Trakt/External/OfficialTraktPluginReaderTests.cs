@@ -67,6 +67,45 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
 
     private static string Iso(DateTimeOffset value) => value.ToString("o", CultureInfo.InvariantCulture);
 
+    [Theory]
+    [InlineData("locked")]
+    [InlineData("malformed")]
+    [InlineData("foreign-schema")]
+    public void InconclusiveTokenReadIsNotAConfirmedUnlink(string boundary)
+    {
+        var user = Guid.NewGuid();
+        string xml;
+        if (boundary == "malformed")
+        {
+            xml = "<broken";
+        }
+        else if (boundary == "foreign-schema")
+        {
+            xml = "<ChangedConfiguration />";
+        }
+        else
+        {
+            xml = OneUser(user, "synthetic", "unused", Iso(Now.AddHours(1)));
+        }
+
+        WriteConfig(xml);
+        using var locked = boundary == "locked" ? new FileStream(_configPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null;
+        var reader = Create(() => true, _configPath);
+        Assert.False(reader.TryReadToken(user, Now, out var token));
+        Assert.Null(token);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompleteTokenReadDistinguishesLinkedAndConfirmedUnlinked(bool linked)
+    {
+        var user = Guid.NewGuid();
+        WriteConfig(linked ? OneUser(user, "synthetic", "unused", Iso(Now.AddHours(1))) : "<PluginConfiguration><TraktUsers /></PluginConfiguration>");
+        Assert.True(Create(() => true, _configPath).TryReadToken(user, Now, out var token));
+        Assert.Equal(linked, token is not null);
+    }
+
     [Fact]
     public void IsPresent_DelegateTrue_ReturnsTrue()
     {

@@ -29,6 +29,7 @@ internal sealed class PlaylistCreationJournal
     private readonly HashSet<Guid> _writingOwners = [];
     private long _bytes;
     private int _reservedNew;
+    private bool _initialAbsence;
 
     internal PlaylistCreationJournal(string directory, Action<string, string>? write = null, Action<string>? delete = null, Func<string, IEnumerable<string>>? enumerate = null, long byteBudget = MaximumJournalBytes)
     {
@@ -55,6 +56,37 @@ internal sealed class PlaylistCreationJournal
         lock (_gate)
         {
             return _entries.Values.ToArray();
+        }
+    }
+
+    internal void RefreshInitialAbsence()
+    {
+        lock (_gate)
+        {
+            if (!_initialAbsence)
+            {
+                return;
+            }
+
+            // Validate into a separate inventory so a failed reread cannot partially release an owner gate.
+            var restored = new PlaylistCreationJournal(_directory, _write, _delete, _enumerate, _byteBudget);
+            if (restored._initialAbsence)
+            {
+                return;
+            }
+
+            foreach (var entry in restored._entries)
+            {
+                _entries.Add(entry.Key, entry.Value);
+            }
+
+            foreach (var guard in restored._legacyRestrictedOwners)
+            {
+                _legacyRestrictedOwners.Add(guard.Key, guard.Value);
+            }
+
+            _bytes = restored._bytes;
+            _initialAbsence = false;
         }
     }
 
@@ -187,6 +219,7 @@ internal sealed class PlaylistCreationJournal
         long growth;
         lock (_gate)
         {
+            RefreshInitialAbsence();
             var current = _entries.GetValueOrDefault(attempt.Owner);
             if ((creating && current is not null) || (!creating && current?.Id != attempt.Id))
             {
@@ -207,6 +240,7 @@ internal sealed class PlaylistCreationJournal
             if (creating)
             {
                 _reservedNew++;
+                _initialAbsence = false;
             }
 
             _bytes += growth;
@@ -317,6 +351,7 @@ internal sealed class PlaylistCreationJournal
         {
             // An observed inventory failure cannot release a durable attempt
             // into an empty journal that may overwrite it after restoration.
+            _initialAbsence = true;
             return;
         }
 

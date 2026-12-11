@@ -51,10 +51,10 @@ internal static class DiversityReranker
                 continue;
             }
 
-            var canonical = DirectTmdbId(entry.Item);
+            var canonical = providerIdentity?.Invoke(entry.Item) ?? 0;
             if (canonical <= 0)
             {
-                canonical = providerIdentity?.Invoke(entry.Item) ?? 0;
+                canonical = DirectTmdbId(entry.Item);
             }
 
             var key = entry.Item is Series && canonical is > 0 and var tmdb
@@ -84,8 +84,7 @@ internal static class DiversityReranker
     /// <returns>A process-independent title ordering key.</returns>
     internal static string StableTitleKey(BaseItem item, int verifiedTmdbId = 0)
     {
-        var direct = DirectTmdbId(item);
-        var tmdb = direct > 0 ? direct : verifiedTmdbId;
+        var tmdb = verifiedTmdbId > 0 ? verifiedTmdbId : DirectTmdbId(item);
         if (tmdb <= 0)
         {
             return "physical:" + item.Id.ToString("N");

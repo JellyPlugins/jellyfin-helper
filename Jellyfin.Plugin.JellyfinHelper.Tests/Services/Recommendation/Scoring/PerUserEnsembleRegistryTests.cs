@@ -105,7 +105,7 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         };
         using (registry)
         {
-            Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(id));
+            Assert.Throws<ResidentModelCapacityException>(() => registry.GetOrCreateTrainableEnsembleForUser(id));
             Assert.Equal(0, registry.ResidentModelCount);
         }
     }
@@ -1774,6 +1774,109 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
 
         Assert.Same(global, resolved);
         Assert.False(registry.HasPerUserModel(userId));
+    }
+
+    [Fact]
+    public async Task StalePublicScorerCannotRemoveTheReplacementTrainingPreparationOwner()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var weights = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        var scanned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scanReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePreparation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        var factories = 0;
+        var file = new Mock<IFile>();
+        file.Setup(f => f.Exists(weights)).Returns(() =>
+        {
+            var check = Interlocked.Increment(ref checks);
+            if (check == 1) return true;
+            if (check != 2) return false;
+            scanned.SetResult();
+            releaseScan.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken).GetAwaiter().GetResult();
+            scanReturned.SetResult();
+            return false;
+        });
+        var fileSystem = new Mock<IFileSystem>();
+        fileSystem.SetupGet(fs => fs.File).Returns(file.Object);
+        fileSystem.SetupGet(fs => fs.Directory).Returns(new FileSystem().Directory);
+        using var registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new(.3, .75, .15), _pluginLog.Object, fileSystem: fileSystem.Object)
+        {
+            BeforeModelPublication = () =>
+            {
+                if (Interlocked.Increment(ref factories) != 2) return;
+                preparing.SetResult();
+                releasePreparation.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken).GetAwaiter().GetResult();
+            }
+        };
+        var scoring = Task.Run(() => registry.GetScoringStrategyForUser(id), TestContext.Current.CancellationToken);
+        Task<EnsembleScoringStrategy>? training = null;
+        try
+        {
+            await scanned.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.True(registry.EvictPerUserModel(id));
+            training = Task.Run(() => registry.GetOrCreateTrainableEnsembleForUser(id), TestContext.Current.CancellationToken);
+            await preparing.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            releaseScan.SetResult();
+            await scanReturned.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            releasePreparation.SetResult();
+            var replacement = await training.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Same(global, await scoring.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.Equal(1, registry.ResidentModelCount);
+            Assert.Same(replacement, registry.GetOrCreateTrainableEnsembleForUser(id));
+            replacement.SetPinnedNeuralTrainingPrior(null);
+            Assert.True(replacement.TrainValidated(StableExamples(300, 891), [], false, TestContext.Current.CancellationToken));
+            Assert.NotNull(neural.CapturePredictionSnapshot());
+        }
+        finally
+        {
+            releaseScan.TrySetResult();
+            releasePreparation.TrySetResult();
+            await Task.WhenAll(scoring.ContinueWith(_ => { }, TaskScheduler.Default),
+                (training ?? Task.FromResult(global)).ContinueWith(_ => { }, TaskScheduler.Default))
+                .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public void SupersededFactoryScorerDefersWithoutRemovingOrDisposingTheReplacement()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var weights = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        var file = new Mock<IFile>();
+        file.SetupSequence(f => f.Exists(weights)).Returns(true).Returns(false);
+        var fileSystem = new Mock<IFileSystem>();
+        fileSystem.SetupGet(fs => fs.File).Returns(file.Object);
+        fileSystem.SetupGet(fs => fs.Directory).Returns(new FileSystem().Directory);
+        PerUserEnsembleRegistry? registry = null;
+        EnsembleScoringStrategy? replacement = null;
+        var factories = 0;
+        registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new(.3, .75, .15), _pluginLog.Object, fileSystem: fileSystem.Object)
+        {
+            BeforeModelPublication = () =>
+            {
+                if (++factories != 1) return;
+                Assert.True(registry!.EvictPerUserModel(id));
+                replacement = registry.GetOrCreateTrainableEnsembleForUser(id);
+            }
+        };
+        using (registry)
+        {
+            Assert.Same(global, registry.GetScoringStrategyForUser(id));
+            Assert.Equal(2, factories);
+            Assert.Equal(1, registry.ResidentModelCount);
+            Assert.Same(replacement, registry.GetOrCreateTrainableEnsembleForUser(id));
+            Assert.NotNull(replacement);
+            replacement.SetPinnedNeuralTrainingPrior(null);
+            Assert.True(replacement.TrainValidated(StableExamples(300, 892), [], false, TestContext.Current.CancellationToken));
+            Assert.NotNull(neural.CapturePredictionSnapshot());
+        }
     }
 
     [Fact]

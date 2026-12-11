@@ -28,6 +28,13 @@ public interface IOfficialTraktPluginReader
     /// </returns>
     OfficialTraktToken? TryGetToken(Guid jellyfinUserId, DateTimeOffset now);
 
+    /// <summary>Reads a complete token inventory, distinguishing an unusable link from an inconclusive read.</summary>
+    /// <param name="jellyfinUserId">The Jellyfin user id.</param>
+    /// <param name="now">The current instant.</param>
+    /// <param name="token">The usable token, or null for a confirmed unusable link.</param>
+    /// <returns>True only when the inventory was read conclusively.</returns>
+    bool TryReadToken(Guid jellyfinUserId, DateTimeOffset now, out OfficialTraktToken? token);
+
     /// <summary>
     ///     Enumerates the Jellyfin user ids the official Trakt plugin currently holds a usable, non-expired token
     ///     for. Used to pre-warm the Helper's per-user recommendation cache for users who are sourced only through

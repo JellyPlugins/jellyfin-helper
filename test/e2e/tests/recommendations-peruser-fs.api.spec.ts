@@ -63,10 +63,78 @@ const CONFIG_DEFAULTS = {
   SeerrCleanupTaskMode: 'DryRun',
 };
 
+interface OwnedPlaybackUser {
+  auth: ReturnType<typeof loadAuth>;
+  deviceId: string;
+}
+
+function completionAuthHeader(deviceId: string, token?: string): string {
+  return `MediaBrowser Client="jfh-e2e-completion", Device="e2e-runner", DeviceId="${deviceId}", Version="1.0.0"${token ? `, Token="${token}"` : ''}`;
+}
+
+async function deleteOwnedPlaybackUser(admin: APIRequestContext, owned: OwnedPlaybackUser, sharedUserId: string) {
+  const normalize = (id: string) => id.replaceAll('-', '').toLowerCase();
+  if (!owned.auth.userId || normalize(owned.auth.userId) === normalize(sharedUserId)) {
+    throw new Error('refusing to delete a shared or unidentified playback user');
+  }
+  const deleted = await admin.delete(`/Users/${owned.auth.userId}`);
+  if (![204, 404].includes(deleted.status())) throw new Error(`delete owned playback user: ${deleted.status()}`);
+}
+
+async function createOwnedPlaybackUser(admin: APIRequestContext, sharedAuth: ReturnType<typeof loadAuth>): Promise<OwnedPlaybackUser> {
+  const userName = `jfh-peruser-${randomUUID()}`;
+  const password = randomUUID();
+  const deviceId = `jfh-e2e-completion-${randomUUID()}`;
+  const owned: OwnedPlaybackUser = { auth: { ...sharedAuth, userId: '', userName, token: '', normalUser: null }, deviceId };
+  let login: APIRequestContext | undefined;
+  let creationMayHaveLanded = true;
+  try {
+    const created = await admin.post('/Users/New', { data: { Name: userName, Password: password } });
+    creationMayHaveLanded = created.ok() || created.status() >= 500;
+    if (!created.ok()) throw new Error(`create owned playback user: ${created.status()}`);
+    const user = await created.json() as { Id: string; Name: string };
+    if (user.Name !== userName || !user.Id) throw new Error('created playback user identity mismatch');
+    owned.auth.userId = user.Id;
+    login = await request.newContext({ baseURL: sharedAuth.baseUrl, extraHTTPHeaders: { Authorization: completionAuthHeader(deviceId), Accept: 'application/json' } });
+    const authenticated = await login.post('/Users/AuthenticateByName', { data: { Username: userName, Pw: password } });
+    if (!authenticated.ok()) throw new Error(`authenticate owned playback user: ${authenticated.status()}`);
+    const result = await authenticated.json() as { AccessToken: string; User: { Id: string; Name: string; Policy: { IsAdministrator: boolean; IsDisabled: boolean; EnableMediaPlayback: boolean } } };
+    const policy = result.User?.Policy;
+    if (result.User?.Id !== user.Id || result.User.Name !== userName || !result.AccessToken
+      || !policy || policy.IsAdministrator !== false || policy.IsDisabled !== false || policy.EnableMediaPlayback !== true) {
+      throw new Error('owned playback login must identify an enabled, non-admin playback user');
+    }
+    owned.auth.token = result.AccessToken;
+    await login.dispose();
+    login = undefined;
+    return owned;
+  } catch (error) {
+    const failures: unknown[] = [error];
+    try { await login?.dispose(); } catch (disposeError) { failures.push(disposeError); }
+    try {
+      // A lost response or malformed creation DTO can leave an account without a captured id.
+      if (creationMayHaveLanded && !owned.auth.userId) {
+        const roster = await admin.get('/Users');
+        if (!roster.ok()) throw new Error(`recover partially created playback user: ${roster.status()}`);
+        const matches = (await roster.json() as Array<{ Id: string; Name: string }>).filter(user => user.Name === userName);
+        if (matches.length > 1) throw new Error('ambiguous owned playback user identity');
+        owned.auth.userId = matches[0]?.Id ?? '';
+      }
+      if (owned.auth.userId) await deleteOwnedPlaybackUser(admin, owned, sharedAuth.userId);
+    } catch (cleanupError) {
+      failures.push(cleanupError);
+    }
+    if (failures.length > 1) throw new AggregateError(failures, 'playback user setup and partial cleanup failed');
+    throw error;
+  }
+}
+
 let ctx: APIRequestContext;
 let auth: ReturnType<typeof loadAuth>;
+let sharedAuth: ReturnType<typeof loadAuth>;
+let ownedPlaybackUser: OwnedPlaybackUser | undefined;
 
-/** Item ids this suite marked played or favorite, so the teardown can undo that user-data change. */
+/** Only the owned user's data is seeded; the shared admin remains the task/config controller. */
 const seededPlayedIds: string[] = [];
 const seededFavoriteIds: string[] = [];
 const createdSeedFiles: Array<{ file: string; directory: string }> = [];
@@ -77,31 +145,51 @@ const SEED_REFRESH_TIMEOUT = 60_000;
 const OBSERVED_SEED_SETUP_TIMEOUT = MAX_SEED_BATCHES * (SEED_REFRESH_TIMEOUT + 30_000) + 90_000;
 
 test.beforeAll(async () => {
-  auth = loadAuth();
-  ctx = await apiContext(auth);
+  sharedAuth = loadAuth();
+  ctx = await apiContext(sharedAuth);
+  auth = sharedAuth;
+  if (hasDocker()) {
+    ownedPlaybackUser = await createOwnedPlaybackUser(ctx, sharedAuth);
+    auth = ownedPlaybackUser.auth;
+  }
 });
 test.afterAll(async () => {
-  // Restore every field this suite touched so later specs sharing the server are unaffected.
-  await ctx.put(p('Configuration'), {
-    headers: { 'Content-Type': 'application/json' },
-    data: CONFIG_DEFAULTS,
-  }).catch(() => undefined);
-
-  // Undo the watched and favorite state seeded in beforeAll. This state lives on the shared server and would
-  // otherwise change the watch profile and recommendation pool a later or concurrent spec sees.
-  for (const id of seededPlayedIds) {
-    await ctx.delete(`/UserPlayedItems/${id}?userId=${auth.userId}`).catch(() => undefined);
+  if (!ctx) return;
+  const failures: unknown[] = [];
+  const cleanup = async (action: () => Promise<unknown>) => {
+    try { await action(); } catch (error) { failures.push(error); }
+  };
+  try {
+    if (ownedPlaybackUser) {
+      for (const id of seededPlayedIds) {
+        await cleanup(async () => expect((await ctx.delete(`/UserPlayedItems/${id}?userId=${auth.userId}`)).ok()).toBe(true));
+      }
+      for (const id of seededFavoriteIds) {
+        await cleanup(async () => expect((await ctx.delete(`/UserFavoriteItems/${id}?userId=${auth.userId}`)).ok()).toBe(true));
+      }
+      await cleanup(async () => {
+        await deleteOwnedPlaybackUser(ctx, ownedPlaybackUser!, sharedAuth.userId);
+        // Prune owned model artifacts through the normal task, never by rewriting completion evidence.
+        if (dataDir) {
+          await activateRecommendationsOnly();
+          expect((await runCleanupTask(ctx)).LastExecutionResult?.Status).toBe('Completed');
+        }
+      });
+    }
+    for (const seed of createdSeedFiles) {
+      await cleanup(async () => {
+        const removed = execInContainer(`rm -f -- ${q(seed.file)} && rmdir -- ${q(seed.directory)}`);
+        expect(removed.code, removed.stderr).toBe(0);
+      });
+    }
+    if (createdSeedFiles.length) await cleanup(async () => expect((await ctx.post('/Library/Refresh')).ok()).toBe(true));
+    await cleanup(async () => expect((await ctx.put(p('Configuration'), {
+      headers: { 'Content-Type': 'application/json' }, data: CONFIG_DEFAULTS,
+    })).ok()).toBe(true));
+  } finally {
+    await ctx.dispose();
   }
-  for (const id of seededFavoriteIds) {
-    await ctx.delete(`/UserFavoriteItems/${id}?userId=${auth.userId}`).catch(() => undefined);
-  }
-
-  for (const seed of createdSeedFiles) {
-    execInContainer(`rm -f -- ${q(seed.file)} && rmdir -- ${q(seed.directory)}`);
-  }
-  if (createdSeedFiles.length) await ctx.post('/Library/Refresh').catch(() => undefined);
-
-  await ctx.dispose();
+  if (failures.length) throw new AggregateError(failures, 'owned per-user fixture cleanup failed');
 });
 
 async function putConfig(body: Record<string, unknown>) {
@@ -194,11 +282,12 @@ interface CompletionJournal {
 }
 
 async function seedConfirmedCompletions(movies: SeedMovie[]) {
-  const deviceId = `jfh-e2e-completion-${randomUUID()}`;
+  expect(ownedPlaybackUser, 'completion seeding requires an owned playback account').toBeDefined();
+  const deviceId = ownedPlaybackUser!.deviceId;
   const playback = await request.newContext({
     baseURL: auth.baseUrl,
     extraHTTPHeaders: {
-      Authorization: `MediaBrowser Client="jfh-e2e-completion", Device="e2e-runner", DeviceId="${deviceId}", Version="1.0.0", Token="${auth.token}"`,
+      Authorization: completionAuthHeader(deviceId, auth.token),
       Accept: 'application/json',
     },
   });
@@ -209,7 +298,9 @@ async function seedConfirmedCompletions(movies: SeedMovie[]) {
     journalPath ??= containerFind('/config', 'confirmed-completions-v2.json')[0];
     return journalPath && containerFileExists(journalPath) ? JSON.parse(readContainerFile(journalPath)) as CompletionJournal : undefined;
   };
+  const sharedEntries = () => readJournal()?.entries.filter(entry => normalize(entry.user) === normalize(sharedAuth.userId)) ?? [];
   try {
+    const sharedBefore = sharedEntries();
     // Capabilities establishes the authenticated device session; playback bodies cannot impersonate a user.
     const capabilities = await playback.post('/Sessions/Capabilities/Full', { data: { PlayableMediaTypes: ['Video'], SupportsMediaControl: true } });
     expect(capabilities.status(), 'register isolated playback session').toBe(204);
@@ -265,6 +356,7 @@ async function seedConfirmedCompletions(movies: SeedMovie[]) {
         return confirmed;
       }, { message: `durably confirmed completion ${movie.name}` }).toBe(true);
     }
+    expect(sharedEntries(), 'owned playback must preserve existing shared native completion records').toEqual(sharedBefore);
   } finally {
     if (activePlay) {
       await playback.post('/Sessions/Playing/Stopped', { data: { ...activePlay, PositionTicks: 0, Failed: true } }).catch(() => undefined);

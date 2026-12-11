@@ -25,6 +25,9 @@ public sealed class MetadataCoverage
     internal void RecordDiscoverySelection(IEnumerable<CandidateFeatures> features, IScoringStrategy? strategy)
         => RecordSelections("discovery-selection", [(features.ToArray(), strategy)]);
 
+    internal void RecordDiscoverySelections(IEnumerable<(IReadOnlyList<CandidateFeatures> Features, IScoringStrategy? Strategy)> selections)
+        => RecordSelections("discovery-selection", selections);
+
     private void RecordSelections(string prefix, IEnumerable<(IReadOnlyList<CandidateFeatures> Features, IScoringStrategy? Strategy)> selections)
     {
         var components = new Dictionary<string, CoverageComponent>(StringComparer.Ordinal);

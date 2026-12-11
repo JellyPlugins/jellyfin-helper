@@ -26,6 +26,176 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public sealed class EngineInstanceTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CollaborativeMaximumReadsTheCapturedValuesOnceInOrderAndIgnoresNonFiniteValues(bool noPositive)
+    {
+        double[] values = noPositive ? [double.NaN, double.PositiveInfinity, double.NegativeInfinity, -0.0, -1] : [double.NaN, .25, double.PositiveInfinity, .7, .4, double.NegativeInfinity, .7];
+        var visited = new List<double>();
+        var input = new Mock<IReadOnlyDictionary<Guid, double>>(MockBehavior.Strict);
+        input.SetupGet(dictionary => dictionary.Values).Returns(() => values.Select(value => { visited.Add(value); return value; }));
+        var method = Assert.IsType<System.Reflection.MethodInfo>(typeof(RecommendationEngine).GetMethod("ComputeCollaborativeMax", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic), exactMatch: false);
+        Assert.Equal(noPositive ? 0 : .7, Assert.IsType<double>(method.Invoke(null, [input.Object])));
+        Assert.Equal(values.Select(BitConverter.DoubleToInt64Bits), visited.Select(BitConverter.DoubleToInt64Bits));
+        input.VerifyGet(dictionary => dictionary.Values, Times.Once);
+        input.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public void FacetIdfResolvesEachDocumentOnceAndIncludesEmptyDocumentsInThePopulation()
+    {
+        BaseItem[] items = [new Movie { Id = Guid.NewGuid(), Genres = ["Action", "action", " ", ""] }, new Movie { Id = Guid.NewGuid() }, new Movie { Id = Guid.NewGuid(), Genres = ["Drama", "Drama"] }, new Movie { Id = Guid.NewGuid() }];
+        var visited = new List<Guid>();
+        Func<BaseItem, IReadOnlyList<string>?> terms = item => { visited.Add(item.Id); return item.Id == items[3].Id ? null : item.Genres; };
+        var method = Assert.IsType<System.Reflection.MethodInfo>(typeof(RecommendationEngine).GetMethod("ComputeFacetIdf", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic), exactMatch: false);
+        var idf = Assert.IsType<Dictionary<string, double>>(method.Invoke(null, [items, terms]));
+        Assert.Equal(items.Select(item => item.Id), visited);
+        Assert.Equal(2, idf.Count);
+        Assert.Equal(Math.Log(5.0 / 2), idf["Action"]);
+        Assert.Equal(Math.Log(5.0 / 2), idf["Drama"]);
+    }
+
+    [Fact]
+    public void ReviewedGenerationAndConstructorSignaturesUseSmallTypedGroups()
+    {
+        var constructor = Assert.Single(typeof(RecommendationEngine).GetConstructors());
+        var parameters = constructor.GetParameters();
+        Assert.Equal(5, parameters.Length);
+        Assert.Equal(typeof(ValueTuple<,,,>), parameters[0].ParameterType.GetGenericTypeDefinition());
+        Assert.Equal(typeof(ValueTuple<,,>), parameters[1].ParameterType.GetGenericTypeDefinition());
+        Assert.Equal(typeof(ValueTuple<,>), parameters[2].ParameterType.GetGenericTypeDefinition());
+        Assert.Equal(typeof(ILogger<RecommendationEngine>), parameters[4].ParameterType);
+        foreach (var name in new[] { "GenerateColdStartRecommendations", "GenerateForUser" })
+        {
+            var method = Assert.IsType<System.Reflection.MethodInfo>(typeof(RecommendationEngine).GetMethod(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic), exactMatch: false);
+            Assert.Equal(5, method.GetParameters().Length);
+            Assert.DoesNotContain(method.GetParameters(), parameter => parameter.ParameterType == typeof(object) || parameter.ParameterType == typeof(object[]));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchDeliveryChecksEachOwnerWithoutAddingAnyFullHistoryBuilds(bool warm)
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/story.mkv", Genres = ["Drama"], CommunityRating = 8 };
+        var profiles = Enumerable.Range(0, 2).Select(_ => new UserWatchProfile { UserId = Guid.NewGuid(), AccessibleItemIds = new HashSet<Guid> { movie.Id } }).ToArray();
+        foreach (var profile in profiles)
+        {
+            if (warm) profile.WatchedItems.Add(new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"], LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+            harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(profile.UserId)).Returns((true, null));
+            harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(profile.UserId)).Returns(profile.AccessibleItemIds);
+        }
+
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns(new Collection<UserWatchProfile>(profiles));
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? new BaseItem[] { movie } : []);
+        var results = engine.GetAllRecommendations(1, TestContext.Current.CancellationToken);
+        Assert.Equal(2, results.Count);
+        Assert.All(results, result => Assert.Equal(movie.Id, Assert.Single(result.Recommendations).ItemId));
+        harness.WatchHistory.Verify(history => history.GetUserWatchProfile(It.IsAny<Guid>()), Times.Never);
+        foreach (var profile in profiles)
+        {
+            harness.WatchHistory.Verify(history => history.GetUserParentalPolicy(profile.UserId), Times.Once);
+            harness.WatchHistory.Verify(history => history.GetCurrentAccessibleItemIds(profile.UserId), Times.Once);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, "library")]
+    [InlineData(1, "scoring")]
+    [InlineData(2, "feedback")]
+    [InlineData(3, "pluginLog")]
+    [InlineData(4, "logger")]
+    public void TypedConstructorRejectsMissingRequiredGroupsAndDirectLogs(int index, string parameter)
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var constructor = Assert.Single(typeof(RecommendationEngine).GetConstructors());
+        Assert.Equal(5, constructor.GetParameters().Length);
+        object?[] arguments = [(harness.WatchHistory.Object, harness.LibraryManager.Object, (MediaBrowser.Controller.Persistence.ILinkedChildrenService?)null, (TitleMetadataCache?)null),
+            ((IScoringStrategy)new HeuristicScoringStrategy(), harness.StrategySelector.Object, harness.PerUserRegistry.Object),
+            (harness.ConfigService.Object, harness.FeedbackStore.Object), harness.PluginLog.Object, harness.Logger.Object];
+        arguments[index] = null;
+        var exception = Assert.Throws<System.Reflection.TargetInvocationException>(() => constructor.Invoke(arguments));
+        Assert.Equal(parameter, Assert.IsType<ArgumentNullException>(exception.InnerException).ParamName);
+    }
+
+    [Theory]
+    [InlineData(0, 1, "library")]
+    [InlineData(0, 2, "library")]
+    [InlineData(1, 1, "scoring")]
+    [InlineData(1, 2, "scoring")]
+    [InlineData(1, 3, "scoring")]
+    [InlineData(2, 1, "feedback")]
+    [InlineData(2, 2, "feedback")]
+    public void TypedConstructorRejectsEveryMissingRequiredGroupMember(int index, int member, string parameter)
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var constructor = Assert.Single(typeof(RecommendationEngine).GetConstructors());
+        object?[] arguments = [(harness.WatchHistory.Object, harness.LibraryManager.Object, (MediaBrowser.Controller.Persistence.ILinkedChildrenService?)null, (TitleMetadataCache?)null),
+            ((IScoringStrategy)new HeuristicScoringStrategy(), harness.StrategySelector.Object, harness.PerUserRegistry.Object),
+            (harness.ConfigService.Object, harness.FeedbackStore.Object), harness.PluginLog.Object, harness.Logger.Object];
+        var group = Assert.IsType<object>(arguments[index], exactMatch: false);
+        var field = Assert.IsType<System.Reflection.FieldInfo>(group.GetType().GetField("Item" + member), exactMatch: false);
+        field.SetValue(group, null);
+        var exception = Assert.Throws<System.Reflection.TargetInvocationException>(() => constructor.Invoke(arguments));
+        Assert.Equal(parameter, Assert.IsType<ArgumentNullException>(exception.InnerException).ParamName);
+    }
+
+    [Theory]
+    [InlineData(true, true, null, true)]
+    [InlineData(false, true, null, false)]
+    [InlineData(true, false, null, false)]
+    [InlineData(true, true, 6, false)]
+    public void DeliveryUsesCurrentLightweightPolicyWithoutRebuildingHistory(bool available, bool accessible, int? rating, bool expected)
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/story.mkv", InheritedParentalRatingValue = 12 };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(new UserWatchProfile { UserId = user });
+        harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(user)).Returns((available, rating));
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Returns(accessible ? new HashSet<Guid> { movie.Id } : null);
+        var result = new RecommendationResult { UserId = user, Recommendations = [new() { ItemId = movie.Id }] };
+        var method = Assert.IsType<System.Reflection.MethodInfo>(typeof(RecommendationEngine).GetMethod("AdmitDelivery", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic), exactMatch: false);
+        var delivered = Assert.IsType<RecommendationResult>(method.Invoke(engine, [result, new BaseItem[] { movie }]));
+        Assert.Equal(expected ? 1 : 0, delivered.Recommendations.Count);
+        harness.WatchHistory.Verify(history => history.GetUserWatchProfile(It.IsAny<Guid>()), Times.Never);
+        harness.WatchHistory.Verify(history => history.GetUserParentalPolicy(user), Times.Once);
+        harness.WatchHistory.Verify(history => history.GetCurrentAccessibleItemIds(user), available ? Times.Once() : Times.Never());
+    }
+
+    [Fact]
+    public void TrainStrategy_PublicationHistoryFailureDoesNotExportPrivateDiagnostics()
+    {
+        var history = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist.PlaylistExposureHistory
+        {
+            RecoverPublished = _ => throw new IOException("PRIVATE_PUBLICATION_SENTINEL", new UnauthorizedAccessException("PRIVATE_PUBLICATION_SENTINEL"))
+        };
+        var harness = EngineTestFactory.Create(publicationHistory: history);
+        using var engine = harness.Engine;
+        harness.ConfigService.Object.GetConfiguration().SyncRecommendationsToPlaylist = true;
+        var export = new Jellyfin.Plugin.JellyfinHelper.Services.PluginLog.PluginLogService(harness.ConfigService.Object) { TestMinLevelOverride = "DEBUG" };
+        harness.PluginLog.Setup(log => log.LogWarning(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Exception?>(), It.IsAny<ILogger?>()))
+            .Callback<string, string, Exception?, ILogger?>((source, message, exception, logger) => export.LogWarning(source, message, exception, logger));
+
+        Assert.False(engine.TrainStrategy([new RecommendationResult { UserId = Guid.NewGuid() }], cancellationToken: TestContext.Current.CancellationToken));
+        var warning = Assert.Single(harness.PluginLog.Invocations, call => call.Method.Name == "LogWarning");
+        Assert.Null(warning.Arguments[2]);
+        Assert.Contains("HResult", Assert.IsType<string>(warning.Arguments[1]), StringComparison.Ordinal);
+        Assert.DoesNotContain("PRIVATE_PUBLICATION_SENTINEL", export.ExportAsText(), StringComparison.Ordinal);
+        Assert.All(export.GetEntries(), entry => Assert.Null(entry.Exception));
+        Assert.All(harness.Logger.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)), call =>
+        {
+            Assert.Null(call.Arguments[3]);
+            Assert.DoesNotContain("PRIVATE_PUBLICATION_SENTINEL", Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+        });
+    }
+
     [Fact]
     public void PublicConcreteTypeNoLongerCollidesWithItsNamespace()
     {

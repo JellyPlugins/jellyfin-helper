@@ -17,6 +17,37 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 public sealed class EngineRankingDiagnosticsTests
 {
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void DeliveryFilteringCannotClaimACompleteTraceAfterLosingAnEntry(bool complete, bool retainAll)
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var first = new Movie { Id = Guid.NewGuid(), Path = "/media/first.mkv" };
+        var second = new Movie { Id = Guid.NewGuid(), Path = "/media/second.mkv" };
+        var profile = new UserWatchProfile { UserId = user, AccessibleItemIds = retainAll ? new HashSet<Guid> { first.Id, second.Id } : new HashSet<Guid> { first.Id } };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(user)).Returns((true, null));
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Returns(profile.AccessibleItemIds);
+        var result = new RecommendationResult { UserId = user, RankingDiagnostics = new CandidateRankingDiagnostics { IsComplete = complete, ScoredCandidateCount = 2, Entries = [new() { ItemId = first.Id }, new() { ItemId = second.Id }] } };
+        var method = Assert.IsType<System.Reflection.MethodInfo>(typeof(RecommendationEngine).GetMethod("AdmitDelivery", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic), exactMatch: false);
+        var delivered = Assert.IsType<RecommendationResult>(method.Invoke(engine, [result, new BaseItem[] { first, second }]));
+        var trace = Assert.IsType<CandidateRankingDiagnostics>(delivered.RankingDiagnostics);
+        Assert.Equal(complete && retainAll, trace.IsComplete);
+        Assert.Equal(2, trace.ScoredCandidateCount);
+        Assert.Equal(retainAll ? 2 : 1, trace.Entries.Count);
+        var cache = new Mock<IRecommendationCacheService>();
+        cache.Setup(service => service.LoadResults()).Returns([delivered]);
+        var config = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess.IPluginConfigurationService>();
+        config.Setup(service => service.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { RecommendationsTaskMode = Jellyfin.Plugin.JellyfinHelper.Configuration.TaskMode.Activate });
+        var controller = new Jellyfin.Plugin.JellyfinHelper.Api.RecommendationController(new Mock<IRecommendationEngine>(MockBehavior.Strict).Object, cache.Object, new Mock<IWatchHistoryService>(MockBehavior.Strict).Object, config.Object);
+        var response = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(controller.GetRankingDiagnostics(user, second.Id));
+        using var json = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(response.Value));
+        Assert.Equal(complete && retainAll ? "NotScoredInSavedSnapshot" : "NotCapturedInBoundedTrace", json.RootElement.GetProperty("AbsenceMeaning").GetString());
+    }
+    [Theory]
     [InlineData(30)]
     [InlineData(1001)]
     public void TraceCapturesSelectionPoolsAndClearlyMarksIncompletePopulations(int count)

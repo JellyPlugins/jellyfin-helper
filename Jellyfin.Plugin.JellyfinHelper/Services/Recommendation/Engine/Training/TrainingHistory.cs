@@ -130,6 +130,13 @@ internal static class TrainingHistory
             return excluded;
         }
 
+        // Unknown-only histories cannot have canonical copies; avoid allocating filter pipelines for every organic prefix.
+        if (targetTitles is not { Count: > 0 } && providerIds is not { Count: > 0 }
+            && !source.WatchedItems.Any(static row => row.TmdbId > 0 || row.SeriesTmdbId > 0))
+        {
+            return excluded;
+        }
+
         var titles = CollectExcludedTitles(source, excluded, targetTitles, providerIds);
         if (titles is null)
         {
@@ -157,20 +164,16 @@ internal static class TrainingHistory
     private static HashSet<(int Id, bool Series)>? CollectExcludedTitles(UserWatchProfile source, IReadOnlySet<Guid> excluded, IReadOnlySet<(int Id, bool Series)>? targetTitles, IReadOnlyDictionary<Guid, int>? providerIds)
     {
         HashSet<(int Id, bool Series)>? titles = null;
-        foreach (var title in (IEnumerable<(int Id, bool Series)>?)targetTitles ?? Array.Empty<(int Id, bool Series)>())
+        foreach (var title in targetTitles?.Where(title => title.Id > 0) ?? Enumerable.Empty<(int Id, bool Series)>())
         {
-            if (title.Id > 0)
-            {
-                (titles ??= []).Add(title);
-            }
+            (titles ??= []).Add(title);
         }
 
-        foreach (var row in source.WatchedItems)
+        foreach (var title in source.WatchedItems
+            .Where(row => excluded.Contains(row.ItemId) || (row.SeriesId is { } parent && excluded.Contains(parent)))
+            .Select(row => ResolvedTitle(row, providerIds)).Where(title => title.Id > 0))
         {
-            if ((excluded.Contains(row.ItemId) || (row.SeriesId is { } parent && excluded.Contains(parent))) && ResolvedTitle(row, providerIds) is { Id: > 0 } title)
-            {
-                (titles ??= []).Add(title);
-            }
+            (titles ??= []).Add(title);
         }
 
         return titles;
@@ -179,6 +182,12 @@ internal static class TrainingHistory
     private static (int Id, bool Series) ResolvedTitle(WatchedItemInfo row, IReadOnlyDictionary<Guid, int>? providerIds)
     {
         var title = TypedTitle(row);
+        if (string.Equals(row.ItemType, "Episode", StringComparison.OrdinalIgnoreCase) && row.SeriesId.GetValueOrDefault() == Guid.Empty)
+        {
+            // An orphan's own provider ID identifies the episode, not a TV title.
+            return title;
+        }
+
         var physical = row.SeriesId.GetValueOrDefault() != Guid.Empty ? row.SeriesId!.Value : row.ItemId;
         return (providerIds?.GetValueOrDefault(physical, title.Id) ?? title.Id, title.Series);
     }

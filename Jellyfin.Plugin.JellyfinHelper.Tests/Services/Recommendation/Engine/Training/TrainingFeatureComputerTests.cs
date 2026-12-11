@@ -985,7 +985,8 @@ public class TrainingFeatureComputerTests
         }
 
         var prior = new WatchedItemInfo { ItemId = Guid.NewGuid(), Played = true, LastPlayedDate = episodes.Max(row => row.LastPlayedDate!.Value).AddDays(-1), Genres = ["Animation", "Action"], Tags = ["shounen", "pirate", "friendship"] };
-        prior.TitleMetadata = new() { FetchedAtUtc = prior.LastPlayedDate.Value.AddHours(-1), Keywords = ["shounen", "pirate", "friendship"] };
+        var priorPlayedAt = Assert.IsType<DateTime>(prior.LastPlayedDate);
+        prior.TitleMetadata = new() { FetchedAtUtc = priorPlayedAt.AddHours(-1), Keywords = ["shounen", "pirate", "friendship"] };
         profile.WatchedItems.Add(prior);
         var preferences = new Dictionary<string, double> { ["Animation"] = 1, ["Action"] = 1 };
         var tags = new Dictionary<Guid, IReadOnlyList<string>> { [series] = ["JE Arr Tag: german"] };

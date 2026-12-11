@@ -193,7 +193,7 @@ internal static class ExternalCandidateFeatureBuilder
             item.SourceGenres?.ToArray(),
             item.TitleMetadata?.Keywords is null ? item.KnownKeywords?.ToArray() : null));
 
-    private static List<string> ResolveScoringGenres(TmdbDiscoverItem candidate, Context context, TitleMetadataSnapshot? metadata)
+    internal static List<string> ResolveScoringGenres(TmdbDiscoverItem candidate, Context context, TitleMetadataSnapshot? metadata)
     {
         var independent = IndependentInputs.TryGetValue(candidate, out var inputs) ? inputs : null;
         var ids = metadata?.GenreIds?.ToArray() ?? independent?.GenreIds ?? (candidate.HasIndependentGenreIds ? candidate.GenreIds.ToArray() : []);

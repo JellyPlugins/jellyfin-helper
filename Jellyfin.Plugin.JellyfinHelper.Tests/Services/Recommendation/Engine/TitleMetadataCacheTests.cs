@@ -19,6 +19,38 @@ public sealed class TitleMetadataCacheTests
     private readonly PluginConfiguration _config = new() { SeerrUrl = "https://seerr.example.test", SeerrApiKey = "encrypted-test-key" };
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TlsPartitionRejectsRelabeledAcquisitionsAndRetainsSamePolicyFieldsAndOriginalTimes(bool initialSkip)
+    {
+        _config.SeerrSkipCertificateValidation = initialSkip;
+        var cache = new TitleMetadataCache(clock: _clock);
+        var acquired = _clock.Now.AddMinutes(-1);
+        var stored = cache.Store(_config, new TitleMetadataSnapshot
+        {
+            TmdbId = 77, GenreIds = [28], Keywords = ["original-theme"], CommunityRating = 8, FetchedAtUtc = acquired
+        }, null)!;
+        var initialBytes = cache.CaptureStatistics().SerializedBytes;
+        var originalScope = stored.ObservationScope;
+        Assert.Equal(acquired, stored.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Keywords)]);
+        Assert.Equal(8, cache.Get(_config, 77, "movie")!.CommunityRating);
+        _config.SeerrSkipCertificateValidation = !initialSkip;
+        Assert.NotEqual(originalScope, TitleMetadataCache.SeerrScope(_config, null));
+        Assert.Null(cache.Get(_config, 77, "movie"));
+        Assert.Null(cache.CurrentProjection(_config, stored, null));
+        Assert.Null(cache.Store(_config, stored, null));
+        Assert.Equal(initialBytes, cache.CaptureStatistics().SerializedBytes);
+        _config.SeerrSkipCertificateValidation = initialSkip;
+        var restored = cache.Get(_config, 77, "movie")!;
+        Assert.Equal(originalScope, restored.ObservationScope);
+        Assert.Equal(acquired, restored.FieldFetchedAtUtc![nameof(TitleMetadataSnapshot.Keywords)]);
+        Assert.Equal(28, Assert.Single(restored.GenreIds!.Value));
+        Assert.Equal("original-theme", Assert.Single(restored.Keywords!.Value));
+        Assert.Equal(8, restored.CommunityRating);
+        Assert.Equal(initialBytes, cache.CaptureStatistics().SerializedBytes);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("en")]
     public void CapturedProducerScopeAndLookupDoNotRereadLanguageAfterConfigurationChanges(string? language)

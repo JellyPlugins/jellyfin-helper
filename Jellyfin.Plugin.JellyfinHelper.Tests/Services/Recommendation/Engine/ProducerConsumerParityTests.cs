@@ -99,6 +99,8 @@ public sealed class ProducerConsumerParityTests
         var history = new Mock<IWatchHistoryService>();
         history.Setup(service => service.GetUserWatchProfile(profile.UserId)).Returns(profile);
         history.Setup(service => service.GetAllUserWatchProfiles()).Returns([profile]);
+        history.Setup(service => service.GetUserParentalPolicy(profile.UserId)).Returns((true, null));
+        history.Setup(service => service.GetCurrentAccessibleItemIds(profile.UserId)).Returns(new HashSet<Guid> { watched.Id, candidate.Id });
         var library = new Mock<ILibraryManager>();
         library.Setup(manager => manager.GetVirtualFolders()).Returns([]);
         library.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? new List<BaseItem> { watched, candidate } : []);
@@ -108,7 +110,7 @@ public sealed class ProducerConsumerParityTests
         var heuristic = new HeuristicScoringStrategy();
         var registry = new Mock<IPerUserEnsembleRegistry>();
         registry.Setup(service => service.GetScoringStrategyForUser(profile.UserId)).Returns(heuristic);
-        using var engine = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine(history.Object, library.Object, configuration.Object, new Mock<IPluginLogService>().Object, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine>.Instance, heuristic, new Mock<IStrategySelector>().Object, registry.Object, new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.IDiscoveryFeedbackStore>().Object, titleMetadataCache: cache);
+        using var engine = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine((history.Object, library.Object, null, cache), (heuristic, new Mock<IStrategySelector>().Object, registry.Object), (configuration.Object, new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.IDiscoveryFeedbackStore>().Object), new Mock<IPluginLogService>().Object, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine>.Instance);
         var serving = Assert.Single(engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken)!.Recommendations);
         Assert.Equal(matches, serving.ScoringFeatures!.StudioMatch);
         var liveMetadata = engine.BuildTrainingLibraryMetadata([watched, candidate], []);

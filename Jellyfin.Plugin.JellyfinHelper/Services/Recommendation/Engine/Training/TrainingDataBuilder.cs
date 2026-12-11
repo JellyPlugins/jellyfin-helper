@@ -552,7 +552,8 @@ internal static class TrainingDataBuilder
         var source = ctx.AllProfiles.First(profile => profile.UserId == userId);
         var targetTitles = excluded.Any(id => ctx.Lookups.TmdbIds.GetValueOrDefault(id) > 0)
             ? ctx.PreviousResults.Where(result => result.UserId == userId).SelectMany(result => result.Recommendations)
-                .Where(item => excluded.Contains(item.ItemId)).Select(item => (ctx.Lookups.TmdbIds.GetValueOrDefault(item.ItemId, item.TmdbId), string.Equals(item.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase))).ToHashSet()
+                .Where(item => excluded.Contains(item.ItemId) && (string.Equals(item.ItemType, "Movie", StringComparison.OrdinalIgnoreCase) || string.Equals(item.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase)))
+                .Select(item => (ctx.Lookups.TmdbIds.GetValueOrDefault(item.ItemId, item.TmdbId), string.Equals(item.ItemType, SeriesItemType, StringComparison.OrdinalIgnoreCase))).ToHashSet()
             : null;
         var expanded = TrainingHistory.ExpandTargetExclusions(source, excluded, targetTitles, ctx.Lookups.TmdbIds) ?? excluded;
         excluded = expanded as HashSet<Guid> ?? expanded.ToHashSet();

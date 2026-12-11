@@ -123,13 +123,9 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     {
         lock (_recoveryInitializationGate)
         {
-            if (_creationJournal is not null)
-            {
-                return _creationJournal;
-            }
-
             var directory = RecoveryDirectory ?? throw new IOException("A durable playlist creation recovery directory is required.");
-            var journal = new PlaylistCreationJournal(directory, WriteCreationState, DeleteCreationState, byteBudget: CreationJournalByteBudget);
+            var journal = _creationJournal ?? new PlaylistCreationJournal(directory, WriteCreationState, DeleteCreationState, byteBudget: CreationJournalByteBudget);
+            journal.RefreshInitialAbsence();
             foreach (var attempt in journal.Pending())
             {
                 _uncertainCreations.TryAdd(attempt.Owner, attempt.BeforeIds.ToHashSet());
@@ -2123,10 +2119,21 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             return false;
         }
 
-        // Delete the playlist resiliently. Two hardening points learned from an orphaned-folder.
+        var fileDeletionGuard = CaptureFileDeletionGuard(playlist, userId);
         try
         {
-            _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = true });
+            var deleteFiles = fileDeletionGuard();
+            if (canDelete?.Invoke() == false)
+            {
+                return false;
+            }
+
+            _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = deleteFiles && fileDeletionGuard() });
+            if (!deleteFiles)
+            {
+                LogRetainedPlaylistFolder(playlist);
+            }
+
             _pluginLog.LogDebug(
                 LogCategory,
                 $"Removed old playlist '{playlist.Name}' (ID: {playlist.Id}) for user {userId}.",
@@ -2139,69 +2146,85 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            if (canDelete?.Invoke() == false)
-            {
-                return false;
-            }
-
-            var fellBack = false;
-            try
-            {
-                // Remove the DB item without touching the file location, so it can't be
-                // re-imported; then best-effort remove the orphaned folder.
-                _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = false });
-                fellBack = true;
-                if (removeOrphanedFolder)
-                {
-                    RemoveOrphanedPlaylistFolder(playlist);
-                }
-            }
-            catch (Exception inner) when (!inner.IsFatal() && inner is not OperationCanceledException)
-            {
-                _pluginLog.LogWarning(
-                    LogCategory,
-                    $"Fallback delete for playlist '{playlist.Name}' (ID: {playlist.Id}) partially failed.",
-                    inner,
-                    _logger);
-            }
-
-            if (fellBack)
-            {
-                _pluginLog.LogInfo(
-                    LogCategory,
-                    $"Removed old playlist '{playlist.Name}' (ID: {playlist.Id}) via DB-item fallback (file location was not deletable).",
-                    _logger);
-                return true;
-            }
-
-            _pluginLog.LogWarning(
-                LogCategory,
-                $"Failed to remove playlist '{playlist.Name}' (ID: {playlist.Id}) for user {userId}.",
-                ex,
-                _logger);
-            return false;
+            return TryRemovePlaylistFallback(playlist, userId, canDelete, removeOrphanedFolder, fileDeletionGuard, ex);
         }
     }
 
-    private void RemoveOrphanedPlaylistFolder(BaseItem playlist)
+    private bool TryRemovePlaylistFallback(BaseItem playlist, Guid userId, Func<bool>? canDelete, bool removeOrphanedFolder, Func<bool> fileDeletionGuard, Exception exception)
+    {
+        if (canDelete?.Invoke() == false)
+        {
+            return false;
+        }
+
+        var fellBack = false;
+        try
+        {
+            _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = false });
+            fellBack = true;
+            if (removeOrphanedFolder && canDelete?.Invoke() != false && fileDeletionGuard())
+            {
+                RemoveOrphanedPlaylistFolder(playlist, fileDeletionGuard);
+            }
+        }
+        catch (Exception inner) when (!inner.IsFatal() && inner is not OperationCanceledException)
+        {
+            _pluginLog.LogWarning(
+                LogCategory,
+                $"Fallback delete for playlist '{playlist.Name}' (ID: {playlist.Id}) partially failed.",
+                inner,
+                _logger);
+        }
+
+        if (fellBack)
+        {
+            _pluginLog.LogInfo(
+                LogCategory,
+                $"Removed old playlist '{playlist.Name}' (ID: {playlist.Id}) via DB-item fallback (file location was not deletable).",
+                _logger);
+            return true;
+        }
+
+        _pluginLog.LogWarning(
+            LogCategory,
+            $"Failed to remove playlist '{playlist.Name}' (ID: {playlist.Id}) for user {userId}.",
+            exception,
+            _logger);
+        return false;
+    }
+
+    private Func<bool> CaptureFileDeletionGuard(BaseItem playlist, Guid owner)
+    {
+        var id = playlist.Id;
+        var path = playlist.Path;
+        var marker = playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey);
+        var attempt = playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey);
+        var proof = playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey);
+        return () => id != Guid.Empty && ReferenceEquals(_libraryManager.GetItemById(id), playlist)
+            && IsSafeUninstallPlaylistPath(path, owner) && playlist.Id == id && playlist.Path == path
+            && HasManagedOwner(playlist, owner) && playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey) == marker
+            && playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) == attempt
+            && playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey) == proof;
+    }
+
+    private void RemoveOrphanedPlaylistFolder(BaseItem playlist, Func<bool> fileDeletionGuard)
     {
         var path = playlist.Path;
-        // The DB-sourced path must stay strictly inside the host's playlist root.
-        var playlistsRoot = _playlistManager.GetPlaylistsFolder()?.Path;
-        if (!string.IsNullOrEmpty(path)
-            && !string.IsNullOrEmpty(playlistsRoot)
-            && PathValidator.IsSafePath(path, playlistsRoot, _pluginLog)
-            && !string.Equals(
-                Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                Path.GetFullPath(playlistsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
-            && Directory.Exists(path))
+        if (Directory.Exists(path) && fileDeletionGuard() && playlist.Path == path)
         {
             Directory.Delete(path, recursive: true);
         }
-        else if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
+        else
         {
-            _pluginLog.LogWarning(LogCategory, $"Skipped recursive delete of playlist folder '{path}' (ID: {playlist.Id}): path is outside the playlists root or is a sensitive location.", logger: _logger);
+            LogRetainedPlaylistFolder(playlist);
+        }
+    }
+
+    private void LogRetainedPlaylistFolder(BaseItem playlist)
+    {
+        if (Directory.Exists(playlist.Path))
+        {
+            _pluginLog.LogWarning(LogCategory, "Skipped recursive delete of playlist folder: current exclusive ownership could not be verified.", logger: _logger);
         }
     }
 

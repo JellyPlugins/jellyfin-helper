@@ -609,6 +609,52 @@ function isCurrentAdminDiscoveryOrigin(btn, origin) {
     return true;
 }
 
+function isSameAdminDiscoveryIdentity(origin) {
+    return origin && ApiClient === origin.client
+        && (ApiClient.getCurrentUserId?.() || '') === origin.user
+        && (ApiClient.accessToken?.() || '') === origin.token;
+}
+
+function beginAdminDiscoveryOperation(btn, origin) {
+    var operation = { origin: origin };
+    var selected = document.getElementById('recsUserSelect');
+    operation.targetUser = selected && _recsResults?.[Number.parseInt(selected.value, 10)]?.UserId;
+    btn._adminDiscoveryOperation = operation;
+    if (btn._discoveryErrorTimer) {
+        clearTimeout(btn._discoveryErrorTimer);
+        btn._discoveryErrorTimer = null;
+    }
+    if (btn._discoveryLookupFeedbackTimer) {
+        clearTimeout(btn._discoveryLookupFeedbackTimer);
+        btn._discoveryLookupFeedbackTimer = null;
+    }
+    btn.classList.remove('success', 'error');
+    btn.disabled = true;
+    return operation;
+}
+
+function finishAdminDiscoveryOperation(btn, operation) {
+    if (btn._adminDiscoveryOperation !== operation) return false;
+    // Cleanup belongs to the operation, even when its presentation is no longer current.
+    btn.disabled = false;
+    btn.innerHTML = mi('cloud_download') + ' ' + T('discoveryRequest', 'Request');
+    return true;
+}
+
+function completeAdminDiscoveryPost(res, btn, tmdbId, mediaType, operation) {
+    var origin = operation.origin;
+    if (res?.Success && isSameAdminDiscoveryIdentity(origin)) {
+        markDiscoveryItemRequested(tmdbId, mediaType, operation.targetUser);
+    }
+    if (!finishAdminDiscoveryOperation(btn, operation) || !isCurrentAdminDiscoveryOrigin(btn, origin)) return;
+    handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation);
+}
+
+function failAdminDiscoveryPost(btn, operation) {
+    if (!finishAdminDiscoveryOperation(btn, operation) || !isCurrentAdminDiscoveryOrigin(btn, operation.origin)) return;
+    handleDiscoveryRequestError(btn);
+}
+
 function findUserDiscovery(allData, userId) {
     if (!allData || allData.length === 0 || !userId) return null;
     var targetId = userId.toLowerCase();
@@ -775,17 +821,17 @@ function showSeerrUserPopup(tmdbId, mediaType, btn) {
     }
 
     // Fetch service info from Seerr
-    btn.disabled = true;
+    var operation = beginAdminDiscoveryOperation(btn, origin);
     btn.innerHTML = '<div class="spinner" style="width:1em;height:1em;"></div>';
 
     apiGet('JellyfinHelper/Discovery/Services/' + serviceType, function (services) {
-        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
+        if (!finishAdminDiscoveryOperation(btn, operation) || !isCurrentAdminDiscoveryOrigin(btn, origin)) return;
         _seerrServicesCache[serviceType] = { data: services || [], cachedAt: Date.now(), client: origin.client, user: origin.user, token: origin.token };
         btn.disabled = false;
         btn.innerHTML = mi('cloud_download') + ' ' + T('discoveryRequest', 'Request');
         renderQualityProfilePopup(tmdbId, mediaType, btn, _seerrServicesCache[serviceType].data);
     }, function () {
-        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
+        if (!finishAdminDiscoveryOperation(btn, operation) || !isCurrentAdminDiscoveryOrigin(btn, origin)) return;
         // Fail closed: do NOT auto-submit when profile lookup fails.
         // A transient network/Seerr error could route the request to a wrong server/profile.
         // Allow retry on next click by not caching the failure.
@@ -793,7 +839,7 @@ function showSeerrUserPopup(tmdbId, mediaType, btn) {
         if (!btn.isConnected) return;
         btn.disabled = false;
         btn.innerHTML = mi('cloud_download') + ' ' + T('discoveryRequest', 'Request');
-        showButtonFeedback(btn, false, T('discoveryServiceFetchFailed', 'Could not load profiles. Please try again.'), mi('cloud_download') + ' ' + T('discoveryRequest', 'Request'), 3000);
+        btn._discoveryLookupFeedbackTimer = showButtonFeedback(btn, false, T('discoveryServiceFetchFailed', 'Could not load profiles. Please try again.'), mi('cloud_download') + ' ' + T('discoveryRequest', 'Request'), 3000);
     });
 }
 
@@ -928,21 +974,23 @@ function collectSeerrQualityProfiles(services) {
  * Shared handler for discovery request API responses.
  * Manages button state, card removal animation, and counter updates.
  */
-function handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType) {
+function handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation) {
     if (res?.Success) {
         if (res.AlreadyRequested === true) window.JellyfinHelperUi.showToast(T('discoveryAlreadyRequested', 'Title has already been requested'));
         btn.disabled = true;
         btn.classList.add('discovery-request-done');
         btn.innerHTML = mi('check_circle') + ' ' + T('discoveryRequested', 'Requested');
-        markDiscoveryItemRequested(tmdbId, mediaType);
+        markDiscoveryItemRequested(tmdbId, mediaType, operation?.targetUser);
 
         // Fade out and remove the card after brief success display. Guard: only decrement the counter if the card is still in the DOM when the timeout fires (prevents incorrect counter updates if the user switches profiles before the animation completes).
         var card = btn.closest('.discovery-card');
         if (card) {
             setTimeout(function () {
+                if (operation && (btn._adminDiscoveryOperation !== operation || !isCurrentAdminDiscoveryOrigin(btn, operation.origin))) return;
                 if (!document.contains(card)) return;
                 card.classList.add('discovery-card-removing');
                 setTimeout(function () {
+                    if (operation && (btn._adminDiscoveryOperation !== operation || !isCurrentAdminDiscoveryOrigin(btn, operation.origin))) return;
                     if (!document.contains(card)) return;
                     var grid = card.closest('.discovery-grid');
                     card.remove();
@@ -987,42 +1035,39 @@ function handleDiscoveryRequestError(btn) {
 function submitDiscoveryRequestWithProfile(tmdbId, mediaType, serverId, profileId, rootFolder, btn) {
     var origin = btn._adminDiscoveryOrigin || captureAdminDiscoveryOrigin(btn);
     if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
-    btn.disabled = true;
+    var operation = beginAdminDiscoveryOperation(btn, origin);
     btn.innerHTML = '<div class="spinner" style="width:1em;height:1em;"></div> ' + T('discoveryRequesting', 'Requesting\u2026');
 
     var payload = { TmdbId: tmdbId, MediaType: mediaType, ServerId: serverId, ProfileId: profileId, RootFolder: rootFolder };
 
     apiPost('JellyfinHelper/Discovery/Request', payload, function (res) {
-        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
-        handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType);
+        completeAdminDiscoveryPost(res, btn, tmdbId, mediaType, operation);
     }, function () {
-        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
-        handleDiscoveryRequestError(btn);
+        failAdminDiscoveryPost(btn, operation);
     });
 }
 
 function submitDiscoveryRequest(tmdbId, mediaType, seerrUserId, btn) {
     var origin = btn._adminDiscoveryOrigin || captureAdminDiscoveryOrigin(btn);
     if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
-    btn.disabled = true;
+    var operation = beginAdminDiscoveryOperation(btn, origin);
     btn.innerHTML = '<div class="spinner" style="width:1em;height:1em;"></div> ' + T('discoveryRequesting', 'Requesting\u2026');
 
     var payload = { TmdbId: tmdbId, MediaType: mediaType };
     if (seerrUserId) payload.SeerrUserId = seerrUserId;
 
     apiPost('JellyfinHelper/Discovery/Request', payload, function (res) {
-        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
-        handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType);
+        completeAdminDiscoveryPost(res, btn, tmdbId, mediaType, operation);
     }, function () {
-        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
-        handleDiscoveryRequestError(btn);
+        failAdminDiscoveryPost(btn, operation);
     });
 }
 
-function markDiscoveryItemRequested(tmdbId, mediaType) {
+function markDiscoveryItemRequested(tmdbId, mediaType, userId) {
     // Update the cached discovery data so the item is marked as already requested and won't reappear when switching between users and back.
     function markInDiscovery(userDiscovery) {
         if (!userDiscovery?.Recommendations) return;
+        if (userId && String(userDiscovery.UserId || userDiscovery.userId || '').toLowerCase() !== String(userId).toLowerCase()) return;
         for (var rec of userDiscovery.Recommendations) {
             var recTmdbId = Number.parseInt(rec.TmdbId, 10);
             var recMediaType = String(rec.MediaType || '').trim().toLowerCase();

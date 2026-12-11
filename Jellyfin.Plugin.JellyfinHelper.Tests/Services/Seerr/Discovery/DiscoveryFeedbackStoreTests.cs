@@ -23,18 +23,158 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task RequestBaselineIoIsOwnedByTheBoundedWriterAndNeverRecapturedOnRetry(bool cancel)
+    public async Task QueuedIdentityConfirmationKeepsTheRequestTimeNativeWatermark(bool completedBeforeRequest)
+    {
+        var root = Path.Join(Path.GetTempPath(), "opencode", "review89-native-watermark-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-3) };
+        var user = new Jellyfin.Database.Implementations.Entities.User("native viewer", "test", "test");
+        var sessions = new Mock<MediaBrowser.Controller.Session.ISessionManager>();
+        using var native = CreateNativeConfirmationHistory(user, sessions, clock, Path.Join(root, "native.json"));
+        var initial = native.CaptureCompletionBaseline(user.Id)!.Value;
+        var movie = new MediaBrowser.Controller.Entities.Movies.Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        clock.Now = clock.Now.AddSeconds(1);
+        var completedAt = clock.Now;
+        if (completedBeforeRequest) CompleteNativeConfirmation(sessions, user, movie);
+        clock.Now = clock.Now.AddSeconds(1);
+        var requestedAt = clock.Now;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var writes = 0;
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), Path.Join(root, "feedback"))
+        {
+            ReceiptTimeProvider = clock,
+            CompletionHistory = native,
+            WriteFeedback = (path, contents) =>
+            {
+                if (Interlocked.Increment(ref writes) == 1)
+                {
+                    entered.TrySetResult();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                }
+
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
+            }
+        };
+        Task<bool>? request = null;
+        var blocker = store.RecordGeneratedAsync(user.Id, user.Username, [new DiscoveryRecommendation { TmdbId = 701, MediaType = "movie" }], clock.Now, TestContext.Current.CancellationToken);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            request = store.RecordRequestedAsync(user.Id, 700, "movie", TestContext.Current.CancellationToken);
+            Assert.False(request.IsCompleted);
+            if (!completedBeforeRequest)
+            {
+                clock.Now = clock.Now.AddSeconds(1);
+                completedAt = clock.Now;
+                CompleteNativeConfirmation(sessions, user, movie);
+            }
+
+            release.Set();
+            Assert.True(await blocker.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.True(await request.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            var saved = Assert.Single(store.LoadForUser(user.Id)!.Entries, entry => entry.TmdbId == 700);
+            Assert.Equal(requestedAt, saved.RequestedAtUtc);
+            Assert.Equal((initial.Epoch, completedBeforeRequest ? 1L : 0L), saved.RequestCompletionBaseline);
+            Assert.True(await store.MarkWatchedAsync(user.Id, new Dictionary<(int, string), CompletionEvidence> { [(700, "movie")] = new(completedAt, initial.Epoch, 1) }, TestContext.Current.CancellationToken));
+            Assert.Equal(!completedBeforeRequest, Assert.Single(store.LoadForUser(user.Id)!.Entries, entry => entry.TmdbId == 700).HasCertifiedPostRequestPlayback);
+            clock.Now = clock.Now.AddSeconds(1);
+            Assert.True(await store.RecordRequestedAsync(user.Id, 700, "movie", TestContext.Current.CancellationToken));
+            var duplicate = Assert.Single(store.LoadForUser(user.Id)!.Entries, entry => entry.TmdbId == 700);
+            Assert.Equal(requestedAt, duplicate.RequestedAtUtc);
+            Assert.Equal(saved.RequestCompletionBaseline, duplicate.RequestCompletionBaseline);
+            Assert.Contains((700, "movie"), store.GetRequestedItems(user.Id));
+        }
+        finally
+        {
+            release.Set();
+            await blocker.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (request is not null) await request.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            store.Dispose();
+            native.Dispose();
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static WatchHistoryService CreateNativeConfirmationHistory(Jellyfin.Database.Implementations.Entities.User user, Mock<MediaBrowser.Controller.Session.ISessionManager> sessions, TimeProvider clock, string path)
+    {
+        var users = new Mock<MediaBrowser.Controller.Library.IUserManager>();
+        users.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        return new WatchHistoryService(Mock.Of<MediaBrowser.Controller.Library.ILibraryManager>(), Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess.IPluginConfigurationService>(), users.Object,
+            Mock.Of<MediaBrowser.Controller.Library.IUserDataManager>(), Mock.Of<IPluginLogService>(), Mock.Of<ILogger<WatchHistoryService>>(), (null, sessions.Object, path)) { CompletionClock = clock };
+    }
+
+    [Fact]
+    public async Task ARejectedUnknownIdentityCannotBorrowPublishedProofFromASameTickRetry()
+    {
+        var history = new Mock<IWatchHistoryService>();
+        var epoch = Guid.NewGuid();
+        var known = false;
+        history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns(() => known ? (epoch, 0L) : null);
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var writes = 0;
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            CompletionHistory = history.Object,
+            ReceiptTimeProvider = clock,
+            WriteFeedback = (path, text) =>
+            {
+                if (Interlocked.Increment(ref writes) == 1)
+                {
+                    entered.TrySetResult();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                }
+
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+            }
+        };
+        var user = Guid.NewGuid();
+        var blocker = store.RecordGeneratedAsync(user, "viewer", [new DiscoveryRecommendation { TmdbId = 699, MediaType = "movie" }], clock.Now, TestContext.Current.CancellationToken);
+        Task<bool[]>? queued = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            queued = Task.WhenAll(Enumerable.Range(1000, 64).Select(id => store.RecordRequestedAsync(user, id, "movie", TestContext.Current.CancellationToken)));
+            Assert.False(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+            release.Set();
+            Assert.True(await blocker.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.All(await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.True(saved));
+            known = true;
+            Assert.True(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+            Assert.Null(Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700).RequestCompletionBaseline);
+            Assert.Contains((700, "movie"), store.GetRequestedItems(user));
+            Assert.True(await store.RecordRequestedAsync(user, 701, "movie", TestContext.Current.CancellationToken));
+            Assert.Equal((epoch, 0L), Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 701).RequestCompletionBaseline);
+            history.Verify(source => source.CaptureCompletionBaseline(It.IsAny<Guid>()), Times.Never);
+        }
+        finally
+        {
+            release.Set();
+            await blocker.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (queued is not null) await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    private static void CompleteNativeConfirmation(Mock<MediaBrowser.Controller.Session.ISessionManager> sessions, Jellyfin.Database.Implementations.Entities.User user, MediaBrowser.Controller.Entities.Movies.Movie movie)
+    {
+        sessions.Raise(manager => manager.PlaybackStart += null, new MediaBrowser.Controller.Library.PlaybackProgressEventArgs { Item = movie, Users = [user], PlaySessionId = "original" });
+        sessions.Raise(manager => manager.PlaybackStopped += null, new MediaBrowser.Controller.Library.PlaybackStopEventArgs { Item = movie, Users = [user], PlaySessionId = "original", PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RequestBaselineSnapshotNeverPerformsNativeIoOrRecapturesOnWriterRetry(bool cancel)
     {
         var history = new Mock<IWatchHistoryService>();
         var epoch = Guid.NewGuid();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
-        history.Setup(source => source.CaptureCompletionBaseline(It.IsAny<Guid>())).Returns(() =>
-        {
-            started.TrySetResult();
-            release.Wait(TestContext.Current.CancellationToken);
-            return (epoch, 7L);
-        });
+        history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns((epoch, 7L));
         var fail = true;
         var wait = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider();
         using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
@@ -43,7 +183,13 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             WaitTimeProvider = wait,
             WriteFeedback = (path, contents) =>
             {
-                if (fail) throw new IOException("offline");
+                if (fail)
+                {
+                    started.TrySetResult();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                    throw new IOException("offline");
+                }
+
                 Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
             }
         };
@@ -77,7 +223,8 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         Assert.True(await store.RecordRequestedAsync(user, 701, "tv", TestContext.Current.CancellationToken));
         await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         Assert.Equal((epoch, 7L), Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700).RequestCompletionBaseline);
-        history.Verify(source => source.CaptureCompletionBaseline(user), Times.Exactly(2));
+        history.Verify(source => source.CaptureCompletionBaseline(It.IsAny<Guid>()), Times.Never);
+        history.Verify(source => source.GetPublishedCompletionBaseline(user, It.IsAny<DateTime>()), Times.Exactly(2));
     }
 
     [Fact]
@@ -323,7 +470,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
 
     public DiscoveryFeedbackStoreTests()
     {
-        _tempDir = Path.Join(Path.GetTempPath(), "jfh-test-" + Guid.NewGuid().ToString("N")[..8]);
+        _tempDir = Path.Join(Path.GetTempPath(), "opencode", "review89-native-watermark-feedback-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(_tempDir);
     }
 
@@ -511,6 +658,7 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     {
         var history = new Mock<IWatchHistoryService>();
         history.Setup(value => value.CaptureCompletionBaseline(It.IsAny<Guid>())).Returns((epoch, 0L));
+        history.Setup(value => value.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns((epoch, 0L));
         history.Setup(value => value.GetCompletionSourceEpoch()).Returns(epoch);
         return history.Object;
     }

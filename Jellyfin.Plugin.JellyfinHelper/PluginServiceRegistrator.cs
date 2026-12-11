@@ -274,17 +274,11 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "training-observation-identities.json"),
             sp.GetRequiredService<IFileSystem>()));
         serviceCollection.AddSingleton<IRecommendationEngine>(sp => new RecommendationEngine(
-            sp.GetRequiredService<IWatchHistoryService>(),
-            sp.GetRequiredService<ILibraryManager>(),
-            sp.GetRequiredService<IPluginConfigurationService>(),
+            (sp.GetRequiredService<IWatchHistoryService>(), sp.GetRequiredService<ILibraryManager>(), sp.GetService<ILinkedChildrenService>(), sp.GetRequiredService<TitleMetadataCache>()),
+            (sp.GetRequiredService<IScoringStrategy>(), sp.GetRequiredService<IStrategySelector>(), sp.GetRequiredService<IPerUserEnsembleRegistry>()),
+            (sp.GetRequiredService<IPluginConfigurationService>(), sp.GetRequiredService<IDiscoveryFeedbackStore>()),
             sp.GetRequiredService<IPluginLogService>(),
-            sp.GetRequiredService<ILogger<RecommendationEngine>>(),
-            sp.GetRequiredService<IScoringStrategy>(),
-            sp.GetRequiredService<IStrategySelector>(),
-            sp.GetRequiredService<IPerUserEnsembleRegistry>(),
-            sp.GetRequiredService<IDiscoveryFeedbackStore>(),
-            sp.GetService<ILinkedChildrenService>(),
-            sp.GetRequiredService<TitleMetadataCache>())
+            sp.GetRequiredService<ILogger<RecommendationEngine>>())
         {
             ChoiceHistory = sp.GetRequiredService<RecommendationChoiceHistory>(),
             ObservationIdentities = sp.GetRequiredService<TrainingObservationIdentityStore>(),

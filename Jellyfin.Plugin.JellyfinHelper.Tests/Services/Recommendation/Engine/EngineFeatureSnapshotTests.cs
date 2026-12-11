@@ -238,7 +238,9 @@ public sealed class EngineFeatureSnapshotTests
         var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/final-access.mkv", Genres = ["Drama"] };
         var initial = new UserWatchProfile { UserId = user, AccessibleItemIds = new HashSet<Guid> { movie.Id }, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
         var final = disabled ? null : new UserWatchProfile { UserId = user, AccessibleItemIds = new HashSet<Guid>() };
-        harness.WatchHistory.SetupSequence(history => history.GetUserWatchProfile(user)).Returns(initial).Returns(final);
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(initial);
+        harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(user)).Returns((final is not null, final?.MaxParentalRating));
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Returns(final?.AccessibleItemIds);
         harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([initial]);
         harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
         var result = Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(user, 1, TestContext.Current.CancellationToken));
@@ -246,6 +248,7 @@ public sealed class EngineFeatureSnapshotTests
         Assert.Empty(result.TrainingContrasts ?? []);
         Assert.Empty(result.PlaylistCandidates ?? []);
         Assert.Empty(result.RankingDiagnostics?.Entries ?? []);
+        harness.WatchHistory.Verify(history => history.GetUserWatchProfile(user), Times.Once);
     }
 
     [Fact]
@@ -600,8 +603,11 @@ public sealed class EngineFeatureSnapshotTests
         harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
         harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
         harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(user)).Returns((true, (int?)null));
-        if (failedRead) harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Throws(new IOException("current access unavailable"));
-        else harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Returns((IReadOnlySet<Guid>?)null);
+        var access = harness.WatchHistory.SetupSequence(history => history.GetCurrentAccessibleItemIds(user));
+        if (failedRead) access.Throws(new IOException("current access unavailable"));
+        else access.Returns((IReadOnlySet<Guid>?)null);
+        // An inconclusive sampling read cannot grant tracks; the separate current delivery read grants the card.
+        access.Returns(new HashSet<Guid> { series.Object.Id });
         harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [series.Object] : []);
         // Supply only the episode-count inventory; it never grants permission to read tracks.
         var counted = new Episode { Id = Guid.NewGuid(), SeriesId = series.Object.Id, Path = "/media/series/1.mkv" };
@@ -613,6 +619,37 @@ public sealed class EngineFeatureSnapshotTests
         Assert.False(features.MediaLanguageIsEpisodeSample);
         Assert.Equal(.37, features.ToModelVector(Enumerable.Repeat(.37, 41).ToArray())[(int)FeatureIndex.LanguageAffinity]);
         harness.LibraryManager.Verify(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.ParentId == series.Object.Id)), Times.Never);
+        harness.WatchHistory.Verify(history => history.GetCurrentAccessibleItemIds(user), Times.Exactly(2));
+        harness.WatchHistory.Verify(history => history.GetUserParentalPolicy(user), Times.Exactly(2));
+        harness.WatchHistory.Verify(history => history.GetUserWatchProfile(user), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false, "allowed")]
+    [InlineData(true, "allowed")]
+    [InlineData(false, "unknown")]
+    [InlineData(true, "unknown")]
+    [InlineData(false, "io")]
+    [InlineData(true, "io")]
+    [InlineData(false, "disabled")]
+    [InlineData(true, "disabled")]
+    [InlineData(false, "policy-io")]
+    [InlineData(true, "policy-io")]
+    [InlineData(false, "rating")]
+    [InlineData(true, "rating")]
+    [InlineData(false, "cancel")]
+    [InlineData(true, "cancel")]
+    [InlineData(false, "fault")]
+    [InlineData(true, "fault")]
+    public void FinalSeriesDeliveryRequiresFreshPermissionIndependentlyOfOptionalLanguageSampling(bool optionalUnavailable, string boundary)
+    {
+        var scenario = CreateSeriesDeliveryScenario(optionalUnavailable, boundary);
+        using var engine = scenario.Harness.Engine;
+        RecommendationResult? Generate() => engine.GetRecommendations(scenario.UserId, 1, TestContext.Current.CancellationToken);
+        if (boundary == "cancel") Assert.Same(scenario.Cancellation, Assert.Throws<OperationCanceledException>(Generate));
+        else if (boundary == "fault") Assert.Throws<InvalidOperationException>(Generate);
+        else AssertSeriesDeliveryResult(boundary, optionalUnavailable, scenario, Assert.IsType<RecommendationResult>(Generate()));
+        AssertSeriesDeliveryReads(boundary, optionalUnavailable, scenario);
     }
 
     [Theory]
@@ -737,4 +774,105 @@ public sealed class EngineFeatureSnapshotTests
         var playlistIds = playlists.ResolvePlaylistItemIds(result.Recommendations, result.Recommendations.Count);
         Assert.Equal(result.Recommendations.Select(item => item.ItemId), playlistIds);
     }
+
+    private static SeriesDeliveryScenario CreateSeriesDeliveryScenario(bool optionalUnavailable, string boundary)
+    {
+        var harness = EngineTestFactory.Create();
+        var user = Guid.NewGuid();
+        var series = new Mock<Series> { CallBase = true };
+        series.Object.Id = Guid.NewGuid();
+        series.Object.Path = "/media/series";
+        series.Object.Genres = ["Drama"];
+        series.Object.InheritedParentalRatingValue = 12;
+        series.Setup(item => item.GetMediaStreams()).Returns([]);
+        var episode = new Mock<Episode> { CallBase = true };
+        episode.Object.Id = Guid.NewGuid();
+        episode.Object.SeriesId = series.Object.Id;
+        episode.Object.Path = "/media/series/episode.mkv";
+        episode.Setup(item => item.GetMediaStreams()).Returns([new() { Type = MediaStreamType.Audio, Language = "en" }]);
+        var permitted = new HashSet<Guid> { series.Object.Id, episode.Object.Id };
+        var profile = new UserWatchProfile
+        {
+            UserId = user, AccessibleItemIds = permitted,
+            WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }],
+            LanguageProfile = new() { ["en"] = new() { ChosenCount = 1 } }
+        };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        var policy = harness.WatchHistory.SetupSequence(history => history.GetUserParentalPolicy(user)).Returns((true, null));
+        if (boundary == "policy-io") policy.Throws(new IOException("PRIVATE_DELIVERY_SENTINEL", new UnauthorizedAccessException("PRIVATE_DELIVERY_SENTINEL")));
+        else policy.Returns((boundary != "disabled", boundary == "rating" ? 6 : null));
+        var access = harness.WatchHistory.SetupSequence(history => history.GetCurrentAccessibleItemIds(user)).Returns(optionalUnavailable ? null : permitted);
+        var cancellation = new OperationCanceledException(TestContext.Current.CancellationToken);
+        switch (boundary)
+        {
+            case "allowed":
+            case "rating":
+                access.Returns(permitted);
+                break;
+            case "io":
+                access.Throws(new IOException("PRIVATE_DELIVERY_SENTINEL", new UnauthorizedAccessException("PRIVATE_DELIVERY_SENTINEL")));
+                break;
+            case "cancel":
+                access.Throws(cancellation);
+                break;
+            case "fault":
+                access.Throws(new InvalidOperationException("Intentional programmer fault"));
+                break;
+            default:
+                access.Returns((IReadOnlySet<Guid>?)null);
+                break;
+        }
+
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Series)) return new BaseItem[] { series.Object };
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Episode)) return new BaseItem[] { episode.Object };
+            return [];
+        });
+        var export = new Jellyfin.Plugin.JellyfinHelper.Services.PluginLog.PluginLogService(harness.ConfigService.Object) { TestMinLevelOverride = "DEBUG" };
+        harness.PluginLog.Setup(log => log.LogWarning(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Exception?>(), It.IsAny<Microsoft.Extensions.Logging.ILogger?>()))
+            .Callback<string, string, Exception?, Microsoft.Extensions.Logging.ILogger?>((category, message, exception, logger) => export.LogWarning(category, message, exception, logger));
+        return new(harness, series, episode, user, cancellation, export);
+    }
+
+    private static void AssertSeriesDeliveryResult(string boundary, bool optionalUnavailable, SeriesDeliveryScenario scenario, RecommendationResult result)
+    {
+        if (boundary == "allowed")
+        {
+            var item = Assert.Single(result.Recommendations);
+            Assert.Equal(scenario.Series.Object.Id, item.ItemId);
+            var features = Assert.IsType<CandidateFeatures>(item.ScoringFeatures);
+            Assert.Equal(!optionalUnavailable, features.HasAudioLanguageEvidence);
+            Assert.Equal(optionalUnavailable ? null : scenario.Episode.Object.Id, features.MediaLanguageSampleItemId);
+        }
+        else
+        {
+            Assert.Empty(result.Recommendations);
+            Assert.Empty(result.TrainingContrasts ?? []);
+            Assert.Empty(result.PlaylistCandidates ?? []);
+            Assert.Empty(Assert.IsType<CandidateRankingDiagnostics>(result.RankingDiagnostics).Entries);
+        }
+    }
+
+    private static void AssertSeriesDeliveryReads(string boundary, bool optionalUnavailable, SeriesDeliveryScenario scenario)
+    {
+        var harness = scenario.Harness;
+        harness.WatchHistory.Verify(history => history.GetUserWatchProfile(scenario.UserId), Times.Once);
+        harness.WatchHistory.Verify(history => history.GetUserParentalPolicy(scenario.UserId), Times.Exactly(2));
+        harness.WatchHistory.Verify(history => history.GetCurrentAccessibleItemIds(scenario.UserId), Times.Exactly(boundary is "disabled" or "policy-io" ? 1 : 2));
+        if (optionalUnavailable) harness.LibraryManager.Verify(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.ParentId == scenario.Series.Object.Id)), Times.Never);
+        else scenario.Episode.Verify(item => item.GetMediaStreams(), Times.AtLeastOnce);
+        var warnings = harness.PluginLog.Invocations.Where(call => call.Method.Name == "LogWarning").ToArray();
+        Assert.Equal(boundary is "io" or "policy-io" ? 1 : 0, warnings.Length);
+        Assert.All(warnings, warning =>
+        {
+            Assert.Null(warning.Arguments[2]);
+            Assert.Contains("HResult", Assert.IsType<string>(warning.Arguments[1]), StringComparison.Ordinal);
+        });
+        Assert.DoesNotContain("PRIVATE_DELIVERY_SENTINEL", scenario.Export.ExportAsText(), StringComparison.Ordinal);
+        Assert.All(scenario.Export.GetEntries(), entry => Assert.Null(entry.Exception));
+    }
+
+    private sealed record SeriesDeliveryScenario(EngineTestFactory.EngineHarness Harness, Mock<Series> Series, Mock<Episode> Episode, Guid UserId, OperationCanceledException Cancellation, Jellyfin.Plugin.JellyfinHelper.Services.PluginLog.PluginLogService Export);
 }
