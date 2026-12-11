@@ -18,7 +18,7 @@ using CompletionEvidence = (System.DateTime CompletedAtUtc, System.Guid Epoch, l
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for the discovery "Requested + Watched" reconciliation the recommendation Engine runs at the top of TrainStrategy (via UpdateDiscoveryWatchedStatus).
+///     Tests for the discovery "Requested + Watched" reconciliation RecommendationEngine runs at the top of TrainStrategy (via UpdateDiscoveryWatchedStatus).
 /// </summary>
 public sealed class EngineDiscoveryWatchedStatusTests
 {
@@ -218,6 +218,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
 
         harness.FeedbackStore.Verify(
             store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Never);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]
@@ -235,6 +236,26 @@ public sealed class EngineDiscoveryWatchedStatusTests
         harness.Engine.TrainStrategy(NoPreviousResults, incremental: false, CancellationToken.None);
 
         harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Never);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public void RejectedMembershipIsRetriedBeforeCompletionCanCertifyAndSkipTheRequest()
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var movie = Guid.NewGuid();
+        harness.FeedbackStore.Setup(store => store.LoadAll()).Returns([MakeRequestedNotWatched(user, 550, "movie")]);
+        WireLibraryItems(harness, [MakeMovieWithTmdb(movie, 550)]);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user,
+            WatchedItems = [new WatchedItemInfo { ItemId = movie, Played = true, ConfirmedCompletedAtUtc = DateTime.UtcNow.AddHours(-2), CompletionEpoch = CompletionSource, CompletionSequence = 1 }] }]);
+        harness.FeedbackStore.SetupSequence(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false).ReturnsAsync(true);
+        engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Never);
+        engine.TrainStrategy(NoPreviousResults, cancellationToken: TestContext.Current.CancellationToken);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -433,6 +454,7 @@ public sealed class EngineDiscoveryWatchedStatusTests
         harness.FeedbackStore.Verify(
             f => f.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyDictionary<(int, string), CompletionEvidence>>(), It.IsAny<CancellationToken>()),
             Times.Never);
+        harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]

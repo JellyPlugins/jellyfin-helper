@@ -27,13 +27,15 @@ internal static class DiscoveryFeedbackExampleBuilder
     ///     returns. Null keeps the legacy neutral constants.
     /// </param>
     /// <param name="cancellationToken">Token to cancel the operation.</param>
+    /// <param name="originalTagFrames">Original library tag inputs with their own user, item and frame times; absent legacy inputs remain undated.</param>
     /// <returns>A list of training examples and the count of discovery examples added.</returns>
     internal static (List<TrainingExample> Examples, int Count) BuildDiscoveryExamples(
         IReadOnlyList<DiscoveryFeedbackResult> feedbackResults,
         IReadOnlyDictionary<Guid, UserWatchProfile> profileById,
         IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts,
         IReadOnlyList<double>? featureMeans,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<Guid, (Guid ItemId, DateTime CapturedAtUtc, IReadOnlyList<string> Tags)[]>? originalTagFrames = null)
     {
         var examples = new List<TrainingExample>();
         var passiveTitlesByUser = new Dictionary<Guid, HashSet<Guid>>();
@@ -59,7 +61,8 @@ internal static class DiscoveryFeedbackExampleBuilder
                 passiveTitlesByUser[userFeedback.UserId] = passiveTitles;
             }
 
-            AppendUserFeedbackExamples(examples, userFeedback, userProfile, seriesEpisodeCounts, featureMeans, passiveTitles, cancellationToken);
+            var inputs = new FeedbackInputs(userFeedback.UserId, userProfile, seriesEpisodeCounts, featureMeans, originalTagFrames);
+            AppendUserFeedbackExamples(examples, userFeedback, inputs, passiveTitles, cancellationToken);
         }
 
         var observed = examples.Where(example => example.IsObserved).Select(example => (example.UserId, example.ObservationId)).ToHashSet();
@@ -70,9 +73,7 @@ internal static class DiscoveryFeedbackExampleBuilder
     private static void AppendUserFeedbackExamples(
         List<TrainingExample> examples,
         DiscoveryFeedbackResult userFeedback,
-        UserWatchProfile? userProfile,
-        IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts,
-        IReadOnlyList<double>? featureMeans,
+        FeedbackInputs inputs,
         HashSet<Guid> passiveTitles,
         CancellationToken cancellationToken)
     {
@@ -87,12 +88,12 @@ internal static class DiscoveryFeedbackExampleBuilder
 
             var passive = status == DiscoveryInteractionStatus.Shown;
             var observation = TrainingExample.CreateProviderObservationId(userFeedback.UserId, entry.TmdbId, entry.MediaType);
-            if (passive && (HasCurrentEngagement(entry, userProfile) || passiveTitles.Count >= EngineConstants.DiscoveryMaximumPassiveSamplesPerUser || !passiveTitles.Add(observation)))
+            if (passive && (HasCurrentEngagement(entry, inputs.Profile) || passiveTitles.Count >= EngineConstants.DiscoveryMaximumPassiveSamplesPerUser || !passiveTitles.Add(observation)))
             {
                 continue;
             }
 
-            var features = BuildFeedbackFeatures(entry, userProfile, seriesEpisodeCounts, featureMeans, out var hasLegacyPopularity);
+            var features = BuildFeedbackFeatures(entry, inputs, out var hasLegacyPopularity);
             examples.Add(new TrainingExample
             {
                 Features = features,
@@ -148,9 +149,7 @@ internal static class DiscoveryFeedbackExampleBuilder
 
     private static CandidateFeatures BuildFeedbackFeatures(
         DiscoveryFeedbackEntry entry,
-        UserWatchProfile? userProfile,
-        IReadOnlyDictionary<Guid, int>? seriesEpisodeCounts,
-        IReadOnlyList<double>? featureMeans,
+        FeedbackInputs inputs,
         out bool hasLegacyPopularity)
     {
         hasLegacyPopularity = entry.HasPopularityMetadata is null && entry.Popularity <= 0;
@@ -163,19 +162,29 @@ internal static class DiscoveryFeedbackExampleBuilder
             return captured.Copy();
         }
 
-        var featureProfile = userProfile is not null ? TrainingHistory.Before(userProfile, entry.ShownAtUtc) : null;
-        BuildUserContext(featureProfile, seriesEpisodeCounts, out var genres, out var avgYear, out var people, out var exposure);
+        var cutoff = DateTimeNormalization.ToUtc(entry.ShownAtUtc);
+        var featureProfile = inputs.Profile is not null ? TrainingHistory.Before(inputs.Profile, cutoff) : null;
+        if (featureProfile is not null)
+        {
+            var captures = TrainingHistory.OriginalTagCaptures(inputs.OriginalTagFrames, inputs.UserId, cutoff);
+            if (captures.Count > 0)
+            {
+                featureProfile = TrainingHistory.BeforePlaybackSnapshot(featureProfile, cutoff, recordedTags: captures);
+            }
+        }
+
+        BuildUserContext(featureProfile, inputs.SeriesEpisodeCounts, out var genres, out var avgYear, out var people, out var exposure);
         var entryGenres = entry.Genres ?? Array.Empty<string>();
         var (familiarity, completion, abandonment) = featureProfile is not null
             ? ContentScoring.ComputeGenreEngagement(entryGenres, featureProfile)
             : (0.0, 0.5, 0.0);
-        var features = BuildFeaturesFromEntry(entry, genres, people, avgYear, exposure, featureMeans, out hasLegacyPopularity);
+        var features = BuildFeaturesFromEntry(entry, genres, people, avgYear, exposure, inputs.FeatureMeans, out hasLegacyPopularity);
         features.HasUserInteraction = familiarity > 0.0;
         features.CompletionRatio = completion;
         features.IsAbandoned = abandonment;
         features.UserRatingScore = featureProfile is not null ? ContentScoring.ComputeGenreRatingScore(entryGenres, featureProfile) : 0.5;
         ApplyLegacyMetadata(features, entry, featureProfile, entryGenres);
-        ExternalCandidateFeatureBuilder.ApplyMeanImputation(features, featureMeans);
+        ExternalCandidateFeatureBuilder.ApplyMeanImputation(features, inputs.FeatureMeans);
         return features;
     }
 
@@ -430,4 +439,11 @@ internal static class DiscoveryFeedbackExampleBuilder
 
         return features;
     }
+
+    private sealed record FeedbackInputs(
+        Guid UserId,
+        UserWatchProfile? Profile,
+        IReadOnlyDictionary<Guid, int>? SeriesEpisodeCounts,
+        IReadOnlyList<double>? FeatureMeans,
+        IReadOnlyDictionary<Guid, (Guid ItemId, DateTime CapturedAtUtc, IReadOnlyList<string> Tags)[]>? OriginalTagFrames);
 }

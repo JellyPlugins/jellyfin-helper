@@ -1281,7 +1281,7 @@ public class RecommendationEngineTests
         Assert.Equal(-0.08 * (0.545 / 0.670), weights[(int)FeatureIndex.GenreAffinityGap], 10);
     }
 
-    // -- CompletionRatio for uninteracted items (Engine.cs fix) --
+    // -- CompletionRatio for uninteracted items (RecommendationEngine.cs fix) --
 
     /// <summary>
     ///     Verifies that CandidateFeatures.CompletionRatio is 0.0 (not the neutral default 0.5) when HasUserInteraction is false.
@@ -1289,7 +1289,7 @@ public class RecommendationEngineTests
     [Fact]
     public void CandidateFeatures_CompletionRatio_IsZeroForUninteractedItem()
     {
-        // Simulate what Engine.ScoreCandidate should set for a brand-new candidate
+        // Simulate what RecommendationEngine.ScoreCandidate should set for a brand-new candidate
         // (no watch history entry): HasUserInteraction=false, CompletionRatio=0.0.
         var features = new CandidateFeatures
         {

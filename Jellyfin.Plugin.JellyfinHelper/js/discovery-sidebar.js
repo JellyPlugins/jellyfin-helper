@@ -1664,7 +1664,7 @@
         var mediaLabel = mediaType === 'movie' ? t('movies', 'Movie') : t('tvShows', 'TV');
         var type = r.MediaType ? '<span class="jfh-discovery-tag">' + esc(mediaLabel) + '</span>' : '';
         var ratingNum = Number(r.TmdbRating);
-        var rating = (!Number.isNaN(ratingNum) && ratingNum > 0) ? '<span class="jfh-discovery-tag">\u2B50 ' + ratingNum.toFixed(1) + '</span>' : '';
+        var rating = (Number.isFinite(ratingNum) && (r.HasRatingMetadata === true || (r.HasRatingMetadata == null && ratingNum > 0))) ? '<span class="jfh-discovery-tag">\u2B50 ' + ratingNum.toFixed(1) + '</span>' : '';
         var genres = (r.Genres && r.Genres.length > 0) ? r.Genres.slice(0, 2).map(function(g) { return '<span class="jfh-discovery-tag">' + esc(g) + '</span>'; }).join('') : '';
         var genresHtml = genres ? '<div class="jfh-discovery-card-genres">' + genres + '</div>' : '';
         return '<div class="jfh-discovery-card-meta">' + year + type + rating + '</div>' + genresHtml;
@@ -2358,7 +2358,7 @@
         if (!reasonKey && !reason) return '';
         var key = reasonKey || '';
         if (relatedInfo && REASON_TEMPLATES[key]) {
-            return t(key, REASON_TEMPLATES[key]).replace('{0}', relatedInfo);
+            return t(key, REASON_TEMPLATES[key]).replace('{0}', function () { return relatedInfo; });
         }
         if (REASON_PHRASES[key]) {
             return t(key, REASON_PHRASES[key]);
@@ -2366,7 +2366,7 @@
         // Any other known i18n key: substitute the anchor when present.
         if (key && _strings?.[key]) {
             var val = _strings[key];
-            return relatedInfo ? val.replace('{0}', relatedInfo) : val;
+            return relatedInfo ? val.replace('{0}', function () { return relatedInfo; }) : val;
         }
         return formatRawReasonFallback(reason);
     }

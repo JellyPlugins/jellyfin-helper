@@ -18,6 +18,70 @@ public sealed class TitleMetadataCacheTests
     private readonly Clock _clock = new();
     private readonly PluginConfiguration _config = new() { SeerrUrl = "https://seerr.example.test", SeerrApiKey = "encrypted-test-key" };
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("en")]
+    public void CapturedProducerScopeAndLookupDoNotRereadLanguageAfterConfigurationChanges(string? language)
+    {
+        var serverConfig = new ServerConfiguration { PreferredMetadataLanguage = language! };
+        var manager = new Mock<IServerConfigurationManager>();
+        var reads = 0;
+        manager.SetupGet(value => value.Configuration).Returns(() => { reads++; return serverConfig; });
+        var cache = new TitleMetadataCache(manager.Object, clock: _clock);
+        _config.RadarrInstances = [new() { Url = "https://radarr.example.test", ApiKey = "radarr-test-key" }];
+        _config.SonarrInstances = [new() { Url = "https://sonarr.example.test", ApiKey = "sonarr-test-key" }];
+        var capturedLanguage = cache.MetadataLanguage;
+        var reference = _clock.Now;
+        var capturedScope = cache.ProducerScope(_config, capturedLanguage);
+        cache.Store(_config, new() { TmdbId = 77, CommunityRating = 8, FetchedAtUtc = reference }, capturedLanguage);
+        serverConfig.PreferredMetadataLanguage = "de";
+        _clock.Now = reference.AddDays(31);
+        cache.Store(_config, new() { TmdbId = 77, CommunityRating = 4, FetchedAtUtc = _clock.Now }, "de");
+
+        Assert.Equal(capturedScope, cache.ProducerScope(_config, capturedLanguage));
+        Assert.Equal(8, cache.GetForLanguage(_config, 77, "movie", 0, null, capturedLanguage, reference)!.CommunityRating);
+        Assert.Null(cache.GetForLanguage(_config, 77, "movie", 0, null, "de", reference));
+        Assert.Equal(1, reads);
+        Assert.NotEqual(capturedScope, cache.ProducerScope(_config));
+        Assert.Equal(2, reads);
+        Assert.Equal(4, cache.Get(_config, 77, "movie")!.CommunityRating);
+    }
+
+    [Fact]
+    public void CapturedProjectionUsesCapturedClockBeforeExpiryAndAliasQualification()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        var acquired = _clock.Now;
+        cache.Store(_config, new TitleMetadataSnapshot { TmdbId = 77, TvdbId = 123, MediaType = "tv", Keywords = ["theme"], CommunityRating = 8, FetchedAtUtc = acquired });
+        var stored = cache.Get(_config, 77, "tv", 123);
+        var reference = acquired.AddDays(30).AddSeconds(-1);
+        _clock.Now = acquired.AddDays(31);
+        Assert.Null(cache.GetForLanguage(_config, 0, "tv", 123, null, null));
+        var captured = cache.GetForLanguage(_config, 0, "tv", 123, null, null, reference);
+        Assert.Equal(77, captured!.TmdbId);
+        Assert.Equal(8, captured.CommunityRating);
+        Assert.Equal("theme", Assert.Single(captured.Keywords!.Value));
+        Assert.Equal(8, cache.CurrentProjection(_config, stored, null, reference)!.CommunityRating);
+        Assert.Null(cache.CurrentProjection(_config, stored, null));
+        Assert.Null(cache.GetForLanguage(_config, 0, "tv", 123, null, "de", reference));
+        Assert.Null(cache.GetForLanguage(_config, 0, "movie", 123, null, null, reference));
+    }
+
+    [Fact]
+    public void CapturedLookupKeepsOlderFieldWitnessesFromALaterPartialCacheUpdate()
+    {
+        var cache = new TitleMetadataCache(clock: _clock);
+        var reference = _clock.Now;
+        cache.Store(_config, new() { TmdbId = 77, Keywords = ["captured"], FetchedAtUtc = reference.AddMinutes(-1) });
+        _clock.Now = reference.AddSeconds(1);
+        cache.Store(_config, new() { TmdbId = 77, Overview = "later synopsis", FetchedAtUtc = _clock.Now });
+        var stored = cache.Get(_config, 77, "movie");
+        var captured = cache.GetForLanguage(_config, 77, "movie", 0, null, null, reference);
+        Assert.Equal("captured", Assert.Single(captured!.Keywords!.Value));
+        Assert.Null(captured.Overview);
+        Assert.Equal("captured", Assert.Single(cache.CurrentProjection(_config, stored, null, reference)!.Keywords!.Value));
+    }
+
     [Fact]
     public void InheritingAnAliasOnlyPrimaryKeepsTheActualNativeLinkTimeInsteadOfRenewingOrDroppingItsWitness()
     {

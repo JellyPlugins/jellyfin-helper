@@ -93,7 +93,7 @@ internal static class EnsembleAdmissionEvaluator
         test = ScoreEvidence(test, models, neuralCap > 0);
         if (!ValidScores(test))
         {
-            return AdmissionDecision.Unknown("InvalidPrediction", plan.Rows.Length, test.Length) with { Candidate = plan.Selected, ExaminedObservationIds = examined.Select(row => row.ObservationId).Distinct().ToArray() };
+            return AdmissionDecision.Unknown("InvalidPrediction", plan.Rows.Length, test.Length) with { Candidate = plan.Selected, ExaminedObservationIds = test.Select(row => row.ObservationId).Distinct().ToArray() };
         }
 
         examined = test.Concat(ScoreEvidence(sourceRows.Where(row => !rankingIds.Contains((row.UserId, row.ObservationId))).ToArray(), models, neuralCap > 0)).ToArray();
@@ -593,9 +593,16 @@ internal static class EnsembleAdmissionEvaluator
         return null;
     }
 
+    /// <summary>Checks observed calibration eligibility before bounding its permanent partition, without inspecting prediction utility.</summary>
+    /// <param name="example">An observation already assigned to calibration, never borrowed from fitting or acceptance.</param>
+    /// <param name="referenceTime">The fixed eligibility and effective-weight clock.</param>
+    /// <returns>Whether the observation can contribute dated calibration evidence.</returns>
+    internal static bool IsCalibrationEligible(TrainingExample example, DateTime referenceTime)
+        => example.IsObserved && !example.HasUnknownOutcomeAge && example.HasStableObservationId && example.ObservationId != Guid.Empty
+            && example.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight;
+
     private static EvidenceRow[] CaptureEvidence(IReadOnlyList<TrainingExample> examples, DateTime referenceTime)
-        => examples.Where(example => example.IsObserved && !example.HasUnknownOutcomeAge && example.HasStableObservationId && example.ObservationId != Guid.Empty
-                && example.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight)
+        => examples.Where(example => IsCalibrationEligible(example, referenceTime))
             .GroupBy(example => (example.UserId, example.ObservationId))
             .Select(group => group.OrderByDescending(example => example.GeneratedAtUtc).First())
             .OrderBy(example => example.UserId).ThenBy(example => example.ObservationId)
@@ -679,12 +686,24 @@ internal static class EnsembleAdmissionEvaluator
     /// <param name="againstIncumbent">Whether the incumbent is also a loss-safety reference.</param>
     /// <returns>Whether supported observed sources avoid loss and eligible ranking regressions.</returns>
     internal static bool EvaluateDomainSafety(IReadOnlyList<TrainingExample> examples, AdmissionModels models, AdmissionMixture mixture, DateTime referenceTime, bool againstIncumbent = false)
+        => MeasureDomainSafety(examples, models, mixture, referenceTime, againstIncumbent).Safe;
+
+    /// <summary>Separates invalid source predictions from finite regressions and records only scored source observations.</summary>
+    /// <param name="examples">Calibration or already reserved acceptance observations.</param>
+    /// <param name="models">Already contextualized prediction snapshots.</param>
+    /// <param name="mixture">The fixed calibration-selected mixture.</param>
+    /// <param name="referenceTime">Captured effective-weight clock.</param>
+    /// <param name="againstIncumbent">Whether the incumbent is also a loss-safety reference.</param>
+    /// <returns>Source safety, prediction validity and the exact scored source identities.</returns>
+    internal static (bool Safe, bool ValidPredictions, Guid[] ExaminedObservationIds) MeasureDomainSafety(IReadOnlyList<TrainingExample> examples, AdmissionModels models, AdmissionMixture mixture, DateTime referenceTime, bool againstIncumbent = false)
     {
         var originalRows = CaptureEvidence(examples, referenceTime);
         var rows = DomainSafetyRows(originalRows);
         rows = ScoreEvidence(rows, models, mixture.Neural > 0);
-        return ValidScores(rows) && SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Heuristic, originalRows)
+        var valid = ValidScores(rows);
+        var safe = valid && SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Heuristic, originalRows)
             && (!againstIncumbent || SupportedDomainsSafe(rows, row => mixture.Score(row.Scores), row => row.Scores.Incumbent, originalRows));
+        return (safe, valid, rows.Select(row => row.ObservationId).Distinct().ToArray());
     }
 
     private static DomainCalibration[] MeasureSupportedDomains(EvidenceRow[] rows, Func<EvidenceRow, double> candidate, bool hasIncumbent)
@@ -910,7 +929,7 @@ internal static class EnsembleAdmissionEvaluator
         public bool Equals(ServingCalibration? other)
             => other is not null && Titles == other.Titles && EqualityComparer<double>.Default.Equals(MixtureLoss, other.MixtureLoss) && EqualityComparer<double>.Default.Equals(LearnedLoss, other.LearnedLoss)
                 && EqualityComparer<double?>.Default.Equals(NeuralLoss, other.NeuralLoss) && EqualityComparer<double>.Default.Equals(HeuristicLoss, other.HeuristicLoss) && EqualityComparer<double?>.Default.Equals(IncumbentLoss, other.IncumbentLoss)
-                && _rankingSafe == other._rankingSafe && UnknownOriginTitles == other.UnknownOriginTitles && RankingPolicyVersion == other.RankingPolicyVersion
+                && RankingSafe == other.RankingSafe && UnknownOriginTitles == other.UnknownOriginTitles && RankingPolicyVersion == other.RankingPolicyVersion
                 && (_supportedDomains is null ? other._supportedDomains is null : other._supportedDomains is not null && _supportedDomains.SequenceEqual(other._supportedDomains));
 
         /// <inheritdoc />
@@ -923,7 +942,7 @@ internal static class EnsembleAdmissionEvaluator
             hash.Add(NeuralLoss);
             hash.Add(HeuristicLoss);
             hash.Add(IncumbentLoss);
-            hash.Add(_rankingSafe);
+            hash.Add(RankingSafe);
             hash.Add(UnknownOriginTitles);
             hash.Add(RankingPolicyVersion);
             hash.Add(_supportedDomains is null);

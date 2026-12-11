@@ -66,6 +66,9 @@ internal sealed class ModelTrainingAssessment
     /// <summary>Gets or sets the durable retirement revision boundary; null preserves legacy timestamp receipts.</summary>
     public long? RetiredThroughModelRevision { get; set; }
 
+    /// <summary>Gets or sets at most two exact post-retirement publication receipts committed before checkpoint replacement; unknown older revisions remain timestamp-protected.</summary>
+    public string[] RetirementApprovalDigests { get; set; } = [];
+
     /// <summary>Gets or sets the original published serving trace reason, independent of the latest cycle outcome.</summary>
     public string? ProvisionalServingReason { get; set; }
 

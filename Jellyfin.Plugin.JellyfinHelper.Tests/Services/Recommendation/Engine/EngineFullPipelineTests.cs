@@ -18,7 +18,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     End-to-end pipeline tests that drive the FULL recommendation Engine through cold-start and warm code paths.
+///     End-to-end pipeline tests that drive RecommendationEngine through cold-start and warm code paths.
 /// </summary>
 public sealed class EngineFullPipelineTests
 {
@@ -36,11 +36,11 @@ public sealed class EngineFullPipelineTests
         }, "movie", acquired));
         harness.LibraryManager.Setup(manager => manager.GetPeople(item)).Throws(new IOException("native credit lookup unavailable"));
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
-        var captured = (CreditMetadataSnapshot)typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("CaptureCreditMetadata", flags)!.Invoke(engine, [item])!;
+        var captured = (CreditMetadataSnapshot)typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("CaptureCreditMetadata", flags)!.Invoke(engine, [item])!;
         Assert.Equal("Actor", Assert.Single(captured.People()).Name);
         Assert.Equal(acquired, captured.Cast!.AcquiredAtUtc);
         Assert.Equal(item.Id, captured.SourceItemId);
-        var content = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("ResolveContentAffinity", flags)!.Invoke(engine, [item])!;
+        var content = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("ResolveContentAffinity", flags)!.Invoke(engine, [item])!;
         var served = Assert.IsType<CreditMetadataSnapshot>(content.GetType().GetProperty("Credits")!.GetValue(content));
         Assert.Equal(captured.Cast, served.Cast);
         Assert.DoesNotContain(item.ProviderIds, pair => pair.Key != "Tmdb");
@@ -87,7 +87,7 @@ public sealed class EngineFullPipelineTests
             new() { UserId = control, Cohort = "control", Recommendations = new Collection<RecommendedItem>(controlIds.Select(id => new RecommendedItem { ItemId = id }).ToList()) },
             new() { UserId = high, Cohort = "explore-high", Recommendations = new Collection<RecommendedItem>(highIds.Select(id => new RecommendedItem { ItemId = id }).ToList()) }
         ];
-        typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("ApplyGlobalCohortFeedback", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [previous]);
+        typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("ApplyGlobalCohortFeedback", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [previous]);
         Assert.Equal(played || favorite ? -EnsembleScoringStrategy.MidpointAdaptationStep : 0, ensemble.SigmoidMidpointOffset, 10);
     }
 
@@ -287,7 +287,7 @@ public sealed class EngineFullPipelineTests
         Assert.Equal([box.Id], metadata.BoxSetIds[missing.Id]);
         Assert.Equal(991, metadata.BoxSetProviderIds![box.Id]);
         Assert.True(metadata.BoxSetMembershipsComplete);
-        var fallback = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("LoadCollectionIds", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var fallback = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("LoadCollectionIds", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var ids = (Dictionary<Guid, int>)fallback.Invoke(engine, [new BaseItem[] { missing, direct }])!;
         Assert.Equal(991, ids[missing.Id]);
         Assert.Equal(992, ids[direct.Id]);

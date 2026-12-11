@@ -208,12 +208,20 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
                 return;
             }
 
-            foreach (var key in users.Select(user => (user, args.Item.Id, args.PlaySessionId)))
+            var expired = _activeCompletions.Where(entry => entry.Value < observedAt.AddDays(-1)).Select(entry => entry.Key).ToHashSet();
+            foreach (var key in expired)
             {
-                if (_activeCompletions.Count < 1024 || _activeCompletions.ContainsKey(key))
-                {
-                    _activeCompletions.TryAdd(key, observedAt);
-                }
+                _activeCompletions.Remove(key);
+            }
+
+            foreach (var key in users.Select(user => (user, args.Item.Id, args.PlaySessionId)).Where(key => !expired.Contains(key) && (_activeCompletions.Count < 1024 || _activeCompletions.ContainsKey(key))))
+            {
+                _activeCompletions.TryAdd(key, observedAt);
+            }
+
+            if (_activeCompletions.Count == 1024)
+            {
+                _logger.LogWarning("Native completion start capacity is full; additional starts remain uncertified until a session ends or expires.");
             }
         }
     }
@@ -303,20 +311,25 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             LoadCompletions();
         }
 
-        if (_disposed || _completionCorrupt || _completionLoadUnavailable || _sessions is null || _completionPath is null
-            || (_pendingCompletions is not null && !PublishCompletions(_pendingCompletions)))
+        if (_disposed || _completionCorrupt || _completionLoadUnavailable || _sessions is null || _completionPath is null)
         {
             return false;
         }
 
         var now = CompletionClock.GetUtcNow().UtcDateTime;
-        if (now < _completions.HighWaterUtc)
+        var state = _pendingCompletions ?? _completions;
+        if (now < state.HighWaterUtc)
         {
-            if (!_completions.ClockFault)
+            if (!state.ClockFault)
             {
-                PublishCompletions(_completions with { ClockFault = true });
+                PublishCompletions(state with { ClockFault = true });
             }
 
+            return false;
+        }
+
+        if (_pendingCompletions is not null && !PublishCompletions(_pendingCompletions))
+        {
             return false;
         }
 
@@ -602,8 +615,8 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             {
                 _pluginLog.LogWarning(
                     LogCategory,
-                    $"Failed to build profile for user '{user.Username}'",
-                    ex,
+                    $"Failed to build a watch profile (HResult: {ex.HResult}).",
+                    null,
                     _logger);
             }
         }
@@ -918,7 +931,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
 
         _pluginLog.LogDebug(
             LogCategory,
-            $"Profile for '{user.Username}': {profile.WatchedMovieCount} movies, " +
+            $"Watch profile: {profile.WatchedMovieCount} movies, " +
             $"{profile.WatchedEpisodeCount} episodes, {profile.WatchedSeriesCount} series, " +
             $"{profile.FavoriteCount} favorites",
             _logger);
@@ -1507,8 +1520,8 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             fallbackValue: null,
             onFailure: ex => _pluginLog.LogWarning(
                 LogCategory,
-                $"Batch user-data load failed for user '{user.Username}'; falling back to per-item lookup.",
-                ex,
+                $"Batch user-data load failed (HResult: {ex.HResult}); falling back to per-item lookup.",
+                null,
                 _logger));
     }
 

@@ -54,7 +54,7 @@ internal static class PreferenceBuilder
     /// <param name="profile">The user's watch profile.</param>
     /// <param name="seriesEpisodeCounts">
     ///     Optional map <c>seriesId -> totalEpisodeCount</c> supplied by the caller (typically
-    ///     built once in <c>Engine.LoadCandidateItems</c>). When provided, episode rows are
+    ///     built once in <c>RecommendationEngine.LoadCandidateItems</c>). When provided, episode rows are
     ///     weighted by <c>ProgressionMultiplier(playedInSeries / totalEpisodes)</c> so a
     ///     series watched to completion drives genre preferences more strongly than a series
     ///     the user abandoned after two episodes. When null, all episode rows keep their raw
@@ -1118,7 +1118,7 @@ internal static class PreferenceBuilder
     }
 
     /// <summary>
-    ///     F-04 phantom-row guard. Returns true when the row belongs to a series deleted from the library: the caller passes seriesEpisodeCounts from Engine.LoadCandidateItems, so any SeriesId absent from that map is stale.
+    ///     F-04 phantom-row guard. Returns true when the row belongs to a series deleted from the library: the caller passes seriesEpisodeCounts from RecommendationEngine.LoadCandidateItems, so any SeriesId absent from that map is stale.
     /// </summary>
     private static bool IsPhantomSeriesRow(
         WatchedItemInfo row,

@@ -62,7 +62,7 @@ internal sealed class RecommendationChoiceHistory
         current = current.Select(Qualify).ToArray();
         var engaged = current.Where(row => row.IsObserved && row.HasStableObservationId).Select(Key).ToHashSet();
         engaged.UnionWith(engagedTitles ?? new HashSet<(Guid, Guid)>());
-        var captures = originalRows.Select(row => PrepareStoredChoice(Qualify(row), engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities)).ToArray();
+        var captures = originalRows.Select(row => PrepareStoredChoice(Qualify(row), engaged, referenceTime)).ToArray();
         // Withdraw comparisons from both fitting and admission. LastPlayedDate cannot
         // recover an alternative's first engagement, and a later watch must not revive
         // a prior unobserved comparison on the next publication or restart.
@@ -82,7 +82,7 @@ internal sealed class RecommendationChoiceHistory
                 .Select(group => group.First()).Take(MaximumEntries).ToArray();
             foreach (var key in _entries.Keys.Where(key => activeUsers.Contains(key.User)).ToArray())
             {
-                _entries[key] = PrepareStoredChoice(Qualify(_entries[key]), engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem, unavailableIdentities);
+                _entries[key] = PrepareStoredChoice(Qualify(_entries[key]), engaged, referenceTime);
             }
 
             PruneInvalidChoices(activeUsers, observed, referenceTime, unavailableIdentities);
@@ -112,12 +112,21 @@ internal sealed class RecommendationChoiceHistory
     {
         var restored = _unprovenCaptures.Where(row => CompletionSourceEpoch is not null && sourceEpoch.HasValue
             && row.CompletionEpoch == sourceEpoch && Valid(row, referenceTime)).ToArray();
-        foreach (var row in restored)
+        var merged = new List<TrainingExample>();
+        // A newer capture from another epoch is not acknowledgment that an older original merged.
+        foreach (var row in restored.OrderByDescending(row => Opportunity(row)!.ChosenAtUtc))
         {
-            _entries.TryAdd(Key(row), row.Copy());
+            var key = Key(row);
+            if (!_entries.TryGetValue(key, out var existing)
+                || Opportunity(row)!.ChosenAtUtc > Opportunity(existing)!.ChosenAtUtc
+                || (Opportunity(row)!.ChosenAtUtc == Opportunity(existing)!.ChosenAtUtc && existing.Choice is null))
+            {
+                _entries[key] = row.Copy();
+                merged.Add(row);
+            }
         }
 
-        return restored;
+        return merged.ToArray();
     }
 
     private static bool HasUnknownCompletionSource(TrainingExample row, bool hasSource, Guid? sourceEpoch)
@@ -175,18 +184,11 @@ internal sealed class RecommendationChoiceHistory
         }
     }
 
-    private static TrainingExample PrepareStoredChoice(TrainingExample stored, HashSet<(Guid User, Guid Title)> engaged, DateTime referenceTime, IReadOnlySet<(Guid User, Guid Title)>? eligibleTitles, Func<Guid, Guid, bool>? canUseLibraryItem, Func<Guid, Guid, Guid, bool>? canUseCapturedItem, IReadOnlySet<Guid>? unavailable)
+    private static TrainingExample PrepareStoredChoice(TrainingExample stored, HashSet<(Guid User, Guid Title)> engaged, DateTime referenceTime)
     {
-        // Unavailable identities and legacy rows stay dormant rather than losing evidence
-        // through a missing identity/physical proof. Genuine engagement still withdraws
-        // its comparisons permanently; the separate fitting view applies current scope.
-        if (HasUnavailableIdentity(stored, unavailable)
-            || ((canUseLibraryItem is not null || canUseCapturedItem is not null) && !HasPhysicalProvenance(Opportunity(stored))))
-        {
-            return WithoutEngagedAlternatives(stored, engaged, referenceTime, null, null, null);
-        }
-
-        return WithoutEngagedAlternatives(stored, engaged, referenceTime, eligibleTitles, canUseLibraryItem, canUseCapturedItem);
+        // Current permission/provider absence makes comparisons dormant, not erased.
+        // Only genuine engagement permanently withdraws an original alternative.
+        return WithoutEngagedAlternatives(stored, engaged, referenceTime, null, null, null);
     }
 
     /// <summary>Checks only referenced replay identities against the current catalog, keeping memory bounded by the stored comparisons.</summary>
@@ -244,9 +246,6 @@ internal sealed class RecommendationChoiceHistory
 
         return needed;
     }
-
-    private static bool HasPhysicalProvenance(RecommendationChoiceEvidence? choice)
-        => IsKnownLibraryId(choice?.ChosenItemId) && choice!.Alternatives.All(alternative => IsKnownLibraryId(alternative.LibraryItemId));
 
     private static bool IsKnownLibraryId(Guid? itemId) => itemId.HasValue && itemId.Value != Guid.Empty;
 
@@ -321,7 +320,6 @@ internal sealed class RecommendationChoiceHistory
 
         var replay = row.Copy();
         replay.SampleWeight *= scale;
-        replay.Label = current.OrderByDescending(item => item.Item.GeneratedAtUtc).First().Item.Label;
         result.Add(replay);
         return true;
     }
@@ -496,9 +494,12 @@ internal sealed class RecommendationChoiceHistory
                 return;
             }
 
-            _unprovenCaptures = (saved.Examples ?? []).Where(row => row is not null && HasUncertifiedChoice(row))
+            var now = DateTime.UtcNow;
+            var healthy = (saved.Examples ?? []).Where(row => row is not null && row.Features is not null
+                && Opportunity(row)?.IsValid(row.ObservationId, now) == true).ToArray();
+            _unprovenCaptures = healthy.Where(HasUncertifiedChoice)
                 .Take(MaximumEntries).Select(row => row.Copy()).ToArray();
-            foreach (var row in (saved.Examples ?? []).Where(row => row is not null && Valid(row, DateTime.UtcNow)).Take(MaximumEntries))
+            foreach (var row in healthy.Where(row => Valid(row, now)).Take(MaximumEntries))
             {
                 _entries[Key(row)] = row.Copy();
             }

@@ -220,14 +220,15 @@ internal sealed class CreditPreferenceProfile
 
     /// <summary>Names only real identity matches, using the candidate's display spelling for reasons.</summary>
     /// <param name="snapshot">The actual candidate credits.</param>
+    /// <param name="writers">Whether to match the distinct writer identity budget instead of cast/directors.</param>
     /// <returns>Display-name weights that cannot bridge a known homonym conflict.</returns>
-    internal Dictionary<string, double> MatchedDisplayWeights(CreditMetadataSnapshot? snapshot)
+    internal Dictionary<string, double> MatchedDisplayWeights(CreditMetadataSnapshot? snapshot, bool writers = false)
     {
         var result = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-        foreach (var person in snapshot?.People() ?? [])
+        foreach (var person in snapshot?.People(writers) ?? [])
         {
             var key = _identities.Key(person);
-            if (key is not null && _people.TryGetValue(key, out var weight))
+            if (key is not null && (writers ? _writers : _people).TryGetValue(key, out var weight))
             {
                 result[person.Name] = Math.Max(result.GetValueOrDefault(person.Name), weight);
             }

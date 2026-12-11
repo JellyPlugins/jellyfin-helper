@@ -1300,7 +1300,7 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
 
             if (checkpointCalibration is { } selection)
             {
-                var candidate = new LearnedScoringStrategy.ContextualMemberPredictor(new PredictionSnapshot(CaptureParametersLocked()), genrePenaltyFloor);
+                var candidate = new LearnedScoringStrategy.ContextualMemberPredictor(CapturePredictionSnapshotLocked(), genrePenaltyFloor);
                 var measured = EnsembleAdmissionEvaluator.EvaluateCheckpointCalibration(selection.Rows, candidate, selection.Baseline, referenceTime);
                 finalLoss = measured.CandidateLoss;
                 if (measured.RankingSafe && double.IsFinite(measured.CandidateLoss) && measured.CandidateLoss < bestLoss)
@@ -2157,15 +2157,15 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         }
         catch (IOException ex)
         {
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to load weights");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to load weights", ex.HResult);
         }
         catch (UnauthorizedAccessException ex)
         {
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to load weights (access denied)");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to load weights (access denied)", ex.HResult);
         }
         catch (JsonException ex)
         {
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to parse weights");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to parse weights", ex.HResult);
         }
     }
 
@@ -2292,36 +2292,54 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         {
             // Rare tail race: Dispose() fired between the early-exit check and a later lock/IO op.
             // Non-critical: save is best-effort, and a lost save on shutdown is acceptable.
-            _logger?.LogDebug(ex, "NeuralScoringStrategy: Save skipped, strategy disposed mid-flight");
+            if (_logger?.IsEnabled(LogLevel.Debug) == true)
+            {
+                ReportPersistenceFailure("NeuralScoringStrategy: Save skipped, strategy disposed mid-flight", ex.HResult, LogLevel.Debug);
+            }
         }
         catch (IOException ex)
         {
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to save weights");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to save weights", ex.HResult);
         }
         catch (UnauthorizedAccessException ex)
         {
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to save weights (access denied)");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to save weights (access denied)", ex.HResult);
         }
         catch (System.Security.SecurityException ex)
         {
             // Non-critical - platform security policy denied write; nothing we can do here.
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to save weights (security policy)");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to save weights (security policy)", ex.HResult);
         }
         catch (NotSupportedException ex)
         {
             // Non-critical - path/filesystem does not support the operation (e.g. reserved names).
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to save weights (unsupported path)");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to save weights (unsupported path)", ex.HResult);
         }
         catch (ArgumentException ex)
         {
             // Non-critical - malformed path characters surfaced by the OS layer. Weight path is
             // plugin-configured; this indicates a config error, not a runtime failure to recover from.
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to save weights (invalid path)");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to save weights (invalid path)", ex.HResult);
         }
         catch (JsonException ex)
         {
-            _logger?.LogWarning(ex, "NeuralScoringStrategy: Failed to serialize weights");
+            ReportPersistenceFailure("NeuralScoringStrategy: Failed to serialize weights", ex.HResult);
         }
+    }
+
+    private void ReportPersistenceFailure(string operation, int hResult, LogLevel level = LogLevel.Warning)
+    {
+        if (level == LogLevel.Debug)
+        {
+            if (_logger?.IsEnabled(LogLevel.Debug) == true)
+            {
+                _logger.LogDebug("{Operation}. HResult {HResult}", operation, hResult);
+            }
+
+            return;
+        }
+
+        _logger?.LogWarning("{Operation}. HResult {HResult}", operation, hResult);
     }
 
     /// <summary>

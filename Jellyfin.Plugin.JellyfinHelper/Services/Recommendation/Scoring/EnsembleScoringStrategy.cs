@@ -486,8 +486,8 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
             var prediction = _acceptedPrediction;
             var learned = prediction?.Learned ?? _learned.CapturePredictionSnapshot();
             var means = learned.ExportParameters().FeatureMeans;
-            var score = CapturePinnedScore(prediction, learned, alphaOffset, maximum, floor);
-            return new ServingSnapshot(new ServingScorer(score, Name, NameKey, floor), means is null ? null : Array.AsReadOnly(means));
+            var score = CapturePinnedScore(prediction, learned, alphaOffset, maximum, floor, out var components);
+            return new ServingSnapshot(new ServingScorer(score, Name, NameKey, floor, components.Learned, components.Neural), means is null ? null : Array.AsReadOnly(means));
         }
     }
 
@@ -497,11 +497,13 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
     /// <param name="alphaOffset">The captured cohort offset; independently accepted mixtures remain unchanged.</param>
     /// <param name="maximum">The captured alpha maximum used by an accepted prediction.</param>
     /// <param name="floor">The captured genre-penalty floor.</param>
+    /// <param name="components">Component-specific preprocessing and participation from these exact predictors; absent or zero-share components remain null.</param>
     /// <returns>A resource-free score function bound to one coherent serving configuration.</returns>
-    private Func<CandidateFeatures, double> CapturePinnedScore(AcceptedPrediction? prediction, LearnedScoringStrategy.PredictionSnapshot learned, double alphaOffset, double maximum, double floor)
+    private Func<CandidateFeatures, double> CapturePinnedScore(AcceptedPrediction? prediction, LearnedScoringStrategy.PredictionSnapshot learned, double alphaOffset, double maximum, double floor, out (ServingComponent? Learned, ServingComponent? Neural) components)
     {
         if (prediction is not null)
         {
+            components = CaptureAcceptedComponents(prediction, maximum);
             return features => prediction.Score(features, maximum, floor);
         }
 
@@ -513,9 +515,18 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
 
         var beta = _neural is null ? 0 : _neuralBeta;
         var neural = alpha > 0 && beta > 0 ? _neural?.CapturePredictionSnapshot() : null;
+        components = (alpha > 0 && beta < 1 ? new ServingComponent(learned.ModelInputPolicyVersion, 0, learned.InputFeatureCount) : null,
+            neural is not null ? new ServingComponent(neural.ModelInputPolicyVersion, neural.FeatureDerivationVersion, NeuralScoringStrategy.PredictionSnapshot.InputCount) : null);
         return features => alpha > 0 && FeatureDerivationContract.IsCompatible(features.FeatureDerivationVersion, 0)
             ? ComputePinnedBlendedScore(features, learned, neural, alpha, beta, floor)
             : ScoringHelper.ComputeContextualScore(HeuristicScoringStrategy.ScoreRaw(features), features, floor);
+    }
+
+    private static (ServingComponent? Learned, ServingComponent? Neural) CaptureAcceptedComponents(AcceptedPrediction prediction, double maximum)
+    {
+        var mixture = prediction.Resolve(maximum);
+        return (mixture.Learned > 0 ? new ServingComponent(prediction.Learned.ModelInputPolicyVersion, prediction.FeatureDerivationVersion, prediction.Learned.InputFeatureCount) : null,
+            mixture.Neural > 0 && prediction.Neural is { } neural ? new ServingComponent(neural.ModelInputPolicyVersion, neural.FeatureDerivationVersion, NeuralScoringStrategy.PredictionSnapshot.InputCount) : null);
     }
 
     /// <inheritdoc />
@@ -1808,6 +1819,17 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
         public int LowTotal;
     }
 
+    /// <summary>Detached scalar input provenance for one positive-share component of the pinned scorer.</summary>
+    internal readonly record struct ServingComponent(int ModelInputPolicyVersion, int FeatureDerivationVersion, int InputFeatureCount)
+    {
+        /// <summary>Checks the same input-cohort contract and supported coordinates as pinned inference.</summary>
+        /// <param name="inputDerivationVersion">The original candidate's input provenance.</param>
+        /// <param name="featureIndex">The coordinate being reported.</param>
+        /// <returns>Whether this component can participate in that candidate coordinate.</returns>
+        internal bool ParticipatesIn(int inputDerivationVersion, int featureIndex)
+            => FeatureDerivationContract.IsCompatible(inputDerivationVersion, FeatureDerivationVersion) && featureIndex >= 0 && featureIndex < InputFeatureCount;
+    }
+
     /// <summary>
     ///     Serializable container for persisted ensemble state.
     /// </summary>
@@ -1852,13 +1874,93 @@ public sealed partial class EnsembleScoringStrategy : IScoringStrategy, ITrainab
         }
     }
 
-    internal sealed record ServingSnapshot(IScoringStrategy Strategy, IReadOnlyList<double>? FeatureMeans);
+    internal sealed record ServingSnapshot(IScoringStrategy Strategy, IReadOnlyList<double>? FeatureMeans)
+    {
+        /// <summary>Gets the pinned Learned preprocessing policy, or null when that component has no positive serving share.</summary>
+        internal int? LearnedModelInputPolicyVersion => (Strategy as ServingScorer)?.LearnedModelInputPolicyVersion;
 
-    internal sealed class ServingScorer(Func<CandidateFeatures, double> score, string name, string nameKey, double floor) : IScoringStrategy
+        /// <summary>Gets the pinned Neural preprocessing policy, or null when that component is absent or has no positive serving share.</summary>
+        internal int? NeuralModelInputPolicyVersion => (Strategy as ServingScorer)?.NeuralModelInputPolicyVersion;
+
+        /// <summary>Gets the captured Learned input provenance, or null for an inactive component.</summary>
+        internal int? LearnedFeatureDerivationVersion => (Strategy as ServingScorer)?.LearnedFeatureDerivationVersion;
+
+        /// <summary>Gets the captured Neural input provenance, or null for an inactive component.</summary>
+        internal int? NeuralFeatureDerivationVersion => (Strategy as ServingScorer)?.NeuralFeatureDerivationVersion;
+
+        /// <summary>Gets the captured Learned input dimensions, or null for an inactive component.</summary>
+        internal int? LearnedInputFeatureCount => (Strategy as ServingScorer)?.LearnedInputFeatureCount;
+
+        /// <summary>Gets the captured Neural input dimensions, or null for an inactive component.</summary>
+        internal int? NeuralInputFeatureCount => (Strategy as ServingScorer)?.NeuralInputFeatureCount;
+
+        /// <summary>Gets shared active-component input provenance, or null when absent or heterogeneous.</summary>
+        internal int? ModelFeatureDerivationVersion => (Strategy as ServingScorer)?.ModelFeatureDerivationVersion;
+
+        /// <summary>Gets shared active-component input dimensions, or null when absent or heterogeneous.</summary>
+        internal int? InputFeatureCount => (Strategy as ServingScorer)?.InputFeatureCount;
+
+        /// <summary>Checks actual Learned input participation without querying a mutable training owner.</summary>
+        /// <param name="inputDerivationVersion">The original candidate's input provenance.</param>
+        /// <param name="featureIndex">The coordinate being reported.</param>
+        /// <returns>Whether the captured Learned component participates.</returns>
+        internal bool LearnedParticipatesIn(int inputDerivationVersion, int featureIndex)
+            => (Strategy as ServingScorer)?.LearnedParticipatesIn(inputDerivationVersion, featureIndex) == true;
+
+        /// <summary>Checks actual Neural input participation without querying a mutable training owner.</summary>
+        /// <param name="inputDerivationVersion">The original candidate's input provenance.</param>
+        /// <param name="featureIndex">The coordinate being reported.</param>
+        /// <returns>Whether the captured Neural component participates.</returns>
+        internal bool NeuralParticipatesIn(int inputDerivationVersion, int featureIndex)
+            => (Strategy as ServingScorer)?.NeuralParticipatesIn(inputDerivationVersion, featureIndex) == true;
+    }
+
+    internal sealed class ServingScorer(Func<CandidateFeatures, double> score, string name, string nameKey, double floor, ServingComponent? learned = null, ServingComponent? neural = null) : IScoringStrategy
     {
         public string Name => name;
 
         public string NameKey => nameKey;
+
+        /// <summary>Gets the pinned Learned preprocessing policy for its positive serving share.</summary>
+        internal int? LearnedModelInputPolicyVersion => learned?.ModelInputPolicyVersion;
+
+        /// <summary>Gets the pinned Neural preprocessing policy for its positive serving share.</summary>
+        internal int? NeuralModelInputPolicyVersion => neural?.ModelInputPolicyVersion;
+
+        /// <summary>Gets the pinned Learned input provenance for its positive serving share.</summary>
+        internal int? LearnedFeatureDerivationVersion => learned?.FeatureDerivationVersion;
+
+        /// <summary>Gets the pinned Neural input provenance for its positive serving share.</summary>
+        internal int? NeuralFeatureDerivationVersion => neural?.FeatureDerivationVersion;
+
+        /// <summary>Gets the pinned Learned supported input dimensions.</summary>
+        internal int? LearnedInputFeatureCount => learned?.InputFeatureCount;
+
+        /// <summary>Gets the pinned Neural supported input dimensions.</summary>
+        internal int? NeuralInputFeatureCount => neural?.InputFeatureCount;
+
+        /// <summary>Gets a common input derivation only when every active component agrees.</summary>
+        internal int? ModelFeatureDerivationVersion => CommonValue(LearnedFeatureDerivationVersion, NeuralFeatureDerivationVersion);
+
+        /// <summary>Gets a common input dimension only when every active component agrees.</summary>
+        internal int? InputFeatureCount => CommonValue(LearnedInputFeatureCount, NeuralInputFeatureCount);
+
+        /// <summary>Checks actual Learned input participation using only captured scalar provenance.</summary>
+        /// <param name="inputDerivationVersion">The original candidate's input provenance.</param>
+        /// <param name="featureIndex">The coordinate being reported.</param>
+        /// <returns>Whether the captured Learned component participates.</returns>
+        internal bool LearnedParticipatesIn(int inputDerivationVersion, int featureIndex)
+            => learned?.ParticipatesIn(inputDerivationVersion, featureIndex) == true;
+
+        /// <summary>Checks actual Neural input participation using only captured scalar provenance.</summary>
+        /// <param name="inputDerivationVersion">The original candidate's input provenance.</param>
+        /// <param name="featureIndex">The coordinate being reported.</param>
+        /// <returns>Whether the captured Neural component participates.</returns>
+        internal bool NeuralParticipatesIn(int inputDerivationVersion, int featureIndex)
+            => neural?.ParticipatesIn(inputDerivationVersion, featureIndex) == true;
+
+        private static int? CommonValue(int? learnedValue, int? neuralValue)
+            => learnedValue.HasValue && neuralValue.HasValue && learnedValue != neuralValue ? null : learnedValue ?? neuralValue;
 
         public double Score(CandidateFeatures features) => score(features);
 

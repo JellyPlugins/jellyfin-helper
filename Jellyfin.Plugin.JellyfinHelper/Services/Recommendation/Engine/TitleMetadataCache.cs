@@ -138,13 +138,13 @@ public sealed class TitleMetadataCache
         return GetForLanguage(config, tmdbId, mediaType, tvdbId, imdbId, MetadataLanguage);
     }
 
-    internal TitleMetadataSnapshot? GetForLanguage(PluginConfiguration config, int tmdbId, string mediaType, int tvdbId, string? imdbId, string? language)
+    internal TitleMetadataSnapshot? GetForLanguage(PluginConfiguration config, int tmdbId, string mediaType, int tvdbId, string? imdbId, string? language, DateTime? referenceTimeUtc = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         imdbId = TitleProviderIdentity.NormalizeImdb(imdbId);
         lock (_gate)
         {
-            var now = Now;
+            var now = referenceTimeUtc ?? Now;
             var keys = LookupIdentityKeys(config, mediaType, tmdbId, tvdbId, imdbId, language);
 
             // An ambiguous current scope is not a miss that another provider may silently
@@ -342,7 +342,7 @@ public sealed class TitleMetadataCache
 
     private TitleMetadataSnapshot? ReadUsableEntry(string key, DateTime now)
     {
-        if (!_entries.TryGetValue(key, out var snapshot) || !IsUsable(snapshot.FetchedAtUtc, now))
+        if (!_entries.TryGetValue(key, out var snapshot))
         {
             return null;
         }
@@ -360,8 +360,9 @@ public sealed class TitleMetadataCache
     /// <param name="config">The current configured provider population.</param>
     /// <param name="snapshot">Incoming metadata, possibly containing several source observations.</param>
     /// <param name="language">The actual requested metadata language.</param>
+    /// <param name="referenceTimeUtc">The captured scoring instant, before expiry and alias projection.</param>
     /// <returns>Only current configured observations; unscoped or withdrawn observations cannot bypass a cache miss.</returns>
-    internal TitleMetadataSnapshot? CurrentProjection(PluginConfiguration config, TitleMetadataSnapshot? snapshot, string? language)
+    internal TitleMetadataSnapshot? CurrentProjection(PluginConfiguration config, TitleMetadataSnapshot? snapshot, string? language, DateTime? referenceTimeUtc = null)
     {
         if (snapshot is null)
         {
@@ -373,7 +374,7 @@ public sealed class TitleMetadataCache
         var observations = TitleMetadataMerger.Observations(snapshot)
             .Where(source => source.ObservationScope is not null && scopes.Contains((source.Source, source.ObservationScope)))
             .ToArray();
-        return TitleMetadataMerger.CombineCurrentObservations(observations, Now);
+        return TitleMetadataMerger.CombineCurrentObservations(observations, referenceTimeUtc ?? Now);
     }
 
     internal static string SeerrScope(PluginConfiguration config, string? language)
@@ -383,8 +384,15 @@ public sealed class TitleMetadataCache
     /// <param name="config">Current provider configuration.</param>
     /// <returns>Only hashed source identities, not credentials.</returns>
     internal string ProducerScope(PluginConfiguration config)
-        => string.Join(':', ActiveSupplementalSources(config).Select(source => SourceDigest(source, source.Source == TraktSource ? null : MetadataLanguage))
-            .Append(SeerrScope(config, MetadataLanguage)).Order(StringComparer.Ordinal));
+        => ProducerScope(config, MetadataLanguage);
+
+    /// <summary>Captures producer identities under the generation's original metadata language.</summary>
+    /// <param name="config">Captured provider configuration.</param>
+    /// <param name="capturedLanguage">The captured language, including an explicitly absent language.</param>
+    /// <returns>Only hashed source identities, without another live language read.</returns>
+    internal string ProducerScope(PluginConfiguration config, string? capturedLanguage)
+        => string.Join(':', ActiveSupplementalSources(config).Select(source => SourceDigest(source, source.Source == TraktSource ? null : capturedLanguage))
+            .Append(SeerrScope(config, capturedLanguage)).Order(StringComparer.Ordinal));
 
     /// <summary>Reserves a refresh slot, preventing duplicate title requests and rapid retries after failures.</summary>
     /// <param name="config">The captured provider configuration.</param>

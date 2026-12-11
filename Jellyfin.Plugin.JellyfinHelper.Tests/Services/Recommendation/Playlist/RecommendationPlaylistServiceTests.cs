@@ -1180,11 +1180,12 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
         var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
         ArrangeOwnedInventory(owner, inventory, hostPopulatesEntries: false);
-        var series = new Series { Id = Guid.NewGuid(), Path = "/media/show" };
-        var earlier = new Episode { Id = Guid.NewGuid(), SeriesId = series.Id, Path = "/media/show/1.mkv", ParentIndexNumber = 1, IndexNumber = 1 };
-        var later = new Episode { Id = Guid.NewGuid(), SeriesId = series.Id, Path = "/media/show/2.mkv", ParentIndexNumber = 1, IndexNumber = 2 };
-        var lostMovie = new Movie { Id = Guid.NewGuid(), Path = "/media/lost.mkv" };
-        var fallbackMovie = new Movie { Id = Guid.NewGuid(), Path = "/media/fallback.mkv" };
+        // The series must resolve before the journal changes playback state so this exercises retention, not a newly selected origin.
+        var series = new Series { Id = Guid.Parse("00000000-0000-0000-0000-000000000001"), Path = "/media/show" };
+        var earlier = new Episode { Id = Guid.Parse("00000000-0000-0000-0000-000000000003"), SeriesId = series.Id, Path = "/media/show/1.mkv", ParentIndexNumber = 1, IndexNumber = 1 };
+        var later = new Episode { Id = Guid.Parse("00000000-0000-0000-0000-000000000004"), SeriesId = series.Id, Path = "/media/show/2.mkv", ParentIndexNumber = 1, IndexNumber = 2 };
+        var lostMovie = new Movie { Id = Guid.Parse("00000000-0000-0000-0000-000000000008"), Path = "/media/lost.mkv" };
+        var fallbackMovie = new Movie { Id = Guid.Parse("00000000-0000-0000-0000-000000000009"), Path = "/media/fallback.mkv" };
         var physical = new BaseItem[] { series, earlier, later, lostMovie, fallbackMovie }.ToDictionary(item => item.Id);
         var changed = false;
         _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => physical.GetValueOrDefault(id) ?? inventory.GetValueOrDefault(id));

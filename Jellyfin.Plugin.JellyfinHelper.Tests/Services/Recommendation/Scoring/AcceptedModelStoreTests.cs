@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
+using Microsoft.Extensions.Logging;
+using Moq;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
@@ -46,6 +48,38 @@ public sealed class AcceptedModelStoreTests : IDisposable
         Array.Fill(restored.Neural.WeightsIH, 99);
         Assert.Equal(expectedL, learned.Score(features));
         Assert.Equal(expectedN, neural.Score(features));
+    }
+
+    [Theory]
+    [InlineData("read")]
+    [InlineData("commit")]
+    [InlineData("history")]
+    public void PersistenceFailuresLogOnlyFixedOperationsAndErrorCodes(string operation)
+    {
+        const string sentinel = "PRIVATE_MODEL_PAYLOAD";
+        var statePath = Path.Join(_directory, sentinel + ".json");
+        var logger = new Mock<ILogger>();
+        var store = new AcceptedModelStore(statePath, logger.Object, (_, _) => throw new IOException(sentinel));
+        if (operation == "read")
+        {
+            File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath)!, "{" + sentinel);
+            Assert.Null(store.Read());
+        }
+        else if (operation == "history")
+        {
+            File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath) + ".history.0.json", "{" + sentinel);
+            Assert.Empty(store.ReadHistory());
+        }
+        else
+        {
+            Assert.False(store.Commit(Bundle()));
+        }
+
+        var entry = Assert.Single(logger.Invocations, invocation => invocation.Method.Name == "Log");
+        Assert.Null(entry.Arguments[3]);
+        var logged = Assert.IsType<string>(Assert.IsType<object>(entry.Arguments[2], exactMatch: false).ToString());
+        Assert.DoesNotContain(sentinel, logged, StringComparison.Ordinal);
+        Assert.Contains("HResult", logged, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -318,8 +352,14 @@ public sealed class AcceptedModelStoreTests : IDisposable
     [InlineData("changed-fitting-time")]
     [InlineData("missing-calibration")]
     [InlineData("missing-digest")]
+    [InlineData("borrowed-valid")]
+    [InlineData("borrowed-incompatible")]
+    [InlineData("borrowed-loss")]
+    [InlineData("borrowed-missing-loss")]
+    [InlineData("borrowed-changed-learned")]
     public void ClockRollbackRequiresAnExplicitUnchangedProvisionalParameterLineage(string fault)
     {
+        ArgumentNullException.ThrowIfNull(fault);
         var statePath = Path.Join(_directory, "retained-lineage.json");
         var original = Bundle();
         original.Version = 2;
@@ -335,6 +375,11 @@ public sealed class AcceptedModelStoreTests : IDisposable
         original.Revision = 3;
         original.TrainedAtUtc = DateTime.UtcNow.AddDays(2);
         original.PublishedAtUtc = original.TrainedAtUtc;
+        if (fault.StartsWith("borrowed-", StringComparison.Ordinal))
+        {
+            original.FeatureDerivationVersion = original.NeuralFeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        }
+
         if (fault == "zero-equivalent") original.Learned.Bias = 0.0;
         if (fault == "retired-source")
         {
@@ -353,6 +398,13 @@ public sealed class AcceptedModelStoreTests : IDisposable
         retained.PublishedAtUtc = DateTime.UtcNow;
         retained.Retired = false;
         retained.State.QualityGateFrozen = false;
+        if (fault.StartsWith("borrowed-", StringComparison.Ordinal))
+        {
+            retained.BorrowedNeuralCalibrationLoss = .1;
+            retained.Neural!.BiasOutput += .01;
+            retained.Neural.TrainingGeneration++;
+        }
+
         switch (fault)
         {
             case "absent-lineage": retained.RestoredFromRevision = null; break;
@@ -366,6 +418,10 @@ public sealed class AcceptedModelStoreTests : IDisposable
             case "changed-fitting-time": retained.TrainedAtUtc = original.TrainedAtUtc.AddTicks(1); break;
             case "missing-calibration": retained.CalibrationLoss = null; break;
             case "missing-digest": retained.OperatingInputDigest = null; break;
+            case "borrowed-incompatible": retained.NeuralFeatureDerivationVersion--; break;
+            case "borrowed-loss": retained.BorrowedNeuralCalibrationLoss = .5; break;
+            case "borrowed-missing-loss": retained.BorrowedNeuralCalibrationLoss = null; break;
+            case "borrowed-changed-learned": retained.Learned.Weights[0] += .01; break;
         }
 
         if (memoryOnly)
@@ -374,7 +430,7 @@ public sealed class AcceptedModelStoreTests : IDisposable
             return;
         }
 
-        var expectedPublication = fault is "valid" or "zero-equivalent";
+        var expectedPublication = fault is "valid" or "zero-equivalent" or "borrowed-valid";
         Assert.Equal(expectedPublication, store.Commit(retained));
         var loaded = store.Read()!;
         Assert.Equal(original.TrainedAtUtc, loaded.TrainedAtUtc);

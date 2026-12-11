@@ -103,13 +103,18 @@ internal sealed class AcceptedModelStore
                 // Lost/corrupt required ledgers remain recovery failures, even for perfectly intact V5 weights.
                 ReadSpentAcceptanceIds(bundle);
                 superseded = new SupersededCheckpoint(bundle.Revision, bundle.State.ObservedTrainingIds!.ToFrozenSet());
+                _logger?.LogInformation("Accepted model checkpoint requires expected legacy schema replacement; parameters and receipts were retained");
+            }
+            else
+            {
+                _logger?.LogWarning("Accepted model checkpoint is invalid or incompatible; parameters and receipts were retained");
             }
 
             return null;
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger?.LogWarning(exception, "Accepted model checkpoint could not be read; retaining the legacy fallback");
+            ReportPersistenceFailure("Accepted model checkpoint could not be read; retaining the legacy fallback", exception.HResult);
             return null;
         }
     }
@@ -197,7 +202,7 @@ internal sealed class AcceptedModelStore
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger?.LogWarning(exception, "Accepted model checkpoint commit failed; the incumbent remains active");
+            ReportPersistenceFailure("Accepted model checkpoint commit failed; the incumbent remains active", exception.HResult);
             return false;
         }
     }
@@ -241,7 +246,7 @@ internal sealed class AcceptedModelStore
             }
             catch (Exception exception) when (!exception.IsFatal())
             {
-                _logger?.LogWarning(exception, "Older accepted-model archive could not be read; keeping the current version");
+                ReportPersistenceFailure("Older accepted-model archive could not be read; keeping the current version", exception.HResult);
             }
         }
 
@@ -269,8 +274,12 @@ internal sealed class AcceptedModelStore
         }
     }
 
+    private void ReportPersistenceFailure(string operation, int hResult)
+        => _logger?.LogWarning("{Operation}. HResult {HResult}", operation, hResult);
+
     private static bool Valid(AcceptedModelBundle bundle)
         => ValidOperatingPolicy(bundle) && ValidPublication(bundle) && ValidReceipt(bundle) && LearnedScoringStrategy.IsValidParameters(bundle.Learned)
+            && (bundle.BorrowedNeuralCalibrationLoss is null || ValidBorrowedNeuralRefresh(bundle))
             && (bundle.Neural is null || NeuralScoringStrategy.IsValidParameters(bundle.Neural));
 
     private static bool ValidOperatingPolicy(AcceptedModelBundle bundle)
@@ -297,15 +306,26 @@ internal sealed class AcceptedModelStore
     // Provisional lineage preserves personal fitting provenance, never independent approval.
     // Compare predictor coordinates, not optional clamp/write metadata normalized during legacy loading.
     private static bool ValidRetainedPublication(AcceptedModelBundle bundle, AcceptedModelBundle? previous)
-        => !bundle.IsProvisional || bundle.RestoredFromRevision is null
+        => !bundle.IsProvisional || (bundle.RestoredFromRevision is null && bundle.BorrowedNeuralCalibrationLoss is null)
             || (previous is not null && Valid(previous) && !previous.Retired && bundle.RestoredFromRevision == previous.Revision
                 && bundle.TrainedAtUtc == previous.TrainedAtUtc && bundle.State.UpdatedAt == previous.State.UpdatedAt
                 && bundle.FeatureDerivationVersion == previous.FeatureDerivationVersion
-                && bundle.NeuralFeatureDerivationVersion == previous.NeuralFeatureDerivationVersion
                 && SameFittedLearnedCoordinates(bundle.Learned, previous.Learned)
-                && SameFittedNeuralCoordinates(bundle.Neural, previous.Neural));
+                && (bundle.BorrowedNeuralCalibrationLoss is null
+                    ? bundle.NeuralFeatureDerivationVersion == previous.NeuralFeatureDerivationVersion && SameFittedNeuralCoordinates(bundle.Neural, previous.Neural)
+                    : ValidBorrowedNeuralRefresh(bundle)));
 
-    private static bool SameFittedNeuralCoordinates(NeuralScoringStrategy.NeuralWeightsData? candidate, NeuralScoringStrategy.NeuralWeightsData? original)
+    private static bool ValidBorrowedNeuralRefresh(AcceptedModelBundle bundle)
+        => bundle.IsProvisional && bundle.ProvisionalOperatingPolicyVersion == EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion
+            && bundle.RestoredFromRevision is > 0 && bundle.Mixture.Neural > 0 && bundle.Neural?.TrainingGeneration > 0
+            && bundle.BorrowedNeuralCalibrationLoss is double loss && double.IsFinite(loss) && loss is >= 0 and <= EnsembleScoringStrategy.ValidationLossThreshold
+            && FeatureDerivationContract.IsCompatible(bundle.FeatureDerivationVersion, bundle.NeuralFeatureDerivationVersion);
+
+    /// <summary>Compares detached predictor coordinates exactly, excluding optimizer and serialization timestamps.</summary>
+    /// <param name="candidate">The proposed predictor.</param>
+    /// <param name="original">The retained predictor.</param>
+    /// <returns>Whether the complete fitted Neural lineage is unchanged.</returns>
+    internal static bool SameFittedNeuralCoordinates(NeuralScoringStrategy.NeuralWeightsData? candidate, NeuralScoringStrategy.NeuralWeightsData? original)
     {
         if (candidate is null || original is null)
         {
@@ -319,7 +339,11 @@ internal sealed class AcceptedModelStore
         return JsonSerializer.Serialize(candidateCoordinates, JsonOptions) == JsonSerializer.Serialize(originalCoordinates, JsonOptions);
     }
 
-    private static bool SameFittedLearnedCoordinates(LearnedScoringStrategy.WeightsData candidate, LearnedScoringStrategy.WeightsData original)
+    /// <summary>Compares exact retained Learned lineage, excluding write/clamp metadata.</summary>
+    /// <param name="candidate">The proposed retained predictor.</param>
+    /// <param name="original">The source predictor.</param>
+    /// <returns>Whether fitting provenance and prediction coordinates are unchanged.</returns>
+    internal static bool SameFittedLearnedCoordinates(LearnedScoringStrategy.WeightsData candidate, LearnedScoringStrategy.WeightsData original)
         => candidate.Version == original.Version && candidate.TrainingGeneration == original.TrainingGeneration
             && candidate.ModelInputPolicyVersion == original.ModelInputPolicyVersion && SameFiniteCoordinate(candidate.Bias, original.Bias)
             && candidate.Weights.AsSpan().SequenceEqual(original.Weights)

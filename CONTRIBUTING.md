@@ -781,7 +781,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   └── FolderEntry.cs           # Single folder/file entry DTO
 │   ├── Recommendation/              # ML recommendation system
 │   │   ├── Engine/                  # Core recommendation logic
-│   │   │   ├── Engine.cs            # Orchestrator: profiles → candidates → scoring → results
+│   │   │   ├── RecommendationEngine.cs # Orchestrator: profiles → candidates → scoring → results
 │   │   │   ├── TrainingService.cs   # Implicit feedback training pipeline
 │   │   │   ├── Training/            # Training sub-components (refactored from TrainingService)
 │   │   │   │   ├── TrainingDataBuilder.cs      # Builds labeled training examples from watch history
@@ -1607,7 +1607,7 @@ while the editor closes, including after Escape.
 - `ProviderPersonIdentity.cs`
 - `ContentScoring.cs`
 - `DiversityReranker.cs`
-- `Engine.cs`
+- `RecommendationEngine.cs` - Public orchestrator implementing the stable recommendation interfaces; its concrete type, logger and interface contracts are covered by `Services/Recommendation/Engine/EngineInstanceTests.cs` alongside the existing engine pipeline tests. The concrete type and its generic logger category replace `Engine`; external direct consumers must update.
 - `EngineConstants.cs`
 - `PreferenceBuilder.cs`
 - `ReasonResolver.cs`

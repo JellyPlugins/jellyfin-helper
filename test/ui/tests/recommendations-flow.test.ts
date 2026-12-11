@@ -70,6 +70,29 @@ const waiting = (pending: Deferred[], part: string) => pending.filter((p) => p.u
 const activityRow = (name: string) => [{ ItemName: name, TotalPlayCount: 1, AverageCompletionPercent: 100 }];
 
 describe('recommendations tab flow', () => {
+  test('selecting user 101 loads the second bounded discovery page', async () => {
+    const rows = Array.from({ length: 101 }, (_, index) => ({ UserId: 'u' + index, UserName: 'User ' + index, Recommendations: [] }));
+    const first = rows.slice(0, 100).map(row => ({ UserId: row.UserId, Recommendations: [] }));
+    const routes = fullRoutes();
+    routes['JellyfinHelper/Recommendations'] = rows;
+    routes['JellyfinHelper/Discovery'] = first;
+    const calls = ajaxRouter(routes);
+    const client = (globalThis as any).ApiClient;
+    const original = client.ajax;
+    client.ajax = (options: any) => String(options.url).includes('?skip=100')
+      ? Promise.resolve([{ UserId: 'u100', Recommendations: [{ Title: 'Last User Discovery', TmdbId: 101, MediaType: 'movie' }] }])
+      : original(options);
+    document.body.innerHTML = '<div id="recsContent"></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const select = document.getElementById('recsUserSelect') as HTMLSelectElement;
+    select.value = '100';
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    expect(document.getElementById('discoveryGrid')!.textContent).toContain('Last User Discovery');
+    expect(calls.filter(call => call.url === 'JellyfinHelper/Discovery')).toHaveLength(1);
+  });
+
   test('loads users, profile, activity, discovery and footnote in one pass', async () => {
     ajaxRouter(fullRoutes());
     document.body.innerHTML = '<div id="recsContent"></div>';

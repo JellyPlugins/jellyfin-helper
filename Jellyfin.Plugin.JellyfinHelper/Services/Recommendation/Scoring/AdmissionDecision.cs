@@ -18,7 +18,7 @@ internal sealed record AdmissionDecision(bool Accepted, string Reason, Admission
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int FeatureDerivationVersion { get; init; }
 
-    /// <summary>Gets all observed acceptance identities inspected for ranking or source loss safety after reservation.</summary>
+    /// <summary>Gets acceptance identities whose ranking or source predictors were evaluated, not merely reserved.</summary>
     public IReadOnlyList<Guid> ExaminedObservationIds
     {
         get

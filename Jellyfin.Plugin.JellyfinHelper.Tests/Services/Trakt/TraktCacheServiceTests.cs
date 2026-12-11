@@ -15,6 +15,110 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt;
 public sealed class TraktCacheServiceTests
 {
     [Fact]
+    public async Task PosterPolicyRebindRevokesTheOldFlightWithoutRevokingProducerOrPrediction()
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var original = Result(user);
+        original.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, Score = 0.6 });
+        var lease = cache.SetPersonalWithLease(user, original, "producer-a", true);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldFlight = cache.HydratePostersAsync(
+            user,
+            true,
+            lease,
+            async (copy, token) =>
+            {
+                using var registration = token.Register(() => cancelled.TrySetResult());
+                entered.TrySetResult();
+                await release.Task;
+                copy.Recommendations[0].PosterPath = "/old-policy.jpg";
+                return copy;
+            },
+            TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        var current = cache.BindPosterPolicy(user, true, lease, false)!;
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        await oldFlight.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        var fresh = await cache.HydratePostersAsync(
+            user,
+            true,
+            current,
+            (copy, _) =>
+            {
+                copy.Recommendations[0].PosterPath = "/current-policy.jpg";
+                return Task.FromResult(copy);
+            },
+            TestContext.Current.CancellationToken);
+        release.TrySetResult();
+        var stored = cache.GetPredictionLease(user, true, _ttl)!;
+        Assert.Equal(lease.EntryId, stored.EntryId);
+        Assert.Equal(lease.ProducerIdentity, stored.ProducerIdentity);
+        Assert.False(stored.PosterPolicy);
+        Assert.Equal("/current-policy.jpg", fresh.Recommendations[0].PosterPath);
+        Assert.Equal("/current-policy.jpg", stored.Result.Recommendations[0].PosterPath);
+        Assert.Null(original.Recommendations[0].PosterPath);
+    }
+
+    [Theory]
+    [InlineData("replacement", true)]
+    [InlineData("replacement", false)]
+    [InlineData("eviction", true)]
+    [InlineData("eviction", false)]
+    [InlineData("pool", false)]
+    public async Task RevokedPosterWorkSettlesWithoutASecondLookupOrTimeout(string boundary, bool personal)
+    {
+        var cache = new TraktCacheService { MaximumUserEntries = 1 };
+        var user = Guid.NewGuid();
+        var prediction = Result(user);
+        if (personal) cache.SetPersonal(user, prediction);
+        else cache.SetTrending(user, prediction);
+        var lease = cache.GetPredictionLease(user, personal, TimeSpan.FromHours(1))!;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hydrate = cache.HydratePostersAsync(
+            user,
+            personal,
+            lease,
+            async (copy, token) =>
+            {
+                using var registration = token.Register(() => cancelled.TrySetResult());
+                entered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return copy;
+            },
+            TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        if (boundary == "pool") cache.SetTrendingPool([]);
+        else if (personal) cache.SetPersonal(boundary == "eviction" ? Guid.NewGuid() : user, Result(user));
+        else cache.SetTrending(boundary == "eviction" ? Guid.NewGuid() : user, Result(user));
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        await hydrate.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Assert.False(cache.IsCurrentPrediction(user, personal, lease, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void ProducerIdentityInvalidatesOnlyMismatchedPersonalResultAndBackoff()
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var original = Result(user);
+        cache.SetPersonalWithLease(user, original, "account-a");
+        cache.SetPersonalWithLease(other, Result(other), "other");
+        cache.MarkPersonalFailed(user, null, "account-a");
+        cache.InvalidateMismatchedPersonalSource(user, "account-a");
+        Assert.Same(original, cache.GetPersonal(user, _ttl));
+        Assert.True(cache.IsPersonalBackoffActive(user));
+        cache.InvalidateMismatchedPersonalSource(user, "account-b");
+        Assert.Null(cache.GetPersonal(user, _ttl));
+        Assert.False(cache.IsPersonalBackoffActive(user));
+        Assert.NotNull(cache.GetPersonal(other, _ttl));
+    }
+
+    [Fact]
     public void InvalidatedTrendingRevisionCannotBeRepublishedByAnOlderFetch()
     {
         var cache = new TraktCacheService();

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Jellyfin.Plugin.JellyfinHelper.Services;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -144,6 +145,48 @@ public sealed class ContentFitProfileTests
     }
 
     [Fact]
+    public void HistoricalContentFitCannotUseLaterUnqualifiedLookupTags()
+    {
+        var clock = DateTime.UtcNow;
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = clock.AddDays(-1), Genres = ["Drama"], Tags = ["courtroom", "justice"], OwnTags = ["courtroom", "justice"] };
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [row] };
+        CandidateFeatures Score(Func<Guid, IReadOnlyList<string>?> lookup)
+        {
+            var features = new CandidateFeatures { GenreSimilarity = 1 };
+            ContentFitProfile.Create(profile, lookup, metadataCutoff: clock, referenceTimeUtc: clock).Apply(features, ["Drama"], ["courtroom", "justice"], null, new Dictionary<string, double> { ["Drama"] = 1 });
+            return features;
+        }
+
+        Assert.Equal(Score(_ => null).ToVector(), Score(_ => ["preschool", "children's television"]).ToVector());
+    }
+
+    [Theory]
+    [InlineData(false, 12, 13)]
+    [InlineData(true, 12, 13)]
+    [InlineData(false, 13, 12)]
+    [InlineData(true, 13, 12)]
+    public void MixedKindPlaybackUsesTheLatestNormalizedInstantInEitherRowOrder(bool reverse, int localHour, int utcHour)
+    {
+        var series = Guid.NewGuid();
+        var local = new DateTime(2024, 1, 1, localHour, 0, 0, DateTimeKind.Local);
+        var utc = new DateTime(2024, 1, 1, utcHour, 0, 0, DateTimeKind.Utc);
+        var latest = DateTimeNormalization.ToUtc(local) > utc ? DateTimeNormalization.ToUtc(local) : utc;
+        var reference = latest.AddDays(EngineConstants.GenreDecayHalfLifeDays);
+        WatchedItemInfo Row(DateTime date) => new() { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, LastPlayedDate = date, Genres = ["Drama"], Tags = ["courtroom", "justice"] };
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = reverse ? [Row(utc), Row(local)] : [Row(local), Row(utc)] };
+        var expected = new UserWatchProfile { UserId = profile.UserId, WatchedItems = [Row(latest)] };
+        double? Support(UserWatchProfile input)
+        {
+            var features = new CandidateFeatures { GenreSimilarity = 1 };
+            ContentFitProfile.Create(input, referenceTimeUtc: reference).Apply(features, ["Drama"], ["courtroom", "justice"], null, new Dictionary<string, double> { ["Drama"] = 1 });
+            return features.ContentFitSupport;
+        }
+
+        Assert.Equal(Support(expected), Support(profile));
+        Assert.Equal(local, profile.WatchedItems.Single(row => row.LastPlayedDate?.Kind == DateTimeKind.Local).LastPlayedDate);
+    }
+
+    [Fact]
     public void HistoricalThematicSupportCannotRemainAsStrongAsRecentTasteAfterSeveralYears()
     {
         var now = DateTime.UtcNow;
@@ -177,6 +220,12 @@ public sealed class ContentFitProfileTests
         item.LastPlayedDate = played;
         item.TitleMetadata = new TitleMetadataSnapshot { TmdbId = 101, FetchedAtUtc = now, Keywords = ["pirate", "friendship"] };
         var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [item] };
+        var originalPrediction = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult
+        {
+            UserId = profile.UserId, GeneratedAt = played.AddDays(-2),
+            Recommendations = [new() { ItemId = item.ItemId, ItemType = "Movie", Tags = item.Tags }]
+        };
+        var recorded = new Dictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)> { [item.ItemId] = (originalPrediction.GeneratedAt, originalPrediction.Recommendations[0].Tags) };
         CandidateFeatures Score(ContentFitProfile fit)
         {
             var features = new CandidateFeatures { GenreSimilarity = 1, HasGenreEvidence = true };
@@ -184,7 +233,9 @@ public sealed class ContentFitProfileTests
             return features;
         }
         Assert.False(Score(ContentFitProfile.Create(profile)).ContentFitSupport >= .5);
-        Assert.True(Score(ContentFitProfile.Create(profile, metadataCutoff: played.AddDays(1))).ContentFitSupport >= .5);
+        Assert.Null(Score(ContentFitProfile.Create(profile, metadataCutoff: played.AddDays(1))).ContentFitSupport);
+        Assert.True(Score(ContentFitProfile.Create(profile, metadataCutoff: played.AddDays(1), recordedTags: recorded)).ContentFitSupport >= .5);
+        Assert.NotEqual(played, originalPrediction.GeneratedAt);
         item.IsFavorite = true;
         Assert.Equal(1, Score(ContentFitProfile.Create(profile)).ContentFitSupport);
         Assert.Equal(played, item.LastPlayedDate);

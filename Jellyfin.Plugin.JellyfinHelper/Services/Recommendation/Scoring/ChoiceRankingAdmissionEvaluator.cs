@@ -60,15 +60,21 @@ internal static class ChoiceRankingAdmissionEvaluator
         test = Score(test, models);
         if (!ValidScores(test))
         {
+            return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected, ExaminedObservationIds = test.Select(row => row.ObservationId).Distinct().ToArray() };
+        }
+
+        var sourceSafety = EnsembleAdmissionEvaluator.MeasureDomainSafety(sourceViews, models, selected, referenceTime, models.Incumbent is not null);
+        examined = test.Select(row => row.ObservationId).Concat(sourceSafety.ExaminedObservationIds).Distinct().ToArray();
+        if (!sourceSafety.ValidPredictions)
+        {
             return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected, ExaminedObservationIds = examined };
         }
 
-        var sourceSafe = EnsembleAdmissionEvaluator.EvaluateDomainSafety(sourceViews, models, selected, referenceTime, models.Incumbent is not null);
         var decision = Assess(cal, test, selected, noNeural, models.Incumbent is not null);
         return decision with
         {
-            Accepted = decision.Accepted && sourceSafe,
-            Reason = sourceSafe ? decision.Reason : "RejectedChoiceDomainRegression",
+            Accepted = decision.Accepted && sourceSafety.Safe,
+            Reason = sourceSafety.Safe ? decision.Reason : "RejectedChoiceDomainRegression",
             ExaminedObservationIds = examined
         };
     }

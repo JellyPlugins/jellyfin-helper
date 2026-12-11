@@ -1345,17 +1345,17 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         catch (IOException ex)
         {
             // Graceful fallback to default weights on I/O error - log for diagnostics
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to load weights");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to load weights", ex.HResult);
         }
         catch (UnauthorizedAccessException ex)
         {
             // Graceful fallback to default weights on access denied - log for diagnostics
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to load weights (access denied)");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to load weights (access denied)", ex.HResult);
         }
         catch (JsonException ex)
         {
             // Graceful fallback to default weights on parse error - log for diagnostics
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to parse weights");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to parse weights", ex.HResult);
         }
     }
 
@@ -1526,39 +1526,42 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         catch (IOException ex)
         {
             // Non-critical - log for diagnostics but don't fail
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to save weights");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to save weights", ex.HResult);
         }
         catch (UnauthorizedAccessException ex)
         {
             // Non-critical - log for diagnostics but don't fail
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to save weights (access denied)");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to save weights (access denied)", ex.HResult);
         }
         catch (System.Security.SecurityException ex)
         {
             // Non-critical - platform security policy denied write; nothing we can do here.
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to save weights (security policy)");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to save weights (security policy)", ex.HResult);
         }
         catch (NotSupportedException ex)
         {
             // Non-critical - path/filesystem does not support the operation (e.g. reserved names).
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to save weights (unsupported path)");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to save weights (unsupported path)", ex.HResult);
         }
         catch (ArgumentException ex)
         {
             // Non-critical - malformed path characters surfaced by the OS layer. Weight path is
             // plugin-configured; this indicates a config error, not a runtime failure to recover from.
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to save weights (invalid path)");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to save weights (invalid path)", ex.HResult);
         }
         catch (JsonException ex)
         {
             // Non-critical - log for diagnostics but don't fail
-            _logger?.LogWarning(ex, "LearnedScoringStrategy: Failed to serialize weights");
+            ReportPersistenceFailure("LearnedScoringStrategy: Failed to serialize weights", ex.HResult);
         }
 
         // Any catch above means the weights are not persisted; report that so callers do not treat the
         // in-memory weights as durably saved.
         return false;
     }
+
+    private void ReportPersistenceFailure(string operation, int hResult)
+        => _logger?.LogWarning("{Operation}. HResult {HResult}", operation, hResult);
 
     /// <summary>Calibration-only checkpoint evidence for this fitting run, not independent ranking approval.</summary>
     /// <param name="SelectedEpoch">The earliest minimum-loss checkpoint, including the rebased start at zero.</param>
@@ -1611,6 +1614,12 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
 
         /// <inheritdoc />
         public string NameKey => "strategyLearned";
+
+        /// <summary>Gets the preprocessing policy from the same immutable coordinates used by prediction.</summary>
+        internal int ModelInputPolicyVersion => _data.ModelInputPolicyVersion;
+
+        /// <summary>Gets the supported input dimensions of these exact immutable predictor coordinates.</summary>
+        internal int InputFeatureCount => _data.Weights.Length;
 
         /// <inheritdoc />
         public double Score(CandidateFeatures features)

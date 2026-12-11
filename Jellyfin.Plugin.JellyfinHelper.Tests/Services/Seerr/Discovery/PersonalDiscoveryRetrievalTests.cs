@@ -10,6 +10,22 @@ public sealed class PersonalDiscoveryRetrievalTests
 {
     private static readonly DateTime Now = new(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FuturePlaybackCannotOutrankCapturedPlaybackButExplicitPositiveEvidenceRemains(bool favorite)
+    {
+        var future = Watch(90, "Movie", Now.AddDays(1));
+        future.IsFavorite = favorite;
+        future.UserRating = favorite ? null : 8;
+        var current = Watch(91, "Movie", Now.AddDays(-1));
+        current.IsFavorite = favorite;
+        var profile = new UserWatchProfile { WatchedItems = [future, current] };
+        Assert.Equal(91, PersonalDiscoveryRetrieval.Seeds(profile, Now)["movie"]);
+        current.TmdbId = 0;
+        Assert.Equal(90, PersonalDiscoveryRetrieval.Seeds(profile, Now)["movie"]);
+    }
+
     [Fact]
     public void CapturedClockCannotDispatchASeedSupportedOnlyByFuturePlayback()
     {

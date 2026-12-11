@@ -75,10 +75,11 @@ internal static class PersonalDiscoveryRetrieval
             .Select(row => (Row: row, Type: MediaType(row), Id: HasSeriesParent(row) ? row.SeriesTmdbId : row.TmdbId))
             .Where(item => item.Type is not null && item.Id > 0)
             .GroupBy(item => (Type: item.Type!, item.Id))
-            .Where(group => group.Any(item => item.Row.Played || item.Row.IsFavorite)
+            .Where(group => group.Any(item => item.Row.IsFavorite || item.Row.UserRating is > 5
+                    || (item.Row.Played && (!referenceTimeUtc.HasValue || !item.Row.LastPlayedDate.HasValue || item.Row.LastPlayedDate <= referenceTimeUtc)))
                 && group.Where(item => item.Row.UserRating is > 0 && double.IsFinite(item.Row.UserRating.Value))
                     .Select(item => item.Row.UserRating!.Value).DefaultIfEmpty(10).Average() > 5)
-            .Select(group => new { group.Key, Rows = group.Select(item => item.Row).ToArray(), Favorite = group.Any(item => item.Row.IsFavorite), LastPlay = group.Max(item => item.Row.LastPlayedDate) })
+            .Select(group => new { group.Key, Rows = group.Select(item => item.Row).ToArray(), Favorite = group.Any(item => item.Row.IsFavorite), LastPlay = group.Max(item => !referenceTimeUtc.HasValue || item.Row.LastPlayedDate <= referenceTimeUtc ? item.Row.LastPlayedDate : null) })
             .OrderByDescending(title => title.Favorite).ThenByDescending(title => title.LastPlay).ThenBy(title => title.Key.Type, StringComparer.Ordinal).ThenBy(title => title.Key.Id)
             .Select(title => (title.Key.Type, title.Key.Id, title.Rows));
 

@@ -325,7 +325,7 @@ public class PluginServiceRegistratorTests : IDisposable
         var detector = provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.VirtualItemDetector>();
         Assert.Same(detector, history.VirtualItems);
         Assert.True(history.UseUserAccessQueries);
-        var engine = Assert.IsType<Engine>(provider.GetRequiredService<IRecommendationEngine>());
+        var engine = Assert.IsType<RecommendationEngine>(provider.GetRequiredService<IRecommendationEngine>());
         Assert.Same(detector, engine.VirtualItems);
         Assert.Equal(pluginAvailable, cache.Save());
     }

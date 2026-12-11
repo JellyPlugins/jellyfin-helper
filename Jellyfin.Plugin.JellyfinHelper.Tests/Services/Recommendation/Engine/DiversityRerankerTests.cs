@@ -11,6 +11,60 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public class DiversityRerankerTests
 {
+    [Fact]
+    public void ExactMmrTieComparisonPreservesZeroAndInfinityWithoutMergingAdjacentValuesOrNaN()
+    {
+        var comparison = typeof(DiversityReranker).GetMethod("ExactNumericTie", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        bool Tied(double first, double second) => Assert.IsType<bool>(comparison.Invoke(null, [first, second]));
+        Assert.True(Tied(0, BitConverter.Int64BitsToDouble(long.MinValue)));
+        Assert.True(Tied(double.PositiveInfinity, double.PositiveInfinity));
+        Assert.True(Tied(double.NegativeInfinity, double.NegativeInfinity));
+        Assert.False(Tied(1, Math.BitIncrement(1)));
+        Assert.False(Tied(double.NaN, double.NaN));
+        Assert.False(Tied(double.PositiveInfinity, double.NegativeInfinity));
+    }
+
+    [Fact]
+    public void EqualScorePoolTruncationAndMmrAreIndependentOfInputPermutation()
+    {
+        var candidates = Enumerable.Range(1, 40).Select(index =>
+            ((BaseItem)new Movie { Id = new Guid(index, 0, 0, new byte[8]), Name = index.ToString("D2", System.Globalization.CultureInfo.InvariantCulture), Genres = ["Drama"] }, .8, "same", "same", (string?)null)).ToList();
+        var forward = DiversityReranker.ApplyDiversityReranking(candidates, 1, 42);
+        candidates.Reverse();
+        var reverse = DiversityReranker.ApplyDiversityReranking(candidates, 1, 42);
+        Assert.Equal(forward.Select(row => row.Item.Id), reverse.Select(row => row.Item.Id));
+        Assert.Equal(new Guid(1, 0, 0, new byte[8]), Assert.Single(forward).Item.Id);
+    }
+
+    [Fact]
+    public void CanonicalTvCopiesDeduplicateWithoutCollapsingUnknownOrMovieNamespaces()
+    {
+        var first = new Series { Id = new Guid(1, 0, 0, new byte[8]), ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = "123" } };
+        var duplicate = new Series { Id = new Guid(2, 0, 0, new byte[8]), ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = "123" } };
+        var independent = new Series { Id = Guid.NewGuid() };
+        var movie = new Movie { Id = Guid.NewGuid(), ProviderIds = new(StringComparer.OrdinalIgnoreCase) { ["Tmdb"] = "123" } };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> { (duplicate, .8, "", "", null), (first, .8, "", "", null), (independent, .8, "", "", null), (movie, .8, "", "", null) };
+        var result = DiversityReranker.DeduplicateSeries(candidates);
+        Assert.Equal(3, result.Count);
+        Assert.Contains(result, row => row.Item.Id == first.Id);
+        Assert.Contains(result, row => row.Item.Id == independent.Id);
+        Assert.Contains(result, row => row.Item.Id == movie.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CapturedVerifiedAliasUsesCanonicalTitleKeyBeforePoolTruncationAndMmr(bool reverse)
+    {
+        var alias = new Series { Id = new Guid(100, 0, 0, new byte[8]), Genres = ["Drama"], ProviderIds = new() { ["Imdb"] = "tt902" } };
+        var canonical = new Series { Id = new Guid(200, 0, 0, new byte[8]), Genres = ["Drama"], ProviderIds = new() { ["Tmdb"] = "901" } };
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> { (alias, .8, "", "", null), (canonical, .8, "", "", null) };
+        if (reverse) candidates.Reverse();
+        var metadata = new DiversityReranker.SelectionMetadata(Seed: 42, ProducerMetadata: item => new TitleMetadataSnapshot { TmdbId = item.Id == alias.Id ? 902 : 901, MediaType = "tv", ImdbId = item.Id == alias.Id ? "tt902" : null });
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(candidates, 1, metadata);
+        Assert.Equal(canonical.Id, Assert.Single(selected).Item.Id);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData(42)]
@@ -492,9 +546,8 @@ public class DiversityRerankerTests
     }
 
     [Fact]
-    public void DeduplicateSeries_TieOnScore_KeepsFirstOccurrence()
+    public void DeduplicateSeries_TieOnScore_KeepsStablePhysicalRepresentative()
     {
-        // On tie, the "strictly greater" comparison must not overwrite the first occurrence. This locks the tie-break to be "first wins", which is what the implementation currently does (uses `>` not `>=`).
         var seriesId = Guid.NewGuid();
         var first = new Episode { Id = Guid.NewGuid(), SeriesId = seriesId };
         var second = new Episode { Id = Guid.NewGuid(), SeriesId = seriesId };
@@ -507,7 +560,9 @@ public class DiversityRerankerTests
         var result = DiversityReranker.DeduplicateSeries(candidates);
 
         var resultItem = Assert.Single(result);
-        Assert.Equal(first.Id, resultItem.Item.Id);
+        Assert.Equal(first.Id.CompareTo(second.Id) < 0 ? first.Id : second.Id, resultItem.Item.Id);
+        candidates.Reverse();
+        Assert.Equal(resultItem.Item.Id, Assert.Single(DiversityReranker.DeduplicateSeries(candidates)).Item.Id);
     }
 
     [Fact]
