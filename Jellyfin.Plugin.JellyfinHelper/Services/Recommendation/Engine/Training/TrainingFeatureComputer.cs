@@ -137,17 +137,14 @@ internal static class TrainingFeatureComputer
         var mostRecent = episodes
             .OrderByDescending(e => e.LastPlayedDate)
             .FirstOrDefault();
-        var predictionTime = DateTimeNormalization.ToUtc(mostRecent?.LastPlayedDate ?? organicFallbackTimestamp);
+        var outcomeAt = SeriesOutcomeAtUtc(episodes, parentSeriesRating);
+        var predictionTime = DateTimeNormalization.ToUtc(mostRecent?.LastPlayedDate ?? outcomeAt ?? organicFallbackTimestamp);
+        var capturedTags = CapturedSeriesTags(seriesMetadata, predictionTime);
         episodes = episodes.Select(episode => episode.AtMetadataCutoff(predictionTime)).ToList();
         mostRecent = mostRecent?.AtMetadataCutoff(predictionTime);
 
         var playedEps = episodes.Count(e => e.Played);
-        var completionRatio = episodes.Count > 0
-            ? Math.Clamp(
-                episodes.Average(ContentScoring.ComputeCompletionRatio),
-                0.0,
-                1.0)
-            : 0.0;
+        var completionRatio = ComputeSeriesCompletionRatio(episodes);
 
         var collabScore = ContentScoring.ComputeCollaborativeScore(seriesId, coOccurrence, collaborativeMax);
 
@@ -166,7 +163,8 @@ internal static class TrainingFeatureComputer
             studioMatch = seriesStudios.Any(preferredStudios.Contains);
         }
 
-        if (itemTagsLookup.TryGetValue(seriesId, out var seriesTags) && seriesTags.Count > 0)
+        var seriesTags = capturedTags;
+        if (seriesTags is { Count: > 0 })
         {
             tagSimilarity = ComputeTagSimilarityFromCache(seriesTags, preferredTags);
         }
@@ -193,8 +191,6 @@ internal static class TrainingFeatureComputer
         candidateCredits = (candidateCredits ?? mostRecent?.SeriesCredits)?.At(predictionTime);
         // Shared lookup tags may be today's library values. Only the captured
         // own/parent tags can supply the candidate's historical context.
-        var capturedTags = mostRecent?.SeriesTags ?? mostRecent?.Tags;
-
         var (familiarity3, genreAvgCompletion3, genreAbandonRate3) = ContentScoring.ComputeGenreEngagement(genreList, userProfile, episodeIds);
         var userRatingScore3 = ContentScoring.ComputeGenreRatingScore(genreList, userProfile, episodeIds);
 
@@ -259,9 +255,9 @@ internal static class TrainingFeatureComputer
         features.ContentNearestNeighborScore = ComputeContentNearestNeighborFromCache(
             genreList, credits.Keys(candidateCredits).ToArray(), producerKeys ?? [], neighbors.Genres, neighbors.People, neighbors.Studios);
 
-        var contentFit = preparedContentFit ?? ContentFitProfile.Create(languageProfile, itemTagsLookup.GetValueOrDefault, episodeIds, metadataCutoff: predictionTime);
-        var metadataAtPrediction = mostRecent?.TitleMetadata is { } metadata && metadata.FetchedAtUtc <= predictionTime ? metadata : null;
-        contentFit.Apply(features, genreList, seriesTags ?? mostRecent?.SeriesTags ?? mostRecent?.Tags ?? [], mostRecent?.OfficialRating, genrePreferences, metadataAtPrediction);
+        var contentFit = preparedContentFit ?? ContentFitProfile.Create(languageProfile, itemTagsLookup.GetValueOrDefault, episodeIds, metadataCutoff: predictionTime, referenceTimeUtc: predictionTime);
+        var metadataAtPrediction = mostRecent?.TitleMetadata?.At(predictionTime);
+        contentFit.Apply(features, genreList, capturedTags, mostRecent?.OfficialRating, genrePreferences, metadataAtPrediction);
 
         // Label from aggregated completion.
         var (label, isObserved) = ComputeAggregatedSeriesOutcome(episodes, parentSeriesRating, playedEps, completionRatio);
@@ -272,6 +268,12 @@ internal static class TrainingFeatureComputer
                 Features = features,
                 Label = label,
                 GeneratedAtUtc = predictionTime,
+                PredictionAtUtc = predictionTime,
+                OutcomeAtUtc = outcomeAt,
+                HasUnknownOutcomeAge = isObserved && !outcomeAt.HasValue,
+                CompletionProofVersion = outcomeAt.HasValue ? 1 : 0,
+                CompletionEpoch = outcomeAt.HasValue ? episodes.Select(episode => episode.ConfirmedCompletion?.Epoch).FirstOrDefault(epoch => epoch.HasValue) : null,
+                PredictionOrigin = PredictionOrigin.Library,
                 SampleWeight = 0.7,
                 UserId = userProfile.UserId,
                 ObservationId = TrainingExample.CreateTitleObservationId(userProfile.UserId, seriesId, seriesTmdbId, isSeries: true),
@@ -280,6 +282,22 @@ internal static class TrainingFeatureComputer
                 IsObserved = isObserved
             });
     }
+
+    private static IReadOnlyList<string> CapturedSeriesTags(SeriesMetadata? metadata, DateTime predictionTime)
+    {
+        if (metadata?.CandidateTagCapture is { } captured && captured.CapturedAtUtc.Kind == DateTimeKind.Utc
+            && captured.CapturedAtUtc > DateTime.UnixEpoch && captured.CapturedAtUtc <= predictionTime && captured.Tags is not null)
+        {
+            return captured.Tags;
+        }
+
+        return [];
+    }
+
+    private static double ComputeSeriesCompletionRatio(List<WatchedItemInfo> episodes)
+        => episodes.Count > 0
+            ? Math.Clamp(episodes.Average(ContentScoring.ComputeCompletionRatio), 0.0, 1.0)
+            : 0.0;
 
     /// <summary>Derives the series label and observation status from current outcomes, never historical features.</summary>
     /// <param name="episodes">Current episode outcomes.</param>
@@ -311,6 +329,48 @@ internal static class TrainingFeatureComputer
         }
 
         return Math.Clamp(value / 10.0, 0.0, 1.0);
+    }
+
+    /// <summary>Dates an outcome only from its own reliable row, never an unrelated partial play or acquisition.</summary>
+    /// <param name="row">The row supporting the selected outcome.</param>
+    /// <returns>The supporting event date, or null for undated opinion or invalid chronology.</returns>
+    internal static DateTime? SupportingOutcomeAtUtc(WatchedItemInfo? row)
+    {
+        if (row?.ConfirmedCompletion is not { } completion || NormalizeExplicitRating(row.UserRating).HasValue)
+        {
+            return null;
+        }
+
+        var utc = completion.CompletedAtUtc;
+        return utc > DateTime.UnixEpoch && utc <= DateTime.UtcNow ? utc : null;
+    }
+
+    /// <summary>Dates the selected series label from supporting episodes; an undated parent opinion has no episode clock.</summary>
+    /// <param name="episodes">Current episode outcomes.</param>
+    /// <param name="parentRating">The undated parent-series rating that overrides episode outcomes.</param>
+    /// <returns>The latest supporting date, or null when selected evidence is undated.</returns>
+    internal static DateTime? SeriesOutcomeAtUtc(IEnumerable<WatchedItemInfo> episodes, double? parentRating)
+    {
+        if (NormalizeExplicitRating(parentRating).HasValue)
+        {
+            return null;
+        }
+
+        var rows = episodes.ToArray();
+        var rated = rows.Where(row => NormalizeExplicitRating(row.UserRating).HasValue).ToArray();
+        if (rated.Length > 0)
+        {
+            return null;
+        }
+
+        var supporting = rows.Where(row => row.Played).ToArray();
+        if (supporting.Length == 0)
+        {
+            supporting = rows.Where(row => row.IsFavorite).ToArray();
+        }
+
+        var dates = supporting.Select(SupportingOutcomeAtUtc).ToArray();
+        return dates.Length > 0 && dates.All(date => date.HasValue) ? dates.Max() : null;
     }
 
     /// <summary>Computes the explicit series feedback from finite rated episodes, ignoring unrated partial plays.</summary>
@@ -498,6 +558,10 @@ internal static class TrainingFeatureComputer
         features.HasYearMetadata = hasYear;
         features.YearProximityScore = hasYear ? ContentScoring.ComputeYearProximity(recommendation.Year, averageYear) : .5;
         features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
+        if (!features.IsExternalCandidate)
+        {
+            features.HasPopularityMetadata = true;
+        }
     }
 
     /// <summary>Uses dated title observations, never a guessed release date or later provider rating.</summary>
@@ -524,6 +588,10 @@ internal static class TrainingFeatureComputer
         features.HasYearMetadata = year is >= 1 and <= 9999;
         features.YearProximityScore = features.HasYearMetadata == true ? ContentScoring.ComputeYearProximity(year, averageYear) : .5;
         features.PopularityScore = ContentScoring.ComputePopularityScore(features.CollaborativeScore, features.CombinedCriticScore);
+        if (!features.IsExternalCandidate)
+        {
+            features.HasPopularityMetadata = true;
+        }
     }
 
     internal static double ComputeSeriesCompletability(WatchedItemInfo? row, DateTime cutoff)
@@ -726,7 +794,7 @@ internal static class TrainingFeatureComputer
         public SeriesMetadata? SeriesMetadata { get; init; }
     }
 
-    internal sealed record SeriesMetadata(ContentFitProfile? ContentFit = null, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? ProducerMetadata = null, CreditPreferenceProfile? Credits = null, CreditMetadataSnapshot? CandidateCredits = null, NeighborInputs? Neighbors = null, ProducerPreferenceProfile? ProducerPreferences = null);
+    internal sealed record SeriesMetadata(ContentFitProfile? ContentFit = null, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? ProducerMetadata = null, CreditPreferenceProfile? Credits = null, CreditMetadataSnapshot? CandidateCredits = null, NeighborInputs? Neighbors = null, ProducerPreferenceProfile? ProducerPreferences = null, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)? CandidateTagCapture = null);
 
     /// <summary>Aligned, already scoped historical neighbor facets; metadata is not reacquired per aggregate.</summary>
     internal sealed record NeighborInputs(List<HashSet<string>> Genres, List<HashSet<string>> People, List<HashSet<string>> Studios);

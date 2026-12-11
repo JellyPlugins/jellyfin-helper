@@ -11,6 +11,266 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
     private static readonly DateTime Now = DateTime.UtcNow;
 
     [Theory]
+    [InlineData(false, false, 0, double.NaN)]
+    [InlineData(false, false, 12, double.NaN)]
+    [InlineData(true, false, 0, double.NaN)]
+    [InlineData(true, false, 12, double.NaN)]
+    [InlineData(false, true, 0, double.NaN)]
+    [InlineData(false, true, 12, double.NaN)]
+    [InlineData(true, true, 0, double.NaN)]
+    [InlineData(true, true, 12, double.NaN)]
+    [InlineData(false, false, 0, double.PositiveInfinity)]
+    [InlineData(false, false, 12, double.PositiveInfinity)]
+    [InlineData(true, false, 0, double.PositiveInfinity)]
+    [InlineData(true, false, 12, double.PositiveInfinity)]
+    [InlineData(false, true, 0, double.PositiveInfinity)]
+    [InlineData(false, true, 12, double.PositiveInfinity)]
+    [InlineData(true, true, 0, double.PositiveInfinity)]
+    [InlineData(true, true, 12, double.PositiveInfinity)]
+    public void InvalidChoiceRankingReceiptExcludesUnscoredReservedSourceTitles(bool baseline, bool alternative, int index, double invalid)
+    {
+        var user = Guid.NewGuid();
+        var calibration = Rows(user, 24);
+        var choices = Rows(user, 24);
+        var source = ExternalPositiveRows(Guid.NewGuid(), good: true);
+        var acceptance = choices.Concat(source).ToArray();
+        UseCurrentDerivation(calibration.Concat(acceptance));
+        MarkChoiceAcceptance(choices);
+        foreach (var row in source) row.Features.IsSeries = true;
+        var identityByTag = TagChoiceReceiptIdentities(choices, source);
+        var faultFeatures = alternative ? choices[index].Choice!.Alternatives[0].Features : choices[index].Choice!.ChosenFeatures;
+        faultFeatures.RecencyScore = 1;
+        var reserved = new HashSet<Guid>();
+        var scored = new HashSet<Guid>();
+        IScoringStrategy Watch(bool fail, bool heuristic) => Predictor(features =>
+        {
+            if (features.IsSeries)
+            {
+                Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), reserved.Order());
+                scored.Add(identityByTag[features.TagSimilarity]);
+                if (fail && features.RecencyScore > .5) return invalid;
+            }
+
+            return ChoiceReceiptScore(features, heuristic);
+        });
+        var decision = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance,
+            new(Watch(baseline, true), Watch(!baseline, false)), Now, (.75, 0),
+            ids => { reserved.UnionWith(ids); return null; })!;
+        Assert.False(decision.Accepted);
+        Assert.Equal("InvalidChoicePrediction", decision.Reason);
+        Assert.Null(decision.Utility.CandidateLoss);
+        Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), reserved.Order());
+        Assert.Equal(choices.Select(row => row.ObservationId).Order(), scored.Order());
+        Assert.Equal(scored.Order(), decision.ExaminedObservationIds.Order());
+        Assert.All(source, row => Assert.DoesNotContain(row.ObservationId, decision.ExaminedObservationIds));
+    }
+
+    [Theory]
+    [InlineData(false, 0, double.NaN)]
+    [InlineData(false, 3, double.NaN)]
+    [InlineData(true, 0, double.NaN)]
+    [InlineData(true, 3, double.NaN)]
+    [InlineData(false, 0, double.PositiveInfinity)]
+    [InlineData(false, 3, double.PositiveInfinity)]
+    [InlineData(true, 0, double.PositiveInfinity)]
+    [InlineData(true, 3, double.PositiveInfinity)]
+    public void InvalidChoiceSourceReceiptReportsUnknownWithAllActualScoredTitles(bool baseline, int index, double invalid)
+    {
+        var user = Guid.NewGuid();
+        var calibration = Rows(user, 24);
+        var choices = Rows(user, 24);
+        var source = ExternalPositiveRows(Guid.NewGuid(), good: true);
+        var acceptance = choices.Concat(source).ToArray();
+        UseCurrentDerivation(calibration.Concat(acceptance));
+        MarkChoiceAcceptance(choices);
+        foreach (var row in source) row.Features.IsSeries = true;
+        source[index].Features.RecencyScore = 1;
+        var reserved = new HashSet<Guid>();
+        var scoredSourceCount = 0;
+        IScoringStrategy Watch(bool fail, bool heuristic) => Predictor(features =>
+        {
+            if (features.IsSeries)
+            {
+                Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), reserved.Order());
+                if (features.IsExternalCandidate) scoredSourceCount++;
+                if (fail && features.RecencyScore > .5) return invalid;
+            }
+
+            return ChoiceReceiptScore(features, heuristic);
+        });
+        var decision = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance,
+            new(Watch(baseline, true), Watch(!baseline, false)), Now, (.75, 0),
+            ids => { reserved.UnionWith(ids); return null; })!;
+        Assert.False(decision.Accepted);
+        Assert.Equal("InvalidChoicePrediction", decision.Reason);
+        Assert.Null(decision.Utility.CandidateLoss);
+        Assert.Equal(12, scoredSourceCount);
+        Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), reserved.Order());
+        Assert.Equal(reserved.Order(), decision.ExaminedObservationIds.Order());
+    }
+
+    [Fact]
+    public void InvalidChoiceRankingReceiptSpendsSourceOnlyTitlesDurablyWithoutExaminingOrReplayingThem()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jellyfin-choice-source-receipt-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var ledgerPath = Path.Join(directory, "spent.txt");
+            var prior = Guid.NewGuid();
+            new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Spend([prior], [], false);
+            var user = Guid.NewGuid();
+            var calibration = Rows(user, 24);
+            var choices = Rows(user, 24);
+            var source = ExternalPositiveRows(Guid.NewGuid(), good: true);
+            var acceptance = choices.Concat(source).ToArray();
+            UseCurrentDerivation(calibration.Concat(acceptance));
+            MarkChoiceAcceptance(choices);
+            foreach (var row in source) row.Features.IsSeries = true;
+            var calls = 0;
+            var learned = Predictor(features =>
+            {
+                if (!features.IsSeries) return ChoiceReceiptScore(features, heuristic: false);
+                calls++;
+                Assert.False(features.IsExternalCandidate);
+                return double.NaN;
+            });
+            AdmissionDecision Assess() => ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance,
+                new(Predictor(features => ChoiceReceiptScore(features, heuristic: true)), learned), Now, (.75, 0),
+                ids => ReserveFailureEvidence(ledgerPath, "nan", ids))!;
+            var decision = Assess();
+            Assert.Equal("InvalidChoicePrediction", decision.Reason);
+            Assert.Equal(choices.Select(row => row.ObservationId).Order(), decision.ExaminedObservationIds.Order());
+            var spent = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Read([], true);
+            Assert.Equal(acceptance.Select(row => row.ObservationId).Append(prior).Order(), spent.Order());
+            var beforeReplay = calls;
+            var replay = Assess();
+            Assert.Equal("AcceptanceEvidenceAlreadySpent", replay.Reason);
+            Assert.Empty(replay.ExaminedObservationIds);
+            Assert.Equal(beforeReplay, calls);
+            Assert.Equal(spent.Order(), new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Read([], true).Order());
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FittingOpportunitiesAndUncertifiedChoiceShapesCannotEstablishIndependentRankingSupport(bool useChoiceShape)
+    {
+        var user = Guid.NewGuid();
+        TrainingExample[] Slice() => Rows(user, 24).Select(original => new TrainingExample
+        {
+            UserId = user, ObservationId = original.ObservationId, HasStableObservationId = true,
+            Features = original.Features.Copy(), Label = .85, GeneratedAtUtc = original.GeneratedAtUtc,
+            PredictionAtUtc = original.GeneratedAtUtc, HasUnknownOutcomeAge = true,
+            Choice = useChoiceShape ? original.Choice!.Copy() : null,
+            FittingOpportunity = useChoiceShape ? null : original.Choice!.Copy()
+        }).ToArray();
+        var calibration = Slice();
+        var acceptance = Slice();
+        Assert.All(calibration, row => Assert.True(row.ComputeEffectiveWeight(Now) >= LearnedScoringStrategy.MinSampleWeight));
+        Assert.False(ChoiceRankingAdmissionEvaluator.HasSupport(calibration, Now));
+        var reservations = 0;
+        var decision = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance,
+            new(Predictor(_ => .4), Predictor(features => features.GenreSimilarity > .5 ? .9 : .1)), Now, (.75, 0),
+            _ => { reservations++; return null; });
+        Assert.Null(decision);
+        Assert.Equal(0, reservations);
+        Assert.All(calibration.Concat(acceptance), row => { Assert.True(row.IsObserved); Assert.Equal(.85, row.Label); });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChoiceFallbackReservesHomogeneousExternalLossEvidenceOutsideItsChoiceRows(bool differentUser)
+    {
+        var user = Guid.NewGuid();
+        var externalUser = differentUser ? Guid.NewGuid() : user;
+        var calibration = Rows(user, 24).Concat(ExternalPositiveRows(externalUser, good: true)).ToArray();
+        var acceptance = Rows(user, 24).Concat(ExternalPositiveRows(externalUser, good: true)).ToArray();
+        var reserved = new HashSet<Guid>();
+        var models = new AdmissionModels(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(features =>
+        {
+            if (!features.IsExternalCandidate) return features.GenreSimilarity > .5 ? .9 : .1;
+            if (features.CombinedCriticScore <= 0) Assert.NotEmpty(reserved);
+            return features.CombinedCriticScore <= 0 ? .1 : .85;
+        }));
+        var good = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0);
+        Assert.True(good.Accepted);
+        foreach (var row in acceptance.Where(row => row.Features.IsExternalCandidate)) row.Features.CombinedCriticScore = 0;
+        var bad = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0,
+            ids => { reserved.UnionWith(ids); return null; });
+        Assert.False(bad.Accepted);
+        Assert.True(bad.Utility.IsChoiceRanking);
+        Assert.True(bad.Utility.LowerHeuristicImprovement > 0);
+        Assert.Equal("RejectedChoiceDomainRegression", bad.Reason);
+        Assert.Equal(good.Candidate, bad.Candidate);
+        Assert.Equal(30, reserved.Count);
+        Assert.Equal(reserved.Order(), bad.ExaminedObservationIds.Order());
+        Assert.All(acceptance, row => Assert.Contains(row.ObservationId, reserved));
+        Assert.All(acceptance.Where(row => row.Choice is not null).SelectMany(row => row.Choice!.Alternatives), alternative => Assert.DoesNotContain(alternative.ObservationId, reserved));
+        Assert.All(acceptance, row => Assert.Equal(.85, row.Label));
+    }
+
+    [Fact]
+    public void ChoiceCalibrationCannotBypassPositiveOnlyExternalLossSafety()
+    {
+        var user = Guid.NewGuid();
+        var calibration = Rows(user, 24).Concat(ExternalPositiveRows(Guid.NewGuid(), good: false)).ToArray();
+        var reservations = 0;
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, Rows(user, 24),
+            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(ChoiceWithExternalRegression)), Now, .75, 0,
+            _ => { reservations++; return null; });
+        Assert.False(decision.Accepted);
+        Assert.Equal("CalibrationDomainRegression", decision.Reason);
+        Assert.Equal(0, reservations);
+        Assert.Empty(decision.ExaminedObservationIds);
+    }
+
+    [Fact]
+    public void ChoiceSourceLossUsesActualChosenSnapshotAndNeverAlternativePseudoLabels()
+    {
+        var user = Guid.NewGuid();
+        var calibration = Rows(user, 24);
+        var acceptance = Rows(user, 24);
+        foreach (var row in calibration.Take(6).Concat(acceptance.Take(6)))
+        {
+            row.Choice!.ChosenFeatures.IsExternalCandidate = true;
+            row.Choice.ChosenFeatures.CombinedCriticScore = 0;
+        }
+
+        var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance,
+            new(Predictor(features => features.IsExternalCandidate ? .85 : .4), Predictor(ChoiceWithExternalRegression)), Now, .75, 0);
+        Assert.False(decision.Accepted);
+        Assert.Equal("CalibrationDomainRegression", decision.Reason);
+        Assert.All(calibration.Concat(acceptance), row => Assert.False(row.Features.IsExternalCandidate));
+        Assert.All(calibration.Concat(acceptance), row => Assert.Equal(.85, row.Label));
+        Assert.Empty(decision.ExaminedObservationIds);
+    }
+
+    private static double ChoiceWithExternalRegression(CandidateFeatures features)
+    {
+        if (features.IsExternalCandidate)
+        {
+            return .1;
+        }
+
+        return features.GenreSimilarity > .5 ? .9 : .1;
+    }
+
+    private static TrainingExample[] ExternalPositiveRows(Guid user, bool good)
+        => Enumerable.Range(0, 6).Select(_ => new TrainingExample
+        {
+            UserId = user, ObservationId = Guid.NewGuid(), HasStableObservationId = true, IsObserved = true,
+            PredictionOrigin = PredictionOrigin.SeerrPersonal, Label = .85, GeneratedAtUtc = Now,
+            Features = new CandidateFeatures { IsExternalCandidate = true, CombinedCriticScore = good ? 1 : 0 }
+        }).ToArray();
+
+    [Theory]
     [InlineData(.6)]
     [InlineData(.1)]
     public void RawReplayAndCurrentViewsCannotCalibrateAgainstAnObsoletePositiveRating(double latestLabel)
@@ -196,6 +456,154 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         Assert.Equal("AcceptanceLedgerUnavailable", decision.Reason);
     }
 
+    [Theory]
+    [InlineData("chosen", "heuristic", "refusal")]
+    [InlineData("chosen", "learned", "refusal")]
+    [InlineData("chosen", "neural", "refusal")]
+    [InlineData("chosen", "incumbent", "refusal")]
+    [InlineData("alternative", "heuristic", "refusal")]
+    [InlineData("alternative", "learned", "refusal")]
+    [InlineData("alternative", "neural", "refusal")]
+    [InlineData("alternative", "incumbent", "refusal")]
+    [InlineData("chosen", "heuristic", "throw")]
+    [InlineData("chosen", "learned", "throw")]
+    [InlineData("chosen", "neural", "throw")]
+    [InlineData("chosen", "incumbent", "throw")]
+    [InlineData("alternative", "heuristic", "throw")]
+    [InlineData("alternative", "learned", "throw")]
+    [InlineData("alternative", "neural", "throw")]
+    [InlineData("alternative", "incumbent", "throw")]
+    [InlineData("chosen", "heuristic", "nan")]
+    [InlineData("chosen", "learned", "nan")]
+    [InlineData("chosen", "neural", "nan")]
+    [InlineData("chosen", "incumbent", "nan")]
+    [InlineData("alternative", "heuristic", "nan")]
+    [InlineData("alternative", "learned", "nan")]
+    [InlineData("alternative", "neural", "nan")]
+    [InlineData("alternative", "incumbent", "nan")]
+    public void AcceptanceReservationPrecedesEveryChosenAndAlternativePredictorAndSurvivesFailure(string part, string member, string fault)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "jellyfin-choice-reservation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var ledgerPath = Path.Join(directory, "spent.txt");
+            var previouslySpent = Guid.NewGuid();
+            new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Spend([previouslySpent], [], false);
+            var user = Guid.NewGuid();
+            var calibration = Rows(user, 24);
+            var acceptance = Rows(user, 24);
+            MarkChoiceAcceptance(acceptance);
+            var calls = 0;
+            var models = CreateChoiceReservationModels((part, member, fault), () => calls++);
+            string? Reserve(IReadOnlyCollection<Guid> ids) => ReserveFailureEvidence(ledgerPath, fault, ids);
+
+            AdmissionDecision? decision = null;
+            void EvaluateAcceptance() => decision = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, (.75, .3), Reserve);
+            var error = Record.Exception(EvaluateAcceptance);
+            if (fault == "throw") Assert.IsType<InvalidOperationException>(error);
+            else Assert.Null(error);
+            Assert.False(decision?.Accepted == true);
+            var spent = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Read([], true);
+            Assert.Contains(previouslySpent, spent);
+            Assert.All(calibration, row => Assert.DoesNotContain(row.ObservationId, spent));
+            Assert.All(acceptance.SelectMany(row => row.Choice!.Alternatives), alternative => Assert.DoesNotContain(alternative.ObservationId, spent));
+            if (fault == "refusal")
+            {
+                Assert.Equal(0, calls);
+                Assert.Single(spent);
+            }
+            else
+            {
+                Assert.Equal(acceptance.Select(row => row.ObservationId).Append(previouslySpent).Order(), spent.Order());
+                Assert.True(calls > 0);
+                var beforeReplay = calls;
+                Assert.Null(Record.Exception(EvaluateAcceptance));
+                Assert.Equal(beforeReplay, calls);
+                Assert.False(decision?.Accepted == true);
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void MarkChoiceAcceptance(IEnumerable<TrainingExample> acceptance)
+    {
+        foreach (var row in acceptance)
+        {
+            row.Features.IsSeries = true;
+            row.Choice!.ChosenFeatures.IsSeries = true;
+            foreach (var alternative in row.Choice.Alternatives) alternative.Features.IsSeries = true;
+        }
+    }
+
+    private static void UseCurrentDerivation(IEnumerable<TrainingExample> rows)
+    {
+        foreach (var row in rows)
+        {
+            row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+            if (row.Choice is not { } choice) continue;
+            choice.ChosenFeatures.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+            foreach (var alternative in choice.Alternatives) alternative.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        }
+    }
+
+    private static Dictionary<double, Guid> TagChoiceReceiptIdentities(TrainingExample[] choices, TrainingExample[] source)
+    {
+        var identities = new Dictionary<double, Guid>();
+        for (var index = 0; index < choices.Length; index++)
+        {
+            var tag = (index + 1) / 100.0;
+            choices[index].Choice!.ChosenFeatures.TagSimilarity = tag;
+            foreach (var alternative in choices[index].Choice!.Alternatives) alternative.Features.TagSimilarity = tag;
+            identities.Add(tag, choices[index].ObservationId);
+        }
+
+        for (var index = 0; index < source.Length; index++)
+        {
+            var tag = (choices.Length + index + 1) / 100.0;
+            source[index].Features.TagSimilarity = tag;
+            identities.Add(tag, source[index].ObservationId);
+        }
+
+        return identities;
+    }
+
+    private static double ChoiceReceiptScore(CandidateFeatures features, bool heuristic)
+    {
+        if (features.IsExternalCandidate) return .85;
+        if (heuristic) return .4;
+        return features.GenreSimilarity > .5 ? .9 : .1;
+    }
+
+    private static AdmissionModels CreateChoiceReservationModels((string Part, string Member, string Fault) scenario, Action acceptanceScored)
+    {
+        IScoringStrategy Watch(string name, Func<CandidateFeatures, double> score) => Predictor(features =>
+        {
+            if (features.IsSeries)
+            {
+                acceptanceScored();
+                var matchingPart = (features.GenreSimilarity > .5) == (scenario.Part == "chosen");
+                if (name == scenario.Member && matchingPart && scenario.Fault == "throw") throw new InvalidOperationException("Injected choice acceptance predictor failure.");
+                if (name == scenario.Member && matchingPart && scenario.Fault == "nan") return double.NaN;
+            }
+
+            return score(features);
+        });
+        return new AdmissionModels(Watch("heuristic", _ => .4), Watch("learned", features => features.GenreSimilarity > .5 ? .9 : .1), Watch("neural", _ => .4), Watch("incumbent", _ => .4));
+    }
+
+    private static string? ReserveFailureEvidence(string ledgerPath, string fault, IReadOnlyCollection<Guid> ids)
+    {
+        var ledger = new AcceptanceObservationLedger(ledgerPath, File.WriteAllText);
+        if (ids.Any(ledger.Read([], true).Contains)) return "AcceptanceEvidenceAlreadySpent";
+        if (fault == "refusal") return "AcceptanceLedgerUnavailable";
+        ledger.Spend(ids, [], true);
+        return null;
+    }
+
     private static TrainingExample[] LosingTopTenChoices(Guid user)
     {
         var rows = Rows(user, 24);
@@ -221,6 +629,8 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
             {
                 UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
                 Label = .85, GeneratedAtUtc = Now.AddDays(-3), Features = features,
+                PredictionAtUtc = Now.AddDays(-3), OutcomeAtUtc = Now.AddDays(-2),
+                CompletionProofVersion = 1, ChoiceProofVersion = 1, HasRecommendationUtilityProof = true,
                 Choice = new RecommendationChoiceEvidence
                 {
                     ChosenObservationId = id, AvailableAtUtc = Now.AddDays(-10), RecommendedAtUtc = Now.AddDays(-3), ChosenAtUtc = Now.AddDays(-2),
@@ -288,7 +698,7 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
     }
 
     [Fact]
-    public void ChoiceCalibrationCoefficientsSurviveMissingSupportAndInvalidAcceptancePredictionsWithoutSpendingEvidence()
+    public void ChoiceCalibrationCoefficientsSurviveMissingSupportWhileInvalidAcceptancePredictionsSpendEvidence()
     {
         var user = Guid.NewGuid();
         var calibration = Rows(user, 24);
@@ -305,12 +715,14 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         Assert.False(unsupported.Accepted);
         Assert.Equal("InsufficientIndependentRankingEvidence", unsupported.Reason);
         Assert.Equal(accepted.Candidate, unsupported.Candidate);
+        Assert.False(reserved);
         foreach (var row in acceptance) row.Choice!.ChosenFeatures.IsSeries = true;
         var invalid = EnsembleAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, .75, 0, _ => { reserved = true; return null; });
         Assert.False(invalid.Accepted);
         Assert.Equal("InvalidChoicePrediction", invalid.Reason);
         Assert.Equal(accepted.Candidate, invalid.Candidate);
-        Assert.False(reserved);
+        Assert.True(reserved);
+        Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), invalid.ExaminedObservationIds.Order());
     }
 
     private static IScoringStrategy Predictor(Func<CandidateFeatures, double> score)

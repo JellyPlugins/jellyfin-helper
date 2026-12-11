@@ -71,7 +71,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
 
     private static string SerializeState(object state) => JsonSerializer.Serialize(state, StateSerializerOptions);
 
-    private static void VerifyWarningLogged(Mock<ILogger> logger)
+    private static void VerifyWarningLogged(Mock<ILogger> logger, string? statePath = null, string? userId = null, string? operation = null, string? category = null)
     {
         logger.Verify(
             l => l.Log(
@@ -81,6 +81,22 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
                 It.IsAny<Exception?>(),
                 It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
             Times.AtLeastOnce);
+        foreach (var invocation in logger.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log) && Equals(call.Arguments[0], LogLevel.Warning)))
+        {
+            Assert.Null(invocation.Arguments[3]);
+            var state = Assert.IsType<IReadOnlyList<KeyValuePair<string, object?>>>(invocation.Arguments[2], exactMatch: false);
+            Assert.DoesNotContain(state, property => property.Key == "Path");
+            var message = invocation.Arguments[2]!.ToString()!;
+            if (statePath is not null) Assert.DoesNotContain(statePath, message, StringComparison.Ordinal);
+            if (userId is not null) Assert.DoesNotContain(userId, message, StringComparison.OrdinalIgnoreCase);
+            if (operation is not null)
+            {
+                Assert.Contains(state, property => property.Key == "Operation" && Equals(property.Value, operation));
+                Assert.Contains(state, property => property.Key == "ErrorCode" && property.Value is int);
+            }
+
+            if (category is not null) Assert.Contains(state, property => property.Key == "Category" && Equals(property.Value, category));
+        }
     }
 
     [Fact]
@@ -118,19 +134,25 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
     [Fact]
     public void Constructor_OversizedStateFile_SkipsLoadAndWarns()
     {
+        var userId = Guid.NewGuid().ToString("N");
+        var statePath = Path.Join(_tempDir, $"ensemble_state_{userId}.json");
         // A file above the 10 MB ceiling must be skipped before any read into memory.
-        using (var fs = new FileStream(StatePath, FileMode.Create, FileAccess.Write))
+        using (var fs = new FileStream(statePath, FileMode.Create, FileAccess.Write))
         {
             fs.SetLength((10L * 1024 * 1024) + 1);
         }
 
         var logger = new Mock<ILogger>();
         logger.Setup(l => l.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
-        var sut = BuildSut(logger);
+        using var sut = new EnsembleScoringStrategy(new LearnedScoringStrategy(WeightsPath), new HeuristicScoringStrategy(1), statePath: statePath, logger: logger.Object);
 
         Assert.Equal(AlphaMin, sut.CurrentAlpha, 4);
         Assert.Equal(0, sut.TrainingExampleCount);
-        VerifyWarningLogged(logger);
+        VerifyWarningLogged(logger, statePath, userId);
+        var warning = Assert.Single(logger.Invocations, call => call.Method.Name == nameof(ILogger.Log) && Equals(call.Arguments[0], LogLevel.Warning));
+        var properties = Assert.IsType<IReadOnlyList<KeyValuePair<string, object?>>>(warning.Arguments[2], exactMatch: false);
+        Assert.Contains(properties, property => property.Key == "LimitMB" && Equals(property.Value, 10L));
+        Assert.Contains("Skipping load", warning.Arguments[2]!.ToString()!, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -173,7 +195,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
         Assert.Equal(0.0, sut.CurrentNeuralBeta);
         Assert.Equal(AlphaMin, sut.CurrentAlpha, 4);
         Assert.Equal(storedState, File.ReadAllText(StatePath));
-        VerifyWarningLogged(logger);
+        VerifyWarningLogged(logger, StatePath);
     }
 
     [Fact]
@@ -411,7 +433,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
         var ex = Record.Exception(() => BuildSut(logger));
 
         Assert.Null(ex);
-        VerifyWarningLogged(logger);
+        VerifyWarningLogged(logger, StatePath, operation: "load state", category: "I/O");
     }
 
     [Fact]
@@ -428,7 +450,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
 
         Assert.Null(ex);
         Assert.Equal(AlphaMin, sut.CurrentAlpha, 4);
-        VerifyWarningLogged(logger);
+        VerifyWarningLogged(logger, StatePath, operation: "parse state", category: "JSON");
     }
 
     [Fact]
@@ -453,7 +475,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
 
         Assert.Null(ex);
         Assert.True(trained, "Training must succeed even when persisting state fails");
-        VerifyWarningLogged(logger);
+        VerifyWarningLogged(logger, unwritableStatePath, operation: "save state", category: "I/O");
     }
 
     [Fact]
@@ -471,7 +493,7 @@ public sealed class EnsembleScoringStrategyStateTests : IDisposable
 
         Assert.Null(ex);
         Assert.True(trained, "Training must succeed even when persisting state fails");
-        VerifyWarningLogged(logger);
+        VerifyWarningLogged(logger, StatePath, operation: "save state");
     }
 
     [Fact]

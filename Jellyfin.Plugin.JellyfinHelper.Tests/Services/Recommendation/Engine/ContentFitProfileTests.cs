@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Jellyfin.Plugin.JellyfinHelper.Services;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -12,6 +13,109 @@ public sealed class ContentFitProfileTests
 {
     private static readonly string[] BattleKeywords = ["anime", "shounen", "pirate", "friendship", "super power"];
     private static readonly Dictionary<string, double> BattleGenres = new() { ["Animation"] = 1, ["Action"] = 1, ["Adventure"] = 1, ["Family"] = .1 };
+
+    [Theory]
+    [InlineData(-1, false)]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void CandidateExpiryRemainsPinnedAcrossAcquisitionPhasesWithoutChangingPreferenceWeights(int secondsAfterExpiry, bool available)
+    {
+        var reference = new DateTime(2026, 12, 4, 0, 0, 0, DateTimeKind.Utc);
+        TitleMetadataSnapshot Metadata(int title) => new() { TmdbId = title, FetchedAtUtc = reference.AddDays(-1), ProductionCompanies = [new ProviderStudioReference("tmdb", ProducerEvidence.CompanyKind, 70, "Same name")] };
+        var profile = new UserWatchProfile { WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 100, Played = true, LastPlayedDate = reference.AddDays(-1), Genres = ["Action"], TitleMetadata = Metadata(100) }] };
+        var preferences = ProducerPreferenceProfile.Create(profile, null, reference);
+        var candidate = Metadata(200) with { FetchedAtUtc = reference.AddDays(-30).AddSeconds(secondsAfterExpiry) };
+        var score = preferences.Affinity(candidate, reference.AddMinutes(10), ["Action"], freshnessReferenceUtc: reference);
+        Assert.Equal(available, score.HasValue);
+        Assert.Equal(score, preferences.Affinity(candidate, reference.AddMinutes(20), ["Action"], freshnessReferenceUtc: reference));
+        Assert.Null(preferences.Affinity(candidate, reference.AddMinutes(10), ["Action"]));
+        if (available) Assert.Equal(preferences.Affinity(candidate, reference, ["Action"]), score);
+    }
+
+    [Fact]
+    public void HistoricalMetadataCutoffCannotBeRenewedByTheFixedPreferenceClock()
+    {
+        var reference = new DateTime(2026, 12, 4, 0, 0, 0, DateTimeKind.Utc);
+        TitleMetadataSnapshot Metadata(int title) => new() { TmdbId = title, FetchedAtUtc = reference.AddDays(-1), ProductionCompanies = [new ProviderStudioReference("tmdb", ProducerEvidence.CompanyKind, 70, "Same name")] };
+        var profile = new UserWatchProfile { WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 100, Played = true, LastPlayedDate = reference.AddDays(-1), Genres = ["Action"], TitleMetadata = Metadata(100) with { FetchedAtUtc = reference.AddSeconds(-1) } }] };
+        var preferences = ProducerPreferenceProfile.Create(profile, null, reference, reference.AddSeconds(-2));
+        Assert.Null(preferences.Affinity(Metadata(200), reference));
+        var current = ProducerPreferenceProfile.Create(profile, null, reference);
+        Assert.True(current.Affinity(Metadata(200) with { FetchedAtUtc = reference.AddSeconds(5) }, reference.AddSeconds(5), freshnessReferenceUtc: reference) > 0);
+        Assert.Null(current.Affinity(Metadata(200) with { FetchedAtUtc = reference.AddSeconds(6) }, reference.AddSeconds(5), freshnessReferenceUtc: reference));
+    }
+
+    [Theory]
+    [InlineData(-1, false)]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void ExpiryUsesFixedReferenceWhileAcquisitionBoundaryMayAdvance(int secondsAfterExpiry, bool available)
+    {
+        var reference = new DateTime(2026, 11, 23, 12, 0, 0, DateTimeKind.Utc);
+        var snapshot = new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", ProductionCompanies = [new ProviderStudioReference("tmdb", ProducerEvidence.CompanyKind, 1, "Producer")], FetchedAtUtc = reference.AddDays(-30).AddSeconds(secondsAfterExpiry), Source = "seerr" };
+        var observedThrough = reference.AddMinutes(10);
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new WatchedItemInfo { ItemId = Guid.NewGuid(), TmdbId = 123, ItemType = "Series", Played = true, Genres = ["Drama"], TitleMetadata = snapshot }] };
+        Assert.Equal(available, ProducerEvidence.Keys(snapshot, observedThrough, reference) is not null);
+        Assert.Equal(available, ProducerEvidence.ForWatch(profile.WatchedItems[0], atUtc: observedThrough, freshnessReferenceUtc: reference) is not null);
+        Assert.Equal(available ? 1 : 0, ProducerEvidence.Preferences(profile, atUtc: observedThrough, freshnessReferenceUtc: reference).Count);
+        var preferred = new HashSet<string> { "producer:tmdb:production-company:1" };
+        Assert.Equal(available ? "Producer" : null, ProducerEvidence.MatchedName(snapshot, preferred, observedThrough, reference));
+        Assert.Null(ProducerEvidence.Keys(snapshot, observedThrough));
+        Assert.Equal(available, ProducerEvidence.Keys(snapshot, observedThrough.AddMinutes(10), reference) is not null);
+    }
+
+    [Fact]
+    public void FixedFreshnessReferenceDoesNotApproveMetadataBeyondTheExplicitAcquisitionCutoff()
+    {
+        var reference = new DateTime(2026, 11, 23, 12, 0, 0, DateTimeKind.Utc);
+        var snapshot = new TitleMetadataSnapshot { TmdbId = 123, MediaType = "tv", ProductionCompanies = [new ProviderStudioReference("tmdb", ProducerEvidence.CompanyKind, 1, "Producer")], FetchedAtUtc = reference.AddSeconds(5), Source = "seerr" };
+        Assert.Null(ProducerEvidence.Keys(snapshot, reference, reference));
+        Assert.Null(ProducerEvidence.Keys(snapshot, reference.AddSeconds(4), reference));
+        Assert.NotNull(ProducerEvidence.Keys(snapshot, reference.AddSeconds(5), reference));
+    }
+
+    [Fact]
+    public void CapturedScoringClockIsIndependentOfHistoricalMetadataAcquisitionCutoff()
+    {
+        var played = new DateTime(2024, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+        var row = new WatchedItemInfo
+        {
+            ItemId = Guid.Parse("00000000-0000-0000-0000-000000000031"), ItemType = "Movie", Played = true,
+            LastPlayedDate = played, Genres = ["Drama"], LocalGenres = ["Drama"], Tags = [],
+            TitleMetadata = new() { FetchedAtUtc = played.AddDays(2), Keywords = ["pirate", "friendship"] },
+        };
+        var profile = new UserWatchProfile { UserId = Guid.Parse("00000000-0000-0000-0000-000000000030"), WatchedItems = [row] };
+        double? Support(DateTime reference, DateTime? cutoff = null)
+        {
+            var features = new CandidateFeatures { GenreSimilarity = 1, HasGenreEvidence = true };
+            ContentFitProfile.Create(profile, metadataCutoff: cutoff, referenceTimeUtc: reference).Apply(features, ["Drama"], ["pirate", "friendship"], null, new Dictionary<string, double> { ["Drama"] = 1 });
+            return features.ContentFitSupport;
+        }
+
+        var captured = played.AddDays(1);
+        Assert.True(Support(captured) >= .5); // Serving metadata can arrive after the captured clock; it is not a historical cutoff.
+        Assert.Null(Support(captured, captured));
+        Assert.True(Support(played.AddYears(3)) < .5);
+        Assert.Equal(Support(captured), Support(captured));
+    }
+
+    [Fact]
+    public void CapturedClockCannotBorrowFuturePlaybackAsPositiveTaste()
+    {
+        var reference = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = reference.AddDays(1), Genres = ["Drama"], Tags = ["pirate", "friendship"] };
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [row] };
+        double? Support(DateTime clock)
+        {
+            var features = new CandidateFeatures { GenreSimilarity = 1, HasGenreEvidence = true };
+            ContentFitProfile.Create(profile, referenceTimeUtc: clock).Apply(features, ["Drama"], ["pirate", "friendship"], null, new Dictionary<string, double> { ["Drama"] = 1 });
+            return features.ContentFitSupport;
+        }
+
+        Assert.Null(Support(reference));
+        Assert.Equal(1, Support(reference.AddDays(1)));
+        Assert.Equal(reference.AddDays(1), row.LastPlayedDate);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -38,6 +142,48 @@ public sealed class ContentFitProfileTests
         Assert.Null(undated.LastPlayedDate);
         var historical = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training.TrainingHistory.Before(profile, now);
         Assert.Equal(dated.ItemId, Assert.Single(historical.WatchedItems).ItemId);
+    }
+
+    [Fact]
+    public void HistoricalContentFitCannotUseLaterUnqualifiedLookupTags()
+    {
+        var clock = DateTime.UtcNow;
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = clock.AddDays(-1), Genres = ["Drama"], Tags = ["courtroom", "justice"], OwnTags = ["courtroom", "justice"] };
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [row] };
+        CandidateFeatures Score(Func<Guid, IReadOnlyList<string>?> lookup)
+        {
+            var features = new CandidateFeatures { GenreSimilarity = 1 };
+            ContentFitProfile.Create(profile, lookup, metadataCutoff: clock, referenceTimeUtc: clock).Apply(features, ["Drama"], ["courtroom", "justice"], null, new Dictionary<string, double> { ["Drama"] = 1 });
+            return features;
+        }
+
+        Assert.Equal(Score(_ => null).ToVector(), Score(_ => ["preschool", "children's television"]).ToVector());
+    }
+
+    [Theory]
+    [InlineData(false, 12, 13)]
+    [InlineData(true, 12, 13)]
+    [InlineData(false, 13, 12)]
+    [InlineData(true, 13, 12)]
+    public void MixedKindPlaybackUsesTheLatestNormalizedInstantInEitherRowOrder(bool reverse, int localHour, int utcHour)
+    {
+        var series = Guid.NewGuid();
+        var local = new DateTime(2024, 1, 1, localHour, 0, 0, DateTimeKind.Local);
+        var utc = new DateTime(2024, 1, 1, utcHour, 0, 0, DateTimeKind.Utc);
+        var latest = DateTimeNormalization.ToUtc(local) > utc ? DateTimeNormalization.ToUtc(local) : utc;
+        var reference = latest.AddDays(EngineConstants.GenreDecayHalfLifeDays);
+        WatchedItemInfo Row(DateTime date) => new() { ItemId = Guid.NewGuid(), ItemType = "Episode", SeriesId = series, Played = true, LastPlayedDate = date, Genres = ["Drama"], Tags = ["courtroom", "justice"] };
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = reverse ? [Row(utc), Row(local)] : [Row(local), Row(utc)] };
+        var expected = new UserWatchProfile { UserId = profile.UserId, WatchedItems = [Row(latest)] };
+        double? Support(UserWatchProfile input)
+        {
+            var features = new CandidateFeatures { GenreSimilarity = 1 };
+            ContentFitProfile.Create(input, referenceTimeUtc: reference).Apply(features, ["Drama"], ["courtroom", "justice"], null, new Dictionary<string, double> { ["Drama"] = 1 });
+            return features.ContentFitSupport;
+        }
+
+        Assert.Equal(Support(expected), Support(profile));
+        Assert.Equal(local, profile.WatchedItems.Single(row => row.LastPlayedDate?.Kind == DateTimeKind.Local).LastPlayedDate);
     }
 
     [Fact]
@@ -74,6 +220,12 @@ public sealed class ContentFitProfileTests
         item.LastPlayedDate = played;
         item.TitleMetadata = new TitleMetadataSnapshot { TmdbId = 101, FetchedAtUtc = now, Keywords = ["pirate", "friendship"] };
         var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [item] };
+        var originalPrediction = new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.RecommendationResult
+        {
+            UserId = profile.UserId, GeneratedAt = played.AddDays(-2),
+            Recommendations = [new() { ItemId = item.ItemId, ItemType = "Movie", Tags = item.Tags }]
+        };
+        var recorded = new Dictionary<Guid, (DateTime CapturedAtUtc, IReadOnlyList<string> Tags)> { [item.ItemId] = (originalPrediction.GeneratedAt, originalPrediction.Recommendations[0].Tags) };
         CandidateFeatures Score(ContentFitProfile fit)
         {
             var features = new CandidateFeatures { GenreSimilarity = 1, HasGenreEvidence = true };
@@ -81,7 +233,9 @@ public sealed class ContentFitProfileTests
             return features;
         }
         Assert.False(Score(ContentFitProfile.Create(profile)).ContentFitSupport >= .5);
-        Assert.True(Score(ContentFitProfile.Create(profile, metadataCutoff: played.AddDays(1))).ContentFitSupport >= .5);
+        Assert.Null(Score(ContentFitProfile.Create(profile, metadataCutoff: played.AddDays(1))).ContentFitSupport);
+        Assert.True(Score(ContentFitProfile.Create(profile, metadataCutoff: played.AddDays(1), recordedTags: recorded)).ContentFitSupport >= .5);
+        Assert.NotEqual(played, originalPrediction.GeneratedAt);
         item.IsFavorite = true;
         Assert.Equal(1, Score(ContentFitProfile.Create(profile)).ContentFitSupport);
         Assert.Equal(played, item.LastPlayedDate);

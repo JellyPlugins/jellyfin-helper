@@ -91,8 +91,26 @@ internal static class MovieSequencePolicy
         int count,
         Func<BaseItem, int> collectionIdentity,
         CancellationToken cancellationToken = default)
+        => Apply(selected, eligible, profile, count, new SelectionIdentity(collectionIdentity), cancellationToken);
+
+    /// <summary>Uses verified captured title aliases for stable backfill ties without inventing movie dependencies.</summary>
+    /// <param name="selected">The actual diversity selection.</param>
+    /// <param name="eligible">Already scored and permitted physical candidates.</param>
+    /// <param name="profile">The current user's scoped completion evidence.</param>
+    /// <param name="count">Requested delivery slots.</param>
+    /// <param name="identity">Captured collection identities and optional verified title aliases.</param>
+    /// <param name="cancellationToken">The owning request cancellation.</param>
+    /// <returns>Unique delivered candidates with unchanged predictions and dependency rules.</returns>
+    internal static List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> Apply(
+        List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> selected,
+        List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> eligible,
+        UserWatchProfile? profile,
+        int count,
+        SelectionIdentity identity,
+        CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var collectionIdentity = identity.Collection;
         var completed = (profile?.WatchedItems ?? []).Where(row => row.Played && row.TmdbId > 0 && profile?.AccessibleItemIds?.Contains(row.ItemId) != false
             && string.Equals(row.ItemType, "Movie", StringComparison.OrdinalIgnoreCase)).Select(row => row.TmdbId).ToHashSet();
         var suitable = eligible.Where(row => row.Score >= EngineConstants.MinimumPersonalSelectionScore).DistinctBy(row => row.Item.Id).ToList();
@@ -105,11 +123,11 @@ internal static class MovieSequencePolicy
         }
 
         var movies = eligible.Where(row => row.Item is Movie && MovieId(row.Item) > 0)
-            .GroupBy(row => MovieId(row.Item)).ToDictionary(group => group.Key, group => group.OrderByDescending(row => row.Score).ThenBy(row => row.Item.Id).First());
+            .GroupBy(row => MovieId(row.Item)).ToDictionary(group => group.Key, group => group.OrderByDescending(row => row.Score).ThenBy(row => DiversityReranker.StableTitleKey(row.Item, identity.Title?.Invoke(row.Item) ?? 0), StringComparer.Ordinal).ThenBy(row => row.Item.Id).First());
         var result = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>();
         var used = new HashSet<Guid>();
         var usedMovies = new HashSet<int>();
-        foreach (var original in selected.Concat(eligible.OrderByDescending(row => row.Score)))
+        foreach (var original in selected.Concat(eligible.OrderByDescending(row => row.Score).ThenBy(row => DiversityReranker.StableTitleKey(row.Item, identity.Title?.Invoke(row.Item) ?? 0), StringComparer.Ordinal).ThenBy(row => row.Item.Id)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (result.Count >= count)
@@ -156,4 +174,6 @@ internal static class MovieSequencePolicy
 
     private static int MovieId(BaseItem item)
         => item is Movie && int.TryParse(item.ProviderIds.GetValueOrDefault("Tmdb"), out var id) && id > 0 ? id : 0;
+
+    internal sealed record SelectionIdentity(Func<BaseItem, int> Collection, Func<BaseItem, int>? Title = null);
 }

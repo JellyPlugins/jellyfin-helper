@@ -44,7 +44,7 @@ public sealed class EngineContentFitTests
         harness.ConfigService.Setup(config => config.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SyncRecommendationsToPlaylist = true });
         var unshown = new RecommendationResult { UserId = missing, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .9 }], TrainingContrasts = [new() { ItemId = Guid.NewGuid() }] };
         var generic = new RecommendationResult { UserId = published, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .95 }] };
-        var sources = Assert.IsType<IReadOnlyList<RecommendationResult>>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var sources = Assert.IsType<IReadOnlyList<RecommendationResult>>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod("ResolvePublishedTrainingSources", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [new[] { unshown, generic }]), exactMatch: false);
         var missingSource = Assert.Single(sources, source => source.UserId == missing);
         Assert.Empty(missingSource.Recommendations);
@@ -597,8 +597,9 @@ public sealed class EngineContentFitTests
         object content;
         if (batch)
         {
+            var provider = harness.Engine.GetType().GetMethod("CaptureProviderLookup", flags)!.Invoke(harness.Engine, null);
             var lookup = (System.Collections.IDictionary)harness.Engine.GetType().GetMethod("BuildCandidateContentAffinityLookup", flags)!
-                .Invoke(harness.Engine, [new List<BaseItem> { candidate }, new Dictionary<Guid, int>()])!;
+                .Invoke(harness.Engine, [new List<BaseItem> { candidate }, new Dictionary<Guid, int>(), provider])!;
             content = lookup[candidate.Id]!;
         }
         else

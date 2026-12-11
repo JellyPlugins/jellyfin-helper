@@ -15,6 +15,18 @@ export type UiBridge = Record<string, any>;
 // Local behavioral runs can explicitly disable instrumentation and report writes; the pipeline default is unchanged.
 const instrumenter = process.env.JFH_UI_NO_COVERAGE === '1' ? null : createInstrumenter({ esModules: false, produceSourceMap: false });
 
+const preparedSources = new Map<string, { raw: string; source: string; shape: string; prepared: string }>();
+
+function prepareSource(source: string, label: string, raw = source, shape = 'wrapped'): string {
+  if (!instrumenter) return source.replace(/^[ \t]*'use strict';[ \t]*\r?$/m, '');
+  const cached = preparedSources.get(label);
+  if (cached && cached.raw === raw && cached.source === source && cached.shape === shape) return cached.prepared;
+  const prepared = instrumenter.instrumentSync(source, label).replace(/^[ \t]*'use strict';[ \t]*\r?$/m, '');
+  // Only source strings are reused; evaluation must still create independent scopes and coverage executions.
+  preparedSources.set(label, { raw, source, shape, prepared });
+  return prepared;
+}
+
 // Instruments for per-file coverage, then strips strict mode so the bundle
 // evaluates exactly like the shipped IIFE scope. The optional label overrides
 // the coverage key: the discovery guard test and the unwrapped behavioral
@@ -23,7 +35,7 @@ const instrumenter = process.env.JFH_UI_NO_COVERAGE === '1' ? null : createInstr
 function prepared(absPath: string, label?: string): string {
   const rel = label ?? relative(REPO_ROOT, absPath).replaceAll('\\', '/');
   const src = readFileSync(absPath, 'utf8');
-  return (instrumenter ? instrumenter.instrumentSync(src, rel) : src).replace(/^[ \t]*'use strict';[ \t]*\r?$/m, '');
+  return prepareSource(src, rel);
 }
 
 // The shipped client scripts are self-running IIFEs, so their inner helpers are
@@ -37,6 +49,7 @@ function preparedUnwrapped(absPath: string, drops: Array<[RegExp, string]>): str
   const rel = relative(REPO_ROOT, absPath).replaceAll('\\', '/');
   const name = absPath.split(/[\\/]/).pop();
   let src = readFileSync(absPath, 'utf8');
+  const raw = src;
   const open = src.indexOf('(function () {');
   if (open === -1) {
     throw new Error(`${name} IIFE markers not found - prod shape changed?`);
@@ -53,8 +66,11 @@ function preparedUnwrapped(absPath: string, drops: Array<[RegExp, string]>): str
     }
     src = src.replace(re, (m) => '\n'.repeat(m.split('\n').length - 1));
   }
-  return (instrumenter ? instrumenter.instrumentSync(src, rel) : src).replace(/^[ \t]*'use strict';[ \t]*\r?$/m, '');
+  return prepareSource(src, rel, raw, JSON.stringify(drops.map(([re, what]) => [re.source, re.flags, what])));
 }
+
+// Trusted harness-only source preparation lets regressions verify transforms without editing shipped scripts.
+export { prepared as prepareUiTestSource, preparedUnwrapped as prepareUnwrappedUiTestSource };
 
 const DISCOVERY_DROPS: Array<[RegExp, string]> = [
   // Early-returns the whole IIFE once the guard flag is set, so a second fresh
@@ -236,11 +252,11 @@ const DISCOVERY_EXPECTED = [
   'isEmptyTraktResult', 'traktCacheFresh', 'makeTraktCacheEntry', 'spinnerHtml',
   'renderTraktNotLinked', 'renderCards', 'consumeDiscoveryItem', 'esc', 'formatReason', 'formatRawReasonFallback',
   'insertSlashBreaks', 'tabButton', 'checkEmptyDiscoveryState', 'renderOwnError',
-  'renderTraktError', 'closeDiscoveryPopup',
+  'renderTraktError', 'closeDiscoveryPopup', 'rememberInvalidDiscoveryDelivery',
   // Added for behavioral tests: each name is a real top-level function in
   // discovery-sidebar.js and is driven by at least one spec below.
   'renderShell', 'renderOwnTab', 'renderTraktPersonal', 'renderTraktTrending',
-  'maybeRefreshInBackground', 'injectStyles', 'injectNavigation',
+  'maybeRefreshInBackground', 'observeVisibleDiscoveryCards', 'injectStyles', 'injectNavigation',
   'getDiscoveryNavigationContainer', 'removeDiscoveryNavigation',
   'handleRequest', 'handleDismissClick', 'decideAndSubmit', 'submitRequest',
   'executeDismiss', 'showProfilePopup', 'showDismissConfirmation',

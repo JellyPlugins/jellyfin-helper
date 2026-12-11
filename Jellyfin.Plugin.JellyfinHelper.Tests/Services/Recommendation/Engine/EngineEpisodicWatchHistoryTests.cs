@@ -16,7 +16,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Regression tests for the watched people/studio set construction in Engine when the user's watch history contains episodes.
+///     Regression tests for the watched people/studio set construction in RecommendationEngine when the user's watch history contains episodes.
 /// </summary>
 public sealed class EngineEpisodicWatchHistoryTests
 {

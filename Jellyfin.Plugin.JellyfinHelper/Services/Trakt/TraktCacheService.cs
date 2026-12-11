@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
@@ -28,7 +30,7 @@ public sealed class TraktCacheService
     // Negative cache: the UTC instant until which a user's personal fetch should not be retried. A failure
     // backs off (so a rate-limited or down Trakt is not hammered every tab load); a legitimately empty result
     // backs off only briefly (just to absorb duplicate loads) so a genuine first result appears fast.
-    private readonly ConcurrentDictionary<Guid, DateTime> _personalBackoffUntil = new();
+    private readonly ConcurrentDictionary<Guid, PersonalBackoff> _personalBackoffUntil = new();
     private readonly Dictionary<Guid, Guid> _personalReservations = new();
     private readonly Lock _resultGate = new();
 
@@ -70,14 +72,7 @@ public sealed class TraktCacheService
     /// <param name="ttl">The maximum age a cached entry may have to be served.</param>
     /// <returns>The cached result, or null on miss or stale.</returns>
     public DiscoveryResult? GetPersonal(Guid userId, TimeSpan ttl)
-    {
-        if (_personal.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
-        {
-            return entry.Result;
-        }
-
-        return null;
-    }
+        => GetPredictionLease(userId, personal: true, ttl)?.Result;
 
     /// <summary>
     ///     Stores (or replaces) a user's personal result with the current timestamp.
@@ -85,12 +80,16 @@ public sealed class TraktCacheService
     /// <param name="userId">The Jellyfin user id.</param>
     /// <param name="result">The result to cache.</param>
     public void SetPersonal(Guid userId, DiscoveryResult result)
+        => SetPersonalWithLease(userId, result);
+
+    internal PredictionLease SetPersonalWithLease(Guid userId, DiscoveryResult result, string? producerIdentity = null, bool? posterPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(result);
-        StoreResult(_personal, userId, result);
+        var lease = StoreResult(_personal, userId, result, producerIdentity, posterPolicy);
 
         // A fresh positive result clears any backoff so the user is served immediately rather than waiting it out.
         _personalBackoffUntil.TryRemove(userId, out _);
+        return lease;
     }
 
     /// <summary>
@@ -99,20 +98,22 @@ public sealed class TraktCacheService
     /// </summary>
     /// <param name="userId">The Jellyfin user id.</param>
     /// <param name="retryAfter">The server-requested backoff, if any.</param>
-    public void MarkPersonalFailed(Guid userId, TimeSpan? retryAfter)
+    /// <param name="producerIdentity">Opaque identity of the credential source producing the backoff.</param>
+    public void MarkPersonalFailed(Guid userId, TimeSpan? retryAfter, string? producerIdentity = null)
     {
         var delay = retryAfter is { } wait && wait > TimeSpan.Zero ? wait : DefaultFailureBackoff;
-        StoreBackoff(userId, delay);
+        StoreBackoff(userId, delay, producerIdentity);
     }
 
     /// <summary>Defers locally unavailable work only for its stated delay; zero or negative delays never borrow provider-failure backoff.</summary>
     /// <param name="userId">The affected Jellyfin user.</param>
     /// <param name="retryAfter">The local capacity/cooldown deadline.</param>
-    internal void DeferPersonal(Guid userId, TimeSpan retryAfter)
+    /// <param name="producerIdentity">Opaque identity of the credential source producing the backoff.</param>
+    internal void DeferPersonal(Guid userId, TimeSpan retryAfter, string? producerIdentity = null)
     {
         if (retryAfter > TimeSpan.Zero)
         {
-            StoreBackoff(userId, retryAfter);
+            StoreBackoff(userId, retryAfter, producerIdentity);
         }
     }
 
@@ -121,7 +122,8 @@ public sealed class TraktCacheService
     ///     loads but short enough that a genuine first result is not hidden for long.
     /// </summary>
     /// <param name="userId">The Jellyfin user id.</param>
-    public void MarkPersonalEmpty(Guid userId) => StoreBackoff(userId, EmptyBackoff);
+    /// <param name="producerIdentity">Opaque identity of the credential source producing the backoff.</param>
+    public void MarkPersonalEmpty(Guid userId, string? producerIdentity = null) => StoreBackoff(userId, EmptyBackoff, producerIdentity);
 
     /// <summary>
     ///     Returns whether a personal fetch for this user is currently suppressed by an active backoff.
@@ -132,7 +134,7 @@ public sealed class TraktCacheService
     {
         if (_personalBackoffUntil.TryGetValue(userId, out var until))
         {
-            if (_utcNow() < until)
+            if (_utcNow() < until.UntilUtc)
             {
                 return true;
             }
@@ -212,7 +214,12 @@ public sealed class TraktCacheService
             _trendingBackoffUntil = default;
             lock (_resultGate)
             {
+                var replaced = _trendingScored.Values.ToArray();
                 _trendingScored.Clear();
+                foreach (var entry in replaced)
+                {
+                    entry.PosterCancellation?.Cancel();
+                }
             }
         }
     }
@@ -225,13 +232,20 @@ public sealed class TraktCacheService
     /// <param name="ttl">The maximum age a cached entry may have to be served.</param>
     /// <returns>The cached result, or null on miss or stale.</returns>
     public DiscoveryResult? GetTrending(Guid userId, TimeSpan ttl)
+        => GetPredictionLease(userId, personal: false, ttl)?.Result;
+
+    internal PredictionLease? GetPredictionLease(Guid userId, bool personal, TimeSpan ttl)
     {
+        if (personal)
+        {
+            return GetFreshLease(_personal, userId, ttl);
+        }
+
         lock (_trendingGate)
         {
-            if (!_trendingRefreshRequired && (_trending is null || !IsStale(_trending, ttl))
-                && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            if (!_trendingRefreshRequired && (_trending is null || !IsStale(_trending, ttl)))
             {
-                return entry.Result;
+                return GetFreshLease(_trendingScored, userId, ttl);
             }
         }
 
@@ -239,13 +253,15 @@ public sealed class TraktCacheService
     }
 
     internal DiscoveryResult? GetLastGoodTrending(Guid userId, TimeSpan ttl, IReadOnlyList<ExternalDiscoveryCandidate> pool)
+        => GetLastGoodTrendingLease(userId, ttl, pool)?.Result;
+
+    internal PredictionLease? GetLastGoodTrendingLease(Guid userId, TimeSpan ttl, IReadOnlyList<ExternalDiscoveryCandidate> pool)
     {
         lock (_trendingGate)
         {
-            if (ReferenceEquals(_trending?.Result, pool) && GetLastGoodTrendingPool(ttl) is not null
-                && _trendingScored.TryGetValue(userId, out var entry) && !IsStale(entry, ttl))
+            if (ReferenceEquals(_trending?.Result, pool) && GetLastGoodTrendingPool(ttl) is not null)
             {
-                return entry.Result;
+                return GetFreshLease(_trendingScored, userId, ttl);
             }
 
             return null;
@@ -257,13 +273,14 @@ public sealed class TraktCacheService
     /// </summary>
     /// <param name="userId">The Jellyfin user id.</param>
     /// <param name="result">The result to cache.</param>
-    public void SetTrending(Guid userId, DiscoveryResult result)
+    /// <param name="posterPolicy">The certificate-validation policy producing any images.</param>
+    public void SetTrending(Guid userId, DiscoveryResult result, bool? posterPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(result);
-        StoreResult(_trendingScored, userId, result);
+        StoreResult(_trendingScored, userId, result, posterPolicy: posterPolicy);
     }
 
-    internal bool TrySetTrending(Guid userId, DiscoveryResult result, IReadOnlyList<ExternalDiscoveryCandidate> pool, TimeSpan ttl)
+    internal bool TrySetTrending(Guid userId, DiscoveryResult result, IReadOnlyList<ExternalDiscoveryCandidate> pool, TimeSpan ttl, bool? posterPolicy = null)
     {
         lock (_trendingGate)
         {
@@ -272,7 +289,7 @@ public sealed class TraktCacheService
                 return false;
             }
 
-            SetTrending(userId, result);
+            StoreResult(_trendingScored, userId, result, posterPolicy: posterPolicy);
             return true;
         }
     }
@@ -309,7 +326,10 @@ public sealed class TraktCacheService
     {
         lock (_resultGate)
         {
-            _personal.TryRemove(userId, out _);
+            if (_personal.TryRemove(userId, out var entry))
+            {
+                entry.PosterCancellation?.Cancel();
+            }
 
             // Invalidation participates in the same capacity/eviction transaction.
             _personalBackoffUntil.TryRemove(userId, out _);
@@ -327,7 +347,13 @@ public sealed class TraktCacheService
             _trendingRevision++;
             lock (_resultGate)
             {
+                var invalidated = _trendingScored.Values.ToArray();
+                // Cancellation may run waiting continuations inline; revoke their cache entries first.
                 _trendingScored.Clear();
+                foreach (var entry in invalidated)
+                {
+                    entry.PosterCancellation?.Cancel();
+                }
             }
 
             _trendingRefreshRequired = false;
@@ -339,9 +365,9 @@ public sealed class TraktCacheService
     {
         lock (_resultGate)
         {
-            foreach (var expired in _personalBackoffUntil.Where(pair => pair.Value <= _utcNow()).ToArray())
+            foreach (var expired in _personalBackoffUntil.Where(pair => pair.Value.UntilUtc <= _utcNow()).ToArray())
             {
-                ((ICollection<KeyValuePair<Guid, DateTime>>)_personalBackoffUntil).Remove(expired);
+                ((ICollection<KeyValuePair<Guid, PersonalBackoff>>)_personalBackoffUntil).Remove(expired);
             }
 
             if (_personalReservations.Count + _personalBackoffUntil.Count >= MaximumUserEntries)
@@ -372,20 +398,47 @@ public sealed class TraktCacheService
         }
     }
 
-    private void StoreResult(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, DiscoveryResult result)
+    private PredictionLease StoreResult(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, DiscoveryResult result, string? producerIdentity = null, bool? posterPolicy = null)
     {
         lock (_resultGate)
         {
             while (!cache.ContainsKey(userId) && cache.Count >= MaximumUserEntries)
             {
-                cache.TryRemove(cache.MinBy(pair => pair.Value.StoredAtUtc).Key, out _);
+                if (cache.TryRemove(cache.MinBy(pair => pair.Value.StoredAtUtc).Key, out var evicted))
+                {
+                    evicted.PosterCancellation?.Cancel();
+                }
             }
 
-            cache[userId] = new CacheEntry<DiscoveryResult>(result, _utcNow());
+            if (cache.TryRemove(userId, out var replaced))
+            {
+                replaced.PosterCancellation?.Cancel();
+            }
+
+            var entry = new CacheEntry<DiscoveryResult>(result, _utcNow()) { ProducerIdentity = producerIdentity, PosterPolicy = posterPolicy };
+            cache[userId] = entry;
+            return new PredictionLease(result, entry.Id, entry.ProducerIdentity, entry.PosterPolicy);
         }
     }
 
-    private void StoreBackoff(Guid userId, TimeSpan delay)
+    internal void InvalidateMismatchedPersonalSource(Guid userId, string producerIdentity)
+    {
+        lock (_resultGate)
+        {
+            if (_personal.TryGetValue(userId, out var entry) && entry.ProducerIdentity != producerIdentity)
+            {
+                _personal.TryRemove(userId, out _);
+                entry.PosterCancellation?.Cancel();
+            }
+
+            if (_personalBackoffUntil.TryGetValue(userId, out var backoff) && backoff.ProducerIdentity != producerIdentity)
+            {
+                _personalBackoffUntil.TryRemove(userId, out _);
+            }
+        }
+    }
+
+    private void StoreBackoff(Guid userId, TimeSpan delay, string? producerIdentity = null)
     {
         lock (_resultGate)
         {
@@ -396,13 +449,223 @@ public sealed class TraktCacheService
             }
 
             var now = _utcNow();
-            _personalBackoffUntil[userId] = delay >= DateTime.MaxValue - now ? DateTime.MaxValue : now + delay;
+            _personalBackoffUntil[userId] = new PersonalBackoff(delay >= DateTime.MaxValue - now ? DateTime.MaxValue : now + delay, producerIdentity);
         }
     }
 
     private bool IsStale<T>(CacheEntry<T> entry, TimeSpan ttl) => _utcNow() - entry.StoredAtUtc > ttl;
 
+    private PredictionLease? GetFreshLease(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, TimeSpan ttl)
+    {
+        lock (_resultGate)
+        {
+            return cache.TryGetValue(userId, out var entry) && !IsStale(entry, ttl)
+                ? new PredictionLease(entry.PosterResult ?? entry.Result, entry.Id, entry.ProducerIdentity, entry.PosterPolicy)
+                : null;
+        }
+    }
+
+    internal bool IsCurrentPrediction(Guid userId, bool personal, DiscoveryResult expected, TimeSpan ttl)
+        => IsMatchingPrediction(userId, personal, ttl, entry => ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected));
+
+    internal bool IsCurrentPrediction(Guid userId, bool personal, PredictionLease expected, TimeSpan ttl)
+        => IsMatchingPrediction(userId, personal, ttl, entry => entry.Id == expected.EntryId);
+
+    private bool IsMatchingPrediction(Guid userId, bool personal, TimeSpan ttl, Func<CacheEntry<DiscoveryResult>, bool> matches)
+    {
+        if (personal)
+        {
+            return MatchesFreshEntry(_personal, userId, ttl, matches);
+        }
+
+        lock (_trendingGate)
+        {
+            return (_trending is null || !IsStale(_trending, ttl)) && MatchesFreshEntry(_trendingScored, userId, ttl, matches);
+        }
+    }
+
+    private bool MatchesFreshEntry(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, TimeSpan ttl, Func<CacheEntry<DiscoveryResult>, bool> matches)
+    {
+        lock (_resultGate)
+        {
+            return cache.TryGetValue(userId, out var entry) && !IsStale(entry, ttl) && matches(entry);
+        }
+    }
+
+    internal void InvalidatePrediction(Guid userId, bool personal, DiscoveryResult expected)
+        => InvalidateMatchingPrediction(userId, personal, entry => ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected));
+
+    internal void InvalidatePrediction(Guid userId, bool personal, PredictionLease expected)
+        => InvalidateMatchingPrediction(userId, personal, entry => entry.Id == expected.EntryId);
+
+    private void InvalidateMatchingPrediction(Guid userId, bool personal, Func<CacheEntry<DiscoveryResult>, bool> matches)
+    {
+        lock (_resultGate)
+        {
+            var cache = personal ? _personal : _trendingScored;
+            if (cache.TryGetValue(userId, out var entry) && matches(entry))
+            {
+                cache.TryRemove(userId, out _);
+                entry.PosterCancellation?.Cancel();
+            }
+        }
+    }
+
+    internal Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, DiscoveryResult expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
+    {
+        PredictionLease? lease;
+        lock (_resultGate)
+        {
+            var cache = personal ? _personal : _trendingScored;
+            lease = cache.TryGetValue(userId, out var entry) && (ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected))
+                ? new PredictionLease(expected, entry.Id, entry.ProducerIdentity, entry.PosterPolicy)
+                : null;
+        }
+
+        return lease is null ? Task.FromResult(expected.Clone()) : HydratePostersAsync(userId, personal, lease, hydrate, cancellationToken);
+    }
+
+    internal async Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, PredictionLease expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
+    {
+        var cache = personal ? _personal : _trendingScored;
+        Task<DiscoveryResult> flight;
+        lock (_resultGate)
+        {
+            if (!cache.TryGetValue(userId, out var entry) || entry.Id != expected.EntryId)
+            {
+                return expected.Result.Clone();
+            }
+
+            if (entry.PosterPolicy != expected.PosterPolicy)
+            {
+                return (entry.PosterResult ?? entry.Result).Clone();
+            }
+
+            if (entry.PosterFlight is { IsCompleted: false } active)
+            {
+                flight = active;
+            }
+            else if (entry.PosterRetryAtUtc > _utcNow())
+            {
+                return (entry.PosterResult ?? entry.Result).Clone();
+            }
+            else
+            {
+                entry.PosterCancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(SeerrDiscoveryService.MetadataEnrichmentTimeoutMs));
+                flight = HydrateEntryAsync(cache, userId, entry, hydrate, entry.PosterCancellation);
+                entry.PosterFlight = flight;
+            }
+        }
+
+        return (await flight.WaitAsync(cancellationToken).ConfigureAwait(false)).Clone();
+    }
+
+    private async Task<DiscoveryResult> HydrateEntryAsync(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, CacheEntry<DiscoveryResult> entry, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationTokenSource timeout)
+    {
+        await Task.Yield();
+        var original = (entry.PosterResult ?? entry.Result).Clone();
+        DiscoveryResult? hydrated = null;
+        try
+        {
+            hydrated = await hydrate(original.Clone(), timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            // Keep the prediction and retry only after the short image-recovery cooldown.
+        }
+
+        lock (_resultGate)
+        {
+            var ownsFlight = ReferenceEquals(entry.PosterCancellation, timeout);
+            if (ownsFlight)
+            {
+                entry.PosterCancellation = null;
+            }
+
+            timeout.Dispose();
+            if (!ownsFlight || !cache.TryGetValue(userId, out var current) || !ReferenceEquals(current, entry))
+            {
+                return original;
+            }
+
+            if (hydrated?.UserId == userId)
+            {
+                var images = hydrated.Recommendations.Where(item => !string.IsNullOrEmpty(item.PosterPath))
+                    .GroupBy(item => (item.TmdbId, item.MediaType)).ToDictionary(group => group.Key, group => group.First().PosterPath);
+                var missingImages = original.Recommendations.Where(item => string.IsNullOrEmpty(item.PosterPath))
+                    .Select(item => (Item: item, Poster: images.GetValueOrDefault((item.TmdbId, item.MediaType))))
+                    .Where(pair => pair.Poster is not null);
+                foreach (var (item, poster) in missingImages)
+                {
+                    item.PosterPath = poster;
+                }
+            }
+
+            entry.PosterResult = original;
+            entry.PosterFlight = null;
+            entry.PosterRetryAtUtc = _utcNow().AddSeconds(30);
+            return original;
+        }
+    }
+
+    internal PredictionLease? BindPosterPolicy(Guid userId, bool personal, PredictionLease expected, bool posterPolicy)
+    {
+        lock (_resultGate)
+        {
+            var cache = personal ? _personal : _trendingScored;
+            if (!cache.TryGetValue(userId, out var entry) || entry.Id != expected.EntryId)
+            {
+                return null;
+            }
+
+            if (entry.PosterPolicy != posterPolicy)
+            {
+                var cancellation = entry.PosterCancellation;
+                entry.PosterCancellation = null;
+                entry.PosterFlight = null;
+                entry.PosterRetryAtUtc = default;
+                entry.PosterPolicy = posterPolicy;
+                var detached = (entry.PosterResult ?? entry.Result).Clone();
+                foreach (var item in detached.Recommendations)
+                {
+                    item.PosterPath = null;
+                }
+
+                entry.PosterResult = detached;
+                // Revoke image ownership before cancellation can complete the old worker inline.
+                cancellation?.Cancel();
+            }
+
+            return new PredictionLease(entry.PosterResult ?? entry.Result, entry.Id, entry.ProducerIdentity, entry.PosterPolicy);
+        }
+    }
+
     internal sealed record CacheStatistics(int PersonalEntries, int TrendingEntries, int BackoffEntries, int ActivePersonalReservations, int UserEntryCapacity, long CapacityDeferrals);
 
-    private sealed record CacheEntry<T>(T Result, DateTime StoredAtUtc);
+    internal sealed record PredictionLease(DiscoveryResult Result, Guid EntryId, string? ProducerIdentity = null, bool? PosterPolicy = null);
+
+    private sealed record PersonalBackoff(DateTime UntilUtc, string? ProducerIdentity);
+
+    private sealed record CacheEntry<T>(T Result, DateTime StoredAtUtc)
+    {
+        private DiscoveryResult? _posterResult;
+
+        internal Guid Id { get; } = Guid.NewGuid();
+
+        internal string? ProducerIdentity { get; init; }
+
+        internal bool? PosterPolicy { get; set; }
+
+        internal DiscoveryResult? PosterResult
+        {
+            get => Volatile.Read(ref _posterResult);
+            set => Volatile.Write(ref _posterResult, value);
+        }
+
+        internal Task<DiscoveryResult>? PosterFlight { get; set; }
+
+        internal CancellationTokenSource? PosterCancellation { get; set; }
+
+        internal DateTime PosterRetryAtUtc { get; set; }
+    }
 }

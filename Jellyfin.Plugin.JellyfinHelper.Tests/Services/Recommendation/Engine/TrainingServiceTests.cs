@@ -192,6 +192,30 @@ public class TrainingServiceTests
         => new(_watchHistoryMock.Object, _feedbackStoreMock.Object, _pluginLogMock.Object, _loggerMock.Object);
 
     [Theory]
+    [InlineData("homogeneous")]
+    [InlineData("unknown-age")]
+    [InlineData("over-limit")]
+    [InlineData("refused")]
+    public void ValidatedTrainingLogsOnlyItsMeasuredAssessmentNotUnreservedHoldoutMetrics(string evidence)
+    {
+        using var service = CreateSut();
+        using var ensemble = new EnsembleScoringStrategy();
+        var fit = QuotaRows(Guid.NewGuid());
+        var holdout = Enumerable.Range(0, evidence == "over-limit" ? 5000 : 100).Select(_ => new TrainingExample
+        {
+            UserId = fit[0].UserId, ObservationId = Guid.NewGuid(), HasStableObservationId = true,
+            IsObserved = true, HasUnknownOutcomeAge = evidence == "unknown-age", Label = .85, GeneratedAtUtc = DateTime.UtcNow.AddDays(-1),
+            Features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .9 }
+        }).ToList();
+        if (evidence == "refused") ensemble.SetSeedAcceptanceObservations(holdout.Select(row => row.ObservationId).ToArray());
+        var train = typeof(TrainingService).GetMethod("TrainStrategyOnExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.True((bool)train.Invoke(service, [ensemble, fit, false, TestContext.Current.CancellationToken, holdout])!);
+        Assert.NotNull(ensemble.LastAdmission);
+        _pluginLogMock.Verify(log => log.LogInfo(It.IsAny<string>(), It.Is<string>(message => message.Contains("validated assessment", StringComparison.Ordinal)), _loggerMock.Object), Times.Once);
+        _pluginLogMock.Verify(log => log.LogInfo(It.IsAny<string>(), It.Is<string>(message => message.Contains("P@", StringComparison.Ordinal) || message.Contains("validation-set", StringComparison.Ordinal)), _loggerMock.Object), Times.Never);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(2)]
     public void LegacyConfirmedDiscoveryActionsReachTheCurrentCohortWithoutMovingPermanentHoldouts(int version)
@@ -369,7 +393,9 @@ public class TrainingServiceTests
         {
             UserId = user, ObservationId = chosen, HasStableObservationId = true, IsObserved = true, Label = .85,
             SampleWeight = .7, GeneratedAtUtc = at, Features = features,
-            Choice = new RecommendationChoiceEvidence
+            // Scalar legacy preferences authorize fitting comparisons, not certified choices.
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosen, ChosenItemId = chosenItem, ChosenFeatures = features.Copy(), AvailableAtUtc = at.AddDays(-1),
                 RecommendedAtUtc = at, ChosenAtUtc = at.AddDays(1), Alternatives = [new(alternative, features.Copy()) { LibraryItemId = alternativeItem }]
@@ -407,10 +433,13 @@ public class TrainingServiceTests
         Assert.Equal(boundCohort, service.Train(recording, [new RecommendationResult { UserId = user }], cancellationToken: TestContext.Current.CancellationToken));
         Assert.Equal(boundCohort ? 1 : 0, recording.TrainInvocationCount);
         var restarted = new RecommendationChoiceHistory(files, replayPath);
-        var replayed = restarted.Merge([saved.Copy(null)], new HashSet<Guid> { user }, DateTime.UtcNow);
-        var retained = Assert.Single(replayed, row => row.Choice is not null).Choice!;
-        Assert.Equal(saved.Choice.RecommendedAtUtc, retained.RecommendedAtUtc);
-        Assert.Equal(saved.Choice.ChosenAtUtc, retained.ChosenAtUtc);
+        var recovered = saved.Copy();
+        recovered.FittingOpportunity = null;
+        var replayed = restarted.Merge([recovered], new HashSet<Guid> { user }, DateTime.UtcNow);
+        Assert.All(replayed, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); });
+        var retained = Assert.Single(replayed, row => row.FittingOpportunity is not null).FittingOpportunity!;
+        Assert.Equal(saved.FittingOpportunity!.RecommendedAtUtc, retained.RecommendedAtUtc);
+        Assert.Equal(saved.FittingOpportunity.ChosenAtUtc, retained.ChosenAtUtc);
         Assert.Equal(.7, retained.ChosenFeatures.GenreSimilarity);
         Assert.Equal(alternative, Assert.Single(retained.Alternatives).ObservationId);
     }
@@ -634,16 +663,19 @@ public class TrainingServiceTests
             };
             var harness = Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.EngineTestFactory.Create();
             using var engine = harness.Engine;
-            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true }] }]);
+            var played = DateTime.UtcNow;
+            harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = item, ItemType = "Movie", TmdbId = 700, Played = true, LastPlayedDate = played, ConfirmedCompletedAtUtc = played }] }]);
             harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<MediaBrowser.Controller.Entities.InternalItemsQuery>())).Returns([new MediaBrowser.Controller.Entities.Movies.Movie { Id = item, Path = "/media/confirmed.mkv", ProviderIds = new() { ["Tmdb"] = "700" } }]);
             harness.FeedbackStore.Setup(store => store.LoadAll()).Returns(() => restored.LoadAll());
             harness.FeedbackStore.Setup(store => store.LoadForUser(user)).Returns(() => restored.LoadForUser(user));
             harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlySet<(int, string)>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlySet<(int, string)> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
-            var update = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("UpdateDiscoveryWatchedStatus", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            harness.FeedbackStore.Setup(store => store.MarkWatchedAsync(user, It.IsAny<IReadOnlyDictionary<(int, string), DateTime>>(), It.IsAny<CancellationToken>())).Returns((Guid id, IReadOnlyDictionary<(int, string), DateTime> titles, CancellationToken token) => restored.MarkWatchedAsync(id, titles, token));
+            var update = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("UpdateDiscoveryWatchedStatus", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Assert.False((bool)update.Invoke(engine, [TestContext.Current.CancellationToken])!);
             harness.FeedbackStore.Verify(store => store.LoadForUser(user), Times.Once);
             harness.FeedbackStore.Verify(store => store.MarkWatchedAsync(user, It.Is<IReadOnlySet<(int, string)>>(titles => titles.Contains(new ValueTuple<int, string>(700, "movie"))), It.IsAny<CancellationToken>()), Times.Once);
             Assert.True(Assert.Single(restored.LoadForUser(user)!.Entries).WasWatched);
+            Assert.Null(Assert.Single(restored.LoadForUser(user)!.Entries).ConfirmedPlaybackAtUtc);
             Assert.Throws<IOException>(() => restored.LoadAll());
         }
         finally
@@ -789,7 +821,9 @@ public class TrainingServiceTests
         {
             UserId = user, ObservationId = chosenObservation, HasStableObservationId = true, IsObserved = true, Label = .85,
             Features = new CandidateFeatures { GenreSimilarity = .7 }, GeneratedAtUtc = now.AddDays(-3),
-            Choice = new RecommendationChoiceEvidence
+            // This replay checks inferred comparison permissions, without assuming a trusted completion event.
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosenObservation, ChosenItemId = chosen, ChosenFeatures = new CandidateFeatures { GenreSimilarity = .7 },
                 AvailableAtUtc = now.AddDays(-5), RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2),
@@ -815,10 +849,11 @@ public class TrainingServiceTests
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
-        var choice = Assert.Single(examples, example => example.Choice is not null).Choice!;
+        Assert.All(examples, example => { Assert.Null(example.Choice); Assert.False(example.HasRecommendationUtilityProof); });
+        var choice = Assert.Single(examples, example => example.FittingOpportunity is not null).FittingOpportunity!;
         Assert.Equal(otherObservation, Assert.Single(choice.Alternatives).ObservationId);
         Assert.DoesNotContain(examples, example => example.IsContrastSample && example.ObservationId == hiddenObservation);
-        Assert.Equal(2, saved.Choice!.Alternatives.Length);
+        Assert.Equal(2, saved.FittingOpportunity!.Alternatives.Length);
         Assert.Equal(now.AddDays(-3), choice.RecommendedAtUtc);
     }
 
@@ -853,7 +888,9 @@ public class TrainingServiceTests
         {
             UserId = user, ObservationId = Key(chosen, 77), Features = new CandidateFeatures { GenreSimilarity = .7 }, Label = .8,
             IsObserved = true, HasStableObservationId = true, GeneratedAtUtc = now.AddDays(-2),
-            Choice = new RecommendationChoiceEvidence
+            // Typed-copy validation also applies to fitting-only legacy comparisons.
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = Key(chosen, 77), ChosenItemId = chosen, ChosenFeatures = new CandidateFeatures { GenreSimilarity = .7 },
                 AvailableAtUtc = now.AddDays(-3), RecommendedAtUtc = now.AddDays(-2), ChosenAtUtc = now.AddDays(-1),
@@ -869,8 +906,9 @@ public class TrainingServiceTests
         service.ChoiceHistory = new RecommendationChoiceHistory();
         var method = typeof(TrainingService).GetMethod("MergeChoiceHistory", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var rows = (List<TrainingExample>)method.Invoke(service, [new List<TrainingExample> { row }, Array.Empty<RecommendationResult>(), new Collection<UserWatchProfile> { profile }, metadata, TestContext.Current.CancellationToken])!;
-        Assert.Equal(!providerKey, rows.Any(example => example.Choice is not null));
-        Assert.Equal(now.AddDays(-2), row.Choice!.RecommendedAtUtc);
+        Assert.All(rows, example => { Assert.Null(example.Choice); Assert.False(example.HasRecommendationUtilityProof); });
+        Assert.Equal(!providerKey, rows.Any(example => example.FittingOpportunity is not null));
+        Assert.Equal(now.AddDays(-2), row.FittingOpportunity!.RecommendedAtUtc);
         Assert.Equal(.7, row.Features.GenreSimilarity);
     }
 
@@ -885,7 +923,9 @@ public class TrainingServiceTests
         {
             UserId = missing, ObservationId = observation, HasStableObservationId = true, IsObserved = true, Label = .85,
             Features = new CandidateFeatures { GenreSimilarity = .7 }, GeneratedAtUtc = now.AddDays(-3),
-            Choice = new RecommendationChoiceEvidence
+            // A missing profile must preserve this inferred fitting capture without granting choice proof.
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = observation, ChosenFeatures = new CandidateFeatures { GenreSimilarity = .7 },
                 AvailableAtUtc = now.AddDays(-4), RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2),
@@ -903,11 +943,12 @@ public class TrainingServiceTests
         Assert.False(service.Train(recording, [new RecommendationResult { UserId = available }], cancellationToken: TestContext.Current.CancellationToken));
         Assert.Equal(0, recording.TrainInvocationCount);
         var recovered = saved.Copy();
-        recovered.Choice = null;
+        recovered.FittingOpportunity = null;
         var replayed = history.Merge([recovered], new HashSet<Guid> { missing, available }, now);
-        var choice = Assert.Single(replayed, row => row.Choice is not null).Choice!;
-        Assert.Equal(saved.Choice!.RecommendedAtUtc, choice.RecommendedAtUtc);
-        Assert.Equal(saved.Choice.ChosenAtUtc, choice.ChosenAtUtc);
+        Assert.All(replayed, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); });
+        var choice = Assert.Single(replayed, row => row.FittingOpportunity is not null).FittingOpportunity!;
+        Assert.Equal(saved.FittingOpportunity!.RecommendedAtUtc, choice.RecommendedAtUtc);
+        Assert.Equal(saved.FittingOpportunity.ChosenAtUtc, choice.ChosenAtUtc);
         Assert.Equal(.7, choice.ChosenFeatures.GenreSimilarity);
     }
 
@@ -971,7 +1012,9 @@ public class TrainingServiceTests
         {
             UserId = user, ObservationId = chosenId, HasStableObservationId = true, IsObserved = true,
             Label = .85, GeneratedAtUtc = now.AddDays(-3), Features = features.Copy(),
-            Choice = new RecommendationChoiceEvidence
+            // Exclusions cannot be bypassed by an inferred comparison or an accessible provider duplicate.
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosenId, ChosenItemId = chosen, ChosenFeatures = features.Copy(), AvailableAtUtc = now.AddDays(-5),
                 RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2),
@@ -1003,7 +1046,8 @@ public class TrainingServiceTests
         var method = typeof(TrainingService).GetMethod("BuildTrainingExamples", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var batch = method.Invoke(service, [new HeuristicScoringStrategy(), Array.Empty<RecommendationResult>(), null, null, metadata, TestContext.Current.CancellationToken, null])!;
         var examples = (IReadOnlyList<TrainingExample>)batch.GetType().GetProperty("Examples")!.GetValue(batch)!;
-        var choice = Assert.Single(examples, row => row.Choice is not null).Choice!;
+        Assert.All(examples, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); });
+        var choice = Assert.Single(examples, row => row.FittingOpportunity is not null).FittingOpportunity!;
         Assert.DoesNotContain(choice.Alternatives, alternative => alternative.ObservationId == excludedId);
         Assert.Contains(choice.Alternatives, alternative => alternative.ObservationId == tvId);
         // A real request for an allowed duplicate is real engagement: its replay
@@ -1011,9 +1055,9 @@ public class TrainingServiceTests
         Assert.DoesNotContain(choice.Alternatives, alternative => alternative.ObservationId == movieId);
         Assert.DoesNotContain(examples, row => row.ObservationId == excludedId);
         Assert.Equal(allowedDuplicate, examples.Any(row => row.IsObserved && row.ObservationId == movieId));
-        Assert.Equal(original.Choice!.RecommendedAtUtc, choice.RecommendedAtUtc);
-        Assert.Equal(original.Choice.ChosenAtUtc, choice.ChosenAtUtc);
-        Assert.Equal(3, original.Choice.Alternatives.Length);
+        Assert.Equal(original.FittingOpportunity!.RecommendedAtUtc, choice.RecommendedAtUtc);
+        Assert.Equal(original.FittingOpportunity.ChosenAtUtc, choice.ChosenAtUtc);
+        Assert.Equal(3, original.FittingOpportunity.Alternatives.Length);
     }
 
     [Theory]
@@ -1117,7 +1161,9 @@ public class TrainingServiceTests
         {
             UserId = user, ObservationId = chosenObservation, HasStableObservationId = true, IsObserved = true,
             Features = features, Label = .85, GeneratedAtUtc = now.AddDays(-3),
-            Choice = new RecommendationChoiceEvidence
+            // Unfinished-series engagement withdraws fitting comparisons even though it proves no completion.
+            HasUnknownOutcomeAge = true,
+            FittingOpportunity = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosenObservation, ChosenItemId = chosen, ChosenFeatures = features.Copy(), AvailableAtUtc = now.AddDays(-10),
                 RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2),
@@ -1147,9 +1193,10 @@ public class TrainingServiceTests
         Assert.True(service.Train(recorder, [previous], libraryItemMetadata: metadata, cancellationToken: TestContext.Current.CancellationToken));
         var examples = recorder.LastReceivedTrainSet!.Concat(recorder.LastReceivedHeldOutSet ?? []).ToArray();
         Assert.DoesNotContain(examples, row => row.IsContrastSample && row.ObservationId == seriesObservation);
-        Assert.Equal(unseenObservation, Assert.Single(Assert.Single(examples, row => row.Choice is not null).Choice!.Alternatives).ObservationId);
+        Assert.All(examples, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); });
+        Assert.Equal(unseenObservation, Assert.Single(Assert.Single(examples, row => row.FittingOpportunity is not null).FittingOpportunity!.Alternatives).ObservationId);
         Assert.DoesNotContain(examples, row => row.ObservationId == seriesObservation);
-        Assert.Equal(2, oldChoice.Choice!.Alternatives.Length);
+        Assert.Equal(2, oldChoice.FittingOpportunity!.Alternatives.Length);
         profile.WatchedItems.RemoveAt(1);
         var controlHistory = new RecommendationChoiceHistory();
         controlHistory.Merge([oldChoice], new HashSet<Guid> { user }, now);
@@ -1157,7 +1204,7 @@ public class TrainingServiceTests
         var control = new RecordingStrategy();
         Assert.True(service.Train(control, [previous], libraryItemMetadata: metadata, cancellationToken: TestContext.Current.CancellationToken));
         var controlRows = control.LastReceivedTrainSet!.Concat(control.LastReceivedHeldOutSet ?? []).ToArray();
-        Assert.Contains(Assert.Single(controlRows, row => row.Choice is not null).Choice!.Alternatives, alternative => alternative.ObservationId == seriesObservation);
+        Assert.Contains(Assert.Single(controlRows, row => row.FittingOpportunity is not null).FittingOpportunity!.Alternatives, alternative => alternative.ObservationId == seriesObservation);
     }
 
     [Fact]
@@ -2276,7 +2323,7 @@ public class TrainingServiceTests
         // the non-incremental baseline on the identical single-batch fixture.
         Assert.Equal(
             baselineStrategy.LastReceivedTrainSet!.Count,
-            incrementalStrategy.LastReceivedTrainSet!.Count);
+            incrementalStrategy.LastReceivedTrainSet.Count);
     }
 
     // ANCHOR: TESTS_END - do not remove, used by replace_in_file to append new tests.

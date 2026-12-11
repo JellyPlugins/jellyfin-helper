@@ -103,12 +103,17 @@ GitHub Pages uses the shipped admin UI with synthetic `docs/mock/mock-data.js` r
 - Recheck requests and coordinate TMDb ID/media type; Seerr decides TV seasons. Enrichment never gates Request.
 - Only confirmed duplicate intent earns feedback from the current user's original snapshot; errors and ownership do not.
 - After successful card removal, fetch fresh delivery-bound reserve cards; never automatically repeat an action.
+- Discovery tab changes must isolate in-flight responses and impression callbacks by source and delivery. Cached cards must not acquire another response's delivery receipt; stale callbacks must not clear the active list or submit impressions for it.
 - Keep unknown/empty metadata distinct, episode/parent provenance separate, and prediction snapshots immutable.
 - Audio/subtitle affinity needs availability and personal playback evidence; saved indexes are not earlier playback events. Historical rows are dated and self-excluded; fitting-only imputation leaves stored snapshots untouched.
 - Franchise IDs need no BoxSets; progression requires real, self-excluded membership.
 - Collection continuation requires every known member to remain resolvable in the scoped population; missing/excluded members keep only that sequence neutral. Genre/alias tags are not narrative evidence.
 - Inactive-model retirement keeps trust assessments and spent acceptance IDs; it never releases withdrawal/recovery restrictions. Ambiguous active Arr mappings withhold orphan verdicts; remote path semantics do not inherit the host's case rules.
 - Schema-only refits require intact discarded-checkpoint and assessment receipts; damaged trust data stays fail-closed. Preserve admission evidence and keep provisional calibration diagnostics separate from acceptance utility.
+- Provisional fixed-mixture refreshes compare the same frozen predictors, calibration rows and reference time at the incumbent's coefficients. Require strict improvement and the existing operational safety gates; do not consume acceptance identities or promote ranking trust. `SchemaUpgradeAdmissionTests` covers adoption, harmful updates, replay, persisted evidence and legacy snapshot compatibility.
+- Learned final-refit checkpoints must retain the weights and bias actually evaluated with fitting-only normalization and imputation. Eligible calibration data may select a checkpoint but must never enter gradient updates; independent acceptance data remains outside training and checkpoint selection. Keep the established bounded behavior when usable calibration is absent.
+- Fit collaborative imputation only from explicit, finite fitting evidence, including known zero support; never use unavailable inputs or validation members as observations. Recompute its genre interaction with the same pinned model prior in training and inference. Operating-policy upgrades preserve reservation digests and skip unchanged inputs without usable calibration.
+- Journal overlays must distinguish pending attempts from committed model diagnostics. Match the selected diagnostic revision to the loaded checkpoint while retaining cumulative identity reservations and recovery restrictions; a serving-policy mismatch must not discard an otherwise valid spent-identity receipt.
 
 ### Running Tests
 
@@ -776,7 +781,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   └── FolderEntry.cs           # Single folder/file entry DTO
 │   ├── Recommendation/              # ML recommendation system
 │   │   ├── Engine/                  # Core recommendation logic
-│   │   │   ├── Engine.cs            # Orchestrator: profiles → candidates → scoring → results
+│   │   │   ├── RecommendationEngine.cs # Orchestrator: profiles → candidates → scoring → results
 │   │   │   ├── TrainingService.cs   # Implicit feedback training pipeline
 │   │   │   ├── Training/            # Training sub-components (refactored from TrainingService)
 │   │   │   │   ├── TrainingDataBuilder.cs      # Builds labeled training examples from watch history
@@ -1602,7 +1607,7 @@ while the editor closes, including after Escape.
 - `ProviderPersonIdentity.cs`
 - `ContentScoring.cs`
 - `DiversityReranker.cs`
-- `Engine.cs`
+- `RecommendationEngine.cs` - Public orchestrator implementing the stable recommendation interfaces; its concrete type, logger and interface contracts are covered by `Services/Recommendation/Engine/EngineInstanceTests.cs` alongside the existing engine pipeline tests. The concrete type and its generic logger category replace `Engine`; external direct consumers must update.
 - `EngineConstants.cs`
 - `PreferenceBuilder.cs`
 - `ReasonResolver.cs`

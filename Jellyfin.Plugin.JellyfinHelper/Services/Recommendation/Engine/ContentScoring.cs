@@ -275,7 +275,7 @@ internal static class ContentScoring
             return 0.0;
         }
 
-        // Parallel-array invariant: all three lists MUST be the same length (populated in the same loop in Engine.GenerateForUser and the training-data builders).
+        // Parallel-array invariant: all three lists MUST be the same length (populated in the same loop in RecommendationEngine.GenerateForUser and the training-data builders).
         ReportParallelArrayMismatch(watchedGenreSets, watchedPeopleSets, watchedStudioSets);
 
         candidateGenres = GenreNormalizer.CanonicalSet(candidateGenres);

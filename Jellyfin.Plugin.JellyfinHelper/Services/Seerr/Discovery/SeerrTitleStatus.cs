@@ -8,6 +8,9 @@ internal readonly record struct SeerrTitleStatus(bool Verified, bool AlreadyRequ
 {
     internal string? ErrorMessage { get; init; }
 
+    /// <summary>Gets an optional display-only TMDb image path from a validated status response.</summary>
+    internal string? PosterPath { get; init; }
+
     internal static SeerrTitleStatus Parse(string json, int tmdbId, string mediaType)
     {
         using var document = JsonDocument.Parse(json);
@@ -20,7 +23,7 @@ internal readonly record struct SeerrTitleStatus(bool Verified, bool AlreadyRequ
 
         if (!root.TryGetProperty("mediaInfo", out var media) || media.ValueKind == JsonValueKind.Null)
         {
-            return new(true, false, false);
+            return new(true, false, false) { PosterPath = ReadPosterPath(root) };
         }
 
         if (media.ValueKind != JsonValueKind.Object || !MatchesId(media, "tmdbId", tmdbId, required: false)
@@ -36,7 +39,34 @@ internal readonly record struct SeerrTitleStatus(bool Verified, bool AlreadyRequ
             return default;
         }
 
-        return new(true, value != SeerrMediaStatus.Blocklisted && (value is 2 or 3 || activeRequest), value is SeerrMediaStatus.PartiallyAvailable or SeerrMediaStatus.Available);
+        return new(true, value != SeerrMediaStatus.Blocklisted && (value is 2 or 3 || activeRequest), value is SeerrMediaStatus.PartiallyAvailable or SeerrMediaStatus.Available) { PosterPath = ReadPosterPath(root) };
+    }
+
+    private static string? ReadPosterPath(JsonElement root)
+    {
+        if (!root.TryGetProperty("posterPath", out var value) || value.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        var path = value.GetString();
+        // Display paths belong to the fixed TMDb CDN, never to provider URLs or credentials.
+        if (path is null || path.Length is < 6 or > 256 || path[0] != '/' || path.Contains("..", StringComparison.Ordinal)
+            || !(path.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        foreach (var character in path.AsSpan(1))
+        {
+            if (!char.IsAsciiLetterOrDigit(character) && character is not ('-' or '_' or '.'))
+            {
+                return null;
+            }
+        }
+
+        return path;
     }
 
     private static bool TryReadActiveRequests(JsonElement media, out bool activeRequest)

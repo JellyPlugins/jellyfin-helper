@@ -25,6 +25,169 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    [Theory]
+    [InlineData(true, 0, 0, true)]
+    [InlineData(true, 1, 1, true)]
+    [InlineData(true, 0, 1, true)]
+    [InlineData(true, 1, 0, true)]
+    [InlineData(true, 1, 1, false)]
+    [InlineData(false, 0, 0, true)]
+    [InlineData(false, 1, 1, true)]
+    [InlineData(false, 0, 1, true)]
+    [InlineData(false, 1, 0, true)]
+    [InlineData(false, 1, 1, false)]
+    public void ServingSnapshotPinsEachActiveComponentsActualPreprocessingPolicyWithoutChangingScores(bool accepted, int learnedPolicy, int neuralPolicy, bool active)
+    {
+        var learnedParameters = new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters();
+        learnedParameters.ModelInputPolicyVersion = learnedPolicy;
+        learnedParameters.Weights = new double[CandidateFeatures.FeatureCount];
+        learnedParameters.Bias = 0;
+        learnedParameters.Weights[16] = .8;
+        learnedParameters.ImputationMeans = new double[CandidateFeatures.FeatureCount];
+        learnedParameters.ImputationMeans[16] = .7;
+        var learned = LearnedScoringStrategy.FromAcceptedParameters(learnedParameters);
+        using var seed = new NeuralScoringStrategy();
+        var neuralParameters = seed.CaptureTrainingCheckpoint();
+        neuralParameters.ModelInputPolicyVersion = neuralPolicy;
+        neuralParameters.TrainingGeneration = 1;
+        using var neural = NeuralScoringStrategy.FromParameters(neuralParameters)!;
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), neural, blendBounds: new(0, .75, 1), ownsNeural: false);
+        ConfigurePolicyServing(ensemble, learned, neural, accepted, active);
+
+        var features = new CandidateFeatures { FeatureDerivationVersion = accepted ? 4 : 0, IsExternalCandidate = true, PopularityScore = .9, HasPopularityMetadata = true, GenreSimilarity = .6 };
+        Assert.Equal(.8 * (learnedPolicy == 0 ? .9 : .7), learned.Score(features));
+        var snapshot = ensemble.CaptureServingSnapshot();
+        var score = ensemble.Score(features);
+        Assert.Equal(score, snapshot.Strategy.Score(features));
+        AssertCapturedPolicy(snapshot, features, accepted, active, learnedPolicy, neuralPolicy);
+        learnedParameters.ModelInputPolicyVersion = 1 - learnedPolicy;
+        neuralParameters.ModelInputPolicyVersion = 1 - neuralPolicy;
+        ensemble.Reconfigure(0, 0, 1);
+        ensemble.Dispose();
+        Assert.Equal(score, snapshot.Strategy.Score(features));
+        AssertCapturedPolicy(snapshot, features, accepted, active, learnedPolicy, neuralPolicy);
+    }
+
+    private static void ConfigurePolicyServing(EnsembleScoringStrategy ensemble, LearnedScoringStrategy learned, NeuralScoringStrategy neural, bool accepted, bool active)
+    {
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        if (accepted)
+        {
+            var prediction = new AcceptedPrediction(ensemble.HeuristicStrategy, learned.CapturePredictionSnapshot(), neural.CapturePredictionSnapshot(4), new AdmissionMixture(.4, .2), .3, 4);
+            typeof(EnsembleScoringStrategy).GetField("_acceptedPrediction", flags)!.SetValue(ensemble, prediction);
+            if (!active) ensemble.Reconfigure(0, 0, 1);
+        }
+        else
+        {
+            typeof(EnsembleScoringStrategy).GetField("_alpha", flags)!.SetValue(ensemble, active ? .6 : 0);
+            typeof(EnsembleScoringStrategy).GetField("_neuralBeta", flags)!.SetValue(ensemble, .25);
+        }
+    }
+
+    private static int? ReadCapturedPolicy(object owner, string property)
+    {
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        var member = owner.GetType().GetProperty(property, flags);
+        Assert.NotNull(member);
+        return (int?)member.GetValue(owner);
+    }
+
+    private static void AssertCapturedPolicy(EnsembleScoringStrategy.ServingSnapshot snapshot, CandidateFeatures features, bool accepted, bool active, int learnedPolicy, int neuralPolicy)
+    {
+        var expectedDerivation = accepted ? 4 : 0;
+        Assert.Equal(active ? (int?)learnedPolicy : null, ReadCapturedPolicy(snapshot, "LearnedModelInputPolicyVersion"));
+        Assert.Equal(active ? (int?)neuralPolicy : null, ReadCapturedPolicy(snapshot, "NeuralModelInputPolicyVersion"));
+        Assert.Equal(active ? (int?)expectedDerivation : null, snapshot.ModelFeatureDerivationVersion);
+        Assert.Equal(active ? (int?)CandidateFeatures.FeatureCount : null, snapshot.InputFeatureCount);
+        Assert.Equal(snapshot.ModelFeatureDerivationVersion, snapshot.LearnedFeatureDerivationVersion);
+        Assert.Equal(snapshot.ModelFeatureDerivationVersion, snapshot.NeuralFeatureDerivationVersion);
+        Assert.Equal(snapshot.InputFeatureCount, snapshot.LearnedInputFeatureCount);
+        Assert.Equal(snapshot.InputFeatureCount, snapshot.NeuralInputFeatureCount);
+        Assert.Equal(active, snapshot.LearnedParticipatesIn(features.FeatureDerivationVersion, 16));
+        Assert.Equal(active, snapshot.NeuralParticipatesIn(features.FeatureDerivationVersion, 16));
+        Assert.False(snapshot.LearnedParticipatesIn(accepted ? 0 : 4, 16));
+        Assert.False(snapshot.NeuralParticipatesIn(accepted ? 0 : 4, 16));
+        Assert.False(snapshot.LearnedParticipatesIn(features.FeatureDerivationVersion, -1));
+        Assert.False(snapshot.NeuralParticipatesIn(features.FeatureDerivationVersion, CandidateFeatures.FeatureCount));
+        Assert.Equal(ReadCapturedPolicy(snapshot, "LearnedModelInputPolicyVersion"), ReadCapturedPolicy(snapshot.Strategy, "LearnedModelInputPolicyVersion"));
+        Assert.Equal(ReadCapturedPolicy(snapshot, "NeuralModelInputPolicyVersion"), ReadCapturedPolicy(snapshot.Strategy, "NeuralModelInputPolicyVersion"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ServingSnapshotReportsOnlyThePresentPositiveShareComponentsPolicy(bool neuralOnly)
+    {
+        var learned = new LearnedScoringStrategy();
+        using var neural = new NeuralScoringStrategy();
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), blendBounds: new(0, .75, 1));
+        var parameters = neural.CaptureTrainingCheckpoint();
+        parameters.ModelInputPolicyVersion = 1;
+        var prediction = new AcceptedPrediction(ensemble.HeuristicStrategy, learned.CapturePredictionSnapshot(), neuralOnly ? new NeuralScoringStrategy.PredictionSnapshot(parameters, 4) : null,
+            neuralOnly ? new AdmissionMixture(0, .2) : new AdmissionMixture(.4, 0), .3, 4);
+        typeof(EnsembleScoringStrategy).GetField("_acceptedPrediction", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(ensemble, prediction);
+        var snapshot = ensemble.CaptureServingSnapshot();
+        Assert.Equal(neuralOnly ? null : (int?)0, snapshot.LearnedModelInputPolicyVersion);
+        Assert.Equal(neuralOnly ? (int?)1 : null, snapshot.NeuralModelInputPolicyVersion);
+        Assert.Equal(4, snapshot.ModelFeatureDerivationVersion);
+        Assert.Equal(CandidateFeatures.FeatureCount, snapshot.InputFeatureCount);
+        Assert.Equal(!neuralOnly, snapshot.LearnedParticipatesIn(4, 16));
+        Assert.Equal(neuralOnly, snapshot.NeuralParticipatesIn(4, 16));
+        var features = new CandidateFeatures { FeatureDerivationVersion = 4, GenreSimilarity = .6 };
+        Assert.Equal(ensemble.Score(features), snapshot.Strategy.Score(features));
+        features.FeatureDerivationVersion = 0;
+        Assert.Equal(ensemble.Score(features), snapshot.Strategy.Score(features));
+        Assert.Equal(new HeuristicScoringStrategy(1).Score(features), snapshot.Strategy.Score(features));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    public void ServingSnapshotExcludesMismatchedNeuralPriorFromCapturedFeatureParticipation(int neuralDerivation)
+    {
+        var learned = new LearnedScoringStrategy();
+        using var neural = new NeuralScoringStrategy();
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(1), blendBounds: new(0, .75, 1));
+        var parameters = neural.CaptureTrainingCheckpoint();
+        parameters.ModelInputPolicyVersion = 1;
+        var prediction = new AcceptedPrediction(ensemble.HeuristicStrategy, learned.CapturePredictionSnapshot(), new NeuralScoringStrategy.PredictionSnapshot(parameters, neuralDerivation), new AdmissionMixture(.4, .2), .3, 4);
+        typeof(EnsembleScoringStrategy).GetField("_acceptedPrediction", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(ensemble, prediction);
+        var snapshot = ensemble.CaptureServingSnapshot();
+        var scorer = Assert.IsType<EnsembleScoringStrategy.ServingScorer>(snapshot.Strategy);
+        Assert.Equal(4, snapshot.ModelFeatureDerivationVersion);
+        Assert.Equal(4, scorer.ModelFeatureDerivationVersion);
+        Assert.Equal(0, snapshot.LearnedModelInputPolicyVersion);
+        Assert.Equal(neuralDerivation == 4 ? (int?)1 : null, snapshot.NeuralModelInputPolicyVersion);
+        Assert.Equal(neuralDerivation == 4 ? (int?)4 : null, snapshot.NeuralFeatureDerivationVersion);
+        Assert.Equal(neuralDerivation == 4 ? (int?)CandidateFeatures.FeatureCount : null, snapshot.NeuralInputFeatureCount);
+        Assert.True(snapshot.LearnedParticipatesIn(4, 16));
+        Assert.Equal(neuralDerivation == 4, snapshot.NeuralParticipatesIn(4, 16));
+        Assert.False(scorer.LearnedParticipatesIn(0, 16));
+        Assert.False(scorer.NeuralParticipatesIn(0, 16));
+        var features = new CandidateFeatures { FeatureDerivationVersion = 4, GenreSimilarity = .6 };
+        var score = ensemble.Score(features);
+        Assert.Equal(score, snapshot.Strategy.Score(features));
+        ensemble.Reconfigure(0, 0, 1);
+        ensemble.Dispose();
+        Assert.Equal(score, snapshot.Strategy.Score(features));
+        Assert.Equal(neuralDerivation == 4, snapshot.NeuralParticipatesIn(4, 16));
+    }
+
+    [Fact]
+    public void HeuristicOnlyServingSnapshotCannotClaimAnyModelFeatureParticipation()
+    {
+        using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(1), blendBounds: new(0, .75, 1));
+        var snapshot = ensemble.CaptureServingSnapshot();
+        Assert.Null(snapshot.ModelFeatureDerivationVersion);
+        Assert.Null(snapshot.InputFeatureCount);
+        Assert.Null(snapshot.LearnedFeatureDerivationVersion);
+        Assert.Null(snapshot.NeuralFeatureDerivationVersion);
+        Assert.Null(snapshot.LearnedInputFeatureCount);
+        Assert.Null(snapshot.NeuralInputFeatureCount);
+        Assert.False(snapshot.LearnedParticipatesIn(4, 16));
+        Assert.False(snapshot.NeuralParticipatesIn(0, 16));
+    }
+
     [Fact]
     public void NonlinearCandidatePromotesCompleteVersionAndRestartsWithTheSameScores()
     {
@@ -59,14 +222,14 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var badFit = Examples(600, 24);
         foreach (var row in badFit) row.Label = .85 - row.Label;
         Assert.True(ensemble.TrainValidated(badFit, Examples(400, 25), true, TestContext.Current.CancellationToken));
-        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.False(ensemble.LastAdmission.Accepted);
         Assert.Equal(before, probes.Select(ensemble.Score).ToArray());
         Assert.Equal(beforeFile, File.ReadAllBytes(path));
 
         var homogeneous = Examples(400, 26);
         foreach (var row in homogeneous) row.Label = .85;
         Assert.True(ensemble.TrainValidated(Examples(600, 27), homogeneous, true, TestContext.Current.CancellationToken));
-        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.False(ensemble.LastAdmission.Accepted);
         Assert.Equal(before, probes.Select(ensemble.Score).ToArray());
         Assert.Equal(beforeFile, File.ReadAllBytes(path));
     }
@@ -82,7 +245,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var path = AcceptedModelStore.GetBundlePath(Path.Join(_directory, "replay-state.json"))!;
         var before = File.ReadAllBytes(path);
         Assert.False(ensemble.TrainValidated(fit, holdout, true, TestContext.Current.CancellationToken));
-        Assert.False(ensemble.LastAdmission!.Accepted);
+        Assert.False(ensemble.LastAdmission.Accepted);
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
@@ -273,8 +436,10 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.Equal(0, ensemble.GetDiagnosticsSnapshot().NeuralShare);
     }
 
-    [Fact]
-    public void UsefulHistoricalNeuralRestoresItsExactParametersOnlyWithFreshIncrementalEvidence()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UsefulHistoricalNeuralRestoresItsExactParametersOnlyWithFreshIncrementalEvidence(bool retiredAfterFitting)
     {
         var statePath = Path.Join(_directory, "useful-neural-history-state.json");
         var store = new AcceptedModelStore(statePath);
@@ -286,6 +451,16 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
 
         var older = store.Read()!;
         Assert.True(store.Commit(LinearBundle(inverted: true, revision: 2, DateTime.UtcNow.AddSeconds(1))));
+        if (retiredAfterFitting)
+        {
+            var assessmentPath = statePath + ".assessment.json";
+            var assessment = EnsembleScoringStrategy.ReadAssessment(assessmentPath, false)!;
+            assessment.ModelRetired = true;
+            assessment.RetiredAtUtc = older.TrainedAtUtc.AddTicks(1);
+            assessment.AcceptedModelRevision = 0;
+            File.WriteAllText(assessmentPath, System.Text.Json.JsonSerializer.Serialize(assessment));
+        }
+
         using var ensemble = Create("useful-neural-history");
         Assert.True(ensemble.TrainValidated(Examples(600, 243), Examples(400, 244), false, TestContext.Current.CancellationToken));
         Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
@@ -293,7 +468,11 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.True(restored.Utility!.LowerNeuralImprovement > 0);
         Assert.Equal(older.Neural!.WeightsIH, restored.Neural!.WeightsIH);
         Assert.Equal(older.TrainedAtUtc, restored.TrainedAtUtc);
+        Assert.True(restored.PublishedAtUtc > older.TrainedAtUtc);
         Assert.True(ensemble.GetDiagnosticsSnapshot().NeuralShare > 0);
+        using var restarted = Create("useful-neural-history");
+        Assert.Equal(restored.Revision, restarted.GetDiagnosticsSnapshot().ModelRevision);
+        Assert.True(restarted.GetDiagnosticsSnapshot().NeuralShare > 0);
     }
 
     [Fact]
@@ -634,7 +813,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.Empty(ensemble.GetAcceptedObservationIds()!);
         ensemble.SetSharedPredictionProvider(() => null);
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
-        Assert.True(ensemble.LastAdmission!.Accepted);
+        Assert.True(ensemble.LastAdmission.Accepted);
     }
 
     [Fact]
@@ -721,6 +900,84 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.True(restarted.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
         Assert.Equal(0, restarted.GetDiagnosticsSnapshot().EffectiveAlpha);
         Assert.False(File.Exists(AcceptedModelStore.GetBundlePath(Path.Join(_directory, "reservation-journal-failure-state.json"))));
+    }
+
+    [Fact]
+    public void FailedReservationJournalCannotAuthorizeTheSameIdsForAnotherEvaluator()
+    {
+        using var ensemble = Create("sticky-reservation");
+        var path = Path.Join(_directory, "sticky-reservation-state.json.assessment.json");
+        Directory.CreateDirectory(path);
+        var ids = Examples(20, 622).Select(row => row.ObservationId).ToArray();
+        var cycle = new HashSet<Guid>();
+        var reserve = typeof(EnsembleScoringStrategy).GetMethod("ReserveAcceptanceEvidence", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        object[] args = [ids, ensemble.CaptureEvaluationConfiguration(), cycle, new string('A', 64)];
+        Assert.Equal("CheckpointCommitFailed", reserve.Invoke(ensemble, args));
+        Assert.Equal("CheckpointCommitFailed", reserve.Invoke(ensemble, args));
+        Assert.True(new AcceptedModelStore(Path.Join(_directory, "sticky-reservation-state.json")).ReadSpentAcceptanceIds(null, true).IsSupersetOf(ids));
+        Assert.Empty(cycle);
+    }
+
+    [Fact]
+    public void FailedReservationJournalCannotWithdrawAnAcceptedIncumbentOrRestoreItsArchive()
+    {
+        const string scope = "failed-reservation-incumbent";
+        var statePath = Path.Join(_directory, scope + "-state.json");
+        var store = new AcceptedModelStore(statePath);
+        Assert.True(store.Commit(LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2))));
+        Assert.True(store.Commit(LinearBundle(true, 2, DateTime.UtcNow.AddHours(-1))));
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var before = File.ReadAllBytes(bundlePath);
+        var archivePath = bundlePath + ".history.0.json";
+        var archive = File.ReadAllBytes(archivePath);
+        using var ensemble = Create(scope);
+        var holdout = Examples(400, 954);
+        var fitting = Examples(200, 953);
+        foreach (var row in fitting.Concat(holdout)) row.Features.CombinedCriticScore = row.Label;
+        var assessmentPath = statePath + ".assessment.json";
+        ensemble.SetSharedPredictionProvider(() =>
+        {
+            File.Delete(assessmentPath);
+            Directory.CreateDirectory(assessmentPath);
+            return null;
+        });
+        Assert.True(ensemble.TrainValidated(fitting, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal("CheckpointCommitFailed", ensemble.LastAdmission!.Reason);
+        Assert.Null(ensemble.LastAdmission.Utility.CandidateLoss);
+        Assert.Equal(before, File.ReadAllBytes(bundlePath));
+        Assert.Equal(archive, File.ReadAllBytes(archivePath));
+        Assert.False(store.Read()!.Retired);
+        Assert.NotEmpty(ensemble.GetAcceptedObservationIds()!);
+    }
+
+    [Fact]
+    public void UnknownAgeCalibrationPrefixCannotConsumeTheDatedCalibrationBlock()
+    {
+        using var ensemble = Create("eligible-calibration-block");
+        var user = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        TrainingExample Row(Guid id, bool unknown) => new()
+        {
+            UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
+            HasUnknownOutcomeAge = unknown, GeneratedAtUtc = now.AddDays(-1), Label = .85,
+            Features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, CombinedCriticScore = .8 }
+        };
+        var unknown = Enumerable.Range(1, 100000).Select(index => new Guid(index * 10, 0, 0, new byte[8]))
+            .Where(id => (SHA256.HashData(id.ToByteArray())[0] & 1) == 0).Take(4200).Select(id => Row(id, true)).ToArray();
+        var dated = Enumerable.Range(200000, 1000).Select(index => new Guid(index * 10, 0, 0, new byte[8]))
+            .Where(id => (SHA256.HashData(id.ToByteArray())[0] & 1) == 0).Take(60).Select(id => Row(id, false)).ToArray();
+        Assert.All(unknown.Concat(dated), row => Assert.True(row.IsPermanentHoldout));
+        var fitting = Examples(520, 944);
+        foreach (var row in fitting)
+        {
+            row.Label = .85;
+            row.Features.FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+            row.Features.CombinedCriticScore = .8;
+        }
+        Assert.True(ensemble.TrainValidated(fitting, unknown.Concat(dated).ToArray(), false, TestContext.Current.CancellationToken));
+        Assert.Equal("Provisional", ensemble.GetDiagnosticsSnapshot().ValidationLevel);
+        Assert.Equal(dated.Length, ensemble.LastAdmission!.ProvisionalServing!.SelectedCalibration.Titles);
+        Assert.Empty(ensemble.GetAcceptedObservationIds()!);
     }
 
     [Theory]
@@ -1116,7 +1373,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!));
         ensemble.SetSharedPredictionProvider(() => null);
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
-        Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
+        Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission.Reason);
     }
 
     [Theory]
@@ -1170,7 +1427,7 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var fit = Examples(600, 361);
         var holdout = Examples(200, 362);
         foreach (var row in fit.Concat(holdout)) row.Features.CombinedCriticScore = row.Label;
-        if (operation != "promotion") foreach (var row in fit) row.Label = .85 - row.Label;
+        InvertFittingLabelsForWithdrawal(operation, fit);
         var before = store.Read()?.Revision ?? 0;
         ensemble.SetSharedPredictionProvider(() => { ensemble.Dispose(); return null; });
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
@@ -1212,9 +1469,10 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         personal.InitializeOperatingPrior(global.GetOperatingPrior()!);
         var fit = Examples(200, 503);
         var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var context = typeof(EnsembleScoringStrategy).GetMethod("PrepareChallengers", flags)!.Invoke(personal, [fit, null, DateTime.UtcNow])!;
+        var referenceTime = DateTime.UtcNow;
+        var context = typeof(EnsembleScoringStrategy).GetMethod("PrepareChallengers", flags)!.Invoke(personal, [fit, null, referenceTime])!;
         if (replaceProviderAfterPreparation) personal.SetSharedPredictionProvider(global.GetAcceptedNeuralPrediction);
-        var candidates = typeof(EnsembleScoringStrategy).GetMethod("CaptureFittedCandidates", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [context, fit, Array.Empty<TrainingExample>(), TestContext.Current.CancellationToken])!;
+        var candidates = typeof(EnsembleScoringStrategy).GetMethod("CaptureFittedCandidates", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [context, fit, Array.Empty<TrainingExample>(), referenceTime, TestContext.Current.CancellationToken])!;
         Assert.Null(candidates.GetType().GetProperty("Neural")!.GetValue(candidates));
         Assert.Equal(1, pinnedCalls);
     }
@@ -1310,13 +1568,28 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
     [InlineData("withdrawal")]
     [InlineData("legacy-withdrawal")]
     [InlineData("history")]
-    public void PublicationSpendsOnlyTheAcceptanceIdentitiesActuallyExamined(string operation)
+    [InlineData("history", true)]
+    [InlineData("promotion", true)]
+    public void PublicationSpendsOnlyTheAcceptanceIdentitiesActuallyExamined(string operation, bool domainLossEvidence = false)
     {
         var scope = "examined-identities-" + operation;
         var statePath = Path.Join(_directory, scope + "-state.json");
         var store = new AcceptedModelStore(statePath);
-        if (operation == "history") Assert.True(store.Commit(LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2))));
-        if (operation is "withdrawal" or "history") Assert.True(store.Commit(LinearBundle(true, 2, DateTime.UtcNow.AddHours(-1))));
+        var derivationVersion = operation == "legacy-withdrawal" ? 0 : CandidateFeatures.CurrentFeatureDerivationVersion;
+        if (operation == "history")
+        {
+            var historical = LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2));
+            historical.FeatureDerivationVersion = derivationVersion;
+            Assert.True(store.Commit(historical));
+        }
+
+        if (operation is "withdrawal" or "history")
+        {
+            var incumbent = LinearBundle(true, 2, DateTime.UtcNow.AddHours(-1));
+            incumbent.FeatureDerivationVersion = derivationVersion;
+            Assert.True(store.Commit(incumbent));
+        }
+
         if (operation == "legacy-withdrawal")
         {
             var legacy = LinearBundle(true, 1, DateTime.UtcNow);
@@ -1331,15 +1604,22 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         foreach (var row in fit.Concat(holdout))
         {
             row.UserId = mixedUser;
+            row.Features.FeatureDerivationVersion = derivationVersion;
             row.Features.CombinedCriticScore = row.Label;
         }
 
-        if (operation != "promotion") foreach (var row in fit) row.Label = .85 - row.Label;
+        InvertFittingLabelsForWithdrawal(operation, fit);
         var excluded = Examples(100, 553);
         foreach (var row in excluded)
         {
             row.UserId = excludedUser;
+            row.Features.FeatureDerivationVersion = derivationVersion;
             row.Label = .85;
+            if (domainLossEvidence)
+            {
+                row.Features.CombinedCriticScore = .85;
+                row.PredictionOrigin = PredictionOrigin.SeerrPersonal;
+            }
         }
 
         using var ensemble = Create(scope);
@@ -1352,7 +1632,9 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
             _ => "IncumbentWithdrawnOnNewEvidence"
         };
         Assert.Equal(expectedReason, ensemble.LastAdmission!.Reason);
-        var examined = holdout.Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) != 0).Select(row => row.ObservationId).ToArray();
+        var examined = holdout.Concat(domainLossEvidence ? excluded : []).Where(row => (SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1) != 0).Select(row => row.ObservationId).ToArray();
+        Assert.Equal(examined.Order(), ensemble.LastAdmission.ExaminedObservationIds.Order());
+        Assert.Equal(derivationVersion, ensemble.LastAdmission.FeatureDerivationVersion);
         if (operation == "legacy-withdrawal")
         {
             var journal = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(statePath + ".assessment.json"))!.AsObject();
@@ -1366,7 +1648,22 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
 
         var spent = ensemble.GetAcceptedObservationIds()!;
         Assert.All(examined, id => Assert.Contains(id, spent));
-        Assert.Empty(excluded.Select(row => row.ObservationId).Intersect(spent));
+        if (!domainLossEvidence) Assert.Empty(excluded.Select(row => row.ObservationId).Intersect(spent));
+        var assessment = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.Equal(ensemble.LastAdmission, assessment.Decision);
+        using var restarted = Create(scope);
+        Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+    }
+
+    private static void InvertFittingLabelsForWithdrawal(string operation, TrainingExample[] fit)
+    {
+        if (operation != "promotion")
+        {
+            foreach (var row in fit)
+            {
+                row.Label = .85 - row.Label;
+            }
+        }
     }
 
     [Fact]
@@ -1647,15 +1944,29 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
     [Theory]
     [InlineData(20)]
     [InlineData(1000)]
-    public void HistoricalModelIsRestoredOnlyAfterFreshIndependentEvidenceAndKeepsOldTrainingDate(int spentTitles)
+    [InlineData(20, "revision")]
+    [InlineData(20, "legacy")]
+    public void HistoricalModelIsRestoredOnlyAfterFreshIndependentEvidenceAndKeepsOldTrainingDate(int spentTitles, string? rollbackRetirement = null)
     {
         var statePath = Path.Join(_directory, "history-state.json");
         var store = new AcceptedModelStore(statePath);
-        var older = LinearBundle(inverted: false, revision: 1, DateTime.UtcNow.AddHours(-2));
+        var older = LinearBundle(inverted: false, revision: rollbackRetirement is null ? 1 : 40, rollbackRetirement is null ? DateTime.UtcNow.AddHours(-2) : DateTime.UtcNow.AddDays(2));
         var newer = LinearBundle(inverted: true, revision: 2, DateTime.UtcNow.AddHours(-1));
         newer.AcceptanceObservationIds = Enumerable.Range(1, spentTitles).Select(value => new Guid(value, 12, 0, new byte[8])).ToArray();
         Assert.True(store.Commit(older));
+        var oldBytes = File.ReadAllBytes(AcceptedModelStore.GetBundlePath(statePath)!);
         Assert.True(store.Commit(newer));
+        if (rollbackRetirement is not null)
+        {
+            File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath) + ".history.1.json", System.Text.Json.JsonSerializer.Serialize(LinearBundle(true, 60, DateTime.UtcNow.AddDays(3))));
+            File.WriteAllText(statePath + ".assessment.json", System.Text.Json.JsonSerializer.Serialize(new ModelTrainingAssessment
+            {
+                ModelRetired = true, RetiredAtUtc = DateTime.UtcNow.AddDays(4),
+                RetiredThroughModelRevision = rollbackRetirement == "revision" ? 60 : null,
+                HighestSeenAcceptedModelRevision = 2, IndependentAdmissionEnabled = true, AcceptanceLedgerRequired = true
+            }));
+        }
+
         using var ensemble = Create("history");
         var fit = Examples(600, 71);
         var holdout = Examples(400, 72);
@@ -1668,11 +1979,68 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
         Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
         var restored = store.Read()!;
-        Assert.Equal(3, restored.Revision);
+        Assert.Equal(rollbackRetirement is null ? 3 : 61, restored.Revision);
+        Assert.Equal(older.Revision, restored.RestoredFromRevision);
         Assert.Equal(older.TrainedAtUtc, restored.TrainedAtUtc);
         Assert.Equal(older.Learned.Weights, restored.Learned.Weights);
         Assert.True(restored.Utility!.LowerIncumbentImprovement > 0);
         Assert.True(store.ReadSpentAcceptanceIds(restored).Count > spentTitles);
+        Assert.Equal(restored.AcceptanceObservationIds.Order(), ensemble.LastAdmission.ExaminedObservationIds.Order());
+        using (var restarted = Create("history"))
+        {
+            Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+            Assert.True(restarted.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+            Assert.Equal(older.TrainedAtUtc, store.Read()!.TrainedAtUtc);
+        }
+
+        if (rollbackRetirement is not null)
+        {
+            Assert.True(restored.PublishedAtUtc < restored.TrainedAtUtc);
+            Assert.Equal(60, EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!.RetiredThroughModelRevision);
+            File.WriteAllBytes(AcceptedModelStore.GetBundlePath(statePath)!, oldBytes);
+            using var copiedBack = Create("history");
+            Assert.Equal(0, copiedBack.GetDiagnosticsSnapshot().EffectiveAlpha);
+        }
+    }
+
+    [Fact]
+    public void FreshHistoricalApprovalClearsLegacySuppressionButKeepsSpentWithdrawalEvidence()
+    {
+        var statePath = Path.Join(_directory, "suppressed-history-state.json");
+        var legacy = LinearBundle(true, 1, DateTime.UtcNow.AddHours(-1));
+        File.WriteAllText(Path.Join(_directory, "suppressed-history-ml.json"), System.Text.Json.JsonSerializer.Serialize(legacy.Learned));
+        File.WriteAllText(statePath, System.Text.Json.JsonSerializer.Serialize(legacy.State));
+        using var ensemble = Create("suppressed-history");
+        var fit = Examples(600, 351);
+        var holdout = Examples(200, 352);
+        foreach (var row in fit)
+        {
+            row.Features.CombinedCriticScore = row.Label;
+            row.Label = .85 - row.Label;
+        }
+
+        foreach (var row in holdout) row.Features.CombinedCriticScore = row.Label;
+        Assert.True(ensemble.TrainValidated(fit, holdout, false, TestContext.Current.CancellationToken));
+        Assert.Equal("LegacyModelWithdrawnOnNewEvidence", ensemble.LastAdmission!.Reason);
+        var suppressed = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.True(suppressed.LegacyModelSuppressed);
+        var store = new AcceptedModelStore(statePath);
+        var historical = LinearBundle(false, 1, DateTime.UtcNow.AddHours(-2));
+        File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath) + ".history.0.json", System.Text.Json.JsonSerializer.Serialize(historical));
+        var fresh = Examples(400, 354);
+        foreach (var row in fresh) row.Features.CombinedCriticScore = row.Label;
+        Assert.True(ensemble.TrainValidated(fit, fresh, false, TestContext.Current.CancellationToken));
+        Assert.Equal("HistoricalModelRestoredOnNewEvidence", ensemble.LastAdmission!.Reason);
+        var restored = store.Read()!;
+        var assessment = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.False(assessment.LegacyModelSuppressed);
+        Assert.Empty(assessment.LegacyWithdrawalObservationIds);
+        Assert.Null(assessment.LegacyWithdrawalUtility);
+        Assert.True(store.ReadSpentAcceptanceIds(restored).IsSupersetOf(suppressed.LegacyWithdrawalObservationIds));
+        using var restarted = Create("suppressed-history");
+        Assert.Equal(ensemble.LastAdmission, restarted.LastAdmission);
+        Assert.True(restarted.GetDiagnosticsSnapshot().EffectiveAlpha > 0);
+        Assert.Equal(ensemble.Score(fresh[0].Features), restarted.Score(fresh[0].Features));
     }
 
     [Theory]
@@ -2010,7 +2378,10 @@ public sealed class ValidatedEnsembleLifecycleTests : IDisposable
         var row = new TrainingExample
         {
             UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
-            Features = features, GeneratedAtUtc = now.AddDays(-3), Label = positive ? .85 : 0
+            Features = features, GeneratedAtUtc = now.AddDays(-3), Label = positive ? .85 : 0,
+            PredictionAtUtc = now.AddDays(-3), OutcomeAtUtc = now.AddDays(-2),
+            CompletionProofVersion = positive ? 1 : 0,
+            HasRecommendationUtilityProof = positive, ChoiceProofVersion = positive ? 1 : 0
         };
         if (positive)
         {

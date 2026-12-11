@@ -7,6 +7,9 @@ var _recsListReqId = 0;
 var _recsResults = null;
 var _recsTimestamp = null;
 var _seerrServicesCache = null;
+var _discoveryPagesComplete = false;
+var _adminDiscoveryViewGeneration = 0;
+var _adminDiscoveryRoots = new WeakSet();
 
 function initRecommendationsTab() {
     // If browser-cache already has results (e.g. from a previous tab visit), render directly without triggering another API call.
@@ -267,6 +270,31 @@ function ensembleStatusSummary(data) {
         + escHtml(T('recsEnsembleStatus', 'Status')) + ' <span class="recs-ensemble-trend">' + status + '</span>';
 }
 
+function ensembleCalibrationSummaryHtml(data) {
+    var fields = [
+        ['ProvisionalIncumbentCalibrationLoss', 'recsCalibrationPrevious', 'Previous model'],
+        ['ProvisionalAttemptedCalibrationLoss', 'recsCalibrationJoint', 'New parameters and mixture'],
+        ['ProvisionalFrozenMixtureCalibrationLoss', 'recsCalibrationFixed', 'New parameters, previous mixture'],
+        ['ProvisionalCalibrationLoss', 'recsCalibrationSelected', 'Selected model']
+    ];
+    var values = [];
+    for (var field of fields) {
+        var loss = data[field[0]];
+        if (Number.isFinite(loss) && loss >= 0) {
+            values.push(escHtml(T(field[1], field[2])) + ': ' + escHtml(loss.toPrecision(6)));
+        }
+    }
+    if (!values.length) return '';
+    var html = '<div class="recs-ensemble-line recs-ensemble-calibration">'
+        + escHtml(T('recsCalibrationHeading', 'Calibration MSE — lower is better; not independent ranking evidence'))
+        + ': ' + values.join(' · ') + '</div>';
+    if (typeof data.AdmissionReason === 'string' && data.AdmissionReason) {
+        html += '<div class="recs-ensemble-line">' + escHtml(T('recsCalibrationDecision', 'Training decision'))
+            + ': ' + escHtml(data.AdmissionReason.slice(0, 128)) + '</div>';
+    }
+    return html;
+}
+
 function renderEnsembleDiagnostics(host, data) {
     host.removeAttribute('aria-busy');
     if (!data || data.Available === false) {
@@ -288,7 +316,7 @@ function renderEnsembleDiagnostics(host, data) {
     }
     host.innerHTML =
         '<div class="recs-ensemble-line recs-ensemble-blend" title="' + escAttr(details) + '"><span class="recs-ensemble-label">' + label + '</span> ' + composition + '</div>' +
-        '<div class="recs-ensemble-line recs-ensemble-status">' + summary + '</div>';
+        '<div class="recs-ensemble-line recs-ensemble-status">' + summary + '</div>' + ensembleCalibrationSummaryHtml(data);
 }
 
 function renderUserRecommendations(index) {
@@ -504,7 +532,8 @@ function loadDiscoveryForUser(index) {
     }
 
     // If we have the global response cached and it's still fresh, extract user data without another API call
-    if (_discoveryAllUsersCache !== undefined && cacheAge < _discoveryCacheTtlMs) {
+    if (_discoveryAllUsersCache !== undefined && cacheAge < _discoveryCacheTtlMs
+        && (_discoveryPagesComplete || findUserDiscovery(_discoveryAllUsersCache, result.UserId))) {
         result._cachedDiscovery = findUserDiscovery(_discoveryAllUsersCache, result.UserId);
         renderDiscoveryCards(grid, countSpan, result._cachedDiscovery);
         return;
@@ -513,13 +542,14 @@ function loadDiscoveryForUser(index) {
     // Cache expired - invalidate ALL per-user caches so fresh data is fetched
     if (_discoveryAllUsersCache !== undefined && cacheAge >= _discoveryCacheTtlMs) {
         _discoveryAllUsersCache = undefined;
+        _discoveryPagesComplete = false;
         for (var userResult of results) {
             if (userResult) { userResult._cachedDiscovery = undefined; }
         }
     }
 
     grid.innerHTML = '<div class="loading-overlay" style="padding:0.5em;"><div class="spinner"></div></div>';
-    apiGet('JellyfinHelper/Discovery', function (data) {
+    loadDiscoveryPages(result.UserId, reqId, function (data) {
         if (reqId !== _discoveryReqId) return;
         // Cache the full API response globally so subsequent user switches don't re-fetch
         _discoveryAllUsersCache = data || [];
@@ -532,6 +562,51 @@ function loadDiscoveryForUser(index) {
         grid.innerHTML = '<div class="recs-profile-compact-empty">' +
             T('discoveryLoadError', 'Could not load discovery suggestions.') + '</div>';
     });
+}
+
+function loadDiscoveryPages(userId, reqId, success, failure) {
+    var rows = _discoveryAllUsersCache ? _discoveryAllUsersCache.slice() : [];
+    function next() {
+        var skip = rows.length;
+        var url = 'JellyfinHelper/Discovery' + (skip ? '?skip=' + skip + '&take=100' : '');
+        apiGet(url, function (page) {
+            if (reqId !== _discoveryReqId) return;
+            page = Array.isArray(page) ? page : [];
+            rows = rows.concat(page);
+            _discoveryPagesComplete = page.length < 100;
+            // Bound local pagination even if a malformed server never terminates its pages.
+            if (!_discoveryPagesComplete && !findUserDiscovery(rows, userId) && rows.length < 10000) next();
+            else success(rows);
+        }, failure);
+    }
+    next();
+}
+
+function captureAdminDiscoveryOrigin(btn) {
+    var client = ApiClient;
+    var root = btn.closest('#JellyfinHelperConfigPage') || document;
+    if (!_adminDiscoveryRoots.has(root)) {
+        _adminDiscoveryRoots.add(root);
+        root.addEventListener('viewhide', function () { ++_adminDiscoveryViewGeneration; });
+        root.addEventListener('viewshow', function () { ++_adminDiscoveryViewGeneration; });
+        root.addEventListener('click', function (event) {
+            if (event.target.closest?.('.tab-btn')) ++_adminDiscoveryViewGeneration;
+        }, true);
+    }
+    return { client: client, user: client.getCurrentUserId?.() || '', token: client.accessToken?.() || '',
+        generation: _adminDiscoveryViewGeneration, request: _discoveryReqId, route: window.location.hash,
+        content: btn.closest('#recsContent'), root: root };
+}
+
+function isCurrentAdminDiscoveryOrigin(btn, origin) {
+    if (!origin || !btn.isConnected || ApiClient !== origin.client
+        || (ApiClient.getCurrentUserId?.() || '') !== origin.user || (ApiClient.accessToken?.() || '') !== origin.token
+        || origin.generation !== _adminDiscoveryViewGeneration || origin.request !== _discoveryReqId
+        || origin.route !== window.location.hash || (origin.content && !origin.content.contains(btn))) return false;
+    for (var node = btn; node && node !== document; node = node.parentElement) {
+        if (node.hidden || node.getAttribute('aria-hidden') === 'true' || node.style.display === 'none') return false;
+    }
+    return true;
 }
 
 function findUserDiscovery(allData, userId) {
@@ -603,7 +678,7 @@ function renderDiscoveryCard(rec, index) {
     }
     if (rec.Year) { html += '<span class="recs-tag recs-tag-year">' + escHtml(String(rec.Year)) + '</span>'; }
     var ratingNum = Number(rec.TmdbRating);
-    if (!Number.isNaN(ratingNum) && ratingNum > 0) { html += '<span class="recs-tag recs-tag-rating">' + ratingNum.toFixed(1) + '</span>'; }
+    if (Number.isFinite(ratingNum) && (rec.HasRatingMetadata === true || (rec.HasRatingMetadata == null && ratingNum > 0))) { html += '<span class="recs-tag recs-tag-rating">' + ratingNum.toFixed(1) + '</span>'; }
     html += '</div>';
 
     html += renderDiscoveryScore(rec);
@@ -683,6 +758,8 @@ var _seerrServicesCacheTtlMs = 5 * 60 * 1000;
 // (replaces the previous window['_seerrServices_*'] pattern)
 
 function showSeerrUserPopup(tmdbId, mediaType, btn) {
+    var origin = captureAdminDiscoveryOrigin(btn);
+    btn._adminDiscoveryOrigin = origin;
     // Determine which service to query based on media type
     var serviceType = (mediaType === 'tv') ? 'sonarr' : 'radarr';
 
@@ -691,7 +768,8 @@ function showSeerrUserPopup(tmdbId, mediaType, btn) {
     var entry = _seerrServicesCache[serviceType];
 
     // Check if we have cached service info that is still fresh
-    if (entry && (Date.now() - entry.cachedAt) < _seerrServicesCacheTtlMs) {
+    if (entry && entry.client === origin.client && entry.user === origin.user && entry.token === origin.token
+        && (Date.now() - entry.cachedAt) < _seerrServicesCacheTtlMs) {
         renderQualityProfilePopup(tmdbId, mediaType, btn, entry.data);
         return;
     }
@@ -701,12 +779,13 @@ function showSeerrUserPopup(tmdbId, mediaType, btn) {
     btn.innerHTML = '<div class="spinner" style="width:1em;height:1em;"></div>';
 
     apiGet('JellyfinHelper/Discovery/Services/' + serviceType, function (services) {
-        _seerrServicesCache[serviceType] = { data: services || [], cachedAt: Date.now() };
-        if (!btn.isConnected) return;
+        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
+        _seerrServicesCache[serviceType] = { data: services || [], cachedAt: Date.now(), client: origin.client, user: origin.user, token: origin.token };
         btn.disabled = false;
         btn.innerHTML = mi('cloud_download') + ' ' + T('discoveryRequest', 'Request');
         renderQualityProfilePopup(tmdbId, mediaType, btn, _seerrServicesCache[serviceType].data);
     }, function () {
+        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
         // Fail closed: do NOT auto-submit when profile lookup fails.
         // A transient network/Seerr error could route the request to a wrong server/profile.
         // Allow retry on next click by not caching the failure.
@@ -719,6 +798,8 @@ function showSeerrUserPopup(tmdbId, mediaType, btn) {
 }
 
 function renderQualityProfilePopup(tmdbId, mediaType, btn, services) {
+    btn._adminDiscoveryOrigin = btn._adminDiscoveryOrigin || captureAdminDiscoveryOrigin(btn);
+    if (!isCurrentAdminDiscoveryOrigin(btn, btn._adminDiscoveryOrigin)) return;
     // Remove any existing popup and clean up its Escape key handler.
     // The previous popup's onEscape listener is stored on the element as _onEscape.
     var existing = document.getElementById('seerrUserPopup');
@@ -780,6 +861,7 @@ function renderQualityProfilePopup(tmdbId, mediaType, btn, services) {
         item.innerHTML = mi('high_quality') + ' ' + label;
         item.addEventListener('click', (function (serverId, profileId, rootFolder) {
             return function () {
+                if (!isCurrentAdminDiscoveryOrigin(btn, btn._adminDiscoveryOrigin)) return;
                 closePopup();
                 submitDiscoveryRequestWithProfile(tmdbId, mediaType, serverId, profileId, rootFolder, btn);
             };
@@ -903,19 +985,25 @@ function handleDiscoveryRequestError(btn) {
 }
 
 function submitDiscoveryRequestWithProfile(tmdbId, mediaType, serverId, profileId, rootFolder, btn) {
+    var origin = btn._adminDiscoveryOrigin || captureAdminDiscoveryOrigin(btn);
+    if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
     btn.disabled = true;
     btn.innerHTML = '<div class="spinner" style="width:1em;height:1em;"></div> ' + T('discoveryRequesting', 'Requesting\u2026');
 
     var payload = { TmdbId: tmdbId, MediaType: mediaType, ServerId: serverId, ProfileId: profileId, RootFolder: rootFolder };
 
     apiPost('JellyfinHelper/Discovery/Request', payload, function (res) {
+        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
         handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType);
     }, function () {
+        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
         handleDiscoveryRequestError(btn);
     });
 }
 
 function submitDiscoveryRequest(tmdbId, mediaType, seerrUserId, btn) {
+    var origin = btn._adminDiscoveryOrigin || captureAdminDiscoveryOrigin(btn);
+    if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
     btn.disabled = true;
     btn.innerHTML = '<div class="spinner" style="width:1em;height:1em;"></div> ' + T('discoveryRequesting', 'Requesting\u2026');
 
@@ -923,8 +1011,10 @@ function submitDiscoveryRequest(tmdbId, mediaType, seerrUserId, btn) {
     if (seerrUserId) payload.SeerrUserId = seerrUserId;
 
     apiPost('JellyfinHelper/Discovery/Request', payload, function (res) {
+        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
         handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType);
     }, function () {
+        if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
         handleDiscoveryRequestError(btn);
     });
 }

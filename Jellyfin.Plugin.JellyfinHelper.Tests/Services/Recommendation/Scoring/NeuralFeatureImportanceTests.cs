@@ -36,6 +36,45 @@ public class NeuralFeatureImportanceTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void ExternalPopularityPermutationUsesPinnedInputPolicyAndActualPredictionBaseline(int policy)
+    {
+        using var seed = CreateSingleFeatureStrategy();
+        var parameters = seed.CaptureTrainingCheckpoint();
+        parameters.WeightsIH[(int)FeatureIndex.LibraryAddedRecency] = 0;
+        parameters.WeightsIH[(int)FeatureIndex.GenreSimilarity] = 1;
+        parameters.WeightsIH[(int)FeatureIndex.PopularityScore] = 1;
+        parameters.ModelInputPolicyVersion = policy;
+        parameters.ImputationMeans = Enumerable.Repeat(.2, CandidateFeatures.FeatureCount).ToArray();
+        parameters.TrainingGeneration = 1;
+        using var strategy = NeuralScoringStrategy.FromParameters(parameters)!;
+        var clock = new DateTime(2026, 12, 10, 0, 0, 0, DateTimeKind.Utc);
+        var examples = Enumerable.Range(0, 16).Select(index =>
+        {
+            var features = new CandidateFeatures { IsExternalCandidate = true, HasPopularityMetadata = true, PopularityScore = index / 15d, GenreSimilarity = index / 15d };
+            return new TrainingExample { Features = features, Label = strategy.Score(features), GeneratedAtUtc = clock };
+        }).ToArray();
+        var snapshot = strategy.CapturePredictionSnapshot()!;
+        var diagnosticBaseline = examples.Average(row => Math.Pow(snapshot.ScoreVector(row.Features.ToModelVector(snapshot.ImputationMeans, snapshot.ModelInputPolicyVersion)) - row.Label, 2));
+        Assert.Equal(0, diagnosticBaseline);
+        var legacyBaseline = examples.Average(row => Math.Pow(snapshot.ScoreVector(row.Features.ToModelVector(snapshot.ImputationMeans, 0)) - row.Label, 2));
+        var importance = NeuralFeatureImportance.ComputePermutationImportance(strategy, examples, referenceTimeUtc: clock);
+        if (policy == 1)
+        {
+            Assert.True(legacyBaseline > 0);
+            Assert.Equal(0, importance[nameof(FeatureIndex.PopularityScore)]);
+        }
+        else
+        {
+            Assert.Equal(0, legacyBaseline);
+            Assert.True(importance[nameof(FeatureIndex.PopularityScore)] > .001);
+        }
+
+        Assert.True(importance[nameof(FeatureIndex.GenreSimilarity)] > .001);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void IgnoredExamples_DoNotAffectSamplingOrImportance(bool temporallyExpired)

@@ -480,7 +480,7 @@ internal sealed class TrainingService : IDisposable
             _ => null
         };
         var (examples, organicCount, _, discoveryCount) = TrainingDataBuilder.BuildExamples(scopedResults, allProfiles, discoveryFeedback, seriesEpisodeCounts, genreStudioIdf, (libraryItemMetadata, featureMeans), cancellationToken);
-        var captures = examples.Where(row => row.Choice is not null).ToArray();
+        var captures = examples.Where(row => row.Choice is not null || row.FittingOpportunity is not null).ToArray();
         var deferredIdentities = 0;
         try
         {
@@ -569,12 +569,15 @@ internal sealed class TrainingService : IDisposable
         return new TrainingInputs(allProfiles, previousResults);
     }
 
-    private static TrainingObservationIdentityStore.Reference[] IdentityReferences(IReadOnlyList<TrainingExample> examples, IReadOnlyList<RecommendationResult> previous, Collection<UserWatchProfile> profiles, LibraryItemMetadata? metadata)
+    private TrainingObservationIdentityStore.Reference[] IdentityReferences(IReadOnlyList<TrainingExample> examples, IReadOnlyList<RecommendationResult> previous, Collection<UserWatchProfile> profiles, LibraryItemMetadata? metadata)
     {
         var ids = TrainingDataBuilder.BuildTitleIdLookup(previous, profiles, metadata);
         var references = new HashSet<TrainingObservationIdentityStore.Reference>();
-        var chosen = examples.Where(row => row.Choice?.ChosenItemId is { } item && item != Guid.Empty).ToArray();
-        var needed = chosen.Select(row => (row.UserId, row.Choice!.ChosenItemId!.Value)).ToHashSet();
+        var chosen = examples.SelectMany(row => ComparisonSnapshots(row).Where(choice => choice.ChosenItemId is { } item && item != Guid.Empty)
+            .Select(choice => (Row: row, Choice: choice))).ToArray();
+        var archived = ChoiceHistory?.CaptureNeededReplayReferences(examples, profiles.Select(profile => profile.UserId).ToHashSet()) ?? [];
+        var needed = chosen.Select(row => (row.Row.UserId, row.Choice.ChosenItemId!.Value)).ToHashSet();
+        needed.UnionWith(archived.Where(reference => reference.Item is { } item && item != Guid.Empty).Select(reference => (reference.User, reference.Item!.Value)));
         var selectedSources = new Dictionary<(Guid User, Guid Item), TrainingObservationIdentityStore.Reference>();
         foreach (var profile in profiles)
         {
@@ -589,6 +592,33 @@ internal sealed class TrainingService : IDisposable
             }
         }
 
+        AddPreviousIdentityReferences(references, previous, ids);
+
+        foreach (var row in chosen)
+        {
+            var item = row.Choice.ChosenItemId!.Value;
+            references.Add(selectedSources.GetValueOrDefault((row.Row.UserId, item), new(row.Row.UserId, item, ids.GetValueOrDefault(item), row.Row.Features.IsSeries)));
+        }
+
+        foreach (var row in examples)
+        {
+            foreach (var alternative in ComparisonSnapshots(row).Where(choice => !choice.Alternatives.IsDefaultOrEmpty).SelectMany(choice => choice.Alternatives).Where(alternative => alternative?.LibraryItemId is { } item && item != Guid.Empty))
+            {
+                var item = alternative.LibraryItemId!.Value;
+                references.Add(new(row.UserId, item, ids.GetValueOrDefault(item), alternative.Features.IsSeries));
+            }
+        }
+
+        AddArchivedIdentityReferences(references, archived, selectedSources, metadata);
+
+        return references.ToArray();
+    }
+
+    private static void AddPreviousIdentityReferences(
+        HashSet<TrainingObservationIdentityStore.Reference> references,
+        IReadOnlyList<RecommendationResult> previous,
+        IReadOnlyDictionary<Guid, int> ids)
+    {
         foreach (var result in previous)
         {
             foreach (var item in result.Recommendations.Concat(result.TrainingContrasts ?? []))
@@ -596,23 +626,38 @@ internal sealed class TrainingService : IDisposable
                 references.Add(new(result.UserId, item.ItemId, ids.GetValueOrDefault(item.ItemId), string.Equals(item.ItemType, "Series", StringComparison.OrdinalIgnoreCase)));
             }
         }
+    }
 
-        foreach (var row in chosen)
+    private static void AddArchivedIdentityReferences(
+        HashSet<TrainingObservationIdentityStore.Reference> references,
+        IReadOnlyCollection<(Guid User, Guid Title, Guid? Item)> archived,
+        IReadOnlyDictionary<(Guid User, Guid Item), TrainingObservationIdentityStore.Reference> selectedSources,
+        LibraryItemMetadata? metadata)
+    {
+        // Archived captures still own physical aliases even when their proof is dormant.
+        // Only current typed metadata or a native parent row can identify their provider kind.
+        var currentTitles = ReplayTitleKeys(metadata, CancellationToken.None);
+        foreach (var reference in archived.Where(reference => reference.Item is { } item && item != Guid.Empty))
         {
-            var item = row.Choice!.ChosenItemId!.Value;
-            references.Add(selectedSources.GetValueOrDefault((row.UserId, item), new(row.UserId, item, ids.GetValueOrDefault(item), row.Features.IsSeries)));
+            var item = reference.Item!.Value;
+            var fallback = currentTitles?.TryGetValue(item, out var title) == true
+                ? new TrainingObservationIdentityStore.Reference(reference.User, item, title.TmdbId, string.Equals(title.MediaType, "tv", StringComparison.OrdinalIgnoreCase))
+                : new TrainingObservationIdentityStore.Reference(reference.User, item, 0, false);
+            references.Add(selectedSources.GetValueOrDefault((reference.User, item), fallback));
+        }
+    }
+
+    private static IEnumerable<RecommendationChoiceEvidence> ComparisonSnapshots(TrainingExample row)
+    {
+        if (row.Choice is { } choice)
+        {
+            yield return choice;
         }
 
-        foreach (var row in examples.Where(row => row.Choice is { Alternatives.IsDefaultOrEmpty: false }))
+        if (row.FittingOpportunity is { } opportunity)
         {
-            foreach (var alternative in row.Choice!.Alternatives.Where(alternative => alternative?.LibraryItemId is { } item && item != Guid.Empty))
-            {
-                var item = alternative.LibraryItemId!.Value;
-                references.Add(new(row.UserId, item, ids.GetValueOrDefault(item), alternative.Features.IsSeries));
-            }
+            yield return opportunity;
         }
-
-        return references.ToArray();
     }
 
     private static TrainingObservationIdentityStore.Reference WatchedIdentityReference(Guid user, WatchedItemInfo row, IReadOnlyDictionary<Guid, int> titleIds)
@@ -649,15 +694,7 @@ internal sealed class TrainingService : IDisposable
 
         var canUseLibraryItem = ReplayItemPermission(profilesByUser, libraryItemMetadata);
         var originalPermission = CapturedItemPermission(profilesByUser, libraryItemMetadata, cancellationToken);
-        var canUseCapturedItem = originalPermission;
-        if (ObservationIdentities is not null)
-        {
-            var currentTitles = ReplayTitleKeys(libraryItemMetadata, cancellationToken);
-            canUseCapturedItem = (user, item, observation) => originalPermission?.Invoke(user, item, observation) == true
-                || ObservationIdentities.Matches(user, item, observation, currentTitles?.TryGetValue(item, out var title) == true
-                    ? TrainingExample.CreateProviderObservationId(user, title.TmdbId, title.MediaType)
-                    : TrainingExample.CreateLibraryObservationId(user, item));
-        }
+        var canUseCapturedItem = RetainedCapturedPermission(originalPermission, libraryItemMetadata, cancellationToken);
 
         var eligible = libraryItemMetadata?.AllowedItemIds is not null && libraryItemMetadata.Value.AllowedTitleKeys is not null
             ? ChoiceHistory.CaptureEligibleReplayTitles(examples, activeUserIds, canUseLibraryItem!, canUseCapturedItem ?? ((user, item, observation) => observation == TrainingExample.CreateLibraryObservationId(user, item)), cancellationToken)
@@ -670,6 +707,40 @@ internal sealed class TrainingService : IDisposable
         }
 
         return examples;
+    }
+
+    private Func<Guid, Guid, Guid, bool>? RetainedCapturedPermission(Func<Guid, Guid, Guid, bool>? originalPermission, LibraryItemMetadata? metadata, CancellationToken cancellationToken)
+    {
+        if (ObservationIdentities is null)
+        {
+            return originalPermission;
+        }
+
+        var currentTitles = ReplayTitleKeys(metadata, cancellationToken);
+        return (user, item, observation) => CanUseRetainedCapture(user, item, observation, currentTitles, metadata, originalPermission);
+    }
+
+    private bool CanUseRetainedCapture(Guid user, Guid item, Guid observation, IReadOnlyDictionary<Guid, (int TmdbId, string MediaType)>? currentTitles, LibraryItemMetadata? metadata, Func<Guid, Guid, Guid, bool>? originalPermission)
+    {
+        var currentAlias = TrainingExample.CreateLibraryObservationId(user, item);
+        if (currentTitles is not null && currentTitles.TryGetValue(item, out var title))
+        {
+            if (title.TmdbId <= 0 || title.MediaType is not ("movie" or "tv") || metadata?.ExcludedTitleKeys?.Contains(title) == true)
+            {
+                return false;
+            }
+
+            currentAlias = TrainingExample.CreateProviderObservationId(user, title.TmdbId, title.MediaType);
+        }
+
+        // Transient provider absence cannot bypass typed exclusion or separate physical access.
+        if (metadata?.ExcludedTitleKeys?.Any(excluded => ObservationIdentities!.Matches(
+            user, item, TrainingExample.CreateProviderObservationId(user, excluded.TmdbId, excluded.MediaType), currentAlias)) == true)
+        {
+            return false;
+        }
+
+        return originalPermission?.Invoke(user, item, observation) == true || ObservationIdentities!.Matches(user, item, observation, currentAlias);
     }
 
     private static Func<Guid, Guid, bool>? ReplayItemPermission(Dictionary<Guid, UserWatchProfile> profiles, LibraryItemMetadata? metadata)
@@ -860,7 +931,22 @@ internal sealed class TrainingService : IDisposable
             _ => false
         };
 
-        if (trained)
+        if (trained && strategy is EnsembleScoringStrategy validated)
+        {
+            // The assessment is already measured and reserved; logging must not examine another holdout row.
+            var assessment = validated.LastAdmission;
+            _pluginLog.LogInfo(
+                LogSource,
+                $"Strategy '{strategy.Name}' training completed (validated assessment) - " +
+                $"reason: {assessment?.Reason ?? "Unavailable"}, " +
+                $"calibration titles: {assessment?.Evidence.CalibrationTitles ?? 0}, " +
+                $"acceptance titles: {assessment?.Evidence.AcceptanceTitles ?? 0}, " +
+                $"candidate loss: {assessment?.Utility.CandidateLoss}, " +
+                $"calibration-only loss: {assessment?.ProvisionalServing?.SelectedCalibration.MixtureLoss} " +
+                $"(trained on {trainSplit.Count} examples).",
+                _logger);
+        }
+        else if (trained)
         {
             // Compute ranking metrics on the held-out set for honest generalization assessment.
             // When no held-out split is available (small dataset), fall back to training-set metrics.
@@ -962,7 +1048,7 @@ internal sealed class TrainingService : IDisposable
             1,
             oldExamples.Count);
 
-        var sampledOld = SelectReplayExamples(oldExamples, sampleCount, Engine.ComputeStableSeed(Guid.Empty, batchSeed));
+        var sampledOld = SelectReplayExamples(oldExamples, sampleCount, RecommendationEngine.ComputeStableSeed(Guid.Empty, batchSeed));
         var combined = new List<TrainingExample>(newExamples.Count + sampleCount);
         combined.AddRange(newExamples);
         combined.AddRange(sampledOld);

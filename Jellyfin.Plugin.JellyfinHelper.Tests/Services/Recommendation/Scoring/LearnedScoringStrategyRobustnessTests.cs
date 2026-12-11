@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using Microsoft.Extensions.Logging;
@@ -172,6 +173,199 @@ public sealed class LearnedScoringStrategyRobustnessTests : IDisposable
         // V6 requires the complete shared feature schema and title-isolated fitting.
         // The feature slots and default weights remain unchanged; shape validation is insufficient.
         Assert.Equal(6, LearnedScoringStrategy.CurrentWeightsVersion);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void IntactV5WeightsReportExpectedReplacementWithoutWarningsOrFileChanges(bool normalized, bool limits)
+    {
+        var data = LegacyWeights();
+        if (normalized)
+        {
+            data.FeatureMeans = new double[38];
+            data.FeatureStdDevs = Enumerable.Repeat(1.0, 38).ToArray();
+        }
+
+        if (limits)
+        {
+            data.WeightLimits = Enumerable.Repeat(2.0, 38).ToArray();
+            data.BiasLimit = 1.0;
+        }
+
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(JsonSerializer.Serialize(data), logger);
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Once());
+        VerifyLogLevel(logger, LogLevel.Warning, string.Empty, Times.Never());
+    }
+
+    [Fact]
+    public void OmittedLegacyInputPolicyStillReportsExpectedReplacement()
+    {
+        var node = Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(LegacyWeights()));
+        node.Remove("ModelInputPolicyVersion");
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(node.ToJsonString(), logger);
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Once());
+        VerifyLogLevel(logger, LogLevel.Warning, string.Empty, Times.Never());
+    }
+
+    [Theory]
+    [InlineData("Version", "7")]
+    [InlineData("Version", "4")]
+    [InlineData("ModelInputPolicyVersion", "99")]
+    [InlineData("ModelInputPolicyVersion", "1")]
+    [InlineData("Weights", "null")]
+    [InlineData("Weights", "[0.1]")]
+    [InlineData("Bias", "1e400")]
+    [InlineData("TrainingGeneration", "0")]
+    [InlineData("TrainingGeneration", "-1")]
+    [InlineData("FeatureMeans", "[0]")]
+    [InlineData("FeatureStdDevs", "[1]")]
+    [InlineData("ImputationMeans", "[0]")]
+    [InlineData("WeightLimits", "[2]")]
+    [InlineData("BiasLimit", "1")]
+    public void UnknownOrDamagedLegacyParametersStillWarn(string field, string replacement)
+    {
+        var node = Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(LegacyWeights()));
+        node[field] = JsonNode.Parse(replacement);
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(node.ToJsonString(), logger);
+        VerifyWarning(logger, "Discarding persisted weights");
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Never());
+    }
+
+    [Theory]
+    [InlineData("WeightLimits")]
+    [InlineData("BiasLimit")]
+    public void LegacyClampPairsCannotBePartiallyRemoved(string missing)
+    {
+        var other = missing == "WeightLimits" ? "BiasLimit" : "WeightLimits";
+        var weights = LegacyWeights();
+        weights.WeightLimits = Enumerable.Repeat(2.0, 38).ToArray();
+        weights.BiasLimit = 1.0;
+        var node = Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(weights));
+        Assert.True(node.Remove(missing));
+        Assert.NotNull(node[other]);
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(node.ToJsonString(), logger);
+        VerifyWarning(logger, "Discarding persisted weights");
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Never());
+    }
+
+    [Theory]
+    [InlineData("Version")]
+    [InlineData("Weights")]
+    [InlineData("Bias")]
+    [InlineData("TrainingGeneration")]
+    public void MissingOrDuplicateRequiredLegacyFieldsAreNotReportedAsAnIntactSchema(string field)
+    {
+        var node = Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(LegacyWeights()));
+        var duplicate = node.ToJsonString().Insert(1, $"\"{field}\":{node[field]!.ToJsonString()},");
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(duplicate, logger);
+        Assert.True(node.Remove(field));
+        AssertLegacyFileIsRetained(node.ToJsonString(), logger);
+        VerifyLogLevel(logger, LogLevel.Warning, "Discarding persisted weights", Times.Exactly(2));
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Never());
+    }
+
+    [Theory]
+    [InlineData("Weights", "1e400")]
+    [InlineData("FeatureMeans", "1e400")]
+    [InlineData("FeatureStdDevs", "1e400")]
+    [InlineData("FeatureStdDevs", "-1")]
+    [InlineData("ImputationMeans", "1e400")]
+    [InlineData("WeightLimits", "1e400")]
+    [InlineData("WeightLimits", "0")]
+    [InlineData("WeightLimits", "-1")]
+    [InlineData("WeightLimits", "0.05")]
+    [InlineData("BiasLimit", "1e400")]
+    [InlineData("BiasLimit", "0.1")]
+    public void DamagedLegacyNormalizationAndClampEnvelopesStillWarn(string field, string replacement)
+    {
+        var data = LegacyWeights();
+        data.FeatureMeans = new double[38];
+        data.FeatureStdDevs = Enumerable.Repeat(1.0, 38).ToArray();
+        data.WeightLimits = Enumerable.Repeat(2.0, 38).ToArray();
+        data.BiasLimit = 1.0;
+        var node = Assert.IsType<JsonObject>(JsonSerializer.SerializeToNode(data));
+        if (field == "BiasLimit")
+        {
+            node[field] = JsonNode.Parse(replacement);
+        }
+        else
+        {
+            node[field]!.AsArray()[0] = JsonNode.Parse(replacement);
+        }
+
+        var logger = TestMockFactory.CreateLogger();
+        AssertLegacyFileIsRetained(node.ToJsonString(), logger);
+        VerifyWarning(logger, "Discarding persisted weights");
+        VerifyLogLevel(logger, LogLevel.Information, "Expected schema replacement", Times.Never());
+    }
+
+    [Fact]
+    public void IntactLegacyWeightsStayUnloadedWithoutALoggerAndOnRepeatedLoads()
+    {
+        var path = AssertLegacyFileIsRetained(JsonSerializer.Serialize(LegacyWeights()), TestMockFactory.CreateLogger());
+        var before = File.ReadAllBytes(path);
+        for (var i = 0; i < 3; i++)
+        {
+            var strategy = new LearnedScoringStrategy(path);
+            Assert.False(strategy.HasOwnWeights);
+            Assert.Equal(DefaultWeights.CreateWeightArray(), strategy.GetCurrentWeights());
+            Assert.Equal(before, File.ReadAllBytes(path));
+        }
+    }
+
+    [Fact]
+    public void DisablingInformationLogsDoesNotTurnAnExpectedSchemaReplacementIntoAWarning()
+    {
+        var logger = TestMockFactory.CreateLogger();
+        logger.Setup(log => log.IsEnabled(LogLevel.Information)).Returns(false);
+        AssertLegacyFileIsRetained(JsonSerializer.Serialize(LegacyWeights()), logger);
+        VerifyLogLevel(logger, LogLevel.Information, string.Empty, Times.Never());
+        VerifyLogLevel(logger, LogLevel.Warning, string.Empty, Times.Never());
+
+        var unknown = LegacyWeights();
+        unknown.Version = 7;
+        AssertLegacyFileIsRetained(JsonSerializer.Serialize(unknown), logger);
+        VerifyWarning(logger, "Discarding persisted weights");
+    }
+
+    private static LearnedScoringStrategy.WeightsData LegacyWeights() => new()
+    {
+        Version = 5,
+        TrainingGeneration = 3,
+        Weights = Enumerable.Repeat(0.1, 38).ToArray(),
+        Bias = 0.2,
+        ImputationMeans = new double[38]
+    };
+
+    private string AssertLegacyFileIsRetained(string json, Mock<ILogger> logger)
+    {
+        var path = Path.Join(_tempDir, "legacy-weights.json");
+        File.WriteAllText(path, json);
+        File.SetLastWriteTimeUtc(path, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var before = File.ReadAllBytes(path);
+        var modifiedAt = File.GetLastWriteTimeUtc(path);
+        var strategy = new LearnedScoringStrategy(path, logger.Object);
+        Assert.False(strategy.HasOwnWeights);
+        Assert.Equal(DefaultWeights.CreateWeightArray(), strategy.GetCurrentWeights());
+        Assert.Equal(before, File.ReadAllBytes(path));
+        Assert.Equal(modifiedAt, File.GetLastWriteTimeUtc(path));
+        Assert.Equal(new LearnedScoringStrategy().Score(new CandidateFeatures { GenreSimilarity = 0.7 }), strategy.Score(new CandidateFeatures { GenreSimilarity = 0.7 }));
+        return path;
+    }
+
+    private static void VerifyLogLevel(Mock<ILogger> logger, LogLevel level, string messagePart, Times times)
+    {
+        logger.Verify(log => log.Log(level, It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((state, type) => state!.ToString()!.Contains(messagePart)),
+            It.IsAny<Exception?>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()), times);
     }
 
     [Fact]

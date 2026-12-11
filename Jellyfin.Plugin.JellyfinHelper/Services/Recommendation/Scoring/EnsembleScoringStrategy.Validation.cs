@@ -18,9 +18,13 @@ public sealed partial class EnsembleScoringStrategy
     private const string CheckpointCommitFailure = "CheckpointCommitFailed";
     private const string AssessmentSuffix = ".assessment.json";
     private const int MaximumReservedOperatingInputs = 256;
+    private const double ProvisionalRefreshLossTolerance = 1e-12;
+    internal const int CurrentProvisionalOperatingPolicyVersion = 3;
     private static readonly JsonSerializerOptions AssessmentJsonOptions = new() { NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals };
     private readonly HashSet<Guid> _spentAcceptanceObservations = [];
     private readonly HashSet<string> _reservedOperatingInputs = new(StringComparer.Ordinal);
+    private readonly List<ModelTrainingAssessment.OperatingNoSelection> _operatingNoSelections = [];
+    private readonly List<string> _retirementApprovalDigests = [];
     private int _validationTraining;
     private AcceptedPrediction? _acceptedPrediction;
     private LearnedScoringStrategy? _acceptedLearnedTrainer;
@@ -28,6 +32,10 @@ public sealed partial class EnsembleScoringStrategy
     private AcceptedModelBundle? _acceptedBundle;
     private AcceptedModelStore.SupersededCheckpoint? _supersededCheckpoint;
     private long _lastKnownAcceptedRevision;
+    private long _withdrawnThroughModelRevision;
+    private DateTime? _modelRetiredAtUtc;
+    private long? _retiredThroughModelRevision;
+    private string? _provisionalServingReason;
     private Func<NeuralScoringStrategy.PredictionSnapshot?>? _sharedPredictionProvider;
     private NeuralTrainingPrior? _pinnedSharedNeuralPrior;
     private int _trainingPriorFeatureDerivationVersion;
@@ -37,6 +45,7 @@ public sealed partial class EnsembleScoringStrategy
     private bool _usesInheritedPrior;
     private bool _requiresIndependentRecovery;
     private long _configurationRevision;
+
     private bool _legacyModelSuppressed;
     private AdmissionUtility? _legacyWithdrawalUtility;
     private Guid[] _legacyWithdrawalObservations = [];
@@ -50,6 +59,9 @@ public sealed partial class EnsembleScoringStrategy
         SelectedRejected,
         Restored
     }
+
+    /// <summary>Gets the assessment writer for deterministic pre/post-publication storage faults.</summary>
+    internal Action<string, string> AssessmentWriter { get; init; } = (path, json) => AtomicFile.WriteAllText(path, json);
 
     /// <summary>Gets the last independent assessment, without confusing a failed challenger with an active model.</summary>
     internal AdmissionDecision? LastAdmission
@@ -149,7 +161,7 @@ public sealed partial class EnsembleScoringStrategy
                     return _spentAcceptanceObservations.ToArray();
                 }
 
-                _logger?.LogWarning(failure, "Acceptance reuse ledger unavailable; retaining incumbent and skipping admission");
+                _logger?.LogWarning("Acceptance reuse ledger unavailable; retaining incumbent and skipping admission. HResult {HResult}", failure?.HResult ?? 0);
                 _lastAdmission = AdmissionDecision.Unknown("AcceptanceLedgerUnavailable", 0, 0);
                 SaveAssessment(DateTime.UtcNow);
                 return null;
@@ -332,7 +344,8 @@ public sealed partial class EnsembleScoringStrategy
             return false;
         }
 
-        calibration = EnsembleAdmissionEvaluator.SelectEvaluationBlock(calibration, now);
+        var originalCalibration = calibration;
+        calibration = EnsembleAdmissionEvaluator.SelectEvaluationBlock(calibration.Where(row => EnsembleAdmissionEvaluator.IsCalibrationEligible(row, now)).ToArray(), now);
         var used = spent.Concat(_seedAcceptanceObservations).ToHashSet();
         var unusedAcceptance = acceptance.Where(row => !used.Contains(row.ObservationId) && !(row.ObservationAliases?.Any(used.Contains) ?? false));
         var freshAcceptance = SelectFreshAcceptanceBlock(unusedAcceptance, now);
@@ -341,7 +354,7 @@ public sealed partial class EnsembleScoringStrategy
             return false;
         }
 
-        if (TrySkipUnchangedOperatingInputs(fit, calibration, freshAcceptance, now))
+        if (TrySkipUnchangedOperatingInputs(fit, calibration, freshAcceptance, now, originalCalibration))
         {
             return false;
         }
@@ -349,19 +362,26 @@ public sealed partial class EnsembleScoringStrategy
         using (var neuralChallenger = CreateNeuralChallenger(trainNeural, derivationVersion))
         {
             var context = PrepareChallengers(fit, neuralChallenger, now);
-            if (!context.Learned.Train(fit, calibration))
+            if (!context.Learned.TrainWithCalibration(fit, calibration, now, context.Bounds.Floor))
             {
                 return false;
             }
 
-            var candidates = CaptureFittedCandidates(context, fit, calibration, cancellationToken);
+            var candidates = CaptureFittedCandidates(context, fit, calibration, now, cancellationToken);
             var models = BuildAdmissionModels(context, candidates);
-            var inputDigest = ComputeOperatingInputDigest(fit, calibration, context.Bounds, _ownsNeural ? null : candidates.Neural);
+            var inputDigest = ComputeOperatingInputDigest(fit, calibration, context.Bounds, GetBorrowedOperatingPrior(candidates.Neural));
             var reservedThisCycle = new HashSet<Guid>();
+            string? reservationFailure = null;
             string? Reserve(IReadOnlyCollection<Guid> ids)
             {
+                if (reservationFailure is not null)
+                {
+                    return reservationFailure;
+                }
+
                 var aliases = freshAcceptance.Where(row => ids.Contains(row.ObservationId)).SelectMany(row => row.ObservationAliases ?? []);
-                return ReserveAcceptanceEvidence(ids.Concat(aliases).Distinct().ToArray(), context.Bounds.Configuration, reservedThisCycle, inputDigest);
+                reservationFailure = ReserveAcceptanceEvidence(ids.Concat(aliases).Distinct().ToArray(), context.Bounds.Configuration, reservedThisCycle, inputDigest);
+                return reservationFailure;
             }
 
             var examined = new ExaminedAcceptance(Reserve);
@@ -429,7 +449,7 @@ public sealed partial class EnsembleScoringStrategy
         return block;
     }
 
-    private bool TrySkipUnchangedOperatingInputs(IReadOnlyList<TrainingExample> fit, TrainingExample[] calibration, TrainingExample[] acceptance, DateTime referenceTime)
+    private bool TrySkipUnchangedOperatingInputs(IReadOnlyList<TrainingExample> fit, TrainingExample[] calibration, TrainingExample[] acceptance, DateTime referenceTime, TrainingExample[] originalCalibration)
     {
         if (EnsembleAdmissionEvaluator.HasIndependentAcceptanceSupport(acceptance, referenceTime))
         {
@@ -443,7 +463,7 @@ public sealed partial class EnsembleScoringStrategy
         {
             // Dynamic expert/test providers must run at the ordinary preparation boundary exactly once.
             if (_sharedPredictionProvider is not null || (!_ownsNeural && _pinnedSharedNeuralPrior is null)
-                || (_acceptedBundle?.OperatingInputDigest is null && _reservedOperatingInputs.Count == 0))
+                || (_acceptedBundle?.OperatingInputDigest is null && _reservedOperatingInputs.Count == 0 && _operatingNoSelections.Count == 0))
             {
                 return false;
             }
@@ -461,20 +481,39 @@ public sealed partial class EnsembleScoringStrategy
             pinned = _pinnedSharedNeuralPrior;
         }
 
-        var digest = ComputeOperatingInputDigest(fit, calibration, bounds, _ownsNeural ? null : pinned?.Prediction);
+        var prior = CompatibleNeuralTrainingPrior(pinned?.Prediction, bounds.FeatureDerivationVersion);
+        var borrowedPrior = GetBorrowedOperatingPrior(prior);
+        var digest = ComputeOperatingInputDigest(fit, calibration, bounds, borrowedPrior);
+        var legacyDigest = calibration.Length == 0 && bundle is { IsProvisional: true, ProvisionalOperatingPolicyVersion: < CurrentProvisionalOperatingPolicyVersion }
+            ? ComputeOperatingInputDigest(fit, EnsembleAdmissionEvaluator.SelectEvaluationBlock(originalCalibration, referenceTime), bounds, borrowedPrior)
+            : null;
         lock (_syncRoot)
         {
+            var reserved = _reservedOperatingInputs.Contains(digest) || _reservedOperatingInputs.Contains("*")
+                || _reservedOperatingInputs.Count >= MaximumReservedOperatingInputs;
+            var noSelection = HasOperatingNoSelection(digest, calibration, referenceTime);
             if (!ConfigurationIsCurrent(bounds.Configuration) || !ReferenceEquals(bundle, _acceptedBundle)
                 || !ReferenceEquals(pinned, _pinnedSharedNeuralPrior)
-                || (bundle?.OperatingInputDigest != digest && !_reservedOperatingInputs.Contains(digest)))
+                || (bundle?.OperatingInputDigest != digest && (legacyDigest is null || bundle?.OperatingInputDigest != legacyDigest) && !_reservedOperatingInputs.Contains(digest) && !noSelection))
             {
                 return false;
             }
 
-            _lastAdmission = AdmissionDecision.Unknown("UnchangedOperatingInputs", calibration.Length, acceptance.Length) with { ProvisionalServing = _lastAdmission?.ProvisionalServing };
+            // Policy upgrades may revisit an accepted provisional input once, never
+            // a reserved input. Reservation digests remain unchanged across algorithms.
+            if (!reserved && NeedsProvisionalPolicyUpgrade(bundle) && EnsembleAdmissionEvaluator.HasServingCalibrationSupport(calibration, referenceTime)
+                && !noSelection)
+            {
+                return false;
+            }
+
+            _lastAdmission = AdmissionDecision.Unknown("UnchangedOperatingInputs", calibration.Length, acceptance.Length) with { Candidate = _lastAdmission?.Candidate ?? default, ProvisionalServing = _lastAdmission?.ProvisionalServing };
             return true;
         }
     }
+
+    private NeuralScoringStrategy.PredictionSnapshot? GetBorrowedOperatingPrior(NeuralScoringStrategy.PredictionSnapshot? prior)
+        => _ownsNeural ? null : prior;
 
     private string GetOperatingValidationLevel()
     {
@@ -510,12 +549,17 @@ public sealed partial class EnsembleScoringStrategy
         }
     }
 
+    private bool NeedsProvisionalPolicyUpgrade(AcceptedModelBundle? bundle)
+        => !_legacyModelSuppressed && !_requiresIndependentRecovery
+            && bundle is { IsProvisional: true, Retired: false }
+            && bundle.ProvisionalOperatingPolicyVersion < CurrentProvisionalOperatingPolicyVersion;
+
     private bool TryRebalanceProvisionalServing(ChallengerContext context, TrainedCandidates candidates, ValidationBatch batch, IReadOnlyList<TrainingExample> fit, AdmissionDecision independentDecision, CancellationToken cancellationToken)
     {
         var digest = ComputeOperatingInputDigest(fit, batch.Calibration, context.Bounds, _ownsNeural ? null : candidates.Neural);
         lock (_syncRoot)
         {
-            if (_acceptedBundle?.OperatingInputDigest == digest || _reservedOperatingInputs.Contains(digest)
+            if ((_acceptedBundle?.OperatingInputDigest == digest && !NeedsProvisionalPolicyUpgrade(_acceptedBundle)) || HasOperatingNoSelection(digest, batch.Calibration, batch.EvaluatedAt) || _reservedOperatingInputs.Contains(digest)
                 || _reservedOperatingInputs.Contains("*") || _reservedOperatingInputs.Count >= MaximumReservedOperatingInputs)
             {
                 return false;
@@ -551,39 +595,105 @@ public sealed partial class EnsembleScoringStrategy
 
         var attemptedMixture = mixture;
         var attemptedCalibration = measured;
-        var retained = false;
-        if (!UsableProvisionalCandidate(measured))
+        var selected = SelectProvisionalServing(context, candidates, batch, mixture, measured);
+        if (selected is null)
         {
-            var retention = TryCalibrateRetainedProvisional(context, candidates, batch);
-            if (retention is null)
-            {
-                return false;
-            }
-
-            (mixture, measured) = (retention.Mixture, retention.Calibration);
-            candidates = new TrainedCandidates(LearnedStrategy, retention.NeuralTrainer, context.Incumbent.Learned, retention.Neural);
-            retained = true;
+            PersistOperatingNoSelection(context, digest, batch.Calibration, batch.EvaluatedAt, cancellationToken);
+            return false;
         }
+
+        var retainedLearnedLineage = selected.RetainedParameters || (!_ownsNeural && _acceptedBundle is { IsProvisional: true, Retired: false }
+            && selected.Candidates.LearnedTrainer.GetFinalCalibrationResult() is { SelectedEpoch: 0 }
+            && HasRetainedLearnedCoordinates(selected.Candidates.Learned, context.Incumbent.Learned));
+        if (retainedLearnedLineage)
+        {
+            selected = selected with { Candidates = selected.Candidates with { Learned = context.Incumbent.Learned, LearnedTrainer = LearnedStrategy } };
+        }
+
+        (mixture, measured, candidates) = (selected.Mixture, selected.Calibration, selected.Candidates);
 
         var decision = independentDecision with
         {
-            Reason = retained ? "ProvisionalParametersRetained" : "ProvisionalMaturityMix",
+            Reason = selected.Reason,
             Candidate = mixture,
             ProvisionalServing = new ProvisionalServingAssessment(independentDecision.Reason, independentDecision.Candidate, maturityTarget, maturityCalibration, attemptedMixture, attemptedCalibration, measured)
+            {
+                FrozenIncumbentMixture = selected.FrozenIncumbentMixture,
+                FrozenIncumbentCalibration = selected.FrozenIncumbentCalibration
+            }
         };
         var bounds = context.Bounds with { NeuralCap = context.Bounds.AlphaCap * NeuralMaxBetaFraction };
         var serving = candidates with { Neural = mixture.Neural > 0 ? candidates.Neural : context.Incumbent.Neural, NeuralTrainer = mixture.Neural > 0 ? candidates.NeuralTrainer : null };
         RecordAdmissionAttempt(decision, fit.Count, batch.EvaluatedAt);
-        return CommitAcceptedChallenger(serving, decision, [], bounds, cancellationToken, new ProvisionalCommit(measured, digest, retained)
+        return CommitAcceptedChallenger(serving, decision, [], bounds, cancellationToken, new ProvisionalCommit(measured, digest, retainedLearnedLineage)
         {
-            OwnedNeuralRefresh = retained && _ownsNeural && serving.NeuralTrainer is not null
+            OwnedNeuralRefresh = selected.RetainedParameters && _ownsNeural && serving.NeuralTrainer is not null
         });
+    }
+
+    private static bool HasRetainedLearnedCoordinates(LearnedScoringStrategy.PredictionSnapshot candidate, LearnedScoringStrategy.PredictionSnapshot incumbent)
+    {
+        var proposed = candidate.ExportParameters();
+        var original = incumbent.ExportParameters();
+        proposed.TrainingGeneration = original.TrainingGeneration;
+        return AcceptedModelStore.SameFittedLearnedCoordinates(proposed, original);
+    }
+
+    private ProvisionalSelection? SelectProvisionalServing(ChallengerContext context, TrainedCandidates candidates, ValidationBatch batch, AdmissionMixture mixture, EnsembleAdmissionEvaluator.ServingCalibration measured)
+    {
+        if (UsableProvisionalCandidate(measured))
+        {
+            return new ProvisionalSelection(mixture, measured, candidates, false);
+        }
+
+        var (frozenMixture, frozenCalibration) = MeasureFrozenIncumbentMixture(context, candidates, batch);
+        if (frozenMixture is { } previous && frozenCalibration is { } refreshed && UsableProvisionalRefresh(refreshed))
+        {
+            return new ProvisionalSelection(previous, refreshed, candidates, false)
+            {
+                FrozenIncumbentMixture = previous,
+                FrozenIncumbentCalibration = refreshed
+            };
+        }
+
+        var retention = TryCalibrateRetainedProvisional(context, candidates, batch);
+        if (retention is null)
+        {
+            return null;
+        }
+
+        var retained = new TrainedCandidates(LearnedStrategy, retention.NeuralTrainer, context.Incumbent.Learned, retention.Neural);
+        return new ProvisionalSelection(retention.Mixture, retention.Calibration, retained, true)
+        {
+            FrozenIncumbentMixture = frozenMixture,
+            FrozenIncumbentCalibration = frozenCalibration
+        };
+    }
+
+    private (AdmissionMixture? Mixture, EnsembleAdmissionEvaluator.ServingCalibration? Calibration) MeasureFrozenIncumbentMixture(ChallengerContext context, TrainedCandidates candidates, ValidationBatch batch)
+    {
+        var previous = context.Incumbent.Resolve(context.Bounds.Configuration.Maximum);
+        if (_acceptedBundle is not { IsProvisional: true, Retired: false }
+            || !FeatureDerivationContract.IsCompatible(context.Bounds.FeatureDerivationVersion, context.Incumbent.FeatureDerivationVersion)
+            || previous.Alpha <= 0 || previous.Alpha > context.Bounds.AlphaCap
+            || previous.Neural > context.Bounds.AlphaCap * NeuralMaxBetaFraction
+            || (previous.Neural > 0 && candidates.Neural is null))
+        {
+            return default;
+        }
+
+        var measured = EnsembleAdmissionEvaluator.EvaluateServingCalibration(batch.Calibration, batch.Models, previous, batch.EvaluatedAt);
+        return measured is null ? default : (previous, measured);
     }
 
     private static bool UsableProvisionalCandidate(EnsembleAdmissionEvaluator.ServingCalibration measured)
         => measured.LearnedLoss <= ValidationLossCeiling && measured.MixtureLoss <= ValidationLossCeiling
             && measured.MixtureLoss <= measured.HeuristicLoss && measured.RankingSafe
             && (measured.IncumbentLoss is not double incumbent || measured.MixtureLoss <= incumbent);
+
+    private static bool UsableProvisionalRefresh(EnsembleAdmissionEvaluator.ServingCalibration measured)
+        => UsableProvisionalCandidate(measured) && measured.IncumbentLoss is double incumbent
+            && measured.MixtureLoss < incumbent - ProvisionalRefreshLossTolerance;
 
     private static bool HasUsableNeuralCalibration(EnsembleAdmissionEvaluator.ServingCalibration calibration)
         => calibration.NeuralLoss is double loss && double.IsFinite(loss) && loss <= ValidationLossThreshold;
@@ -715,6 +825,64 @@ public sealed partial class EnsembleScoringStrategy
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
+    private static string ComputeEffectiveOperatingEvidenceDigest(IReadOnlyList<TrainingExample> calibration, DateTime evaluatedAt)
+    {
+        // Uniform decay cancels in calibration loss and effective support. Only eligibility or relative mass changes invalidate identical evidence.
+        var rows = calibration.OrderBy(row => row.UserId).ThenBy(row => row.ObservationId)
+            .Select(row => (row.ObservationId, Weight: row.ComputeEffectiveWeight(evaluatedAt))).ToArray();
+        var total = rows.Sum(row => row.Weight);
+        var evidence = rows.Select(row => new { row.ObservationId, Eligible = row.Weight >= LearnedScoringStrategy.MinSampleWeight, Weight = total > 0 ? Math.Round(row.Weight / total, 12) : 0 });
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(evidence, AssessmentJsonOptions)));
+    }
+
+    private bool HasOperatingNoSelection(string digest, IReadOnlyList<TrainingExample> calibration, DateTime evaluatedAt)
+    {
+        var effective = ComputeEffectiveOperatingEvidenceDigest(calibration, evaluatedAt);
+        return _operatingNoSelections.Any(receipt => receipt.InputDigest == digest && receipt.EffectiveEvidenceDigest == effective
+            && receipt.PolicyVersion == CurrentProvisionalOperatingPolicyVersion && receipt.ModelRevision == (_acceptedBundle?.Revision ?? 0)
+            && (receipt.ModelRevision != 0 || receipt.LearnedSeedDigest == ComputeLearnedSeedDigest())
+            && evaluatedAt >= receipt.EvaluatedAtUtc);
+    }
+
+    private string ComputeLearnedSeedDigest()
+        => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            new
+            {
+                Parameters = _learned.CapturePredictionSnapshot().ExportParameters(),
+                FeatureDerivationVersion = _trainingPriorFeatureDerivationVersion
+            },
+            AssessmentJsonOptions)));
+
+    private void PersistOperatingNoSelection(ChallengerContext context, string digest, IReadOnlyList<TrainingExample> calibration, DateTime evaluatedAt, CancellationToken cancellationToken)
+    {
+        lock (_syncRoot)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ConfigurationIsCurrent(context.Bounds.Configuration) || _independentAdmissionDisposed
+                || !ReferenceEquals(context.Incumbent, _acceptedPrediction) || !ReferenceEquals(context.AcceptedBundle, _acceptedBundle)
+                || !ReferenceEquals(context.PinnedSharedNeuralPrior, _pinnedSharedNeuralPrior) || !ReferenceEquals(context.SharedPredictionProvider, _sharedPredictionProvider)
+                || (context.AcceptedBundle is null && context.LearnedSeedDigest != ComputeLearnedSeedDigest()))
+            {
+                return;
+            }
+
+            var modelRevision = context.AcceptedBundle?.Revision ?? 0;
+            var receipt = new ModelTrainingAssessment.OperatingNoSelection(digest, ComputeEffectiveOperatingEvidenceDigest(calibration, evaluatedAt), CurrentProvisionalOperatingPolicyVersion, modelRevision, evaluatedAt)
+            {
+                LearnedSeedDigest = modelRevision == 0 ? context.LearnedSeedDigest : null
+            };
+            var receipts = _operatingNoSelections.Where(previous => previous.ModelRevision == modelRevision && previous.PolicyVersion == CurrentProvisionalOperatingPolicyVersion && previous.InputDigest != digest)
+                .TakeLast(MaximumReservedOperatingInputs - 1).Append(receipt).ToArray();
+            var assessment = CreateAssessment(evaluatedAt);
+            assessment.OperatingNoSelections = receipts;
+            if (WriteAssessment(assessment))
+            {
+                _operatingNoSelections.Clear();
+                _operatingNoSelections.AddRange(receipts);
+            }
+        }
+    }
+
     private string? ReserveAcceptanceEvidence(IReadOnlyCollection<Guid> ids, EvaluationConfiguration configuration, HashSet<Guid> reservedThisCycle, string inputDigest)
     {
         lock (_syncRoot)
@@ -741,7 +909,6 @@ public sealed partial class EnsembleScoringStrategy
                 new AcceptanceObservationLedger(AcceptedModelStore.GetLedgerPath(_statePath), (path, text) => AtomicFile.WriteAllText(path, text))
                     .Spend(fresh, _spentAcceptanceObservations, _acceptanceLedgerRequired);
                 _spentAcceptanceObservations.UnionWith(fresh);
-                reservedThisCycle.UnionWith(fresh);
                 _acceptanceLedgerRequired = _statePath is not null;
                 if (_reservedOperatingInputs.Count < MaximumReservedOperatingInputs)
                 {
@@ -753,11 +920,12 @@ public sealed partial class EnsembleScoringStrategy
                     return CheckpointCommitFailure;
                 }
 
+                reservedThisCycle.UnionWith(fresh);
                 return null;
             }
             catch (Exception exception) when (!exception.IsFatal())
             {
-                _logger?.LogWarning(exception, "Acceptance reservation failed; retaining the current model without using these outcomes");
+                ReportAdmissionPersistenceFailure("Acceptance reservation failed; retaining the current model without using these outcomes", exception.HResult);
                 return CheckpointCommitFailure;
             }
         }
@@ -803,7 +971,13 @@ public sealed partial class EnsembleScoringStrategy
             var context = new ChallengerContext(learned, neural, _acceptedPrediction!, new PromotionBounds(alphaCap, neuralCap, configuration.Floor, configuration, _alphaMin, _trainingExampleCount)
             {
                 FeatureDerivationVersion = derivationVersion
-            });
+            })
+            {
+                AcceptedBundle = _acceptedBundle,
+                LearnedSeedDigest = _acceptedBundle is null ? ComputeLearnedSeedDigest() : null,
+                PinnedSharedNeuralPrior = _pinnedSharedNeuralPrior,
+                SharedPredictionProvider = _sharedPredictionProvider
+            };
             // Absence is a pinned result too. Resolve before fitting, not from a later inherited serving refresh.
             var sharedPrior = _pinnedSharedNeuralPrior ?? (_sharedPredictionProvider is { } provider ? new NeuralTrainingPrior(provider()) : null);
             SaveAssessment(evaluatedAt);
@@ -828,12 +1002,12 @@ public sealed partial class EnsembleScoringStrategy
         }
     }
 
-    private static TrainedCandidates CaptureFittedCandidates(ChallengerContext context, IReadOnlyList<TrainingExample> fit, IReadOnlyList<TrainingExample> calibration, CancellationToken cancellationToken)
+    private static TrainedCandidates CaptureFittedCandidates(ChallengerContext context, IReadOnlyList<TrainingExample> fit, IReadOnlyList<TrainingExample> calibration, DateTime referenceTime, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         NeuralScoringStrategy? fittedNeural = null;
         NeuralScoringStrategy.PredictionSnapshot? neural = null;
-        if (context.Neural is { } challenger && challenger.Train(fit, calibration))
+        if (context.Neural is { } challenger && challenger.TrainWithCalibration(fit, calibration, referenceTime, context.Bounds.Floor))
         {
             fittedNeural = challenger;
             neural = challenger.CapturePredictionSnapshot(context.Bounds.FeatureDerivationVersion);
@@ -858,10 +1032,13 @@ public sealed partial class EnsembleScoringStrategy
             prior = context.Incumbent.Neural;
         }
 
-        return prior is not null && FeatureDerivationContract.IsCompatible(context.Bounds.FeatureDerivationVersion, prior.FeatureDerivationVersion)
+        return CompatibleNeuralTrainingPrior(prior, context.Bounds.FeatureDerivationVersion);
+    }
+
+    private static NeuralScoringStrategy.PredictionSnapshot? CompatibleNeuralTrainingPrior(NeuralScoringStrategy.PredictionSnapshot? prior, int derivationVersion)
+        => prior is { HasTrainedParameters: true } && FeatureDerivationContract.IsCompatible(derivationVersion, prior.FeatureDerivationVersion)
             ? prior
             : null;
-    }
 
     private AdmissionModels BuildAdmissionModels(ChallengerContext context, TrainedCandidates candidates)
     {
@@ -882,10 +1059,22 @@ public sealed partial class EnsembleScoringStrategy
                 return;
             }
 
-            _lastAdmission = decision;
+            _lastAdmission = AdmissionAttemptStatus(decision);
             RecordMetricsSnapshot(decision.Utility.CandidateLoss ?? double.NaN, fittingCount, decision.Utility);
             SaveAssessment(evaluatedAt);
         }
+    }
+
+    private static AdmissionDecision AdmissionAttemptStatus(AdmissionDecision decision)
+    {
+        if (!decision.Accepted && decision.ProvisionalServing is null)
+        {
+            return decision;
+        }
+
+        // Selected measurements describe publication, not a plan; the incumbent remains authoritative until commit.
+        var reason = decision.ProvisionalServing is null ? "AdmissionCommitPending" : "ProvisionalServingPending";
+        return decision with { Accepted = false, Reason = reason, ProvisionalServing = null };
     }
 
     private HistoricalRestoration TryRestoreAgainstChallenger(ChallengerContext context, TrainedCandidates candidates, AdmissionDecision decision, ValidationBatch batch, CancellationToken cancellationToken)
@@ -950,39 +1139,10 @@ public sealed partial class EnsembleScoringStrategy
             var ids = examinedObservations.ToArray();
 
             var now = DateTime.UtcNow;
-            var bundle = new AcceptedModelBundle
+            var bundle = CreateAcceptedBundle(candidates, decision, ids, bounds, provisional, now);
+            if (!PersistRetirementBoundaryBeforeReplacement(bundle) || !new AcceptedModelStore(_statePath, _logger).Commit(bundle, _acceptedBundle))
             {
-                Version = provisional is null ? 1 : 2,
-                FeatureDerivationVersion = FeatureDerivationContract.PublicationVersion(bounds.FeatureDerivationVersion, provisional is { RetainedParameters: true }, _acceptedBundle?.FeatureDerivationVersion ?? 0),
-                NeuralFeatureDerivationVersion = candidates.Neural?.FeatureDerivationVersion ?? 0,
-                IsProvisional = provisional is not null,
-                CalibrationLoss = provisional?.Calibration.MixtureLoss,
-                CalibrationTitleCount = provisional?.Calibration.Titles ?? 0,
-                OperatingInputDigest = provisional?.Digest ?? bounds.InputDigest,
-                Learned = candidates.Learned.ExportParameters(),
-                Neural = candidates.NeuralTrainer is { } trainer ? trainer.CaptureTrainingCheckpoint() : RetainedNeuralParameters(candidates.Neural),
-                Mixture = decision.Candidate,
-                AlphaCap = bounds.AlphaCap,
-                NeuralCap = bounds.NeuralCap,
-                Revision = Math.Max(_acceptedBundle?.Revision ?? 0, _lastKnownAcceptedRevision) + 1,
-                TrainedAtUtc = provisional is { RetainedParameters: true, OwnedNeuralRefresh: false } ? _acceptedBundle!.TrainedAtUtc : now,
-                AcceptanceObservationIds = ids,
-                Utility = provisional is null ? decision.Utility : null,
-                State = new EnsembleStateData
-                {
-                    ObservedTrainingIds = _observedTrainingIds.ToArray(),
-                    TrainingExampleCount = _trainingExampleCount,
-                    Alpha = bounds.AlphaCap,
-                    NeuralBeta = decision.Candidate.Beta,
-                    QualityGateFrozen = false,
-                    SigmoidMidpointOffset = _sigmoidMidpointOffset,
-                    MetricsHistory = _metricsHistory.ToList(),
-                    UpdatedAt = provisional is { RetainedParameters: true, OwnedNeuralRefresh: false } ? _acceptedBundle!.State.UpdatedAt : now.ToString("O", CultureInfo.InvariantCulture)
-                }
-            };
-            if (!new AcceptedModelStore(_statePath, _logger).Commit(bundle))
-            {
-                _lastAdmission = decision with { Accepted = false, Reason = CheckpointCommitFailure };
+                _lastAdmission = AdmissionAttemptStatus(decision) with { Accepted = false, Reason = CheckpointCommitFailure };
                 SaveAssessment(DateTime.UtcNow);
                 return true;
             }
@@ -990,6 +1150,8 @@ public sealed partial class EnsembleScoringStrategy
             // After the atomic disk commit, finish publication even if cancellation arrived meanwhile.
             _acceptedPrediction = new AcceptedPrediction(_heuristic, candidates.Learned, candidates.Neural, decision.Candidate, bounds.NeuralCap, bundle.FeatureDerivationVersion);
             _acceptedBundle = bundle;
+            _lastAdmission = decision;
+            _provisionalServingReason = decision.ProvisionalServing is null ? null : decision.Reason;
             _lastKnownAcceptedRevision = bundle.Revision;
             _supersededCheckpoint = null;
             _usesInheritedPrior = false;
@@ -1019,6 +1181,89 @@ public sealed partial class EnsembleScoringStrategy
             SaveAssessment(DateTime.UtcNow);
             return true;
         }
+    }
+
+    private AcceptedModelBundle CreateAcceptedBundle(TrainedCandidates candidates, AdmissionDecision decision, Guid[] ids, PromotionBounds bounds, ProvisionalCommit? provisional, DateTime now)
+    {
+        var borrowedNeuralRefresh = provisional is { RetainedLearnedLineage: true, OwnedNeuralRefresh: false } && !_ownsNeural
+            && !AcceptedModelStore.SameFittedNeuralCoordinates(candidates.Neural?.ExportParameters(), _acceptedBundle?.Neural);
+        return new AcceptedModelBundle
+        {
+            Version = provisional is null ? 1 : 2,
+            FeatureDerivationVersion = FeatureDerivationContract.PublicationVersion(bounds.FeatureDerivationVersion, provisional is { RetainedLearnedLineage: true }, _acceptedBundle?.FeatureDerivationVersion ?? 0),
+            NeuralFeatureDerivationVersion = candidates.Neural?.FeatureDerivationVersion ?? 0,
+            IsProvisional = provisional is not null,
+            ProvisionalOperatingPolicyVersion = provisional is null ? 0 : CurrentProvisionalOperatingPolicyVersion,
+            CalibrationLoss = provisional?.Calibration.MixtureLoss,
+            BorrowedNeuralCalibrationLoss = borrowedNeuralRefresh ? provisional!.Calibration.NeuralLoss : null,
+            CalibrationTitleCount = provisional?.Calibration.Titles ?? 0,
+            OperatingInputDigest = provisional?.Digest ?? bounds.InputDigest,
+            Learned = candidates.Learned.ExportParameters(),
+            Neural = candidates.NeuralTrainer is { } trainer ? trainer.CaptureTrainingCheckpoint() : RetainedNeuralParameters(candidates.Neural),
+            Mixture = decision.Candidate,
+            AlphaCap = bounds.AlphaCap,
+            NeuralCap = bounds.NeuralCap,
+            Revision = Math.Max(_acceptedBundle?.Revision ?? 0, _lastKnownAcceptedRevision) + 1,
+            TrainedAtUtc = provisional is { RetainedLearnedLineage: true, OwnedNeuralRefresh: false } ? _acceptedBundle!.TrainedAtUtc : now,
+            PublishedAtUtc = now,
+            RestoredFromRevision = borrowedNeuralRefresh ? _acceptedBundle!.Revision : RetainedPublicationSourceRevision(provisional, now),
+            AcceptanceObservationIds = ids,
+            Utility = provisional is null ? decision.Utility : null,
+            State = new EnsembleStateData
+            {
+                ObservedTrainingIds = _observedTrainingIds.ToArray(),
+                TrainingExampleCount = _trainingExampleCount,
+                Alpha = bounds.AlphaCap,
+                NeuralBeta = decision.Candidate.Beta,
+                QualityGateFrozen = false,
+                SigmoidMidpointOffset = _sigmoidMidpointOffset,
+                MetricsHistory = _metricsHistory.ToList(),
+                UpdatedAt = provisional is { RetainedLearnedLineage: true, OwnedNeuralRefresh: false } ? _acceptedBundle!.State.UpdatedAt : now.ToString("O", CultureInfo.InvariantCulture)
+            }
+        };
+    }
+
+    private long? RetainedPublicationSourceRevision(ProvisionalCommit? provisional, DateTime publishedAtUtc)
+        => provisional is { RetainedLearnedLineage: true, OwnedNeuralRefresh: false } && publishedAtUtc < _acceptedBundle!.TrainedAtUtc ? _acceptedBundle.Revision : null;
+
+    private bool PersistRetirementBoundaryBeforeReplacement(AcceptedModelBundle bundle)
+    {
+        if (_modelRetiredAtUtc is null)
+        {
+            return true;
+        }
+
+        // Persist before either checkpoint replacement: interrupted migration cannot revive an old publication.
+        var boundary = _retiredThroughModelRevision ?? bundle.Revision - 1;
+        var digest = RetirementPublicationDigest(bundle);
+        var incumbentDigest = _acceptedBundle is { } incumbent && !IsRetiredPublication(incumbent)
+            ? RetirementPublicationDigest(incumbent)
+            : _retirementApprovalDigests.LastOrDefault();
+        var approvals = incumbentDigest is not null && incumbentDigest != digest ? new[] { incumbentDigest, digest } : new[] { digest };
+        var assessment = CreateAssessment(DateTime.UtcNow);
+        assessment.RetiredThroughModelRevision = boundary;
+        assessment.RetirementApprovalDigests = approvals;
+        if (!WriteAssessment(assessment))
+        {
+            return false;
+        }
+
+        _retiredThroughModelRevision = boundary;
+        _retirementApprovalDigests.Clear();
+        _retirementApprovalDigests.AddRange(approvals);
+        return true;
+    }
+
+    private static string RetirementPublicationDigest(AcceptedModelBundle bundle)
+    {
+        var publication = new
+        {
+            bundle.Revision, bundle.TrainedAtUtc, bundle.PublishedAtUtc, bundle.RestoredFromRevision,
+            bundle.FeatureDerivationVersion, bundle.NeuralFeatureDerivationVersion, bundle.Learned, bundle.Neural,
+            bundle.Mixture, bundle.AlphaCap, bundle.NeuralCap, bundle.IsProvisional, bundle.ProvisionalOperatingPolicyVersion,
+            bundle.CalibrationLoss, bundle.BorrowedNeuralCalibrationLoss, bundle.Utility
+        };
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(publication, AssessmentJsonOptions)));
     }
 
     private NeuralScoringStrategy.NeuralWeightsData? RetainedNeuralParameters(NeuralScoringStrategy.PredictionSnapshot? prediction)
@@ -1083,6 +1328,7 @@ public sealed partial class EnsembleScoringStrategy
                 FeatureDerivationVersion = previous.FeatureDerivationVersion,
                 NeuralFeatureDerivationVersion = previous.NeuralFeatureDerivationVersion,
                 IsProvisional = previous.IsProvisional,
+                ProvisionalOperatingPolicyVersion = previous.ProvisionalOperatingPolicyVersion,
                 CalibrationLoss = previous.CalibrationLoss,
                 CalibrationTitleCount = previous.CalibrationTitleCount,
                 OperatingInputDigest = previous.OperatingInputDigest,
@@ -1093,6 +1339,8 @@ public sealed partial class EnsembleScoringStrategy
                 NeuralCap = previous.NeuralCap,
                 Revision = Math.Max(previous.Revision, _lastKnownAcceptedRevision) + 1,
                 TrainedAtUtc = previous.TrainedAtUtc,
+                PublishedAtUtc = previous.PublishedAtUtc,
+                RestoredFromRevision = previous.IsProvisional && previous.RestoredFromRevision is not null ? previous.Revision : previous.RestoredFromRevision,
                 AcceptanceObservationIds = ids,
                 Utility = previous.Utility,
                 Retired = true,
@@ -1109,7 +1357,7 @@ public sealed partial class EnsembleScoringStrategy
                     MetricsHistory = _metricsHistory.ToList()
                 }
             };
-            if (!new AcceptedModelStore(_statePath, _logger).Commit(retired))
+            if (!new AcceptedModelStore(_statePath, _logger).Commit(retired, previous))
             {
                 _lastAdmission = _lastAdmission! with { Accepted = false, Reason = CheckpointCommitFailure };
                 SaveAssessment(DateTime.UtcNow);
@@ -1117,12 +1365,17 @@ public sealed partial class EnsembleScoringStrategy
             }
 
             _acceptedBundle = retired;
+            _withdrawnThroughModelRevision = Math.Max(_withdrawnThroughModelRevision, retired.Revision);
             _acceptanceLedgerRequired = retired.AcceptanceLedgerRequired;
             _spentAcceptanceObservations.UnionWith(ids);
             _acceptedPrediction = new AcceptedPrediction(_heuristic, incumbent.Learned, incumbent.Neural, default, incumbent.NeuralCap, incumbent.FeatureDerivationVersion);
             _qualityGateFrozen = true;
             _neuralBeta = 0;
-            _lastAdmission = new AdmissionDecision(false, "IncumbentWithdrawnOnNewEvidence", default, _lastAdmission!.Evidence, evidence);
+            _lastAdmission = new AdmissionDecision(false, "IncumbentWithdrawnOnNewEvidence", default, _lastAdmission!.Evidence, evidence)
+            {
+                ExaminedObservationIds = ids,
+                FeatureDerivationVersion = _lastAdmission.FeatureDerivationVersion
+            };
             SaveAssessment(DateTime.UtcNow);
         }
     }
@@ -1130,7 +1383,11 @@ public sealed partial class EnsembleScoringStrategy
     private void CommitLegacyWithdrawal(AcceptedPrediction incumbent, AdmissionUtility evidence, IReadOnlyCollection<Guid> examinedObservations)
     {
         var ids = examinedObservations.ToArray();
-        var decision = new AdmissionDecision(false, "LegacyModelWithdrawnOnNewEvidence", default, _lastAdmission!.Evidence, evidence);
+        var decision = new AdmissionDecision(false, "LegacyModelWithdrawnOnNewEvidence", default, _lastAdmission!.Evidence, evidence)
+        {
+            ExaminedObservationIds = ids,
+            FeatureDerivationVersion = _lastAdmission.FeatureDerivationVersion
+        };
         var assessment = CreateAssessment(DateTime.UtcNow);
         assessment.LegacyModelSuppressed = true;
         assessment.HeuristicFallbackRequired = true;
@@ -1155,7 +1412,7 @@ public sealed partial class EnsembleScoringStrategy
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger?.LogWarning(exception, "Legacy suppression could not be committed; legacy weights remain untouched");
+            ReportAdmissionPersistenceFailure("Legacy suppression could not be committed; legacy weights remain untouched", exception.HResult);
             _lastAdmission = decision with { Reason = CheckpointCommitFailure };
             return;
         }
@@ -1183,6 +1440,12 @@ public sealed partial class EnsembleScoringStrategy
 
     private HistoricalRestoration TryRestoreHistoricalModel(RestorationContext context, IReadOnlyList<AcceptedModelBundle> historical, AcceptedModelStore store, CancellationToken cancellationToken)
     {
+        context = context with { HighestHistoricalRevision = historical.Select(bundle => bundle.Revision).DefaultIfEmpty().Max() };
+        lock (_syncRoot)
+        {
+            _lastKnownAcceptedRevision = Math.Max(_lastKnownAcceptedRevision, context.HighestHistoricalRevision);
+        }
+
         var heuristic = new PenalizedPredictor(_heuristic, context.Floor);
         var current = new PinnedMixturePredictor(context.Incumbent, context.Configuration.Maximum, context.Floor);
         var selected = SelectHistoricalCandidate(historical, context, heuristic, current);
@@ -1292,8 +1555,10 @@ public sealed partial class EnsembleScoringStrategy
                 Mixture = original.Mixture,
                 AlphaCap = original.AlphaCap,
                 NeuralCap = original.NeuralCap,
-                Revision = Math.Max(_acceptedBundle?.Revision ?? 0, _lastKnownAcceptedRevision) + 1,
+                Revision = Math.Max(context.HighestHistoricalRevision, Math.Max(_acceptedBundle?.Revision ?? 0, _lastKnownAcceptedRevision)) + 1,
                 TrainedAtUtc = original.TrainedAtUtc,
+                PublishedAtUtc = DateTime.UtcNow,
+                RestoredFromRevision = original.Revision,
                 AcceptanceObservationIds = ids,
                 Utility = evidence.Utility,
                 State = new EnsembleStateData
@@ -1308,7 +1573,7 @@ public sealed partial class EnsembleScoringStrategy
                     MetricsHistory = _metricsHistory.ToList()
                 }
             };
-            if (!store.Commit(restored))
+            if (!PersistRetirementBoundaryBeforeReplacement(restored) || !store.Commit(restored))
             {
                 _lastAdmission = _lastAdmission! with { Accepted = false, Reason = CheckpointCommitFailure };
                 SaveAssessment(DateTime.UtcNow);
@@ -1316,6 +1581,11 @@ public sealed partial class EnsembleScoringStrategy
             }
 
             _acceptedBundle = restored;
+            _lastKnownAcceptedRevision = restored.Revision;
+            _requiresIndependentRecovery = false;
+            _legacyModelSuppressed = false;
+            _legacyWithdrawalUtility = null;
+            _legacyWithdrawalObservations = [];
             _acceptanceLedgerRequired = restored.AcceptanceLedgerRequired;
             _spentAcceptanceObservations.UnionWith(ids);
             _acceptedPrediction = selected.Prediction;
@@ -1330,7 +1600,11 @@ public sealed partial class EnsembleScoringStrategy
             _alpha = restored.AlphaCap;
             _neuralBeta = restored.Mixture.Beta;
             _qualityGateFrozen = false;
-            _lastAdmission = new AdmissionDecision(true, "HistoricalModelRestoredOnNewEvidence", original.Mixture, _lastAdmission!.Evidence, evidence.Utility);
+            _lastAdmission = new AdmissionDecision(true, "HistoricalModelRestoredOnNewEvidence", original.Mixture, _lastAdmission!.Evidence, evidence.Utility)
+            {
+                ExaminedObservationIds = ids,
+                FeatureDerivationVersion = original.FeatureDerivationVersion
+            };
             SaveAssessment(DateTime.UtcNow);
             return HistoricalRestoration.Restored;
         }
@@ -1349,8 +1623,8 @@ public sealed partial class EnsembleScoringStrategy
 
     private void TryLoadAcceptedModel()
     {
-        var bundle = new AcceptedModelStore(_statePath, _logger).Read(out _supersededCheckpoint);
-        _lastKnownAcceptedRevision = bundle?.Revision ?? _supersededCheckpoint?.Revision ?? 0;
+        var bundle = new AcceptedModelStore(_statePath, _logger).Read(out _supersededCheckpoint, out var receiptRevision);
+        _lastKnownAcceptedRevision = receiptRevision;
         if (bundle is null)
         {
             if (_supersededCheckpoint is not null)
@@ -1385,24 +1659,38 @@ public sealed partial class EnsembleScoringStrategy
     }
 
     private ModelTrainingAssessment CreateAssessment(DateTime evaluatedAt)
-        => new()
+    {
+        var modelRevision = _acceptedBundle?.Revision ?? 0;
+        var seenRevision = Math.Max(modelRevision, _lastKnownAcceptedRevision);
+        var retirementActive = (_retiredThroughModelRevision is not null || _modelRetiredAtUtc is not null) && (_acceptedBundle is null || IsRetiredPublication(_acceptedBundle));
+        var diagnosticsMatch = !retirementActive && modelRevision == seenRevision;
+        return new ModelTrainingAssessment
         {
             EvaluatedAtUtc = evaluatedAt,
             ObservedTrainingIds = _observedTrainingIds.ToArray(),
             TrainingExampleCount = _trainingExampleCount,
-            Decision = _lastAdmission,
+            Decision = diagnosticsMatch ? _lastAdmission : null,
             ReservedOperatingInputDigests = _reservedOperatingInputs.Order(StringComparer.Ordinal).ToArray(),
+            OperatingNoSelections = _operatingNoSelections.ToArray(),
             IndependentAdmissionEnabled = _independentAdmissionEnabled,
-            HeuristicFallbackRequired = _acceptedBundle is null && _acceptedPrediction?.Mixture.Alpha <= 0,
+            HeuristicFallbackRequired = _qualityGateFrozen || (_acceptedBundle is null && _acceptedPrediction?.Mixture.Alpha <= 0),
             IndependentRecoveryRequired = _requiresIndependentRecovery,
             AcceptanceLedgerRequired = _acceptanceLedgerRequired,
-            AcceptedModelRevision = _acceptedBundle?.Revision ?? _lastKnownAcceptedRevision,
+            AcceptedModelRevision = retirementActive ? 0 : modelRevision,
+            HighestSeenAcceptedModelRevision = seenRevision,
+            WithdrawnThroughModelRevision = _withdrawnThroughModelRevision,
+            ModelRetired = retirementActive,
+            RetiredAtUtc = _modelRetiredAtUtc,
+            RetiredThroughModelRevision = _retiredThroughModelRevision,
+            RetirementApprovalDigests = _retirementApprovalDigests.ToArray(),
+            ProvisionalServingReason = diagnosticsMatch && _lastAdmission?.ProvisionalServing is not null ? _provisionalServingReason : null,
             AcceptanceBlockCursor = _acceptanceBlockCursor,
             LegacyModelSuppressed = _legacyModelSuppressed,
             LegacyWithdrawalUtility = _legacyWithdrawalUtility,
             LegacyWithdrawalObservationIds = _legacyWithdrawalObservations,
-            MetricsHistory = _metricsHistory.ToList()
+            MetricsHistory = diagnosticsMatch ? _metricsHistory.ToList() : []
         };
+    }
 
     private void SaveAssessment(DateTime evaluatedAt) => WriteAssessment(CreateAssessment(evaluatedAt));
 
@@ -1420,12 +1708,12 @@ public sealed partial class EnsembleScoringStrategy
 
         try
         {
-            AtomicFile.WriteAllText(_statePath + AssessmentSuffix, JsonSerializer.Serialize(assessment, AssessmentJsonOptions));
+            AssessmentWriter(_statePath + AssessmentSuffix, JsonSerializer.Serialize(assessment, AssessmentJsonOptions));
             return true;
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger?.LogWarning(exception, "Model attempt diagnostics could not be saved; accepted weights remain unchanged");
+            ReportAdmissionPersistenceFailure("Model attempt diagnostics could not be saved; accepted weights remain unchanged", exception.HResult);
             return false;
         }
     }
@@ -1462,7 +1750,7 @@ public sealed partial class EnsembleScoringStrategy
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger?.LogWarning(exception, "Model attempt diagnostics could not be read; using model checkpoint state only");
+            ReportAdmissionPersistenceFailure("Model attempt diagnostics could not be read; using model checkpoint state only", exception.HResult);
             RetainUntrustedFallback("UnreadableAdmissionAssessment");
         }
     }
@@ -1491,12 +1779,12 @@ public sealed partial class EnsembleScoringStrategy
         }
 
         var assessment = document.RootElement.Deserialize<ModelTrainingAssessment>(AssessmentJsonOptions);
-        if (assessment is not { Version: 1, ObservedTrainingIds: not null, AcceptanceBlockCursor: >= 0, AcceptedModelRevision: >= 0 and < long.MaxValue })
+        if (assessment is not { Version: 1, ObservedTrainingIds: not null, AcceptanceBlockCursor: >= 0, AcceptedModelRevision: >= 0 and < long.MaxValue, HighestSeenAcceptedModelRevision: >= 0 and < long.MaxValue, WithdrawnThroughModelRevision: >= 0 and < long.MaxValue })
         {
             return null;
         }
 
-        if (assessment.ModelRetired && (assessment.AcceptedModelRevision != 0 || assessment.RetiredAtUtc is null))
+        if (HasInvalidRetirementReceipt(assessment))
         {
             return null;
         }
@@ -1509,19 +1797,118 @@ public sealed partial class EnsembleScoringStrategy
         return assessment;
     }
 
+    private void ReportAdmissionPersistenceFailure(string operation, int hResult)
+        => _logger?.LogWarning("{Operation}. HResult {HResult}", operation, hResult);
+
+    private static bool HasInvalidRetirementReceipt(ModelTrainingAssessment assessment)
+        => assessment.RetiredThroughModelRevision is < 0 or >= long.MaxValue
+            || assessment.RetirementApprovalDigests is not { Length: <= 2 }
+            || assessment.RetirementApprovalDigests.Any(digest => digest is not { Length: 64 } || !digest.All(Uri.IsHexDigit))
+            || assessment.RetirementApprovalDigests.Distinct(StringComparer.Ordinal).Count() != assessment.RetirementApprovalDigests.Length
+            || (assessment.ModelRetired && (assessment.AcceptedModelRevision != 0 || assessment.RetiredAtUtc is null));
+
     private static bool ValidAssessmentReceipts(ModelTrainingAssessment assessment)
         => assessment.MetricsHistory?.Any(snapshot => snapshot is null) != true
             && (assessment.Decision is null || assessment.Decision.Utility is not null)
             && (assessment.Decision?.ProvisionalServing is null || assessment.Decision.ProvisionalServing.Valid())
+            && ValidFixedMixtureRefreshProof(assessment.Decision, assessment.ProvisionalServingReason)
+            && assessment.OperatingNoSelections is { Length: <= MaximumReservedOperatingInputs }
+            && assessment.OperatingNoSelections.All(receipt => receipt is not null && ValidDigest(receipt.InputDigest) && ValidDigest(receipt.EffectiveEvidenceDigest)
+                && receipt.PolicyVersion is > 0 and <= CurrentProvisionalOperatingPolicyVersion && receipt.ModelRevision is >= 0 and < long.MaxValue
+                && (receipt.LearnedSeedDigest is null || ValidDigest(receipt.LearnedSeedDigest))
+                && receipt.EvaluatedAtUtc.Kind == DateTimeKind.Utc)
             && assessment.ReservedOperatingInputDigests is { Length: <= MaximumReservedOperatingInputs }
             && !assessment.ReservedOperatingInputDigests.Any(digest => digest is null || (digest != "*" && (digest.Length != 64 || !digest.All(Uri.IsHexDigit))));
 
+    private static bool ValidDigest(string? digest) => digest is { Length: 64 } && digest.All(Uri.IsHexDigit);
+
+    private static bool HasFixedMixtureRefreshTrace(AdmissionDecision? decision, string? servingReason)
+        => decision?.Reason == "ProvisionalFixedMixtureRefresh" || servingReason == "ProvisionalFixedMixtureRefresh"
+            || (servingReason is null && decision?.Reason is not "ProvisionalParametersRetained" and not "ProvisionalMaturityMix"
+                && decision?.ProvisionalServing is { FrozenIncumbentCalibration: { } frozen } trace
+                && trace.SelectedCalibration == frozen && UsableProvisionalRefresh(frozen));
+
+    private static bool ValidFixedMixtureRefreshProof(AdmissionDecision? decision, string? servingReason)
+        => !HasFixedMixtureRefreshTrace(decision, servingReason)
+            || (decision is { Accepted: false, ProvisionalServing.FrozenIncumbentMixture: { } mixture, ProvisionalServing.FrozenIncumbentCalibration: { } measured }
+                && decision.Candidate == mixture && decision.ProvisionalServing.SelectedCalibration == measured
+                && decision.Utility == new AdmissionUtility(null, null, null, null, null) && UsableProvisionalRefresh(measured));
+
     private void ApplyAssessment(ModelTrainingAssessment assessment)
     {
-        _lastKnownAcceptedRevision = Math.Max(_lastKnownAcceptedRevision, assessment.AcceptedModelRevision);
+        MergeAssessmentReceipts(assessment);
+        if (!ApplyAssessmentFallback(assessment))
+        {
+            return;
+        }
+
+        ApplyLegacySuppression(assessment);
+        ApplyAssessmentWithdrawal();
+        if (assessment.IndependentAdmissionEnabled || assessment.Decision is not null || assessment.AcceptedModelRevision > 0)
+        {
+            EnableIndependentAdmission();
+        }
+
+        // Diagnostics belong to one exact model revision; cumulative protection receipts do not.
+        if (assessment.ModelRetired || assessment.AcceptedModelRevision != (_acceptedBundle?.Revision ?? 0))
+        {
+            return;
+        }
+
+        if (!DiagnosticsMatchAcceptedBundle(assessment.Decision, assessment.ProvisionalServingReason))
+        {
+            _lastAdmission = null;
+            _metricsHistory.Clear();
+            return;
+        }
+
+        _lastAdmission = assessment.Decision;
+        _provisionalServingReason = assessment.ProvisionalServingReason ?? assessment.Decision?.Reason;
+        if (assessment.MetricsHistory is { Count: > 0 })
+        {
+            _metricsHistory.Clear();
+            _metricsHistory.AddRange(assessment.MetricsHistory.TakeLast(10));
+        }
+    }
+
+    private bool DiagnosticsMatchAcceptedBundle(AdmissionDecision? decision, string? servingReason)
+    {
+        if (decision?.ProvisionalServing is null && !HasFixedMixtureRefreshTrace(decision, servingReason))
+        {
+            return true;
+        }
+
+        return _acceptedBundle is { IsProvisional: true } bundle
+            && decision is not null && decision.Candidate == bundle.Mixture
+            && decision.ProvisionalServing?.SelectedCalibration is { } selected
+            && bundle.CalibrationLoss.Equals(selected.MixtureLoss)
+            && bundle.CalibrationTitleCount == selected.Titles;
+    }
+
+    private void MergeAssessmentReceipts(ModelTrainingAssessment assessment)
+    {
+        _lastKnownAcceptedRevision = Math.Max(_lastKnownAcceptedRevision, Math.Max(assessment.AcceptedModelRevision, assessment.HighestSeenAcceptedModelRevision));
+        if (assessment.RetiredThroughModelRevision is { } boundary)
+        {
+            _retiredThroughModelRevision = Math.Max(_retiredThroughModelRevision ?? 0, boundary);
+            _lastKnownAcceptedRevision = Math.Max(_lastKnownAcceptedRevision, boundary);
+        }
+
+        if (assessment.RetiredAtUtc is { } retiredAt && (_modelRetiredAtUtc is null || retiredAt > _modelRetiredAtUtc))
+        {
+            _modelRetiredAtUtc = retiredAt;
+        }
+
+        _retirementApprovalDigests.Clear();
+        _retirementApprovalDigests.AddRange(assessment.RetirementApprovalDigests);
+
         UpdateObservedMaturity(assessment.ObservedTrainingIds.Where(id => id != Guid.Empty).Take(MaxTrackedObservations).ToArray());
         // An interrupted post-commit journal write cannot erase earlier rejection or recovery receipts.
         _reservedOperatingInputs.UnionWith(assessment.ReservedOperatingInputDigests);
+        _operatingNoSelections.AddRange(assessment.OperatingNoSelections.Take(MaximumReservedOperatingInputs - _operatingNoSelections.Count));
+        var coveredWithdrawal = assessment.HeuristicFallbackRequired || ValidLegacySuppression(assessment)
+            || (assessment.Decision?.Reason == "IncumbentWithdrawnOnNewEvidence" && ValidLegacyWithdrawalUtility(assessment.Decision.Utility));
+        _withdrawnThroughModelRevision = Math.Max(_withdrawnThroughModelRevision, Math.Max(assessment.WithdrawnThroughModelRevision, coveredWithdrawal ? assessment.AcceptedModelRevision : 0));
         if (_reservedOperatingInputs.Count == 0 && assessment.Decision?.Reason == "RejectedIndependentUtility")
         {
             // A pre-operational-policy journal has no exact digest: it cannot grant the old rejected input a new entry.
@@ -1531,40 +1918,49 @@ public sealed partial class EnsembleScoringStrategy
         _acceptanceLedgerRequired |= assessment.AcceptanceLedgerRequired;
         _requiresIndependentRecovery |= assessment.IndependentRecoveryRequired;
         _acceptanceBlockCursor = Math.Max(_acceptanceBlockCursor, assessment.AcceptanceBlockCursor);
-        if (_acceptedBundle is not null && assessment.AcceptedModelRevision < _acceptedBundle.Revision)
+        if (ValidLegacySuppression(assessment))
         {
-            return;
+            _spentAcceptanceObservations.UnionWith(assessment.LegacyWithdrawalObservationIds);
         }
-
-        _lastAdmission = assessment.Decision;
-        if (!ApplyAssessmentFallback(assessment))
-        {
-            return;
-        }
-
-        ApplyLegacySuppression(assessment);
-        if (assessment.IndependentAdmissionEnabled || assessment.Decision is not null || assessment.AcceptedModelRevision > 0)
-        {
-            EnableIndependentAdmission();
-        }
-
-        if (assessment.MetricsHistory is { Count: > 0 })
-        {
-            _metricsHistory.Clear();
-            _metricsHistory.AddRange(assessment.MetricsHistory.TakeLast(10));
-        }
-
-        // Assessment records deliberately cannot grant model trust or restore any coefficients.
     }
+
+    private void ApplyAssessmentWithdrawal()
+    {
+        if (_acceptedBundle is not { } bundle)
+        {
+            return;
+        }
+
+        var retirement = IsRetiredPublication(bundle);
+        var withdrawal = _withdrawnThroughModelRevision >= bundle.Revision;
+        if (!retirement && !withdrawal)
+        {
+            return;
+        }
+
+        var prediction = _acceptedPrediction!;
+        _acceptedPrediction = new AcceptedPrediction(_heuristic, prediction.Learned, prediction.Neural, default, prediction.NeuralCap, prediction.FeatureDerivationVersion);
+        _qualityGateFrozen = true;
+        _requiresIndependentRecovery = true;
+        _neuralBeta = 0;
+    }
+
+    private bool IsRetiredPublication(AcceptedModelBundle bundle)
+        => (_retiredThroughModelRevision is { } revision && bundle.Revision <= revision)
+            || (_modelRetiredAtUtc is { } retiredAt && retiredAt >= (bundle.PublishedAtUtc ?? bundle.TrainedAtUtc)
+                && !(_retiredThroughModelRevision is { } boundary && bundle.Revision > boundary
+                    && (_retirementApprovalDigests.Contains(RetirementPublicationDigest(bundle), StringComparer.Ordinal)
+                        || (_retirementApprovalDigests.Count == 0 && boundary > 0))));
 
     private bool ApplyAssessmentFallback(ModelTrainingAssessment assessment)
     {
-        if (_acceptedBundle is null && (assessment.HeuristicFallbackRequired || assessment.AcceptedModelRevision > 0 || _supersededCheckpoint is not null))
+        if (_acceptedBundle is null && (assessment.HeuristicFallbackRequired || assessment.AcceptedModelRevision > 0
+                || (assessment.HighestSeenAcceptedModelRevision > 0 && !assessment.ModelRetired) || _supersededCheckpoint is not null))
         {
             _qualityGateFrozen = true;
             var intactSchemaReplacement = HasMatchingSchemaReplacementAssessment(assessment);
             _requiresIndependentRecovery |= assessment.IndependentRecoveryRequired
-                || ((assessment.AcceptedModelRevision > 0 || _supersededCheckpoint is not null) && !intactSchemaReplacement);
+                || ((assessment.AcceptedModelRevision > 0 || (assessment.HighestSeenAcceptedModelRevision > 0 && !assessment.ModelRetired) || _supersededCheckpoint is not null) && !intactSchemaReplacement);
         }
 
         if (assessment.LegacyModelSuppressed && !ValidLegacySuppression(assessment))
@@ -1578,7 +1974,8 @@ public sealed partial class EnsembleScoringStrategy
 
     private bool HasMatchingSchemaReplacementAssessment(ModelTrainingAssessment assessment)
     {
-        if (_supersededCheckpoint is not { } previous || assessment.AcceptedModelRevision != previous.Revision
+        if (_supersededCheckpoint is not { } previous || (assessment.AcceptedModelRevision != previous.Revision
+                && !(assessment.AcceptedModelRevision == 0 && assessment.HighestSeenAcceptedModelRevision == previous.Revision))
             || assessment.ModelRetired || assessment.LegacyModelSuppressed)
         {
             return false;
@@ -1592,7 +1989,7 @@ public sealed partial class EnsembleScoringStrategy
 
     private void ApplyLegacySuppression(ModelTrainingAssessment assessment)
     {
-        if (_acceptedBundle is not null || !ValidLegacySuppression(assessment))
+        if (!ValidLegacySuppression(assessment) || (_acceptedBundle is not null && assessment.AcceptedModelRevision < _acceptedBundle.Revision))
         {
             return;
         }
@@ -1684,7 +2081,15 @@ public sealed partial class EnsembleScoringStrategy
 
     private readonly record struct ChallengerContext(LearnedScoringStrategy Learned, NeuralScoringStrategy? Neural, AcceptedPrediction Incumbent, PromotionBounds Bounds)
     {
+        public string? LearnedSeedDigest { get; init; }
+
         public NeuralTrainingPrior? SharedNeuralPrior { get; init; }
+
+        public AcceptedModelBundle? AcceptedBundle { get; init; }
+
+        public NeuralTrainingPrior? PinnedSharedNeuralPrior { get; init; }
+
+        public Func<NeuralScoringStrategy.PredictionSnapshot?>? SharedPredictionProvider { get; init; }
     }
 
     private readonly record struct ValidationBatch(IReadOnlyList<TrainingExample> Calibration, IReadOnlyList<TrainingExample> Acceptance, AdmissionModels Models, DateTime EvaluatedAt)
@@ -1694,6 +2099,8 @@ public sealed partial class EnsembleScoringStrategy
 
     private readonly record struct RestorationContext(IReadOnlyList<TrainingExample> Calibration, IReadOnlyList<TrainingExample> Acceptance, AcceptedPrediction Incumbent, double Floor, DateTime ReferenceTime, double CandidateCalibrationLoss, IScoringStrategy LearnedChallenger, EvaluationConfiguration Configuration)
     {
+        public long HighestHistoricalRevision { get; init; }
+
         public Func<IReadOnlyCollection<Guid>, string?>? ReserveEvidence { get; init; }
     }
 
@@ -1701,12 +2108,26 @@ public sealed partial class EnsembleScoringStrategy
 
     private sealed record NeuralTrainingPrior(NeuralScoringStrategy.PredictionSnapshot? Prediction);
 
-    private sealed record ProvisionalCommit(EnsembleAdmissionEvaluator.ServingCalibration Calibration, string Digest, bool RetainedParameters)
+    private sealed record ProvisionalCommit(EnsembleAdmissionEvaluator.ServingCalibration Calibration, string Digest, bool RetainedLearnedLineage)
     {
         public bool OwnedNeuralRefresh { get; init; }
     }
 
     private sealed record ProvisionalRetention(AdmissionMixture Mixture, EnsembleAdmissionEvaluator.ServingCalibration Calibration, NeuralScoringStrategy.PredictionSnapshot? Neural, NeuralScoringStrategy? NeuralTrainer);
+
+    private sealed record ProvisionalSelection(AdmissionMixture Mixture, EnsembleAdmissionEvaluator.ServingCalibration Calibration, TrainedCandidates Candidates, bool RetainedParameters)
+    {
+        public AdmissionMixture? FrozenIncumbentMixture { get; init; }
+
+        public EnsembleAdmissionEvaluator.ServingCalibration? FrozenIncumbentCalibration { get; init; }
+
+        public string Reason => (RetainedParameters, FrozenIncumbentMixture.HasValue) switch
+        {
+            (true, _) => "ProvisionalParametersRetained",
+            (false, true) => "ProvisionalFixedMixtureRefresh",
+            _ => "ProvisionalMaturityMix"
+        };
+    }
 
     private sealed record HistoricalCandidate(AcceptedModelBundle Bundle, AcceptedPrediction Prediction, double CalibrationLoss, IScoringStrategy? NoNeuralReference);
 

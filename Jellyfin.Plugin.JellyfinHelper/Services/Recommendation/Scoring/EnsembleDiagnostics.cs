@@ -70,6 +70,24 @@ public sealed record EnsembleDiagnostics
     /// <summary>Gets the incumbent's calibration-only comparison loss, null when absent.</summary>
     public double? ProvisionalIncumbentCalibrationLoss { get; init; }
 
+    /// <summary>Gets fresh-predictor loss at the attempted maturity-adjusted mixture, before fallback.</summary>
+    public double? ProvisionalAttemptedCalibrationLoss { get; init; }
+
+    /// <summary>Gets the Learned coefficient of the attempted mixture, not the selected serving mixture.</summary>
+    public double? ProvisionalAttemptedLearnedShare { get; init; }
+
+    /// <summary>Gets the Neural coefficient of the attempted mixture, not the selected serving mixture.</summary>
+    public double? ProvisionalAttemptedNeuralShare { get; init; }
+
+    /// <summary>Gets fresh-predictor loss at frozen incumbent coefficients, null when not evaluated.</summary>
+    public double? ProvisionalFrozenMixtureCalibrationLoss { get; init; }
+
+    /// <summary>Gets the frozen incumbent Learned coefficient tested with fresh predictors.</summary>
+    public double? ProvisionalFrozenMixtureLearnedShare { get; init; }
+
+    /// <summary>Gets the frozen incumbent Neural coefficient tested with fresh predictors.</summary>
+    public double? ProvisionalFrozenMixtureNeuralShare { get; init; }
+
     /// <summary>Gets unique titles retained for coefficient calibration.</summary>
     public int CalibrationTitleCount { get; init; }
 

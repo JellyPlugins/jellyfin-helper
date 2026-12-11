@@ -51,6 +51,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     // the losing wrappers are discarded without constructing (and leaking) a second ensemble.
     private readonly ConcurrentDictionary<Guid, Lazy<EnsembleScoringStrategy>> _perUser = new();
     private readonly Lock _modelAdmissionGate = new();
+    private int _disposed;
 
     // Mutable so a configuration change can retune per-user ensembles without a restart; guarded by
     // _blendBoundsLock. See Reconfigure.
@@ -107,6 +108,12 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
     internal int ResidentModelCount => _perUser.Count;
 
+    /// <summary>Gets the pre-publication handoff hook used to exercise configuration and closure races.</summary>
+    internal Action? BeforeModelPublication { get; init; }
+
+    /// <summary>Gets the atomic retirement-boundary writer, replaceable for deterministic storage-failure tests.</summary>
+    internal Action<string, string> RetirementAssessmentWriter { get; init; } = (path, json) => AtomicFile.WriteAllText(path, json);
+
     /// <inheritdoc />
     public EnsembleScoringStrategy GlobalEnsemble => _globalEnsemble;
 
@@ -129,15 +136,16 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
     private EnsembleScoringStrategy GetEnsembleForUserCore(Guid userId)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (userId == Guid.Empty)
         {
             return _globalEnsemble;
         }
 
         // Already materialized this session.
-        if (_perUser.TryGetValue(userId, out var existing))
+        if (_perUser.TryGetValue(userId, out _))
         {
-            var ensemble = existing.Value;
+            var ensemble = GetOrAddPerUser(userId);
             return ResolveOperatingEnsemble(ensemble);
         }
 
@@ -195,6 +203,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     /// <inheritdoc />
     public EnsembleScoringStrategy GetOrCreateTrainableEnsembleForUser(Guid userId)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (userId == Guid.Empty)
         {
             return _globalEnsemble;
@@ -206,6 +215,15 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     // Returns the cached per-user ensemble, building it exactly once even under concurrent callers. The
     // Lazy value factory is what actually constructs the ensemble, so a losing GetOrAdd wrapper never runs it.
     private EnsembleScoringStrategy GetOrAddPerUser(Guid userId)
+    {
+        lock (_modelAdmissionGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            return MaterializePerUser(userId);
+        }
+    }
+
+    private EnsembleScoringStrategy MaterializePerUser(Guid userId)
     {
         Lazy<EnsembleScoringStrategy> cached;
         lock (_modelAdmissionGate)
@@ -221,7 +239,10 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
                 cached = new Lazy<EnsembleScoringStrategy>(() =>
                 {
                     Resources.RequireCapacity();
-                    return BuildPerUserEnsemble(userId);
+                    ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                    var built = BuildPerUserEnsemble(userId);
+                    BeforeModelPublication?.Invoke();
+                    return built;
                 });
                 _perUser[userId] = cached;
             }
@@ -247,10 +268,25 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             throw;
         }
 
-        if (!_perUser.TryGetValue(userId, out var current) || !ReferenceEquals(cached, current))
+        if (Volatile.Read(ref _disposed) != 0 || !_perUser.TryGetValue(userId, out var current) || !ReferenceEquals(cached, current))
         {
             // An eviction that won during lazy construction also stops a late training caller.
             ensemble.Dispose();
+            _perUser.TryRemove(userId, out _);
+            throw new ObjectDisposedException(nameof(PerUserEnsembleRegistry));
+        }
+
+        lock (_blendBoundsLock)
+        {
+            var bounds = _blendBounds;
+            ensemble.Reconfigure(bounds.AlphaMin, bounds.AlphaMax, bounds.GenrePenaltyFloor);
+        }
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            ensemble.Dispose();
+            _perUser.TryRemove(userId, out _);
+            throw new ObjectDisposedException(nameof(PerUserEnsembleRegistry));
         }
 
         return ensemble;
@@ -259,15 +295,12 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     /// <inheritdoc />
     public void Reconfigure(EnsembleBlendBounds blendBounds)
     {
-        // Store the new bounds so any per-user ensemble built later starts from them, and push them onto every
-        // ensemble already materialized this session. Without this a config change would reconfigure only the
-        // global ensemble and leave existing per-user models on their construction-time bounds until restart.
-        // The whole update runs under the bounds lock, which BuildPerUserEnsemble also holds across
-        // construction, so an ensemble whose build is in flight cannot finish on the old bounds and escape this
-        // pass: it either becomes visible (and is reconfigured below) or is still blocked on the lock and will
-        // read the new bounds when it proceeds. Only reconfigure ensembles that have actually been built, since
-        // touching Value on an unmaterialized Lazy would construct it here for no reason and deadlock on the
-        // non-reentrant lock.
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        // Unpublished Lazy values are reconciled again at their admission handoff; do not materialize them here.
         lock (_blendBoundsLock)
         {
             _blendBounds = blendBounds;
@@ -307,6 +340,17 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     /// <inheritdoc />
     public void PruneOrphans(IReadOnlyCollection<Guid> liveUserIds)
     {
+        lock (_modelAdmissionGate)
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                PruneOrphansCore(liveUserIds);
+            }
+        }
+    }
+
+    private void PruneOrphansCore(IReadOnlyCollection<Guid> liveUserIds)
+    {
         ArgumentNullException.ThrowIfNull(liveUserIds);
 
         var live = new HashSet<Guid>(liveUserIds);
@@ -340,14 +384,14 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, $"Per-user model pruning failed: {ex.Message}", ex, _logger);
+            ReportRetirementFailure("Per-user model pruning failed.", ex.HResult);
         }
     }
 
     /// <inheritdoc />
     public bool EvictPerUserModel(Guid userId)
     {
-        if (userId == Guid.Empty)
+        if (Volatile.Read(ref _disposed) != 0 || userId == Guid.Empty)
         {
             return false;
         }
@@ -362,10 +406,12 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             return false;
         }
 
-        // This path reports eviction as attempted regardless of the delete outcome; the confirmed-removal
-        // signal only matters to the stale sweep, which counts it.
-        _ = EvictUser(userId);
-        _pluginLog.LogInfo(LogSource, $"Evicted per-user model for user {userId:N} (below the per-user threshold).", _logger);
+        if (!EvictUser(userId))
+        {
+            return false;
+        }
+
+        _pluginLog.LogInfo(LogSource, "Evicted per-user model below the per-user threshold.", _logger);
         return true;
     }
 
@@ -382,7 +428,15 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
     private int EvictInactiveModelsCore(DateTime cutoffUtc, IReadOnlyDictionary<Guid, DateTime?>? lastActivityUtc)
     {
-        if (_dataPath is null || !_fileSystem.Directory.Exists(_dataPath))
+        lock (_modelAdmissionGate)
+        {
+            return Volatile.Read(ref _disposed) != 0 ? 0 : EvictInactiveModelsAdmitted(cutoffUtc, lastActivityUtc);
+        }
+    }
+
+    private int EvictInactiveModelsAdmitted(DateTime cutoffUtc, IReadOnlyDictionary<Guid, DateTime?>? lastActivityUtc)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || _dataPath is null || !_fileSystem.Directory.Exists(_dataPath))
         {
             return 0;
         }
@@ -418,7 +472,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, $"Stale per-user model eviction failed: {ex.Message}", ex, _logger);
+            ReportRetirementFailure("Stale per-user model eviction failed.", ex.HResult);
         }
 
         return evicted;
@@ -436,7 +490,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         if (lastTrained is null)
         {
             // Unknown age must not delete a possibly healthy model after a transient metadata failure.
-            _pluginLog.LogWarning(LogSource, $"Skipping stale check for user {id:N}: activity/legacy age is unknown.", logger: _logger);
+            _pluginLog.LogWarning(LogSource, "Skipping personal-model stale check: activity/legacy age is unknown.", logger: _logger);
             return false;
         }
 
@@ -445,7 +499,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             return false;
         }
 
-        _pluginLog.LogInfo(LogSource, $"Evicted inactive per-user model for user {id:N} (activity before {cutoffUtc:O}).", _logger);
+        _pluginLog.LogInfo(LogSource, "Evicted inactive per-user model.", _logger);
         return true;
     }
 
@@ -482,26 +536,28 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         try
         {
             _fileSystem.File.Delete(file);
-            _pluginLog.LogInfo(LogSource, $"Removed orphaned ensemble state for user {id:N} with no weights file.", _logger);
+            _pluginLog.LogInfo(LogSource, "Removed orphaned ensemble state with no weights file.", _logger);
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, $"Could not remove orphaned ensemble state '{file}': {ex.Message}", ex, _logger);
+            ReportRetirementFailure("Could not remove orphaned ensemble state.", ex.HResult);
         }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        // Dispose only the per-user ensembles that were actually built. Each was constructed with
-        // ownsNeural:false, so this leaves the shared neural (owned by the global ensemble) intact.
-        // Touching a never-evaluated Lazy would construct an ensemble just to dispose it.
-        foreach (var lazy in _perUser.Values.Where(lazy => lazy.IsValueCreated))
+        Interlocked.Exchange(ref _disposed, 1);
+        lock (_modelAdmissionGate)
         {
-            lazy.Value.Dispose();
-        }
+            // In-flight factories reject their handoff after closure; personal owners never own shared Neural.
+            foreach (var lazy in _perUser.Values.Where(lazy => lazy.IsValueCreated))
+            {
+                lazy.Value.Dispose();
+            }
 
-        _perUser.Clear();
+            _perUser.Clear();
+        }
     }
 
     /// <summary>
@@ -526,10 +582,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         // The heuristic sub-strategy MUST have its genre penalty disabled (floor = 1.0); the ensemble applies
         // the penalty centrally. It is stateless, so the single shared instance is reused here. The shared
         // neural is passed by reference with ownsNeural:false.
-        // Hold the bounds lock across construction so a concurrent Reconfigure cannot slip in after the bounds
-        // are read but before the ensemble exists. Reconfigure takes the same lock and only reaches a built
-        // ensemble through IsValueCreated, so serializing here guarantees this instance is either constructed
-        // with the latest bounds or reconfigured by the writer once it becomes visible, never left stale.
+        // Initial bounds and the final admission reconciliation share the configuration writer's lock.
         lock (_blendBoundsLock)
         {
             var bounds = _blendBounds;
@@ -569,11 +622,11 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             _fileSystem.File.Delete(file);
             RemoveCachedEnsemble(id);
 
-            _pluginLog.LogInfo(LogSource, $"Pruned per-user model file for removed user {id:N}.", _logger);
+            _pluginLog.LogInfo(LogSource, "Pruned per-user model file for removed user.", _logger);
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, $"Could not prune per-user file '{file}': {ex.Message}", ex, _logger);
+            ReportRetirementFailure("Could not prune per-user file.", ex.HResult);
         }
     }
 
@@ -588,9 +641,17 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
     /// <returns>True when the weights file no longer exists after the attempt.</returns>
     private bool EvictUser(Guid userId)
     {
-        lock (_blendBoundsLock)
+        lock (_modelAdmissionGate)
         {
-            return EvictUserCore(userId);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            lock (_blendBoundsLock)
+            {
+                return EvictUserCore(userId);
+            }
         }
     }
 
@@ -606,8 +667,19 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         var weightsPath = GetLearnedWeightsPath(userId);
         var statePath = GetEnsembleStatePath(userId);
         var bundlePath = AcceptedModelStore.GetBundlePath(statePath);
-        var previous = new AcceptedModelStore(statePath, _logger).Read();
-        if (!PreserveAcceptanceBeforeRetirement(statePath, bundlePath, previous))
+        AcceptedModelBundle? previous;
+        try
+        {
+            previous = new AcceptedModelStore(statePath, _logger).ReadReceipt();
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            _pluginLog.LogWarning(LogSource, "Could not read the personal checkpoint's acceptance receipts; retaining it during retirement.", logger: _logger);
+            RemoveCachedEnsemble(userId);
+            return false;
+        }
+
+        if (!PreserveAcceptanceBeforeRetirement(statePath, bundlePath, previous) || !PreserveRetirementAssessment(statePath, previous))
         {
             RemoveCachedEnsemble(userId);
             return false;
@@ -615,36 +687,38 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
         foreach (var path in new[] { weightsPath, statePath, bundlePath, bundlePath is null ? null : bundlePath + ".history.0.json", bundlePath is null ? null : bundlePath + ".history.1.json" })
         {
-            if (path is null)
-            {
-                continue;
-            }
-
-            try
-            {
-                if (_fileSystem.File.Exists(path))
-                {
-                    _fileSystem.File.Delete(path);
-                }
-            }
-            catch (Exception ex) when (!ex.IsFatal())
-            {
-                _pluginLog.LogWarning(LogSource, $"Could not delete per-user file '{path}': {ex.Message}", ex, _logger);
-            }
+            DeletePersonalModelFile(path);
         }
 
         RemoveCachedEnsemble(userId);
 
-        // The weights file is the source of truth for a per-user model. If a delete failure left it on disk the
-        // model is not actually retired and the read path can rebuild it, so report that back to the caller.
-        var removed = !HasModelFile(userId);
-        if (removed)
+        // The durable revision boundary prevents revival even if deletion fails. Count eviction only
+        // after both serving checkpoints are gone, so a retry can finish removing retained files.
+        return !HasModelFile(userId);
+    }
+
+    private void DeletePersonalModelFile(string? path)
+    {
+        if (path is null)
         {
-            PreserveRetirementAssessment(statePath, previous);
+            return;
         }
 
-        return removed;
+        try
+        {
+            if (_fileSystem.File.Exists(path))
+            {
+                _fileSystem.File.Delete(path);
+            }
+        }
+        catch (Exception exception) when (!exception.IsFatal())
+        {
+            ReportRetirementFailure("Could not delete a personal-model file.", exception.HResult);
+        }
     }
+
+    private void ReportRetirementFailure(string message, int errorCode)
+        => _pluginLog.LogWarning(LogSource, $"{message} Error code {errorCode}.", logger: _logger);
 
     private bool PreserveAcceptanceBeforeRetirement(string? statePath, string? bundlePath, AcceptedModelBundle? previous)
     {
@@ -668,38 +742,65 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, "Could not preserve spent acceptance identities; retaining the personal model checkpoint.", ex, _logger);
+            ReportRetirementFailure("Could not preserve spent acceptance identities; retaining the personal model checkpoint.", ex.HResult);
             return false;
         }
     }
 
-    private void PreserveRetirementAssessment(string? statePath, AcceptedModelBundle? previous)
+    private bool PreserveRetirementAssessment(string? statePath, AcceptedModelBundle? previous)
     {
-        if (statePath is null || !_fileSystem.File.Exists(statePath + AssessmentSuffix))
+        if (statePath is null)
         {
-            return;
+            return true;
         }
 
         try
         {
-            var assessment = EnsembleScoringStrategy.ReadAssessment(statePath + AssessmentSuffix, requireOperatingReceipts: true);
-            if (assessment is null)
+            var exists = _fileSystem.File.Exists(statePath + AssessmentSuffix);
+            if (!exists && previous is null)
             {
-                return; // Damaged trust data remains damaged; retirement is not an independent recovery decision.
+                return true;
             }
 
-            assessment.AcceptanceLedgerRequired |= previous?.AcceptanceLedgerRequired == true || previous?.AcceptanceObservationIds.Length > 0;
+            var assessment = exists
+                ? EnsembleScoringStrategy.ReadAssessment(statePath + AssessmentSuffix, requireOperatingReceipts: true)
+                : new ModelTrainingAssessment { IndependentAdmissionEnabled = true, IndependentRecoveryRequired = true };
+            if (assessment is null)
+            {
+                // Damaged trust data must not be repaired, or discard the last known checkpoint revision.
+                return previous is null;
+            }
+
+            assessment.AcceptanceLedgerRequired |= previous is not null || _fileSystem.File.Exists(AcceptedModelStore.GetLedgerPath(statePath)!);
             _ = new AcceptedModelStore(statePath, _logger).ReadSpentAcceptanceIds(null, assessment.AcceptanceLedgerRequired);
             assessment.IndependentRecoveryRequired |= previous?.Retired == true;
+            assessment.HighestSeenAcceptedModelRevision = Math.Max(assessment.HighestSeenAcceptedModelRevision, Math.Max(assessment.AcceptedModelRevision, previous?.Revision ?? 0));
+            if (assessment.HighestSeenAcceptedModelRevision > 0 || assessment.RetiredThroughModelRevision is not null)
+            {
+                assessment.RetiredThroughModelRevision = Math.Max(assessment.RetiredThroughModelRevision ?? 0, assessment.HighestSeenAcceptedModelRevision);
+            }
+
+            assessment.RetirementApprovalDigests = [];
             assessment.ModelRetired = true;
-            assessment.RetiredAtUtc = DateTime.UtcNow;
+            var retiredAt = DateTime.UtcNow;
+            if (assessment.HighestSeenAcceptedModelRevision == 0 && assessment.RetiredThroughModelRevision is null)
+            {
+                assessment.RetiredAtUtc ??= retiredAt;
+            }
+            else
+            {
+                assessment.RetiredAtUtc = assessment.RetiredAtUtc is { } previousRetirement && previousRetirement > retiredAt ? previousRetirement : retiredAt;
+            }
+
             assessment.AcceptedModelRevision = 0;
             // Keep maturity, reserved inputs, recovery/withdrawal restrictions and the exact ledger untouched.
-            AtomicFile.WriteAllText(statePath + AssessmentSuffix, JsonSerializer.Serialize(assessment, AssessmentOptions));
+            RetirementAssessmentWriter(statePath + AssessmentSuffix, JsonSerializer.Serialize(assessment, AssessmentOptions));
+            return true;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, "Could not persist personal-model retirement; existing trust restrictions remain in force.", ex, _logger);
+            ReportRetirementFailure("Could not persist personal-model retirement; existing trust restrictions remain in force.", ex.HResult);
+            return false;
         }
     }
 
@@ -745,7 +846,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
             }
             catch (Exception ex) when (!ex.IsFatal())
             {
-                _pluginLog.LogWarning(LogSource, $"Could not read last-trained time for user {userId:N}: {ex.Message}", ex, _logger);
+                ReportRetirementFailure("Could not read personal-model last-trained time.", ex.HResult);
             }
         }
 
@@ -755,7 +856,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _pluginLog.LogWarning(LogSource, $"Could not read weights file time for user {userId:N}: {ex.Message}", ex, _logger);
+            ReportRetirementFailure("Could not read personal weights file time.", ex.HResult);
             return null;
         }
     }

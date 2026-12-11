@@ -14,6 +14,88 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Tr
 public sealed class RecommendationChoiceHistoryTests
 {
     [Fact]
+    public void FirstUncertifiedCaptureRetainsPhysicalIdentityReferencesButCannotAuthorizeFittingComparisons()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var chosenItem = Guid.NewGuid();
+        var otherItem = Guid.NewGuid();
+        var chosen = TrainingExample.CreateLibraryObservationId(user, chosenItem);
+        var other = TrainingExample.CreateLibraryObservationId(user, otherItem);
+        // Legacy timestamps are archived as identity provenance, never upgraded to completion proof.
+        var legacy = new TrainingExample
+        {
+            UserId = user, ObservationId = chosen, HasStableObservationId = true, Label = .85,
+            GeneratedAtUtc = now.AddDays(-3), Features = new CandidateFeatures { GenreSimilarity = .7 },
+            Choice = new RecommendationChoiceEvidence
+            {
+                ChosenObservationId = chosen, ChosenItemId = chosenItem, ChosenFeatures = new CandidateFeatures { GenreSimilarity = .7 },
+                RecommendedAtUtc = now.AddDays(-3), ChosenAtUtc = now.AddDays(-2), AvailableAtUtc = now.AddDays(-4),
+                Alternatives = [new(other, new CandidateFeatures { GenreSimilarity = .2 }) { LibraryItemId = otherItem }]
+            }
+        };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("first-uncertified-identity-capture.json");
+        var history = new RecommendationChoiceHistory(files, path);
+        var active = new HashSet<Guid> { user };
+        var merged = history.Merge([legacy], active, now);
+        Assert.DoesNotContain(merged, row => row.Choice is not null || row.FittingOpportunity is not null || row.IsContrastSample);
+        Assert.True(Assert.Single(merged).HasUnknownOutcomeAge);
+        Assert.Equal(legacy.GeneratedAtUtc, Assert.Single(merged).GeneratedAtUtc);
+        Assert.True(history.Save());
+        var restarted = new RecommendationChoiceHistory(files, path);
+        var references = restarted.CaptureEligibleReplayTitles([], active, (_, _) => true, (_, _, _) => true, TestContext.Current.CancellationToken);
+        Assert.Equal(new HashSet<(Guid, Guid)> { (user, chosen), (user, other) }, references);
+        var current = legacy.WithUncertifiedCompletion();
+        var replay = restarted.Merge([current], active, now);
+        Assert.DoesNotContain(replay, row => row.Choice is not null || row.FittingOpportunity is not null || row.IsContrastSample);
+        Assert.False(Assert.Single(replay).HasRecommendationUtilityProof);
+        Assert.Equal(0, Assert.Single(replay).CompletionProofVersion);
+        Assert.Null(Assert.Single(replay).OutcomeAtUtc);
+        Assert.NotNull(legacy.Choice);
+    }
+
+    [Fact]
+    public void InferredFittingOpportunitySurvivesRestartWithoutRenewingClocksOrGrantingChoiceProof()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var snapshot = Observation(user, Identity(false), now, true);
+        var opportunity = snapshot.Choice!.Copy();
+        var original = new TrainingExample
+        {
+            UserId = user, ObservationId = snapshot.ObservationId, HasStableObservationId = true,
+            Features = snapshot.Features.Copy(), Label = .9, GeneratedAtUtc = opportunity.RecommendedAtUtc,
+            PredictionAtUtc = opportunity.RecommendedAtUtc, HasUnknownOutcomeAge = true,
+            FittingOpportunity = opportunity
+        };
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath("inferred-opportunity-replay.json");
+        var active = new HashSet<Guid> { user };
+        var history = new RecommendationChoiceHistory(files, path);
+        var first = history.Merge([original], active, now);
+        Assert.Equal(.25, first.Where(row => row.IsContrastSample).Sum(row => row.SampleWeight), 12);
+        Assert.True(history.Save());
+        var current = original.Copy();
+        current.FittingOpportunity = null;
+        current.GeneratedAtUtc = now;
+        current.PredictionAtUtc = now;
+        var replay = new RecommendationChoiceHistory(files, path).Merge([current], active, now.AddDays(1));
+        var retained = Assert.Single(replay, row => row.FittingOpportunity is not null);
+        Assert.Equal(opportunity.RecommendedAtUtc, retained.GeneratedAtUtc);
+        Assert.Equal(opportunity.RecommendedAtUtc, retained.PredictionAtUtc);
+        Assert.Equal(opportunity.ChosenAtUtc, retained.FittingOpportunity!.ChosenAtUtc);
+        Assert.Equal(snapshot.Features.ToVector(), retained.Features.ToVector());
+        Assert.All(replay, row => { Assert.Null(row.Choice); Assert.False(row.HasRecommendationUtilityProof); Assert.Null(row.OutcomeAtUtc); });
+        var contrast = Assert.Single(replay, row => row.IsContrastSample);
+        Assert.Equal(.25, contrast.SampleWeight);
+        Assert.True(contrast.IsInferredPlaylistContrast);
+        Assert.Equal(opportunity.RecommendedAtUtc, contrast.GeneratedAtUtc);
+        Assert.Equal(opportunity.Alternatives[0].Features.ToVector(), contrast.Features.ToVector());
+        Assert.Equal(1, replay.Where(row => row.IsObserved).Sum(row => row.SampleWeight), 12);
+    }
+
+    [Fact]
     public void AChoiceFirstCapturedDuringCapacityWithholdingRetainsAllOriginalAlternatives()
     {
         var now = DateTime.UtcNow;
@@ -37,9 +119,11 @@ public sealed class RecommendationChoiceHistoryTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void UnavailableAlternativesStayInSavedOriginalsWhileOnlyVerifiedComparisonsReachFitting(bool physicalAlias)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void UnavailableAlternativesStayInSavedOriginalsWhileOnlyVerifiedComparisonsReachFitting(bool physicalAlias, bool capacityWithheld)
     {
         var now = DateTime.UtcNow;
         var user = Guid.NewGuid();
@@ -56,7 +140,12 @@ public sealed class RecommendationChoiceHistoryTests
         var active = new HashSet<Guid> { user };
         history.Merge([original], active, now);
         Assert.True(history.Save());
-        var unavailable = new HashSet<Guid> { physicalAlias ? TrainingExample.CreateLibraryObservationId(user, blockedItem) : blocked.ObservationId };
+        HashSet<Guid>? unavailable = null;
+        if (capacityWithheld)
+        {
+            var identity = physicalAlias ? TrainingExample.CreateLibraryObservationId(user, blockedItem) : blocked.ObservationId;
+            unavailable = [identity];
+        }
         var current = original.Copy(null);
         var fitting = history.Merge([current], active, now,
             scope: new RecommendationChoiceHistory.ReplayScope(new HashSet<(Guid, Guid)> { (user, original.ObservationId), (user, safe.ObservationId) }, (_, _) => true, (_, item, _) => item != blockedItem), unavailableIdentities: unavailable);
@@ -127,7 +216,7 @@ public sealed class RecommendationChoiceHistoryTests
         var rows = users.Select(user => new TrainingExample
         {
             UserId = user, ObservationId = TrainingExample.CreateProviderObservationId(user, 77, "tv"), IsObserved = true, HasStableObservationId = true, Label = .8,
-            Features = new CandidateFeatures(), GeneratedAtUtc = now.AddDays(-2),
+            Features = new CandidateFeatures(), GeneratedAtUtc = now.AddDays(-2), CompletionProofVersion = 1, OutcomeAtUtc = now.AddDays(-1), HasRecommendationUtilityProof = true, ChoiceProofVersion = 1,
             Choice = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = TrainingExample.CreateProviderObservationId(user, 77, "tv"), ChosenItemId = chosenItem,
@@ -160,7 +249,7 @@ public sealed class RecommendationChoiceHistoryTests
         var ignored = TrainingExample.CreateProviderObservationId(user, 88, "movie");
         var row = new TrainingExample
         {
-            UserId = user, ObservationId = chosen, Features = new CandidateFeatures(), IsObserved = true, HasStableObservationId = true, Label = .8, GeneratedAtUtc = now.AddDays(-2),
+            UserId = user, ObservationId = chosen, Features = new CandidateFeatures(), IsObserved = true, HasStableObservationId = true, Label = .8, GeneratedAtUtc = now.AddDays(-2), CompletionProofVersion = 1, OutcomeAtUtc = now.AddDays(-1), HasRecommendationUtilityProof = true, ChoiceProofVersion = 1,
             Choice = new RecommendationChoiceEvidence
             {
                 ChosenObservationId = chosen, ChosenItemId = original, ChosenFeatures = new CandidateFeatures(), AvailableAtUtc = now.AddDays(-3), RecommendedAtUtc = now.AddDays(-2), ChosenAtUtc = now.AddDays(-1),
@@ -412,7 +501,7 @@ public sealed class RecommendationChoiceHistoryTests
     }
 
     [Fact]
-    public void ReplayKeepsHistoricalFeaturesAndAgeButUsesTheLatestPositiveOutcome()
+    public void ReplayKeepsHistoricalFeaturesAgeAndItsOriginalOutcome()
     {
         var now = DateTime.UtcNow;
         var user = Guid.NewGuid();
@@ -424,7 +513,7 @@ public sealed class RecommendationChoiceHistoryTests
         current.Features.GenreSimilarity = .9;
         var result = history.Merge([current], new HashSet<Guid> { user }, now.AddDays(1));
         var replay = Assert.Single(result, row => row.Choice is not null);
-        Assert.Equal(.6, replay.Label);
+        Assert.Equal(original.Label, replay.Label);
         Assert.Equal(original.Features.ToVector(), replay.Features.ToVector());
         Assert.Equal(original.GeneratedAtUtc, replay.GeneratedAtUtc);
         Assert.Equal(.85, original.Label);
@@ -679,13 +768,58 @@ public sealed class RecommendationChoiceHistoryTests
         Assert.False(new RecommendationChoiceHistory().Save());
     }
 
-    private static TrainingExample Observation(Guid user, Guid id, DateTime now, bool choice)
+    [Fact]
+    public void ChoiceReplayPreservesPredictionBoundaryWhenOutcomeAgesFromItsActualDate()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, choice: true);
+        original.PredictionAtUtc = original.GeneratedAtUtc;
+        original.GeneratedAtUtc = original.Choice!.ChosenAtUtc;
+        var files = new MockFileSystem();
+        var path = Path.Join(Path.GetTempPath(), "choice-outcome-clock.json");
+        var history = new RecommendationChoiceHistory(files, path);
+        history.Merge([original], new HashSet<Guid> { user }, now);
+        Assert.True(history.Save());
+        var replayed = new RecommendationChoiceHistory(files, path).Merge([original.Copy(null)], new HashSet<Guid> { user }, now);
+        var choice = Assert.Single(replayed, row => row.IsObserved && row.Choice is not null);
+        Assert.NotNull(choice.Choice);
+        Assert.Equal(original.Choice.RecommendedAtUtc, choice.PredictionAtUtc);
+        Assert.Equal(original.Choice.ChosenAtUtc, choice.GeneratedAtUtc);
+        Assert.Equal(original.ObservationId, Assert.Single(replayed.Where(row => row.IsObserved).Select(row => row.ObservationId).Distinct()));
+        Assert.Equal(original.SampleWeight, replayed.Where(row => row.IsObserved).Sum(row => row.SampleWeight));
+    }
+
+    [Fact]
+    public void QualifiedLibraryContrastsRetainTheirPredictionClockAndAcquisitionOrigin()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, choice: true);
+        var alternative = original.Choice!.Alternatives[0];
+        var contrast = new TrainingExample
+        {
+            UserId = user, ObservationId = alternative.ObservationId, HasStableObservationId = true,
+            IsContrastSample = true, IsObserved = false, Label = .2, Features = alternative.Features.Copy(),
+            GeneratedAtUtc = original.Choice.RecommendedAtUtc
+        };
+        var merged = new RecommendationChoiceHistory().Merge([original, contrast], new HashSet<Guid> { user }, now);
+        var retained = Assert.Single(merged, row => row.IsContrastSample);
+        Assert.Equal(PredictionOrigin.Library, retained.PredictionOrigin);
+        Assert.Equal(original.Choice.RecommendedAtUtc, retained.PredictionAtUtc);
+        Assert.Null(retained.OutcomeAtUtc);
+    }
+
+    private static TrainingExample Observation(Guid user, Guid id, DateTime now, bool choice, int completionProofVersion = 1, Guid? completionEpoch = null)
     {
         var features = new CandidateFeatures { HasGenreEvidence = true, GenreSimilarity = .2, TagSimilarity = .8 };
         return new TrainingExample
         {
             UserId = user, ObservationId = id, HasStableObservationId = true, IsObserved = true,
             Label = .85, GeneratedAtUtc = now.AddDays(-3), Features = features,
+            CompletionProofVersion = completionProofVersion, OutcomeAtUtc = now.AddDays(-2), CompletionEpoch = completionEpoch ?? user,
+            HasRecommendationUtilityProof = true,
+            ChoiceProofVersion = 1,
             Choice = choice
                 ? new RecommendationChoiceEvidence
                 {
@@ -696,10 +830,188 @@ public sealed class RecommendationChoiceHistoryTests
         };
     }
 
+    [Fact]
+    public void LegacyCompletedChoiceTimesCannotBecomeFreshProofAfterRestartOrCurrentMerge()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        var json = System.Text.Json.JsonSerializer.Serialize(original).Replace("\"CompletionProofVersion\":1,", string.Empty, StringComparison.Ordinal);
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<TrainingExample>(json)!;
+        Assert.Equal(0, legacy.CompletionProofVersion);
+        var path = Path.Join(Path.GetTempPath(), "legacy-completed-choice.json");
+        var file = System.Text.Json.JsonSerializer.Serialize(new { FeatureCount = CandidateFeatures.FeatureCount, Examples = new[] { legacy } }, Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options);
+        var files = new MockFileSystem();
+        files.AddFile(path, new MockFileData(file));
+        var history = new RecommendationChoiceHistory(files, path);
+        var merged = history.Merge([legacy], new HashSet<Guid> { user }, now);
+        Assert.DoesNotContain(merged, row => row.Choice is not null || row.IsContrastSample);
+        Assert.Equal(legacy.ObservationId, Assert.Single(merged).ObservationId);
+        Assert.Equal(legacy.Features.ToVector(), Assert.Single(merged).Features.ToVector());
+        Assert.Equal(legacy.GeneratedAtUtc, Assert.Single(merged).GeneratedAtUtc);
+        Assert.True(Assert.Single(merged).HasUnknownOutcomeAge);
+        Assert.Null(Assert.Single(merged).FittingOpportunity);
+        Assert.True(Assert.Single(merged).ComputeEffectiveWeight(now) >= LearnedScoringStrategy.MinSampleWeight);
+        Assert.Null(Assert.Single(merged).OutcomeAtUtc);
+        Assert.NotNull(legacy.Choice);
+        Assert.Equal(file, files.File.ReadAllText(path));
+        Assert.True(history.Save());
+        using var saved = System.Text.Json.JsonDocument.Parse(files.File.ReadAllText(path));
+        var archived = System.Text.Json.JsonSerializer.Deserialize<TrainingExample>(saved.RootElement.GetProperty("examples")[0].GetRawText(), Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options)!;
+        Assert.Equal(0, archived.CompletionProofVersion);
+        Assert.Equal(legacy.ObservationId, archived.ObservationId);
+        Assert.Equal(legacy.Choice.ChosenAtUtc, archived.Choice!.ChosenAtUtc);
+    }
+
     private static Guid Identity(bool heldout)
     {
         Guid id;
         do { id = Guid.NewGuid(); } while (new TrainingExample { Features = new CandidateFeatures(), ObservationId = id, HasStableObservationId = true }.IsPermanentHoldout != heldout);
         return id;
+    }
+
+    [Fact]
+    public void ReplayedDatedChoiceDoesNotBorrowAnUndatedCurrentOpinion()
+    {
+        var now = DateTime.UtcNow;
+        var original = Observation(Guid.NewGuid(), Identity(false), now, true);
+        var current = original.WithUncertifiedCompletion();
+        current.Label = .6;
+        var result = new List<TrainingExample> { current };
+        Assert.True(RecommendationChoiceHistory.AddChoiceView(result, original, now));
+        Assert.Equal(original.Label, result[1].Label);
+        Assert.Equal(original.OutcomeAtUtc, result[1].OutcomeAtUtc);
+        Assert.Equal(current.Features.ToVector(), result[0].Features.ToVector());
+        Assert.Equal(current.SampleWeight, result.Sum(row => row.SampleWeight), 12);
+        var files = new MockFileSystem();
+        var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "dated-choice-undated-opinion.json"));
+        var history = new RecommendationChoiceHistory(files, path);
+        history.Merge([original], new HashSet<Guid> { original.UserId }, now);
+        Assert.True(history.Save());
+        for (var generation = 0; generation < 2; generation++)
+        {
+            history = new RecommendationChoiceHistory(files, path);
+            var merged = history.Merge([current], new HashSet<Guid> { original.UserId }, now.AddDays(generation));
+            var replay = Assert.Single(merged, row => row.Choice is not null);
+            Assert.Equal(original.Label, replay.Label);
+            Assert.Equal(original.OutcomeAtUtc, replay.OutcomeAtUtc);
+            Assert.Equal(original.Features.ToVector(), replay.Features.ToVector());
+            Assert.Equal(original.GeneratedAtUtc, replay.GeneratedAtUtc);
+            Assert.Equal(.6, Assert.Single(merged, row => row.Choice is null && row.IsObserved).Label);
+            Assert.True(merged.Where(row => row.IsObserved).Sum(row => row.SampleWeight) <= current.SampleWeight);
+            Assert.True(history.Save());
+        }
+    }
+
+    [Theory]
+    [InlineData("chosenFeatures")]
+    [InlineData("alternative")]
+    [InlineData("alternativeFeatures")]
+    public void DamagedOptionalNestedArchiveCannotDiscardHealthyLegacyHistory(string damagedField)
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var healthy = Observation(user, Identity(false), now, true, completionProofVersion: 0);
+        var bad = Observation(user, Identity(false), now, true, completionProofVersion: 0);
+        var options = Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options;
+        var json = System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(new { FeatureCount = CandidateFeatures.FeatureCount, Examples = new[] { bad, healthy } }, options))!;
+        var choice = json["examples"]![0]!["choice"]!;
+        if (damagedField == "chosenFeatures") { choice["chosenFeatures"] = null; }
+        else if (damagedField == "alternative") { choice["alternatives"]![0] = null; }
+        else { choice["alternatives"]![0]!["features"] = null; }
+        var path = Path.Join(Path.GetTempPath(), "optional-nested-choices.json");
+        var files = new MockFileSystem();
+        files.AddFile(path, new MockFileData(json.ToJsonString(options)));
+        var history = new RecommendationChoiceHistory(files, path);
+        Assert.True(history.Save());
+        using var saved = System.Text.Json.JsonDocument.Parse(files.File.ReadAllText(path));
+        var rows = saved.RootElement.GetProperty("examples").EnumerateArray().ToArray();
+        Assert.Contains(rows, row => row.GetProperty("observationId").GetGuid() == healthy.ObservationId);
+        Assert.DoesNotContain(rows, row => row.GetProperty("observationId").GetGuid() == bad.ObservationId);
+    }
+
+    [Fact]
+    public void SameEpochArchiveUpgradesAnEqualTimeFittingFallbackWithoutLosingProof()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        Guid? source = null;
+        var history = new RecommendationChoiceHistory { CompletionSourceEpoch = () => source };
+        history.Merge([original], new HashSet<Guid> { user }, now);
+        var fallback = new TrainingExample
+        {
+            UserId = original.UserId, ObservationId = original.ObservationId,
+            HasStableObservationId = original.HasStableObservationId, IsObserved = original.IsObserved,
+            Features = original.Features.Copy(), Label = original.Label, SampleWeight = original.SampleWeight,
+            GeneratedAtUtc = original.GeneratedAtUtc, PredictionAtUtc = original.Choice!.RecommendedAtUtc,
+            PredictionOrigin = original.PredictionOrigin,
+            CompletionProofVersion = 0, CompletionEpoch = null, OutcomeAtUtc = null,
+            HasUnknownOutcomeAge = true, HasRecommendationUtilityProof = false, ChoiceProofVersion = 0,
+            FittingOpportunity = original.Choice.Copy()
+        };
+        Assert.Contains(history.Merge([fallback], new HashSet<Guid> { user }, now), row => row.FittingOpportunity is not null);
+        source = user;
+        var merged = history.Merge([original.Copy(null)], new HashSet<Guid> { user }, now);
+        Assert.Contains(merged, row => row.Choice is not null && row.CompletionProofVersion == 1);
+        var restored = Assert.Single(merged, row => row.Choice is not null);
+        Assert.Equal(original.Choice.ChosenAtUtc, restored.Choice!.ChosenAtUtc);
+        Assert.Equal(original.Choice.ChosenFeatures.ToVector(), restored.Choice.ChosenFeatures.ToVector());
+    }
+
+    [Fact]
+    public void AnUnmergedArchiveCannotDisappearBehindANewerGenuineCaptureFromAnotherEpoch()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        var newerEpoch = Guid.NewGuid();
+        var newer = Observation(user, original.ObservationId, now.AddDays(1), true, completionEpoch: newerEpoch);
+        Guid? source = null;
+        var history = new RecommendationChoiceHistory { CompletionSourceEpoch = () => source };
+        history.Merge([original], new HashSet<Guid> { user }, now);
+        source = newerEpoch;
+        Assert.Contains(history.Merge([newer], new HashSet<Guid> { user }, now), row => row.Choice?.ChosenAtUtc == newer.Choice!.ChosenAtUtc);
+        source = user;
+        history.Merge([original.WithUncertifiedCompletion()], new HashSet<Guid> { user }, now);
+        var restored = history.Merge([original.WithUncertifiedCompletion()], new HashSet<Guid> { user }, now);
+        Assert.Contains(restored, row => row.Choice?.ChosenAtUtc == original.Choice!.ChosenAtUtc);
+        source = newerEpoch;
+        history.Merge([newer.WithUncertifiedCompletion()], new HashSet<Guid> { user }, now);
+        var restoredNewer = history.Merge([newer.WithUncertifiedCompletion()], new HashSet<Guid> { user }, now);
+        Assert.Contains(restoredNewer, row => row.Choice?.ChosenAtUtc == newer.Choice!.ChosenAtUtc);
+    }
+
+    [Fact]
+    public void UnavailableOrChangedCompletionEpochCannotRenewOldChoiceButOriginalCapturesRemainIntact()
+    {
+        var now = DateTime.UtcNow;
+        var user = Guid.NewGuid();
+        var original = Observation(user, Identity(false), now, true);
+        Guid? source = user;
+        var history = new RecommendationChoiceHistory { CompletionSourceEpoch = () => source };
+        history.Merge([original], new HashSet<Guid> { user }, now);
+        source = null;
+        var unknown = history.Merge([original.Copy(null)], new HashSet<Guid> { user }, now);
+        Assert.DoesNotContain(unknown, row => row.Choice is not null || row.IsContrastSample);
+        Assert.All(unknown, row =>
+        {
+            Assert.Equal(original.GeneratedAtUtc, row.GeneratedAtUtc);
+            Assert.Null(row.OutcomeAtUtc);
+            Assert.True(row.HasUnknownOutcomeAge);
+            Assert.False(row.HasRecommendationUtilityProof);
+            Assert.Null(row.FittingOpportunity);
+            Assert.True(row.ComputeEffectiveWeight(now) >= LearnedScoringStrategy.MinSampleWeight);
+        });
+        source = user;
+        var restored = history.Merge([original.Copy(null)], new HashSet<Guid> { user }, now);
+        Assert.Contains(restored, row => row.Choice is not null);
+        source = Guid.NewGuid();
+        var clockFault = history.Merge([original.Copy(null)], new HashSet<Guid> { user }, now);
+        Assert.DoesNotContain(clockFault, row => row.Choice is not null || row.IsContrastSample);
+        Assert.Equal(original.ObservationId, Assert.Single(clockFault).ObservationId);
+        Assert.Equal(now.AddDays(-3), original.GeneratedAtUtc);
+        Assert.Equal(now.AddDays(-2), original.OutcomeAtUtc);
+        Assert.NotNull(original.Choice);
     }
 }

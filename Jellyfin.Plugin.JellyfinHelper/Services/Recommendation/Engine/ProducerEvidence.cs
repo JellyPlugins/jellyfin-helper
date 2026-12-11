@@ -31,8 +31,9 @@ internal static class ProducerEvidence
     /// <summary>Returns current qualified company keys, null for unavailable evidence and an empty list for observed absence.</summary>
     /// <param name="metadata">The captured producer observation.</param>
     /// <param name="atUtc">Optional historical prediction boundary.</param>
+    /// <param name="freshnessReferenceUtc">Optional fixed scoring clock for expiry, independent of the acquisition boundary.</param>
     /// <returns>Qualified production-company identities or unknown.</returns>
-    internal static IReadOnlyList<string>? Keys(TitleMetadataSnapshot? metadata, DateTime? atUtc = null)
+    internal static IReadOnlyList<string>? Keys(TitleMetadataSnapshot? metadata, DateTime? atUtc = null, DateTime? freshnessReferenceUtc = null)
     {
         if (metadata?.ProductionCompanies is not { IsDefault: false } companies)
         {
@@ -40,8 +41,9 @@ internal static class ProducerEvidence
         }
 
         var at = atUtc ?? DateTime.UtcNow;
+        var freshnessReference = freshnessReferenceUtc.HasValue ? DateTimeNormalization.ToUtc(freshnessReferenceUtc.Value) : at;
         var acquired = metadata.FieldFetchedAtUtc?.GetValueOrDefault(nameof(TitleMetadataSnapshot.ProductionCompanies), metadata.FetchedAtUtc) ?? metadata.FetchedAtUtc;
-        if (acquired > at || acquired <= at.AddDays(-30) || companies.Any(value => !IsCompany(value)))
+        if (acquired > at || acquired <= freshnessReference.AddDays(-30) || companies.Any(value => !IsCompany(value)))
         {
             return null;
         }
@@ -54,9 +56,10 @@ internal static class ProducerEvidence
     /// <param name="captured">Current identity-keyed metadata, including explicit unknown.</param>
     /// <param name="atUtc">Optional historical acquisition boundary.</param>
     /// <param name="completeCurrentScope">True when missing IDs are outside the current physical/title intersection.</param>
+    /// <param name="freshnessReferenceUtc">Optional fixed scoring clock for producer expiry.</param>
     /// <returns>Known title-level producer identities or unknown.</returns>
-    internal static IReadOnlyList<string>? ForWatch(WatchedItemInfo row, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? captured = null, DateTime? atUtc = null, bool completeCurrentScope = false)
-        => Keys(MetadataForWatch(row, captured, atUtc, completeCurrentScope), atUtc);
+    internal static IReadOnlyList<string>? ForWatch(WatchedItemInfo row, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? captured = null, DateTime? atUtc = null, bool completeCurrentScope = false, DateTime? freshnessReferenceUtc = null)
+        => Keys(MetadataForWatch(row, captured, atUtc, completeCurrentScope), atUtc, freshnessReferenceUtc);
 
     /// <summary>Resolves only the bound title's allowed metadata; explicit current unknown remains authoritative.</summary>
     /// <param name="row">An allowed history row.</param>
@@ -92,13 +95,14 @@ internal static class ProducerEvidence
     /// <param name="captured">Current identity-keyed producer observations.</param>
     /// <param name="atUtc">Optional historical acquisition boundary.</param>
     /// <param name="completeCurrentScope">True when the captured map defines the allowed physical/title population.</param>
+    /// <param name="freshnessReferenceUtc">Optional fixed scoring clock for producer expiry.</param>
     /// <returns>Qualified producer preferences.</returns>
-    internal static HashSet<string> Preferences(UserWatchProfile profile, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? captured = null, DateTime? atUtc = null, bool completeCurrentScope = false)
+    internal static HashSet<string> Preferences(UserWatchProfile profile, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? captured = null, DateTime? atUtc = null, bool completeCurrentScope = false, DateTime? freshnessReferenceUtc = null)
     {
         var keys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var row in profile.WatchedItems.Where(PreferenceBuilder.IsEligibleForPreferenceWeighting))
         {
-            keys.UnionWith(ForWatch(row, captured, atUtc, completeCurrentScope) ?? []);
+            keys.UnionWith(ForWatch(row, captured, atUtc, completeCurrentScope, freshnessReferenceUtc) ?? []);
         }
 
         return keys;
@@ -108,10 +112,11 @@ internal static class ProducerEvidence
     /// <param name="metadata">Captured candidate production metadata.</param>
     /// <param name="preferred">The user's qualified producer identities.</param>
     /// <param name="atUtc">Optional historical acquisition boundary.</param>
+    /// <param name="freshnessReferenceUtc">Optional fixed scoring clock for producer expiry.</param>
     /// <returns>A supplied matching producer label or null.</returns>
-    internal static string? MatchedName(TitleMetadataSnapshot? metadata, IReadOnlySet<string>? preferred, DateTime? atUtc = null)
+    internal static string? MatchedName(TitleMetadataSnapshot? metadata, IReadOnlySet<string>? preferred, DateTime? atUtc = null, DateTime? freshnessReferenceUtc = null)
     {
-        var current = Keys(metadata, atUtc);
+        var current = Keys(metadata, atUtc, freshnessReferenceUtc);
         if (current is null || preferred is null || metadata?.ProductionCompanies is not { } companies)
         {
             return null;

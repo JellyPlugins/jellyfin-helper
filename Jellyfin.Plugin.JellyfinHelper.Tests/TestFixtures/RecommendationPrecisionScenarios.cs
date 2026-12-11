@@ -48,7 +48,7 @@ internal static class RecommendationPrecisionScenarios
         selector.Setup(service => service.GetCohortName(It.IsAny<Guid>())).Returns("control");
         var feedback = new Mock<IDiscoveryFeedbackStore>();
         feedback.Setup(service => service.LoadAll()).Returns([]);
-        using var engine = new Engine(watchHistory.Object, library.Object, configuration.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<Engine>>(), heuristic, selector.Object, registry.Object, feedback.Object);
+        using var engine = new RecommendationEngine(watchHistory.Object, library.Object, configuration.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationEngine>>(), heuristic, selector.Object, registry.Object, feedback.Object);
         var result = batch ? engine.GetAllRecommendations(input.Maximum, cancellationToken).Single() : engine.GetRecommendations(input.Profile.UserId, input.Maximum, cancellationToken)!;
         return Measure(scenario, result, input);
     }

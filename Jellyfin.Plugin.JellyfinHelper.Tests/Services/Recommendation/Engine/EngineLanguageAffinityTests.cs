@@ -37,8 +37,8 @@ public sealed class EngineLanguageAffinityTests
         Assert.Equal(1, Score("de"));
         if (!subtitles)
         {
-            Assert.Null(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine.FirstPreferredLanguage(["en"], profile));
-            Assert.Equal("de", Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine.FirstPreferredLanguage(["de"], profile));
+            Assert.Null(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine.FirstPreferredLanguage(["en"], profile));
+            Assert.Equal("de", Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine.FirstPreferredLanguage(["de"], profile));
         }
 
         var mixed = new Dictionary<string, LanguageProfileEntry>
@@ -64,7 +64,7 @@ public sealed class EngineLanguageAffinityTests
         Assert.Equal("en", profile.PrimaryLanguage);
         Assert.Equal(.5, TrainingFeatureComputer.ComputeLanguageAffinityFromCache(["en"], profile));
         Assert.Equal(.5, TrainingFeatureComputer.ComputeSubtitleLanguageAffinityFromCache(["en"], profile));
-        Assert.Null(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine.FirstPreferredLanguage(["en"], profile));
+        Assert.Null(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine.FirstPreferredLanguage(["en"], profile));
         foreach (var language in new[] { "en", "de" })
         {
             Assert.Equal(.5, TrainingFeatureComputer.ComputeLanguageAffinityFromCache([language], profile));
@@ -116,7 +116,7 @@ public sealed class EngineLanguageAffinityTests
         };
         // A brand-new Movie has no streams - but we should never reach that code path because the profile is empty.
         var item = new Movie();
-        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeLanguageAffinity(profile, item));
     }
 
@@ -132,7 +132,7 @@ public sealed class EngineLanguageAffinityTests
             }
         };
         var item = new Movie();
-        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeLanguageAffinity(profile, item));
     }
 
@@ -152,7 +152,7 @@ public sealed class EngineLanguageAffinityTests
             }
         };
         var item = new Movie();
-        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeLanguageAffinity(profile, item));
     }
 
@@ -167,7 +167,7 @@ public sealed class EngineLanguageAffinityTests
             SubtitleLanguageProfile = new Dictionary<string, LanguageProfileEntry>()
         };
         var item = new Movie();
-        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeSubtitleLanguageAffinity(profile, item));
     }
 
@@ -183,7 +183,7 @@ public sealed class EngineLanguageAffinityTests
             }
         };
         var item = new Movie();
-        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeSubtitleLanguageAffinity(profile, item));
     }
 
@@ -202,7 +202,7 @@ public sealed class EngineLanguageAffinityTests
             // LanguageProfile intentionally left as the default (empty) dictionary.
         };
         var item = new Movie();
-        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeLanguageAffinity(profile, item));
     }
 
@@ -220,7 +220,7 @@ public sealed class EngineLanguageAffinityTests
             // SubtitleLanguageProfile intentionally left as the default (empty) dictionary.
         };
         var item = new Movie();
-        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        Assert.Equal(0.5, Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeSubtitleLanguageAffinity(profile, item));
     }
 
@@ -244,7 +244,7 @@ public sealed class EngineLanguageAffinityTests
             new MediaStream { Type = MediaStreamType.Audio, Language = "eng" }
         ]);
 
-        var affinity = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        var affinity = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeLanguageAffinity(profile, candidate.Object);
 
         Assert.True(
@@ -270,7 +270,7 @@ public sealed class EngineLanguageAffinityTests
             new MediaStream { Type = MediaStreamType.Subtitle, Language = "eng" }
         ]);
 
-        var affinity = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        var affinity = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .ComputeSubtitleLanguageAffinity(profile, candidate.Object);
 
         Assert.True(
@@ -292,7 +292,7 @@ public sealed class EngineLanguageAffinityTests
             }
         };
 
-        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .FirstPreferredLanguage(["en"], profile);
 
         Assert.Equal("en", result);
@@ -311,7 +311,7 @@ public sealed class EngineLanguageAffinityTests
             }
         };
 
-        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .FirstPreferredLanguage(["ja"], profile);
 
         Assert.Equal("ja", result);
@@ -333,7 +333,7 @@ public sealed class EngineLanguageAffinityTests
             }
         };
 
-        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .FirstPreferredLanguage(["de"], profile);
 
         Assert.Null(result);
@@ -348,7 +348,7 @@ public sealed class EngineLanguageAffinityTests
             LanguageProfile = new Dictionary<string, LanguageProfileEntry>()
         };
 
-        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine
+        var result = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine
             .FirstPreferredLanguage(["en"], profile);
 
         Assert.Null(result);

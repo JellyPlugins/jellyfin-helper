@@ -52,14 +52,17 @@ public sealed partial class NeuralScoringStrategy
         }
     }
 
-    private NeuralWeightsData CaptureParametersLocked() => new PredictionSnapshot(new NeuralWeightsData
+    private NeuralWeightsData CaptureParametersLocked() => CapturePredictionSnapshotLocked().ExportParameters();
+
+    private PredictionSnapshot CapturePredictionSnapshotLocked() => new(new NeuralWeightsData
     {
         WeightsIH = _weightsIH, BiasH1 = _biasH1, WeightsH1H2 = _weightsH1H2, BiasH2 = _biasH2,
         WeightsH2H3 = _weightsH2H3, BiasH3 = _biasH3, WeightsH3H4 = _weightsH3H4, BiasH4 = _biasH4,
         WeightsH4O = _weightsH4O, BiasOutput = _biasOutput, FeatureMeans = _featureMeans,
         FeatureStdDevs = _featureStdDevs, ImputationMeans = _imputationMeans,
+        ModelInputPolicyVersion = _modelInputPolicyVersion,
         TrainingGeneration = _trainingGeneration, Version = CurrentWeightsVersion
-    }).ExportParameters();
+    });
 
     private double[][] FirstMoments() => [_mWIH!, _mWH1H2!, _mWH2H3!, _mWH3H4!, _mWH4O!, _mBH1!, _mBH2!, _mBH3!, _mBH4!];
 

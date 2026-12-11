@@ -13,6 +13,7 @@ using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Controller.Session;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -21,6 +22,747 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.WatchHist
 
 public sealed class WatchHistoryServiceTests
 {
+    [Theory]
+    [InlineData(false, 95L, 100L)]
+    [InlineData(true, null, 100L)]
+    [InlineData(true, 95L, null)]
+    [InlineData(true, 1L, 100L)]
+    [InlineData(true, 89L, 100L)]
+    public void NativeCompletionRejectsPartialOrAssumedStops(bool completed, long? position, long? runtime)
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var movie = new Movie { Id = Guid.NewGuid(), RunTimeTicks = runtime };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            Assert.NotNull(service.CaptureCompletionBaseline(user.Id));
+            Stop(sessions, new PlaybackStopEventArgs { Item = movie, Users = [user], PlayedToCompletion = completed, PlaybackPositionTicks = position });
+            Assert.Null(NativeRow(service, user, movie).ConfirmedCompletedAtUtc);
+            Assert.Equal(0, service.CaptureCompletionBaseline(user.Id)!.Value.Sequence);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeCompletionPersistsOriginalStopProofAndPartialReplayCannotRenewIt(bool episode)
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        BaseItem item = episode ? new Episode { Id = Guid.NewGuid(), RunTimeTicks = 100 } : new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-2) };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            service.CompletionClock = clock;
+            var baseline = service.CaptureCompletionBaseline(user.Id)!.Value;
+            var observed = clock.Now;
+            var stopped = new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 };
+            Stop(sessions, stopped);
+            var row = NativeRow(service, user, item);
+            Assert.Equal(observed, row.ConfirmedCompletedAtUtc);
+            Assert.Equal(baseline.Epoch, row.CompletionEpoch);
+            Assert.True(row.CompletionSequence > baseline.Sequence);
+            clock.Now = clock.Now.AddHours(1);
+            sessions.Raise(manager => manager.PlaybackStopped += null, stopped);
+            Assert.Equal(row.CompletionSequence, NativeRow(service, user, item).CompletionSequence);
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = false, PlaybackPositionTicks = 10 });
+            Assert.Equal(observed, NativeRow(service, user, item).ConfirmedCompletedAtUtc);
+            using var restarted = NativeService(new Mock<ISessionManager>(), path);
+            Assert.Equal(observed, NativeRow(restarted, user, item).ConfirmedCompletedAtUtc);
+            Assert.Equal(row.CompletionSequence, NativeRow(restarted, user, item).CompletionSequence);
+            Assert.Equal(observed, row.CopyPlaybackHistory().ConfirmedCompletion!.Value.CompletedAtUtc);
+            Assert.Equal(row.CompletionEpoch, System.Text.Json.JsonSerializer.Deserialize<WatchedItemInfo>(System.Text.Json.JsonSerializer.Serialize(row))!.CompletionEpoch);
+            service.Dispose();
+            sessions.VerifyRemove(manager => manager.PlaybackStopped -= It.IsAny<EventHandler<PlaybackStopEventArgs>>(), Times.Once);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void NativeCompletionWriteFailureRetainsOriginalTimeAndClockRollbackFailsClosed()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-2) };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            service.CompletionClock = clock;
+            service.CaptureCompletionBaseline(user.Id);
+            var observed = clock.Now;
+            service.WriteCompletions = (_, _) => throw new IOException("offline");
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Null(NativeRow(service, user, item).ConfirmedCompletion);
+            using var incompleteRestart = NativeService(new Mock<ISessionManager>(), path);
+            Assert.Null(NativeRow(incompleteRestart, user, item).ConfirmedCompletion);
+            clock.Now = clock.Now.AddHours(1);
+            service.WriteCompletions = (target, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+            var baseline = service.CaptureCompletionBaseline(user.Id)!.Value;
+            Assert.Equal(observed, NativeRow(service, user, item).ConfirmedCompletedAtUtc);
+            clock.Now = observed.AddHours(-1);
+            Assert.Null(service.CaptureCompletionBaseline(user.Id));
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 99 });
+            Assert.Null(NativeRow(service, user, item).ConfirmedCompletion);
+            clock.Now = observed.AddHours(2);
+            var recovered = service.CaptureCompletionBaseline(user.Id)!.Value;
+            Assert.NotEqual(baseline.Epoch, recovered.Epoch);
+            Assert.Equal(0, recovered.Sequence);
+            Assert.Equal(observed, NativeRow(service, user, item).ConfirmedCompletedAtUtc);
+            Assert.Null(NativeRow(service, user, item).ConfirmedCompletion);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void FailedPendingCompletionLatchesRollbackBeforeRetryCanRepublishOldEpoch()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-2) };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            service.CompletionClock = clock;
+            var baseline = Assert.IsType<(Guid Epoch, long Sequence)>(service.CaptureCompletionBaseline(user.Id));
+            clock.Now = clock.Now.AddSeconds(1);
+            var originalAt = clock.Now;
+            service.WriteCompletions = (_, _) => throw new IOException("offline");
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            clock.Now = originalAt.AddSeconds(-1);
+            Assert.Null(service.CaptureCompletionBaseline(user.Id));
+            clock.Now = originalAt.AddSeconds(1);
+            service.WriteCompletions = (target, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+            var recovered = Assert.IsType<(Guid Epoch, long Sequence)>(service.CaptureCompletionBaseline(user.Id));
+            Assert.NotEqual(baseline.Epoch, recovered.Epoch);
+            Assert.Equal(0, recovered.Sequence);
+            Assert.Equal(originalAt, NativeRow(service, user, item).ConfirmedCompletedAtUtc);
+            Assert.Null(NativeRow(service, user, item).ConfirmedCompletion);
+            using var restarted = NativeService(new Mock<ISessionManager>(), path);
+            Assert.Null(NativeRow(restarted, user, item).ConfirmedCompletion);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void ExpiredAbandonedStartsReleaseTheSameBoundedCapacityForAnotherOwner()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("abandoned owner");
+        var other = CreateTestUser("next owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        _mockUserManager.Setup(manager => manager.GetUserById(other.Id)).Returns(other);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddDays(-3) };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            service.CompletionClock = clock;
+            for (var index = 0; index < 1023; index++)
+                sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = item, Users = [user], PlaySessionId = index.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+            sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = item, Users = [user, other], PlaySessionId = "last-slot" });
+            sessions.Raise(manager => manager.PlaybackStopped += null, new PlaybackStopEventArgs { Item = item, Users = [other], PlaySessionId = "last-slot", PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Null(NativeRow(service, other, item).ConfirmedCompletion);
+            clock.Now = clock.Now.AddDays(2);
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [other], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.NotNull(NativeRow(service, other, item).ConfirmedCompletion);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void NativeCompletionIgnoresUnknownOwnersAndCorruptJournalsWithoutOverwritingThem()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "{");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        try
+        {
+            using var service = NativeService(sessions, path);
+            Assert.Null(service.CaptureCompletionBaseline(user.Id));
+            Stop(sessions, new PlaybackStopEventArgs { Item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 }, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Equal("{", File.ReadAllText(path));
+            Assert.Null(service.CaptureCompletionBaseline(Guid.NewGuid()));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    private WatchHistoryService NativeService(Mock<ISessionManager> sessions, string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return new(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+            _mockPluginLog.Object, _mockLogger.Object, completionContext: (null, sessions.Object, path));
+    }
+
+    [Fact]
+    public void NativeCompletionCaptureIsBoundedAndUnknownOwnersOrMediaCannotSupplyProof()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        var disabled = CreateDisabledTestUser("disabled owner");
+        var mismatched = CreateTestUser("mismatched owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        _mockUserManager.Setup(manager => manager.GetUserById(disabled.Id)).Returns(disabled);
+        _mockUserManager.Setup(manager => manager.GetUserById(mismatched.Id)).Returns(user);
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-1) };
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+                _mockPluginLog.Object, _mockLogger.Object, completionContext: (null, sessions.Object, path)) { CompletionCapacity = 2, CompletionClock = clock };
+            service.CaptureCompletionBaseline(user.Id);
+            for (var index = 0; index < 5; index++)
+            {
+                Stop(sessions, new PlaybackStopEventArgs { Item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 }, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            }
+
+            Stop(sessions, new PlaybackStopEventArgs { Item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 }, Users = [disabled, mismatched, CreateTestUser("unknown")], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Null(service.CaptureCompletionBaseline(mismatched.Id));
+            Stop(sessions, new PlaybackStopEventArgs { Item = new Folder { Id = Guid.NewGuid(), RunTimeTicks = 100 }, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Equal(5, service.CaptureCompletionBaseline(user.Id)!.Value.Sequence);
+            using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            Assert.Equal(2, json.RootElement.GetProperty("entries").GetArrayLength());
+            service.Dispose();
+            var persisted = File.ReadAllText(path);
+            sessions.Raise(manager => manager.PlaybackStopped += null, new PlaybackStopEventArgs { Item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 }, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Equal(persisted, File.ReadAllText(path));
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    private WatchedItemInfo NativeRow(WatchHistoryService service, User user, BaseItem item)
+    {
+        _mockUserDataManager.Setup(manager => manager.GetUserData(user, item)).Returns(new UserItemData { Key = "played", Played = true, PlayCount = 2, LastPlayedDate = DateTime.UtcNow, PlaybackPositionTicks = 10 });
+        return Assert.Single(service.BuildProfile(user, [item], [], collectionIds: []).WatchedItems);
+    }
+
+    private static void Stop(Mock<ISessionManager> sessions, PlaybackStopEventArgs args)
+    {
+        args.PlaySessionId ??= Guid.NewGuid().ToString("N");
+        sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = args.Item, Users = args.Users, PlaySessionId = args.PlaySessionId });
+        sessions.Raise(manager => manager.PlaybackStopped += null, args);
+    }
+
+    [Fact]
+    public void FailureToPublishNewCompletionDoesNotDiscardOlderDurableOrganicEvidence()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var first = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var next = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-2) };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            service.CompletionClock = clock;
+            Stop(sessions, new PlaybackStopEventArgs { Item = first, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            var original = NativeRow(service, user, first).ConfirmedCompletion!.Value;
+            clock.Now = clock.Now.AddHours(1);
+            service.WriteCompletions = (_, _) => throw new IOException("offline");
+            Stop(sessions, new PlaybackStopEventArgs { Item = next, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Equal(original, NativeRow(service, user, first).ConfirmedCompletion);
+            Assert.Null(NativeRow(service, user, next).ConfirmedCompletion);
+            Assert.Equal(original.Epoch, service.GetCompletionSourceEpoch());
+            Assert.Null(service.CaptureCompletionBaseline(user.Id));
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void ConfirmedOrganicCompletionWithoutPlaylistRemainsOrdinaryFittingAndEvaluationEvidence()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100, Genres = ["Drama"] };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            var row = NativeRow(service, user, item);
+            var profile = new UserWatchProfile { UserId = user.Id, WatchedItems = [row] };
+            var example = Assert.Single(TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples);
+            Assert.True(example.IsObserved);
+            Assert.False(example.HasRecommendationUtilityProof);
+            Assert.Null(example.Choice);
+            Assert.Equal(row.ConfirmedCompletedAtUtc, example.OutcomeAtUtc);
+            Assert.Equal(row.LastPlayedDate, example.GeneratedAtUtc);
+            Assert.Equal(row.LastPlayedDate, example.PredictionAtUtc);
+            Assert.False(example.HasUnknownOutcomeAge);
+            Assert.Single(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.TrainingMath.FilterEffectiveExamples([example], DateTime.UtcNow, .03));
+            var capture = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring.EnsembleAdmissionEvaluator).GetMethod("CaptureEvidence", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            var evidence = (Array)capture.Invoke(null, [new[] { example }, DateTime.UtcNow])!;
+            Assert.Single(evidence.Cast<object>());
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void StopCapturedBeforeRequestCannotAcquirePostRequestSequenceDuringClockRollback()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var original = DateTime.UtcNow.AddHours(-1);
+        var clock = new NativeCompletionClock { Now = original };
+        var rollBack = false;
+        (Guid Epoch, long Sequence)? requestBaseline = null;
+        using var service = NativeService(sessions, path);
+        service.CompletionClock = clock;
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Callback(() =>
+        {
+            if (rollBack)
+            {
+                rollBack = false;
+                clock.Now = original.AddSeconds(30);
+                requestBaseline = service.CaptureCompletionBaseline(user.Id);
+            }
+        }).Returns(user);
+        try
+        {
+            service.CaptureCompletionBaseline(user.Id);
+            clock.Now = original.AddMinutes(1);
+            var args = new PlaybackStopEventArgs { Item = item, Users = [user], PlaySessionId = Guid.NewGuid().ToString("N"), PlayedToCompletion = true, PlaybackPositionTicks = 95 };
+            sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = item, Users = [user], PlaySessionId = args.PlaySessionId });
+            rollBack = true;
+            sessions.Raise(manager => manager.PlaybackStopped += null, args);
+            Assert.NotNull(requestBaseline);
+            Assert.Null(NativeRow(service, user, item).ConfirmedCompletion);
+            clock.Now = original.AddMinutes(2);
+            var recovered = service.CaptureCompletionBaseline(user.Id)!.Value;
+            Assert.NotEqual(requestBaseline!.Value.Epoch, recovered.Epoch);
+            Assert.Equal(0, recovered.Sequence);
+            Assert.Null(NativeRow(service, user, item).ConfirmedCompletion);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AlternateVersionCompletionRequiresKnownActualMediaRuntime(bool actualRuntimeKnown)
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 1000 };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95, MediaSourceId = "opaque-alternate-version",
+                MediaInfo = actualRuntimeKnown ? new MediaBrowser.Model.Dto.BaseItemDto { RunTimeTicks = 100 } : null });
+            Assert.Equal(actualRuntimeKnown, NativeRow(service, user, item).ConfirmedCompletion.HasValue);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    private sealed class NativeCompletionClock : TimeProvider
+    {
+        internal DateTime Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => new(Now);
+    }
+
+    [Fact]
+    public void PendingOriginalStopsPublishTogetherWithoutRenewingTheirObservedTimes()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-2) };
+        var first = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var second = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        try
+        {
+            using var service = NativeService(sessions, path);
+            service.CompletionClock = clock;
+            var baseline = service.CaptureCompletionBaseline(user.Id)!.Value;
+            foreach (var item in new[] { first, second })
+            {
+                sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = item, Users = [user], PlaySessionId = item.Id.ToString("N") });
+            }
+
+            service.WriteCompletions = (_, _) => throw new IOException("offline");
+            var firstAt = clock.Now;
+            sessions.Raise(manager => manager.PlaybackStopped += null, new PlaybackStopEventArgs { Item = first, Users = [user], PlaySessionId = first.Id.ToString("N"), PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            clock.Now = clock.Now.AddMinutes(1);
+            var secondAt = clock.Now;
+            sessions.Raise(manager => manager.PlaybackStopped += null, new PlaybackStopEventArgs { Item = second, Users = [user], PlaySessionId = second.Id.ToString("N"), PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.Null(service.CaptureCompletionBaseline(user.Id));
+            Assert.Null(NativeRow(service, user, first).ConfirmedCompletion);
+            Assert.Null(NativeRow(service, user, second).ConfirmedCompletion);
+            clock.Now = clock.Now.AddHours(1);
+            service.WriteCompletions = (target, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+            var published = service.CaptureCompletionBaseline(user.Id)!.Value;
+            Assert.Equal(baseline.Epoch, published.Epoch);
+            Assert.Equal(2, published.Sequence);
+            Assert.Equal(firstAt, NativeRow(service, user, first).ConfirmedCompletedAtUtc);
+            Assert.Equal(secondAt, NativeRow(service, user, second).ConfirmedCompletedAtUtc);
+            using var restarted = NativeService(new Mock<ISessionManager>(), path);
+            Assert.Equal(secondAt, NativeRow(restarted, user, second).ConfirmedCompletedAtUtc);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void AnotherOwnersRequestDuringStopLookupDoesNotDiscardOrRenewOriginalStop()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var owner = CreateTestUser("native owner");
+        var other = CreateTestUser("other owner");
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var observed = DateTime.UtcNow.AddHours(-1);
+        var clock = new NativeCompletionClock { Now = observed };
+        var captureRequest = false;
+        (Guid Epoch, long Sequence)? request = null;
+        using var service = NativeService(sessions, path);
+        service.CompletionClock = clock;
+        _mockUserManager.Setup(manager => manager.GetUserById(other.Id)).Returns(other);
+        _mockUserManager.Setup(manager => manager.GetUserById(owner.Id)).Callback(() =>
+        {
+            if (!captureRequest) return;
+            captureRequest = false;
+            clock.Now = observed.AddSeconds(1);
+            request = service.CaptureCompletionBaseline(other.Id);
+        }).Returns(owner);
+        try
+        {
+            service.CaptureCompletionBaseline(owner.Id);
+            var session = Guid.NewGuid().ToString("N");
+            sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = item, Users = [owner], PlaySessionId = session });
+            captureRequest = true;
+            sessions.Raise(manager => manager.PlaybackStopped += null, new PlaybackStopEventArgs { Item = item, Users = [owner], PlaySessionId = session, PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            Assert.NotNull(request);
+            var completion = NativeRow(service, owner, item).ConfirmedCompletion!.Value;
+            Assert.Equal(observed, completion.CompletedAtUtc);
+            Assert.Equal(request.Value.Epoch, completion.Epoch);
+            Assert.True(completion.CompletedAtUtc < clock.Now);
+            Assert.Equal(observed.AddSeconds(1), System.Text.Json.JsonDocument.Parse(File.ReadAllText(path)).RootElement.GetProperty("highWaterUtc").GetDateTime());
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void UnreadableStartupJournalMustReloadBeforePublishingOrReplacingExistingEpoch()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        try
+        {
+            using var original = NativeService(sessions, path);
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            var proof = NativeRow(original, user, item).ConfirmedCompletion!.Value;
+            var persisted = File.ReadAllText(path);
+            WatchHistoryService restarted;
+            using (var unreadable = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                restarted = NativeService(new Mock<ISessionManager>(), path);
+                Assert.Null(restarted.CaptureCompletionBaseline(user.Id));
+                Assert.Null(restarted.GetCompletionSourceEpoch());
+            }
+
+            using (restarted)
+            {
+                Assert.Equal(persisted, File.ReadAllText(path));
+                Assert.Equal(proof.Epoch, restarted.CaptureCompletionBaseline(user.Id)!.Value.Epoch);
+                Assert.Equal(proof, NativeRow(restarted, user, item).ConfirmedCompletion);
+            }
+
+            using var finalRestart = NativeService(new Mock<ISessionManager>(), path);
+            Assert.Equal(proof, NativeRow(finalRestart, user, item).ConfirmedCompletion);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void TemporarilyMissingStartupDirectoryReloadsRestoredJournalBeforeFirstBaselineWrite()
+    {
+        var root = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"));
+        var directory = Path.Join(root, "journal");
+        var displaced = Path.Join(root, "displaced");
+        var path = Path.Join(directory, "completions.json");
+        Directory.CreateDirectory(directory);
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-1) };
+        try
+        {
+            var sessions = new Mock<ISessionManager>();
+            (DateTime CompletedAtUtc, Guid Epoch, long Sequence) proof;
+            using (var original = NativeService(sessions, path))
+            {
+                original.CompletionClock = clock;
+                Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+                proof = NativeRow(original, user, item).ConfirmedCompletion!.Value;
+            }
+
+            var persisted = File.ReadAllText(path);
+            Directory.Move(directory, displaced);
+            using var restarted = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+                _mockPluginLog.Object, _mockLogger.Object, completionContext: (null, new Mock<ISessionManager>().Object, path)) { CompletionClock = clock };
+            Directory.Move(displaced, directory);
+            var baseline = restarted.CaptureCompletionBaseline(user.Id)!.Value;
+            Assert.Equal(proof.Epoch, baseline.Epoch);
+            Assert.Equal(proof.Sequence, baseline.Sequence);
+            Assert.Equal(persisted, File.ReadAllText(path));
+            Assert.Equal(proof, NativeRow(restarted, user, item).ConfirmedCompletion);
+            using var finalRestart = NativeService(new Mock<ISessionManager>(), path);
+            Assert.Equal(proof, NativeRow(finalRestart, user, item).ConfirmedCompletion);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FreshCompletionEpochRequiresConfirmedMissingFileInAvailableDirectory(bool parentAvailable)
+    {
+        var root = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"));
+        var directory = Path.Join(root, "journal");
+        var path = Path.Join(directory, "completions.json");
+        Directory.CreateDirectory(root);
+        if (parentAvailable) Directory.CreateDirectory(directory);
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        try
+        {
+            using var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+                _mockPluginLog.Object, _mockLogger.Object, completionContext: (null, new Mock<ISessionManager>().Object, path));
+            if (!parentAvailable)
+            {
+                Assert.Null(service.GetCompletionSourceEpoch());
+                Assert.Null(service.CaptureCompletionBaseline(user.Id));
+                Assert.False(Directory.Exists(directory));
+                Directory.CreateDirectory(directory);
+            }
+
+            var baseline = service.CaptureCompletionBaseline(user.Id)!.Value;
+            Assert.NotEqual(Guid.Empty, baseline.Epoch);
+            Assert.Equal(0, baseline.Sequence);
+            using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            Assert.Equal(baseline.Epoch, json.RootElement.GetProperty("epoch").GetGuid());
+            Assert.Empty(json.RootElement.GetProperty("entries").EnumerateArray());
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void PendingOriginalCapacityOverflowInvalidatesChronologyWithoutIncreasingJournalBound()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-1) };
+        var items = Enumerable.Range(0, 3).Select(_ => new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 }).ToArray();
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var service = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+                _mockPluginLog.Object, _mockLogger.Object, completionContext: (null, sessions.Object, path)) { CompletionCapacity = 2, CompletionClock = clock };
+            var baseline = service.CaptureCompletionBaseline(user.Id)!.Value;
+            foreach (var item in items)
+            {
+                sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = item, Users = [user], PlaySessionId = item.Id.ToString("N") });
+            }
+
+            service.WriteCompletions = (_, _) => throw new IOException("offline");
+            foreach (var item in items)
+            {
+                sessions.Raise(manager => manager.PlaybackStopped += null, new PlaybackStopEventArgs { Item = item, Users = [user], PlaySessionId = item.Id.ToString("N"), PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            }
+
+            Assert.Null(service.CaptureCompletionBaseline(user.Id));
+            Assert.Null(service.GetCompletionSourceEpoch());
+            service.WriteCompletions = (target, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+            var recovered = service.CaptureCompletionBaseline(user.Id)!.Value;
+            Assert.NotEqual(baseline.Epoch, recovered.Epoch);
+            Assert.Equal(0, recovered.Sequence);
+            Assert.Null(NativeRow(service, user, items[2]).ConfirmedCompletedAtUtc);
+            Assert.Null(NativeRow(service, user, items[0]).ConfirmedCompletion);
+            using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            Assert.Equal(2, json.RootElement.GetProperty("entries").GetArrayLength());
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void ProfileCopiesOnePublishedCompletionSnapshotRatherThanRetryingBetweenRows()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var items = Enumerable.Range(0, 2).Select(_ => new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 }).ToArray();
+        try
+        {
+            using var service = NativeService(sessions, path);
+            service.CaptureCompletionBaseline(user.Id);
+            service.WriteCompletions = (_, _) => throw new IOException("offline");
+            foreach (var item in items)
+            {
+                Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+                _mockUserDataManager.Setup(manager => manager.GetUserData(user, item)).Returns(new UserItemData { Key = "played", Played = true, PlayCount = 1 });
+            }
+
+            var attempts = 0;
+            service.WriteCompletions = (target, text) =>
+            {
+                if (++attempts == 1) throw new IOException("offline");
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+            };
+            var unavailable = service.BuildProfile(user, items, [], collectionIds: []);
+            Assert.Equal(2, unavailable.WatchedItems.Count);
+            Assert.All(unavailable.WatchedItems, row => Assert.Null(row.ConfirmedCompletion));
+            Assert.Equal(1, attempts);
+            var recovered = service.BuildProfile(user, items, [], collectionIds: []);
+            Assert.All(recovered.WatchedItems, row => Assert.NotNull(row.ConfirmedCompletion));
+            Assert.All(unavailable.WatchedItems, row => Assert.Null(row.ConfirmedCompletion));
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void DelayedOriginalStopCannotReplaceNewerObservedCompletionForSameItem()
+    {
+        var path = Path.Join(Path.GetTempPath(), "jfh-native-" + Guid.NewGuid().ToString("N"), "completions.json");
+        var sessions = new Mock<ISessionManager>();
+        var user = CreateTestUser("native owner");
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var observed = DateTime.UtcNow.AddHours(-1);
+        var clock = new NativeCompletionClock { Now = observed };
+        var newerStopDuringLookup = false;
+        using var service = NativeService(sessions, path);
+        service.CompletionClock = clock;
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Callback(() =>
+        {
+            if (!newerStopDuringLookup) return;
+            newerStopDuringLookup = false;
+            clock.Now = observed.AddSeconds(1);
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+        }).Returns(user);
+        try
+        {
+            service.CaptureCompletionBaseline(user.Id);
+            var session = Guid.NewGuid().ToString("N");
+            sessions.Raise(manager => manager.PlaybackStart += null, new PlaybackProgressEventArgs { Item = item, Users = [user], PlaySessionId = session });
+            newerStopDuringLookup = true;
+            sessions.Raise(manager => manager.PlaybackStopped += null, new PlaybackStopEventArgs { Item = item, Users = [user], PlaySessionId = session, PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            var retained = NativeRow(service, user, item).ConfirmedCompletion!.Value;
+            Assert.Equal(observed.AddSeconds(1), retained.CompletedAtUtc);
+            Assert.Equal(1, retained.Sequence);
+            Assert.Equal(2, service.CaptureCompletionBaseline(user.Id)!.Value.Sequence);
+            using var restarted = NativeService(new Mock<ISessionManager>(), path);
+            Assert.Equal(retained, NativeRow(restarted, user, item).ConfirmedCompletion);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
+    public void ConfirmedCompletionIsIndependentOfLatestPlaybackAndSurvivesDetachedCopiesAndExport()
+    {
+        var completed = DateTime.UtcNow.AddDays(-30);
+        var row = new WatchedItemInfo { Played = true, PlayCount = 2, LastPlayedDate = DateTime.UtcNow.AddDays(-1),
+            ConfirmedCompletedAtUtc = completed, PlaybackPositionTicks = 10, RuntimeTicks = 100 };
+        var playback = row.CopyPlaybackHistory();
+        var metadata = row.AtMetadataCutoff(DateTime.UtcNow);
+        Assert.Equal(completed, playback.ConfirmedCompletedAtUtc);
+        Assert.Equal(completed, metadata.ConfirmedCompletedAtUtc);
+        var restored = System.Text.Json.JsonSerializer.Deserialize<WatchedItemInfo>(System.Text.Json.JsonSerializer.Serialize(row))!;
+        Assert.Equal(completed, restored.ConfirmedCompletedAtUtc);
+        playback.ConfirmedCompletedAtUtc = null;
+        Assert.Equal(completed, row.ConfirmedCompletedAtUtc);
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<WatchedItemInfo>("{\"Played\":true,\"PlayCount\":2,\"LastPlayedDate\":\"2026-01-01T00:00:00Z\"}")!;
+        Assert.Null(legacy.ConfirmedCompletedAtUtc);
+        row.ConfirmedCompletedAtUtc = completed.ToLocalTime();
+        Assert.Equal(completed, row.ConfirmedCompletedAtUtc);
+        Assert.Equal(DateTimeKind.Utc, row.ConfirmedCompletedAtUtc!.Value.Kind);
+    }
+
     [Fact]
     public void WatchedMoviesUseScopedProviderCreditsWithoutTreatingMetadataAcquisitionAsPlayback()
     {
@@ -43,6 +785,7 @@ public sealed class WatchHistoryServiceTests
         Assert.Equal("Writer", Assert.Single(row.WriterNames));
         Assert.Equal(acquired, row.Credits!.Crew!.AcquiredAtUtc);
         Assert.Equal(played, row.LastPlayedDate);
+        Assert.Null(row.ConfirmedCompletedAtUtc);
         Assert.Null(row.AtMetadataCutoff(played).Credits!.Crew);
     }
     private static readonly string[] ParentSeriesGenres = ["Sci-Fi", "Drama"];
@@ -473,12 +1216,16 @@ public sealed class WatchHistoryServiceTests
         var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/movie.mkv", RunTimeTicks = TimeSpan.FromMinutes(90).Ticks };
         _mockLibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Series) ? [series] : [episode, movie]);
         _mockUserDataManager.Setup(manager => manager.GetUserData(user, It.IsAny<BaseItem>())).Returns(new UserItemData { Key = "played", Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+        var referenceStart = DateTime.UtcNow;
         var profile = _service.GetUserWatchProfile(user.Id)!;
-        var expected = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.MediaTypeBalance.TargetSeriesShare(profile);
-        Assert.NotNull(expected);
+        var referenceEnd = DateTime.UtcNow;
+        var expectedStart = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.MediaTypeBalance.TargetSeriesShare(profile, referenceStart);
+        var expectedEnd = Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.MediaTypeBalance.TargetSeriesShare(profile, referenceEnd);
+        var start = Assert.IsType<double>(expectedStart);
+        var end = Assert.IsType<double>(expectedEnd);
         _mockLibraryManager.Invocations.Clear();
         _mockUserDataManager.Invocations.Clear();
-        Assert.Equal(expected!.Value, _service.GetCurrentMediaTarget(user.Id)!.Value, precision: 10);
+        Assert.InRange(Assert.IsType<double>(_service.GetCurrentMediaTarget(user.Id)), Math.Min(start, end), Math.Max(start, end));
         _mockLibraryManager.VerifyNoOtherCalls();
         _mockUserDataManager.VerifyNoOtherCalls();
         switch (change)
@@ -1742,7 +2489,7 @@ public sealed class WatchHistoryServiceTests
         var profile = _service.GetUserWatchProfile(user.Id);
 
         Assert.NotNull(profile);
-        Assert.Equal(1, profile!.FavoriteCount);
+        Assert.Equal(1, profile.FavoriteCount);
         Assert.Contains(profile.WatchedItems, w => w.ItemId == movie.Id && w.IsFavorite);
     }
 
@@ -1766,7 +2513,7 @@ public sealed class WatchHistoryServiceTests
         var profile = _service.GetUserWatchProfile(user.Id);
 
         Assert.NotNull(profile);
-        Assert.Contains(series.Id, profile!.FavoriteSeriesIds);
+        Assert.Contains(series.Id, profile.FavoriteSeriesIds);
         var synthetic = Assert.Single(profile.WatchedItems, w => w.ItemId == series.Id && w.IsFavorite);
         Assert.Empty(synthetic.PeopleNames);
     }

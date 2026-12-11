@@ -17,17 +17,25 @@ public sealed class ExternalContentFitTests
     [Fact]
     public void StructuredContentEvidenceIsIdenticalForPlaylistAndDiscoveryScoring()
     {
+        var reference = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
         var profile = Profile();
         profile.WatchedItems[0].TitleMetadata = new TitleMetadataSnapshot { SeriesType = "Scripted" };
         for (var i = 0; i < 2; i++) profile.WatchedItems.Add(new WatchedItemInfo { ItemId = Guid.NewGuid(), Played = true, Genres = ["Animation"], Tags = ["anime"], TitleMetadata = new TitleMetadataSnapshot { SeriesType = "Scripted" } });
         var candidate = Candidate();
-        candidate.TitleMetadata = new TitleMetadataSnapshot { SeriesType = "Reality", GenreIds = [10764], Keywords = [] };
-        var external = ExternalCandidateFeatureBuilder.Build(candidate, Genres, [], 2000, PreferenceBuilder.BuildGenreExposureAnalysis(Genres, profile), profile);
+        candidate.TitleMetadata = new TitleMetadataSnapshot { TmdbId = candidate.Id, MediaType = candidate.MediaType, FetchedAtUtc = reference.AddMinutes(-1), SeriesType = "Reality", GenreIds = [10764], Keywords = [] };
+        var context = new ExternalCandidateFeatureBuilder.Context
+        {
+            ReferenceTimeUtc = reference, GenrePreferences = Genres, PreferredPeople = [], AverageYear = 2000,
+            GenreExposure = PreferenceBuilder.BuildGenreExposureAnalysis(Genres, profile), User = ExternalCandidateFeatureBuilder.PrepareUserContext(profile, reference)
+        };
+        var external = ExternalCandidateFeatureBuilder.Build(candidate, context);
         var local = new CandidateFeatures { GenreSimilarity = SimilarityComputer.ComputeGenreSimilarity(["Animation", "Action & Adventure"], Genres) };
-        ContentFitProfile.Create(profile).Apply(local, ["Animation", "Action & Adventure"], null, null, Genres, candidate.TitleMetadata);
+        ContentFitProfile.Create(profile, referenceTimeUtc: reference).Apply(local, ["Animation", "Action & Adventure"], null, null, Genres, candidate.TitleMetadata);
         Assert.Equal(.5, external.ContentFamilyMismatch);
         Assert.Equal(local.ContentFamilyMismatch, external.ContentFamilyMismatch);
         Assert.Equal(local.ContentFitAffinity, external.ContentFitAffinity);
+        candidate.TitleMetadata = candidate.TitleMetadata with { FetchedAtUtc = reference.AddSeconds(1) };
+        Assert.Null(ExternalCandidateFeatureBuilder.Build(candidate, context).ContentFamilyMismatch);
     }
 
     [Fact]

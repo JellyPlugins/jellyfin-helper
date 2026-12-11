@@ -48,6 +48,7 @@ namespace Jellyfin.Plugin.JellyfinHelper;
 public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
     private const string PluginApplicationName = "Jellyfin.Plugin.JellyfinHelper";
+    private const string PluginsDirectoryName = "plugins";
 
     /// <inheritdoc />
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
@@ -172,7 +173,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IUserDataManager>(),
             sp.GetRequiredService<IPluginLogService>(),
             sp.GetRequiredService<ILogger<WatchHistoryService>>(),
-            sp.GetService<ILinkedChildrenService>())
+            (sp.GetService<ILinkedChildrenService>(),
+                sp.GetService<MediaBrowser.Controller.Session.ISessionManager>(),
+                Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "confirmed-completions-v2.json")))
         {
             TitleMetadataCache = sp.GetRequiredService<TitleMetadataCache>(),
             VirtualItems = sp.GetRequiredService<VirtualItemDetector>(),
@@ -268,14 +271,14 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         });
         serviceCollection.AddSingleton<RecommendationChoiceHistory>(CreateRecommendationChoiceHistory);
         serviceCollection.AddSingleton(sp => new TrainingObservationIdentityStore(
-            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "training-observation-identities.json"),
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "training-observation-identities.json"),
             sp.GetRequiredService<IFileSystem>()));
-        serviceCollection.AddSingleton<IRecommendationEngine>(sp => new Engine(
+        serviceCollection.AddSingleton<IRecommendationEngine>(sp => new RecommendationEngine(
             sp.GetRequiredService<IWatchHistoryService>(),
             sp.GetRequiredService<ILibraryManager>(),
             sp.GetRequiredService<IPluginConfigurationService>(),
             sp.GetRequiredService<IPluginLogService>(),
-            sp.GetRequiredService<ILogger<Engine>>(),
+            sp.GetRequiredService<ILogger<RecommendationEngine>>(),
             sp.GetRequiredService<IScoringStrategy>(),
             sp.GetRequiredService<IStrategySelector>(),
             sp.GetRequiredService<IPerUserEnsembleRegistry>(),
@@ -295,7 +298,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IUserActivityCacheService, UserActivityCacheService>();
         serviceCollection.AddSingleton(sp => new HostedPlaylistInventory(sp.GetRequiredService<ILibraryManager>(), sp.GetRequiredService<IDbContextFactory<JellyfinDbContext>>()));
         serviceCollection.AddSingleton(sp => new PlaylistExposureHistory(
-            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "playlist-exposures-v1"),
+            Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "playlist-exposures-v1"),
             sp.GetRequiredService<IFileSystem>())
         {
             RecoverPublished = owner => RecommendationPlaylistService.RecoverExposures(owner, sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned(owner))
@@ -305,11 +308,14 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             LinkedChildren = sp.GetService<ILinkedChildrenService>(),
             ExposureHistory = sp.GetRequiredService<PlaylistExposureHistory>(),
             OwnedPlaylists = sp.GetRequiredService<HostedPlaylistInventory>().LoadOwned,
-            RecoveryDirectory = Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, "plugins", PluginApplicationName), "jellyfin-helper-playlist-recovery")
+            RecoveryDirectory = Path.Join(Plugin.Instance?.DataFolderPath ?? Path.Join(sp.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName), "jellyfin-helper-playlist-recovery")
         });
         serviceCollection.AddSingleton<IRecommendationPlaylistService, RecommendationPlaylistService>();
         serviceCollection.AddSingleton<DiscoveryCacheService>();
-        serviceCollection.AddSingleton<IDiscoveryFeedbackStore, DiscoveryFeedbackStore>();
+        serviceCollection.AddSingleton<IDiscoveryFeedbackStore>(sp => new DiscoveryFeedbackStore(sp.GetRequiredService<IPluginLogService>(), sp.GetRequiredService<ILogger<DiscoveryFeedbackStore>>())
+        {
+            CompletionHistory = sp.GetRequiredService<IWatchHistoryService>()
+        });
         serviceCollection.AddSingleton<VirtualItemDetector>();
         serviceCollection.AddSingleton(sp => new SupplementaryTitleMetadataService(
             sp.GetRequiredService<IArrIntegrationService>(),
@@ -397,7 +403,10 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         var dataPath = Plugin.Instance?.DataFolderPath;
         return new RecommendationChoiceHistory(
             serviceProvider.GetRequiredService<IFileSystem>(),
-            string.IsNullOrEmpty(dataPath) ? null : Path.Join(dataPath, "recommendation-choice-history-v1.json"));
+            string.IsNullOrEmpty(dataPath) ? null : Path.Join(dataPath, "recommendation-choice-history-v1.json"))
+        {
+            CompletionSourceEpoch = () => serviceProvider.GetRequiredService<IWatchHistoryService>().GetCompletionSourceEpoch()
+        };
     }
 
     /// <summary>

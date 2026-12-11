@@ -23,7 +23,7 @@ validators are pinned without a browser.
 | Explorer helper edge cases (dimension index, filter intersection) and full behavioral coverage | `tests/codecs-explorer-interactions.test.ts`, `tests/codecs-explorer-coverage.test.ts` |
 | Arr instances render, collect, add, remove, test | `tests/arr-integration.test.ts` |
 | Recommendations cards, requests, diagnostics | `tests/recommendations.test.ts`, `tests/recommendations-flow.test.ts` |
-| Selected-user Cold/Warm prior and provisional/verified mix, Neural absence, precise rounding, bounded/stale caches and escaped v6 feature metadata | `tests/ensemble-effective.test.ts` |
+| Selected-user Cold/Warm prior and provisional/verified mix, Neural absence, precise rounding, bounded/stale caches, escaped v6 feature metadata and honest calibration comparisons | `tests/ensemble-effective.test.ts` |
 | GitHub Pages mock diagnostics: canonical v6 catalogue, bounded/effective shares, honest global/personal/prior labels and detached responses in the real admin renderer | `tests/demo-ensemble.test.ts` |
 | Trends math, charts, insights | `tests/trends.test.ts`, `tests/trends-render.test.ts`, `tests/trends-interaction.test.ts` |
 | Health checks, trash section and overview | `tests/health-overview.test.ts`, `tests/health-trash.test.ts` |
@@ -35,7 +35,7 @@ validators are pinned without a browser.
 | Folder browser dialog and navigation | `tests/folder-browser-dialog.test.ts`, `tests/folder-browser-paths.test.ts` |
 | Discovery bundle load + double-init guard (the tab matrix needs real layout, see e2e `discovery-native-tab.ui.spec.ts`) | `tests/discovery-load.test.ts` |
 | Discovery sidebar helpers (escaping, cache, toasts, renderers) | `tests/discovery-helpers.test.ts` |
-| Discovery impressions (opaque deliveries, refreshed/protected cards, stale acknowledgements, retries and session isolation) | `tests/discovery-impressions.test.ts` |
+| Discovery impressions (opaque deliveries, refreshed/protected cards, stale acknowledgements, tab/page response races, evicted receipts, retries and session isolation) | `tests/discovery-impressions.test.ts` |
 | Shipped client lifecycle (logout, account replacement, stale dialog events, data source isolation after token or client replacement, refreshed/reordered/hidden-backfill own-pool Trakt exclusion, request-time tab switches and consumed-title profile selection, both drawer layouts) | `tests/discovery-lifecycle.test.ts` |
 | Native Home tab registry (indices, deep links, header fallback, focus) | `tests/native-tabs.test.ts` |
 | Shared host lifecycle (authentication ordering, history changes, hook ownership) | `tests/client-lifecycle.test.ts` |

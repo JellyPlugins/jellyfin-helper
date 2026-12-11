@@ -55,6 +55,33 @@ public interface ISeerrDiscoveryService
     /// <returns>A new result with only unconsumed recommendations.</returns>
     DiscoveryResult FilterConsumedItems(Guid jellyfinUserId, DiscoveryResult result);
 
+    /// <summary>Returns a detached prediction with only missing visible posters hydrated under the existing provider deadline.</summary>
+    /// <param name="jellyfinUserId">The owning user.</param>
+    /// <param name="result">The original cached prediction, never rescored or mutated.</param>
+    /// <param name="cancellationToken">The bounded shared operation cancellation token.</param>
+    /// <returns>The unchanged prediction evidence with optional display-only images.</returns>
+    Task<DiscoveryResult> HydratePosterPathsAsync(Guid jellyfinUserId, DiscoveryResult result, CancellationToken cancellationToken);
+
+    /// <summary>Hydrates only while the caller's certificate-validation policy remains current.</summary>
+    /// <param name="jellyfinUserId">The owning user.</param>
+    /// <param name="result">The detached prediction.</param>
+    /// <param name="expectedSkipCertificateValidation">The immutable transport policy captured by the caller.</param>
+    /// <param name="cancellationToken">The existing bounded hydration token.</param>
+    /// <returns>Optional images acquired under the captured policy; otherwise the original prediction.</returns>
+    async Task<DiscoveryResult> HydratePosterPathsAsync(Guid jellyfinUserId, DiscoveryResult result, bool expectedSkipCertificateValidation, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Plugin.Instance?.Configuration.SeerrSkipCertificateValidation != expectedSkipCertificateValidation)
+        {
+            return result.Clone();
+        }
+
+        var hydrated = await HydratePosterPathsAsync(jellyfinUserId, result, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Plugin.Instance?.Configuration.SeerrSkipCertificateValidation == expectedSkipCertificateValidation ? hydrated : result.Clone();
+    }
+
     /// <summary>
     ///     Generates discovery recommendations for all users and persists results.
     ///     Called by the scheduled task.

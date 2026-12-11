@@ -7,21 +7,97 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Instance-level tests for the recommendation Engine that exercise the outer control-flow branches of GetRecommendations, GetAllRecommendations, and TrainStrategy without needing a real Jellyfin library.
+///     Instance-level tests for RecommendationEngine that exercise the outer control-flow branches of GetRecommendations, GetAllRecommendations, and TrainStrategy without needing a real Jellyfin library.
 /// </summary>
 public sealed class EngineInstanceTests
 {
+    [Fact]
+    public void PublicConcreteTypeNoLongerCollidesWithItsNamespace()
+    {
+        var type = typeof(RecommendationEngine);
+
+        Assert.True(type.IsPublic);
+        Assert.True(type.IsSealed);
+        Assert.Equal("RecommendationEngine", type.Name);
+        Assert.Equal("Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine", type.Namespace);
+        Assert.DoesNotContain(type.Name, type.Namespace!.Split('.'));
+        Assert.Null(type.Assembly.GetType("Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine"));
+        Assert.True(typeof(IRecommendationEngine).IsAssignableFrom(type));
+        Assert.True(typeof(IRecommendationTaskEngine).IsAssignableFrom(type));
+        Assert.True(typeof(IDisposable).IsAssignableFrom(type));
+    }
+
+    [Fact]
+    public void FactoryConstructsTheRenamedTypeWithItsConcreteLogger()
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+
+        Assert.IsType<RecommendationEngine>(engine);
+        Assert.IsType<ILogger<RecommendationEngine>>(harness.Logger.Object, exactMatch: false);
+        var constructor = Assert.Single(typeof(RecommendationEngine).GetConstructors());
+        Assert.Contains(constructor.GetParameters(), parameter => parameter.ParameterType == typeof(ILogger<RecommendationEngine>));
+    }
+
+    [Fact]
+    public void GenericLoggerUsesTheApprovedRenamedCategory()
+    {
+        var factory = new Mock<ILoggerFactory>();
+        factory.Setup(value => value.CreateLogger(typeof(RecommendationEngine).FullName!)).Returns(NullLogger.Instance);
+
+        var logger = factory.Object.CreateLogger<RecommendationEngine>();
+
+        Assert.IsType<ILogger<RecommendationEngine>>(logger, exactMatch: false);
+        factory.Verify(value => value.CreateLogger("Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine"), Times.Once);
+        factory.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public void StableRecommendationInterfacePreservesEmptyLibraryResults()
+    {
+        using var engine = EngineTestFactory.Create().Engine;
+        Assert.Null(((IRecommendationEngine)engine).GetRecommendations(Guid.NewGuid(), cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Empty(((IRecommendationEngine)engine).GetAllRecommendations(cancellationToken: TestContext.Current.CancellationToken));
+        Assert.False(((IRecommendationEngine)engine).TrainStrategy([], cancellationToken: TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void StableRecommendationInterfacePreservesCallerCancellation()
+    {
+        using var engine = EngineTestFactory.Create().Engine;
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() => ((IRecommendationEngine)engine).GetRecommendations(Guid.NewGuid(), cancellationToken: cancellation.Token));
+        Assert.Throws<OperationCanceledException>(() => ((IRecommendationEngine)engine).GetAllRecommendations(cancellationToken: cancellation.Token));
+    }
+
+    [Fact]
+    public void StableTaskInterfacePreservesReadOnlyEmptyGeneration()
+    {
+        using var engine = EngineTestFactory.Create().Engine;
+        IRecommendationTaskEngine task = engine;
+        var progress = new Progress<double>();
+
+        Assert.Empty(task.GenerateForTask(20, false, progress, TestContext.Current.CancellationToken));
+        Assert.False(task.TrainForTask([], progress, TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public void AResidentModelCapacityRejectionUsesSharedScoringWithoutDroppingAnyCompleteUsersBatchResult()
     {
@@ -477,7 +553,7 @@ public sealed class EngineInstanceTests
     // Reflection helpers
 
     private static bool InvokeTryPublishSnapshot(
-        Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine engine,
+        Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine engine,
         long publicationSequence)
         => engine.TryPublishSnapshotForTest(publicationSequence);
 }

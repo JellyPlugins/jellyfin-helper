@@ -82,6 +82,24 @@ public sealed class EnsembleDiagnosticsResponse
     /// <summary>Gets or sets calibration-only incumbent comparison loss, null when absent.</summary>
     public double? ProvisionalIncumbentCalibrationLoss { get; set; }
 
+    /// <summary>Gets or sets fresh-predictor loss at the attempted mixture before fallback.</summary>
+    public double? ProvisionalAttemptedCalibrationLoss { get; set; }
+
+    /// <summary>Gets or sets the attempted Learned coefficient, distinct from selected serving influence.</summary>
+    public double? ProvisionalAttemptedLearnedShare { get; set; }
+
+    /// <summary>Gets or sets the attempted Neural coefficient, distinct from selected serving influence.</summary>
+    public double? ProvisionalAttemptedNeuralShare { get; set; }
+
+    /// <summary>Gets or sets fresh-predictor loss at frozen incumbent coefficients, null when not evaluated.</summary>
+    public double? ProvisionalFrozenMixtureCalibrationLoss { get; set; }
+
+    /// <summary>Gets or sets the frozen incumbent Learned coefficient tested with fresh predictors.</summary>
+    public double? ProvisionalFrozenMixtureLearnedShare { get; set; }
+
+    /// <summary>Gets or sets the frozen incumbent Neural coefficient tested with fresh predictors.</summary>
+    public double? ProvisionalFrozenMixtureNeuralShare { get; set; }
+
     /// <summary>Gets or sets unique calibration title support.</summary>
     public int CalibrationTitleCount { get; set; }
 
@@ -193,6 +211,12 @@ public sealed class EnsembleDiagnosticsResponse
             ProvisionalNeuralCalibrationLoss = diagnostics.ProvisionalNeuralCalibrationLoss,
             ProvisionalHeuristicCalibrationLoss = diagnostics.ProvisionalHeuristicCalibrationLoss,
             ProvisionalIncumbentCalibrationLoss = diagnostics.ProvisionalIncumbentCalibrationLoss,
+            ProvisionalAttemptedCalibrationLoss = diagnostics.ProvisionalAttemptedCalibrationLoss,
+            ProvisionalAttemptedLearnedShare = diagnostics.ProvisionalAttemptedLearnedShare,
+            ProvisionalAttemptedNeuralShare = diagnostics.ProvisionalAttemptedNeuralShare,
+            ProvisionalFrozenMixtureCalibrationLoss = diagnostics.ProvisionalFrozenMixtureCalibrationLoss,
+            ProvisionalFrozenMixtureLearnedShare = diagnostics.ProvisionalFrozenMixtureLearnedShare,
+            ProvisionalFrozenMixtureNeuralShare = diagnostics.ProvisionalFrozenMixtureNeuralShare,
             CalibrationTitleCount = diagnostics.CalibrationTitleCount,
             AcceptanceTitleCount = diagnostics.AcceptanceTitleCount,
             CandidateValidationLoss = diagnostics.CandidateValidationLoss,

@@ -62,6 +62,89 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
     }
 
     [Fact]
+    public void ReconfigurationInFactoryPublicationGapAppliesToTheFirstReturnedOwner()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        PerUserEnsembleRegistry? registry = null;
+        registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new EnsembleBlendBounds(.3, .75, .15), _pluginLog.Object)
+        {
+            BeforeModelPublication = () => registry!.Reconfigure(new EnsembleBlendBounds(0, 0, .15))
+        };
+        using (registry)
+        {
+            var personal = registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
+            Assert.Equal(0, personal.CaptureEvaluationConfiguration().Maximum);
+        }
+    }
+
+    [Fact]
+    public void ClosedRegistryRejectsBothTrainingAndScoringAdmissionWithoutConstructingModels()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        using var registry = BuildRegistry(global, neural);
+        registry.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
+        Assert.Throws<ObjectDisposedException>(() => registry.GetEnsembleForUser(Guid.NewGuid()));
+        Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.Empty));
+        Assert.Equal(0, registry.ResidentModelCount);
+        Assert.NotNull(neural.CapturePredictionSnapshot());
+    }
+
+    [Fact]
+    public void EvictionDuringFactoryHandoffDoesNotReturnADisposedTrainableOwner()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        PerUserEnsembleRegistry? registry = null;
+        registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new EnsembleBlendBounds(.3, .75, .15), _pluginLog.Object)
+        {
+            BeforeModelPublication = () => registry!.EvictPerUserModel(id)
+        };
+        using (registry)
+        {
+            Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(id));
+            Assert.Equal(0, registry.ResidentModelCount);
+        }
+    }
+
+    [Fact]
+    public async Task DisposalClosesAdmissionWhileAnInFlightFactoryOwnsItsHandoff()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new(.3, .75, .15), _pluginLog.Object)
+        {
+            BeforeModelPublication = () =>
+            {
+                entered.Set();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
+            }
+        };
+        var materializing = Task.Run(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()), TestContext.Current.CancellationToken);
+        Task? closing = null;
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            closing = Task.Run(registry.Dispose, TestContext.Current.CancellationToken);
+            Assert.True(SpinWait.SpinUntil(() => (int)typeof(PerUserEnsembleRegistry).GetField("_disposed", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(registry)! != 0, TimeSpan.FromSeconds(5)));
+            Assert.Throws<ObjectDisposedException>(() => registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid()));
+        }
+        finally
+        {
+            release.Set();
+            if (closing is not null) await closing.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await materializing.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Equal(0, registry.ResidentModelCount);
+        Assert.NotNull(neural.CapturePredictionSnapshot());
+    }
+
+    [Fact]
     public void GetScoringStrategyForUser_EmptyUserId_ReturnsGlobal()
     {
         using var neural = new NeuralScoringStrategy();
@@ -361,8 +444,11 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
     {
         using var neural = new NeuralScoringStrategy();
         using var global = BuildGlobal(neural);
-        var registry = BuildRegistry(global, neural);
-        registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
+        using var registry = BuildRegistry(global, neural);
+        var personal = registry.GetOrCreateTrainableEnsembleForUser(Guid.NewGuid());
+        var snapshot = personal.CaptureServingSnapshot(0);
+        var features = new CandidateFeatures { GenreSimilarity = .5 };
+        var pinnedScore = snapshot.Strategy.Score(features);
 
         registry.Dispose();
 
@@ -370,6 +456,7 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         // (a disposed ReaderWriterLockSlim would throw ObjectDisposedException here).
         var score = neural.Score(new CandidateFeatures { GenreSimilarity = 0.5 });
         Assert.InRange(score, 0.0, 1.0);
+        Assert.Equal(pinnedScore, snapshot.Strategy.Score(features));
     }
 
     [Fact]
@@ -774,6 +861,8 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
             Assert.True(retired.AcceptanceLedgerRequired);
             Assert.Equal(0, retired.AcceptedModelRevision);
             Assert.True(retired.ModelRetired);
+            Assert.NotNull(retired.RetiredThroughModelRevision);
+            Assert.True(retired.RetiredThroughModelRevision >= assessmentBefore.AcceptedModelRevision);
             Assert.NotNull(retired.RetiredAtUtc);
             Assert.Equal(ledgerBefore, File.ReadAllBytes(AcceptedModelStore.GetLedgerPath(statePath)!));
         }
@@ -857,8 +946,11 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         Assert.True(assessment.IndependentRecoveryRequired);
     }
 
-    [Fact]
-    public void RetirementMigratesPreLedgerAcceptanceIdsBeforeRemovingTheirOnlyCheckpoint()
+    [Theory]
+    [InlineData("current")]
+    [InlineData("old-schema")]
+    [InlineData("invalid-publication")]
+    public void RetirementMigratesPreLedgerAcceptanceIdsBeforeRemovingTheirOnlyCheckpoint(string compatibility)
     {
         using var neural = new NeuralScoringStrategy();
         using var global = BuildGlobal(neural);
@@ -873,6 +965,8 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
             AcceptanceObservationIds = spent, Utility = new AdmissionUtility(.02, .9, .01, null, null),
             State = new EnsembleScoringStrategy.EnsembleStateData { Alpha = .75 }, TrainedAtUtc = DateTime.UtcNow
         };
+        if (compatibility == "old-schema") legacy.Learned.Version = 5;
+        if (compatibility == "invalid-publication") legacy.PublishedAtUtc = legacy.TrainedAtUtc.AddTicks(-1);
         File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath)!, JsonSerializer.Serialize(legacy));
         File.WriteAllText(statePath + ".assessment.json", JsonSerializer.Serialize(new ModelTrainingAssessment { AcceptedModelRevision = 1, IndependentAdmissionEnabled = true }));
         Assert.False(File.Exists(AcceptedModelStore.GetLedgerPath(statePath)));
@@ -895,7 +989,6 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         var statePath = Path.Join(_dataPath, $"ensemble_state_{id:N}.json");
         var weightsPath = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
         var parameters = new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters();
-        if (fault == "rejected-checkpoint") parameters.Version = 5;
         var legacy = new AcceptedModelBundle
         {
             Revision = 1, Learned = parameters, Mixture = new AdmissionMixture(.5, 0), AlphaCap = .75,
@@ -903,6 +996,7 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
             Utility = new AdmissionUtility(.02, .9, .01, null, null),
             State = new EnsembleScoringStrategy.EnsembleStateData { Alpha = .75 }, TrainedAtUtc = DateTime.UtcNow
         };
+        if (fault == "rejected-checkpoint") legacy.AcceptanceObservationIds[0] = Guid.Empty;
         var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
         var ledgerPath = AcceptedModelStore.GetLedgerPath(statePath)!;
         File.WriteAllText(bundlePath, JsonSerializer.Serialize(legacy));
@@ -916,8 +1010,9 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         using var registry = BuildRegistry(global, neural);
         if (fault == "corrupt-assessment")
         {
-            Assert.True(registry.EvictPerUserModel(id));
-            Assert.False(File.Exists(bundlePath));
+            Assert.False(registry.EvictPerUserModel(id));
+            Assert.Equal(before, File.ReadAllBytes(bundlePath));
+            Assert.True(File.Exists(weightsPath));
             Assert.Equal(legacy.AcceptanceObservationIds.Order(), new AcceptedModelStore(statePath).ReadSpentAcceptanceIds(null, true).Order());
         }
         else
@@ -928,6 +1023,272 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
             Assert.True(File.Exists(weightsPath));
         }
         Assert.Equal(damagedTrust, File.ReadAllText(statePath + ".assessment.json"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedRetirementBoundaryWriteRetainsV5CheckpointUntilRetryAcrossRestart(bool restartBeforeRetry)
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var statePath = Path.Join(_dataPath, $"ensemble_state_{id:N}.json");
+        var weightsPath = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var assessmentPath = statePath + ".assessment.json";
+        var legacy = new AcceptedModelBundle
+        {
+            Revision = 17, Learned = new LearnedScoringStrategy.WeightsData { Version = 5, TrainingGeneration = 1, Weights = new double[38] },
+            Mixture = new AdmissionMixture(.5, 0), AlphaCap = .75,
+            AcceptanceObservationIds = StableExamples(20, 98).Select(row => row.ObservationId).ToArray(),
+            Utility = new AdmissionUtility(.02, .9, .01, null, null),
+            State = new EnsembleScoringStrategy.EnsembleStateData { Alpha = .75 }, TrainedAtUtc = DateTime.UtcNow
+        };
+        File.WriteAllText(bundlePath, JsonSerializer.Serialize(legacy));
+        File.WriteAllText(weightsPath, JsonSerializer.Serialize(legacy.Learned));
+        File.WriteAllText(statePath, JsonSerializer.Serialize(legacy.State));
+        File.WriteAllText(assessmentPath, JsonSerializer.Serialize(new ModelTrainingAssessment
+        {
+            AcceptedModelRevision = 3, HighestSeenAcceptedModelRevision = 3, IndependentAdmissionEnabled = true,
+            ReservedOperatingInputDigests = [new string('a', 64)]
+        }));
+        var before = File.ReadAllBytes(bundlePath);
+        var assessmentBefore = File.ReadAllBytes(assessmentPath);
+        var blocked = true;
+        PerUserEnsembleRegistry CreateRegistry() => new(global, neural, _dataPath, new EnsembleBlendBounds(.3, .75, .15), _pluginLog.Object)
+        {
+            RetirementAssessmentWriter = (path, json) =>
+            {
+                if (blocked) throw new IOException("Injected retirement-boundary write failure.");
+                File.WriteAllText(path, json);
+            }
+        };
+        var registry = CreateRegistry();
+        try
+        {
+            Assert.False(registry.EvictPerUserModel(id));
+            Assert.Equal(before, File.ReadAllBytes(bundlePath));
+            Assert.True(File.Exists(weightsPath));
+            Assert.Equal(assessmentBefore, File.ReadAllBytes(assessmentPath));
+            if (restartBeforeRetry)
+            {
+                registry.Dispose();
+                registry = CreateRegistry();
+            }
+
+            Assert.False(registry.EvictPerUserModel(id));
+            Assert.Equal(before, File.ReadAllBytes(bundlePath));
+            blocked = false;
+            Assert.True(registry.EvictPerUserModel(id));
+            var assessment = EnsembleScoringStrategy.ReadAssessment(assessmentPath, true)!;
+            Assert.Equal(17, assessment.RetiredThroughModelRevision);
+            Assert.Equal(new[] { new string('a', 64) }, assessment.ReservedOperatingInputDigests);
+            Assert.True(new AcceptedModelStore(statePath).ReadSpentAcceptanceIds(null, true).IsSupersetOf(legacy.AcceptanceObservationIds));
+            Assert.False(File.Exists(bundlePath));
+            File.WriteAllBytes(bundlePath, before);
+            using (var restarted = BuildRegistry(global, neural)) Assert.Equal(0, restarted.GetDiagnostics(id).EffectiveAlpha);
+            var compatible = JsonSerializer.Deserialize<AcceptedModelBundle>(before)!;
+            compatible.Learned.Version = LearnedScoringStrategy.CurrentWeightsVersion;
+            compatible.Learned.Weights = new double[CandidateFeatures.FeatureCount];
+            compatible.Learned.Bias = .85;
+            var compatibleBytes = JsonSerializer.SerializeToUtf8Bytes(compatible);
+            var control = Guid.NewGuid();
+            var controlStatePath = Path.Join(_dataPath, $"ensemble_state_{control:N}.json");
+            File.WriteAllBytes(AcceptedModelStore.GetBundlePath(controlStatePath)!, compatibleBytes);
+            File.WriteAllBytes(bundlePath, compatibleBytes);
+            using var replay = BuildRegistry(global, neural);
+            Assert.True(replay.GetDiagnostics(control).EffectiveAlpha > 0);
+            Assert.Equal(0, replay.GetDiagnostics(id).EffectiveAlpha);
+        }
+        finally
+        {
+            registry.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData("pre-ledger", false)]
+    [InlineData("valid-ledger", false)]
+    [InlineData("valid-ledger", true)]
+    [InlineData("missing-ledger", false)]
+    [InlineData("corrupt-ledger", false)]
+    [InlineData("bad-checksum", false)]
+    [InlineData("bad-receipt", false)]
+    public void UnknownPolicyRetirementUsesOnlyVerifiedReceiptsAndReportsConfirmedDeletion(string fault, bool inactiveSweep)
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var statePath = Path.Join(_dataPath, $"ensemble_state_{id:N}.json");
+        var weightsPath = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        var ledgerPath = AcceptedModelStore.GetLedgerPath(statePath)!;
+        var legacy = new AcceptedModelBundle
+        {
+            Revision = 17, ProvisionalOperatingPolicyVersion = 99,
+            Learned = new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters(),
+            Mixture = new AdmissionMixture(.5, 0), AlphaCap = .75,
+            AcceptanceObservationIds = StableExamples(20, 97).Select(row => row.ObservationId).ToArray(),
+            AcceptanceLedgerRequired = fault != "pre-ledger",
+            Utility = new AdmissionUtility(.02, .9, .01, null, null),
+            State = new EnsembleScoringStrategy.EnsembleStateData { Alpha = .75 }, TrainedAtUtc = DateTime.UtcNow
+        };
+        if (fault == "bad-receipt") legacy.AcceptanceObservationIds[0] = Guid.Empty;
+        if (fault == "valid-ledger") new AcceptanceObservationLedger(ledgerPath, File.WriteAllText).Spend(legacy.AcceptanceObservationIds, [], false);
+        if (fault == "corrupt-ledger") File.WriteAllText(ledgerPath, "damaged ledger");
+        if (fault == "bad-checksum") File.WriteAllText(ledgerPath, "JFH-ACCEPTANCE-1\n" + new string('0', 64) + "\n");
+        File.WriteAllText(bundlePath, JsonSerializer.Serialize(legacy));
+        File.WriteAllText(weightsPath, JsonSerializer.Serialize(legacy.Learned));
+        File.WriteAllText(statePath, JsonSerializer.Serialize(legacy.State));
+        var assessmentPath = statePath + ".assessment.json";
+        File.WriteAllText(assessmentPath, JsonSerializer.Serialize(new ModelTrainingAssessment { AcceptedModelRevision = 3, HighestSeenAcceptedModelRevision = 3, IndependentAdmissionEnabled = true }));
+        var bundleBefore = File.ReadAllBytes(bundlePath);
+        var assessmentBefore = File.ReadAllBytes(assessmentPath);
+        var ledgerBefore = File.Exists(ledgerPath) ? File.ReadAllBytes(ledgerPath) : null;
+        Assert.Null(new AcceptedModelStore(statePath).Read());
+        var succeeds = fault is "pre-ledger" or "valid-ledger";
+        using var registry = BuildRegistry(global, neural);
+        if (inactiveSweep)
+        {
+            var cutoff = DateTime.UtcNow;
+            Assert.Equal(succeeds ? 1 : 0, registry.EvictInactiveModels(cutoff, new Dictionary<Guid, DateTime?> { [id] = cutoff.AddDays(-1) }));
+        }
+        else
+        {
+            Assert.Equal(succeeds, registry.EvictPerUserModel(id));
+        }
+
+        Assert.Equal(!succeeds, File.Exists(bundlePath));
+        Assert.Equal(!succeeds, File.Exists(weightsPath));
+        Assert.Equal(!succeeds, File.Exists(statePath));
+        if (succeeds)
+        {
+            Assert.Equal(legacy.AcceptanceObservationIds.Order(), new AcceptedModelStore(statePath).ReadSpentAcceptanceIds(null, true).Order());
+            var assessment = JsonSerializer.Deserialize<ModelTrainingAssessment>(File.ReadAllText(assessmentPath), AssessmentOptions)!;
+            Assert.True(assessment.ModelRetired);
+            Assert.True(assessment.AcceptanceLedgerRequired);
+            Assert.Equal(0, assessment.AcceptedModelRevision);
+            Assert.Equal(legacy.Revision, assessment.HighestSeenAcceptedModelRevision);
+            Assert.Equal(legacy.Revision, assessment.RetiredThroughModelRevision);
+            Assert.NotNull(assessment.RetiredAtUtc);
+        }
+        else
+        {
+            Assert.Equal(bundleBefore, File.ReadAllBytes(bundlePath));
+            Assert.Equal(assessmentBefore, File.ReadAllBytes(assessmentPath));
+            if (ledgerBefore is null) Assert.False(File.Exists(ledgerPath));
+        }
+
+        if (ledgerBefore is not null) Assert.Equal(ledgerBefore, File.ReadAllBytes(ledgerPath));
+    }
+
+    [Theory]
+    [InlineData(0L, 0L, null, null)]
+    [InlineData(5L, 0L, null, 5L)]
+    [InlineData(0L, 12L, 12L, 12L)]
+    [InlineData(0L, 12L, 17L, 17L)]
+    public void RetirementWithoutAFreshPublicationPreservesTheCumulativeRevisionBoundary(long acceptedRevision, long highestRevision, long? existingBoundary, long? expectedBoundary)
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var statePath = Path.Join(_dataPath, $"ensemble_state_{id:N}.json");
+        var weightsPath = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        File.WriteAllText(weightsPath, JsonSerializer.Serialize(new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters()));
+        var assessmentPath = statePath + ".assessment.json";
+        File.WriteAllText(assessmentPath, JsonSerializer.Serialize(new ModelTrainingAssessment
+        {
+            AcceptedModelRevision = acceptedRevision,
+            HighestSeenAcceptedModelRevision = highestRevision,
+            RetiredThroughModelRevision = existingBoundary,
+            ModelRetired = existingBoundary.HasValue,
+            RetiredAtUtc = existingBoundary.HasValue ? DateTime.UtcNow.AddDays(-1) : null,
+            IndependentAdmissionEnabled = true
+        }));
+
+        using var registry = BuildRegistry(global, neural);
+        Assert.True(registry.EvictPerUserModel(id));
+        var assessment = JsonSerializer.Deserialize<ModelTrainingAssessment>(File.ReadAllText(assessmentPath), AssessmentOptions)!;
+        Assert.Equal(expectedBoundary, assessment.RetiredThroughModelRevision);
+        Assert.True(assessment.ModelRetired);
+        Assert.Equal(0, assessment.AcceptedModelRevision);
+        Assert.NotNull(assessment.RetiredAtUtc);
+        Assert.False(File.Exists(weightsPath));
+    }
+
+    [Fact]
+    public void PartialLegacyDeletionRetryPreservesAnUnknownTimestampRetirementBoundary()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var statePath = Path.Join(_dataPath, $"ensemble_state_{id:N}.json");
+        var weightsPath = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        File.WriteAllText(weightsPath, JsonSerializer.Serialize(new LearnedScoringStrategy().CapturePredictionSnapshot().ExportParameters()));
+        var retiredAt = DateTime.UtcNow.AddDays(-1);
+        File.WriteAllText(statePath + ".assessment.json", JsonSerializer.Serialize(new ModelTrainingAssessment
+        {
+            ModelRetired = true, RetiredAtUtc = retiredAt, IndependentAdmissionEnabled = true
+        }));
+        var blocked = true;
+        var files = new Mock<IFile>();
+        files.Setup(file => file.Exists(It.IsAny<string>())).Returns((string path) => File.Exists(path));
+        files.Setup(file => file.Delete(It.IsAny<string>())).Callback((string path) =>
+        {
+            if (blocked && path == weightsPath) throw new IOException("Injected partial deletion.");
+            File.Delete(path);
+        });
+        var fileSystem = new Mock<IFileSystem>();
+        fileSystem.SetupGet(system => system.File).Returns(files.Object);
+        using var registry = new PerUserEnsembleRegistry(global, neural, _dataPath, new(.3, .75, .15), _pluginLog.Object, fileSystem: fileSystem.Object);
+        Assert.False(registry.EvictPerUserModel(id));
+        var first = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.Null(first.RetiredThroughModelRevision);
+        Assert.Equal(retiredAt, first.RetiredAtUtc);
+        blocked = false;
+        Assert.True(registry.EvictPerUserModel(id));
+        var second = EnsembleScoringStrategy.ReadAssessment(statePath + ".assessment.json", true)!;
+        Assert.Null(second.RetiredThroughModelRevision);
+        Assert.Equal(retiredAt, second.RetiredAtUtc);
+    }
+
+    [Fact]
+    public void UnreadableRetirementReceiptLogsNoPersonalPathOrRawException()
+    {
+        using var neural = new NeuralScoringStrategy();
+        using var global = BuildGlobal(neural);
+        var id = Guid.NewGuid();
+        var statePath = Path.Join(_dataPath, $"ensemble_state_{id:N}.json");
+        var weightsPath = Path.Join(_dataPath, $"ml_weights_{id:N}.json");
+        var bundlePath = AcceptedModelStore.GetBundlePath(statePath)!;
+        File.WriteAllText(weightsPath, "retained personal weights");
+        File.WriteAllText(bundlePath, "{}");
+        using var registry = BuildRegistry(global, neural);
+        using (var unreadable = new FileStream(bundlePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            // Unix file-sharing behavior is not a Windows sharing violation. A bounded-read
+            // failure exercises the same catch without relying on process privileges or chmod.
+            if (!OperatingSystem.IsWindows()) unreadable.SetLength((10 * 1024 * 1024) + 1);
+            var failure = Record.Exception(() => new AcceptedModelStore(statePath).ReadReceipt());
+            Assert.NotNull(failure);
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.IsType<IOException>(failure);
+                Assert.Contains(bundlePath, failure.Message, StringComparison.Ordinal);
+            }
+
+            Assert.False(registry.EvictPerUserModel(id));
+        }
+
+        Assert.True(File.Exists(weightsPath));
+        Assert.True(File.Exists(bundlePath));
+        var warning = Assert.Single(_pluginLog.Invocations, invocation => invocation.Method.Name == nameof(IPluginLogService.LogWarning));
+        Assert.Null(warning.Arguments[2]);
+        var message = Assert.IsType<string>(warning.Arguments[1]);
+        Assert.DoesNotContain(_dataPath, message, StringComparison.Ordinal);
+        Assert.DoesNotContain(bundlePath, message, StringComparison.Ordinal);
+        Assert.DoesNotContain(id.ToString("N"), message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1324,7 +1685,7 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         var file = new Mock<IFile>();
         file.Setup(f => f.Exists(weightsFile)).Returns(true);
         file.Setup(f => f.Exists(statePath)).Returns(false);
-        file.Setup(f => f.Delete(weightsFile)).Throws(new UnauthorizedAccessException("locked"));
+        file.Setup(f => f.Delete(weightsFile)).Throws(new UnauthorizedAccessException("locked " + weightsFile));
         file.Setup(f => f.GetLastWriteTimeUtc(weightsFile)).Returns(new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
         var fileSystem = new Mock<IFileSystem>();
         fileSystem.SetupGet(fs => fs.Directory).Returns(directory.Object);
@@ -1335,6 +1696,11 @@ public sealed class PerUserEnsembleRegistryTests : IDisposable
         var evicted = registry.EvictStaleModels(new DateTime(2020, 6, 1, 0, 0, 0, DateTimeKind.Utc));
 
         Assert.Equal(0, evicted);
+        var warning = Assert.Single(_pluginLog.Invocations, invocation => invocation.Method.Name == nameof(IPluginLogService.LogWarning));
+        Assert.Null(warning.Arguments[2]);
+        var message = Assert.IsType<string>(warning.Arguments[1]);
+        Assert.DoesNotContain(weightsFile, message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_dataPath, message, StringComparison.Ordinal);
     }
 
     [Fact]
