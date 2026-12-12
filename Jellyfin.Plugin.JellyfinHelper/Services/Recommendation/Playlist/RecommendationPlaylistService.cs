@@ -1503,11 +1503,12 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     private int RemoveMatchingPlaylists(IReadOnlyList<BaseItem> existingPlaylists, Guid userId, string expectedName, CleanupPolicy policy, Func<bool>? canDelete, CancellationToken cancellationToken)
     {
         var removed = 0;
-        foreach (var playlist in existingPlaylists)
+        foreach (var snapshot in existingPlaylists)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!IsUserManagedPlaylist(playlist, userId, expectedName, policy.LegacyDeletionIds, policy.RemoveAll))
+            var playlist = ResolveCurrentPlaylistForCleanup(snapshot);
+            if (playlist is null || !IsUserManagedPlaylist(playlist, userId, expectedName, policy.LegacyDeletionIds, policy.RemoveAll))
             {
                 continue;
             }
@@ -1536,6 +1537,15 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
 
         return removed;
+    }
+
+    private BaseItem? ResolveCurrentPlaylistForCleanup(BaseItem snapshot)
+    {
+        // Jellyfin's repository query deserializes copies; mutation guards must bind the current cached instance.
+        var current = snapshot.Id == Guid.Empty ? snapshot : _libraryManager.GetItemById(snapshot.Id) ?? snapshot;
+        return current.Id == snapshot.Id && (snapshot is not MediaBrowser.Controller.Playlists.Playlist || current is MediaBrowser.Controller.Playlists.Playlist)
+            ? current
+            : null;
     }
 
     private bool CheckReplacementAtCleanup(Guid owner, ReplacementCleanupGuard guard)

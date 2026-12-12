@@ -321,6 +321,60 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
         _libraryManagerMock.Verify(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData("unchanged")]
+    [InlineData("owner")]
+    [InlineData("path")]
+    [InlineData("marker")]
+    [InlineData("replacement")]
+    public async Task DetachedPlaylistQueryBindsTheCurrentItemWithoutBorrowingLaterOwnership(string change)
+    {
+        var owner = Guid.NewGuid();
+        SetupUserManagerSingleUser(owner, "Alice");
+        var folder = Path.Join(_playlistsRoot, "native-query-copy");
+        Directory.CreateDirectory(folder);
+        var definition = Path.Join(folder, "playlist.xml");
+        await File.WriteAllTextAsync(definition, "owned native playlist", TestContext.Current.CancellationToken);
+        var live = BuildManagedPlaylist("Alice", folder);
+        SetupNativeDeletionIdentity(live, owner);
+        live.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
+        var snapshot = new MediaBrowser.Controller.Playlists.Playlist
+        {
+            Id = live.Id, OwnerUserId = owner, Name = live.Name, Path = folder, ProviderIds = new(live.ProviderIds)
+        };
+        Assert.NotSame(snapshot, live);
+        SetupPlaylistLookup([snapshot]);
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.User == null))).Returns([]);
+        BaseItem? current = live;
+        _libraryManagerMock.Setup(manager => manager.GetItemById(live.Id)).Returns(() => current);
+        var changed = false;
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner)).Returns(() =>
+        {
+            if (!changed && change != "unchanged")
+            {
+                changed = true;
+                current = ChangeAfterDbRemoval(change, live, folder, string.Empty) ?? live;
+            }
+
+            return new Folder { Path = _playlistsRoot };
+        });
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(It.Is<BaseItem>(item => ReferenceEquals(item, live)), It.Is<DeleteOptions>(options => options.DeleteFileLocation)))
+            .Callback(() =>
+            {
+                Directory.Delete(folder, recursive: true);
+                _deletedItems.Add(live.Id);
+                current = null;
+            });
+
+        var removed = await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(change == "unchanged" ? 1 : 0, removed);
+        Assert.Equal(change != "unchanged", File.Exists(definition));
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.Is<BaseItem>(item => ReferenceEquals(item, live)), It.Is<DeleteOptions>(options => options.DeleteFileLocation)), change == "unchanged" ? Times.Once() : Times.Never());
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.Is<BaseItem>(item => ReferenceEquals(item, snapshot)), It.IsAny<DeleteOptions>()), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), Times.Never);
+        if (change != "unchanged") Assert.Equal("owned native playlist", await File.ReadAllTextAsync(definition, TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public async Task DbFallbackDoesNotReportPermanentRemovalWhenItsNativeDefinitionSurvives()
     {
