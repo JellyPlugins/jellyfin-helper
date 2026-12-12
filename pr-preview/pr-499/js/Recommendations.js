@@ -598,11 +598,12 @@ function captureAdminDiscoveryOrigin(btn) {
         content: btn.closest('#recsContent'), root: root };
 }
 
-function isCurrentAdminDiscoveryOrigin(btn, origin) {
+function isCurrentAdminDiscoveryOrigin(btn, origin, allowHidden) {
     if (!origin || !btn.isConnected || ApiClient !== origin.client
         || (ApiClient.getCurrentUserId?.() || '') !== origin.user || (ApiClient.accessToken?.() || '') !== origin.token
         || origin.generation !== _adminDiscoveryViewGeneration || origin.request !== _discoveryReqId
         || origin.route !== window.location.hash || (origin.content && !origin.content.contains(btn))) return false;
+    if (allowHidden) return true;
     for (var node = btn; node && node !== document; node = node.parentElement) {
         if (node.hidden || node.getAttribute('aria-hidden') === 'true' || node.style.display === 'none') return false;
     }
@@ -995,7 +996,7 @@ function handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation) 
             var originalGrid = card.closest('.discovery-grid');
             var originalCount = document.getElementById('discoveryCount');
             setTimeout(function () {
-                if (operation && (btn._adminDiscoveryOperation !== operation || !isCurrentAdminDiscoveryOrigin(btn, operation.origin))) return;
+                if (operation && (btn._adminDiscoveryOperation !== operation || !isCurrentAdminDiscoveryOrigin(btn, operation.origin, true))) return;
                 if (!document.contains(card)) return;
                 card.classList.add('discovery-card-removing');
                 setTimeout(function () {
