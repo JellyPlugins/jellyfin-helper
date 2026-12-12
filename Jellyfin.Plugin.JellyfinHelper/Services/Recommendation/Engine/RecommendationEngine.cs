@@ -1193,7 +1193,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             PlaylistTargetSeriesShare = targetSeriesShare,
             PlaylistSelectionSeed = selectionContext.Seed,
             TrainingContrasts = contrasts,
-            RankingDiagnostics = BuildRankingDiagnostics(ranking.Scored, rankingTrace, selectedIds, maxResults),
+            RankingDiagnostics = BuildRankingDiagnostics(ranking.Scored, rankingTrace, selectedIds, maxResults, item => contentAffinityLookup.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId ?? 0),
             GeneratedAt = DateTime.UtcNow,
             ScoringStrategy = strategy.Name,
             ScoringStrategyKey = strategy.NameKey,
@@ -1354,11 +1354,12 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> scored,
         Dictionary<Guid, CandidateRankingEntry> trace,
         HashSet<Guid> selected,
-        int count)
+        int count,
+        Func<BaseItem, int> providerIdentity)
     {
         var entries = new List<CandidateRankingEntry>(trace.Count);
         var rank = 0;
-        foreach (var itemId in scored.OrderByDescending(item => item.Score).ThenBy(item => DiversityReranker.StableTitleKey(item.Item), StringComparer.Ordinal).ThenBy(item => item.Item.Id).Select(item => item.Item.Id))
+        foreach (var itemId in scored.OrderByDescending(item => item.Score).ThenBy(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), StringComparer.Ordinal).ThenBy(item => item.Item.Id).Select(item => item.Item.Id))
         {
             rank++;
             if (trace.TryGetValue(itemId, out var entry))

@@ -7,6 +7,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using Moq;
 using Xunit;
@@ -16,6 +17,86 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// <summary>Ranking diagnostics are bounded, detached and never manufacture independent negative evidence.</summary>
 public sealed class EngineRankingDiagnosticsTests
 {
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, false, false)]
+    public void EqualScoreDiagnosticRanksUseTheSameCapturedTitleIdentityAsSelection(bool television, bool capturedIdentity, bool changeLiveIds)
+    {
+        var (result, candidates) = GenerateIdentityProbe(television, capturedIdentity, changeLiveIds);
+        var expected = Enumerable.Range(1, 6).OrderBy(index => ExpectedIdentityRank(index, capturedIdentity, changeLiveIds)).ToArray();
+        Assert.Equal(candidates[expected[0] - 1].Id, Assert.Single(result.Recommendations).ItemId);
+        Assert.Equal(.8, result.Recommendations[0].Score);
+        var trace = Assert.IsType<CandidateRankingDiagnostics>(result.RankingDiagnostics);
+        Assert.True(trace.IsComplete);
+        Assert.Equal(6, trace.ScoredCandidateCount);
+        Assert.Equal(expected.Select(index => candidates[index - 1].Id), trace.Entries.Select(entry => entry.ItemId));
+        foreach (var (index, rank) in expected.Select((index, position) => (index, position + 1)))
+        {
+            var entry = Assert.Single(trace.Entries, item => item.ItemId == candidates[index - 1].Id);
+            Assert.Equal(rank, entry.InitialRank);
+            Assert.Equal(.8, entry.InitialScore);
+            var stage = rank == 1 ? "Selected" : "NotSelectedInMmrPool";
+            if (rank > DiversityReranker.MmrPoolFactor) stage = "NotSelectedInExplorationPool";
+            Assert.Equal(stage, entry.SelectionStage);
+        }
+
+        Assert.Equal(changeLiveIds ? "1" : "6", candidates[5].ProviderIds["Tmdb"]);
+    }
+
+    private static (RecommendationResult Result, BaseItem[] Candidates) GenerateIdentityProbe(bool television, bool capturedIdentity, bool changeLiveIds)
+    {
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://diagnostic-identity.example.test", SeerrApiKey = "synthetic" };
+        var metadata = new TitleMetadataCache();
+        var candidates = Enumerable.Range(1, 6).Select(index => CreateRankedTitle(index, television)).ToArray();
+        var mediaType = television ? "tv" : "movie";
+        if (capturedIdentity)
+        {
+            foreach (var index in Enumerable.Range(1, 6)) metadata.Store(configuration, new() { TmdbId = index, MediaType = mediaType, Source = "seerr", FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) });
+        }
+
+        var calls = 0;
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("constant identity probe");
+        strategy.SetupGet(value => value.NameKey).Returns("constant identity probe");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns(() =>
+        {
+            if (++calls == 1 && changeLiveIds)
+            {
+                candidates[0].ProviderIds["Tmdb"] = "6";
+                candidates[5].ProviderIds["Tmdb"] = "1";
+            }
+
+            return .8;
+        });
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(new ScoreExplanation { FinalScore = .8 });
+        var harness = EngineTestFactory.Create(strategy.Object, titleMetadataCache: metadata);
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var permitted = candidates.Select(item => item.Id).ToHashSet();
+        var profile = new UserWatchProfile { UserId = user, AccessibleItemIds = permitted, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(configuration);
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(user)).Returns((true, null));
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Returns(permitted);
+        var episodes = candidates.Select(item => (BaseItem)new Episode { Id = Guid.NewGuid(), SeriesId = item.Id, Path = item.Path + "/episode.mkv" }).ToArray();
+        var kind = television ? BaseItemKind.Series : BaseItemKind.Movie;
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(kind)) return candidates;
+            return query.IncludeItemTypes.Contains(BaseItemKind.Episode) ? episodes : [];
+        });
+
+        var result = Assert.IsType<RecommendationResult>(engine.GetRecommendations(user, 1, TestContext.Current.CancellationToken));
+        return (result, candidates);
+    }
+
     [Theory]
     [InlineData(true, true)]
     [InlineData(true, false)]
@@ -149,4 +230,21 @@ public sealed class EngineRankingDiagnosticsTests
         Assert.Equal(1, Assert.Single(trace.Entries, entry => entry.ItemId == movies[EngineConstants.MaximumRankingTraceCandidates].Id).InitialRank);
         if (results == 1) Assert.Equal(1, Assert.Single(trace.Entries, entry => entry.SelectionStage == "Selected").InitialRank);
     }
+    private static BaseItem CreateRankedTitle(int index, bool television)
+    {
+        BaseItem item = new Movie();
+        if (television) item = new Series();
+        item.Id = new Guid(index, 0, 0, new byte[8]);
+        item.Name = "Title " + index;
+        item.Path = "/media/title-" + index;
+        item.Genres = ["Drama"];
+        item.ProviderIds["Tmdb"] = index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return item;
+    }
+
+    private static int SwappedRank(int index)
+        => index switch { 1 => 6, 6 => 1, _ => index };
+
+    private static int ExpectedIdentityRank(int index, bool capturedIdentity, bool changeLiveIds)
+        => capturedIdentity || !changeLiveIds ? index : SwappedRank(index);
 }

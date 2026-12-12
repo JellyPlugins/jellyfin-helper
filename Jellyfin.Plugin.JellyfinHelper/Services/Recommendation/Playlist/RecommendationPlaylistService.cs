@@ -116,6 +116,9 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     /// <summary>Gets the durable creation-evidence completion boundary.</summary>
     internal Action<string> DeleteCreationState { get; init; } = File.Delete;
 
+    /// <summary>Gets the detached recovery inventory boundary without adding filesystem work.</summary>
+    internal Func<PlaylistCreationJournal.Attempt[], PlaylistCreationJournal.Attempt[]> ReadCreationInventory { get; init; } = static inventory => inventory;
+
     /// <summary>Gets the fully reserved creation budget; smaller overrides exercise admission boundaries.</summary>
     internal long CreationJournalByteBudget { get; init; } = PlaylistCreationJournal.MaximumJournalBytes;
 
@@ -124,15 +127,32 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         lock (_recoveryInitializationGate)
         {
             var directory = RecoveryDirectory ?? throw new IOException("A durable playlist creation recovery directory is required.");
+            var initialLoad = _creationJournal is null;
             var journal = _creationJournal ?? new PlaylistCreationJournal(directory, WriteCreationState, DeleteCreationState, byteBudget: CreationJournalByteBudget);
-            journal.RefreshInitialAbsence();
-            foreach (var attempt in journal.Pending())
+            var restored = journal.RefreshInitialAbsence();
+            if (!initialLoad && restored is null)
             {
-                _uncertainCreations.TryAdd(attempt.Owner, attempt.BeforeIds.ToHashSet());
-                if (attempt.ReturnedId is { } id && !attempt.Marked)
+                return journal;
+            }
+
+            foreach (var attempt in ReadCreationInventory(restored ?? journal.Pending()))
+            {
+                var current = journal.Get(attempt.Owner);
+                if (current is null || current.Id != attempt.Id)
                 {
-                    _unmarkedReplacements.TryAdd(id, attempt.Owner);
+                    continue;
                 }
+
+                _uncertainCreations.TryAdd(current.Owner, current.BeforeIds.ToHashSet());
+                if (current.ReturnedId is { } id && !current.Marked)
+                {
+                    _unmarkedReplacements.TryAdd(id, current.Owner);
+                }
+            }
+
+            if (restored is not null)
+            {
+                journal.AcknowledgeRestoredInventory(restored);
             }
 
             _creationJournal = journal;
@@ -1815,6 +1835,15 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     }
 
     private bool CompleteCreationAttempt(Guid owner, HashSet<Guid> before, HashSet<Guid> current, bool abandonExposure = false)
+    {
+        // Durable completion and gate release must not be overtaken by a detached recovery import.
+        lock (_recoveryInitializationGate)
+        {
+            return CompleteCreationAttemptCore(owner, before, current, abandonExposure);
+        }
+    }
+
+    private bool CompleteCreationAttemptCore(Guid owner, HashSet<Guid> before, HashSet<Guid> current, bool abandonExposure)
     {
         var journal = EnsureCreationRecovery();
         var attempt = journal.Get(owner);

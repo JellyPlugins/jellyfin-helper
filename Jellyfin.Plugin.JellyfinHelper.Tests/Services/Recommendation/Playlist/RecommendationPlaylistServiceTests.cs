@@ -1925,6 +1925,11 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
         Assert.Equal(contents, File.ReadAllText(path));
         Assert.Equal(attempt.Id, cold.Get(owner)!.Id);
+        var restored = Assert.IsType<PlaylistCreationJournal.Attempt[]>(cold.RefreshInitialAbsence(), exactMatch: false);
+        Assert.Equal(attempt.Id, Assert.Single(restored).Id);
+        cold.AcknowledgeRestoredInventory(restored);
+        Assert.Null(cold.RefreshInitialAbsence());
+        Assert.Equal(contents, File.ReadAllText(path));
     }
 
     [Fact]
@@ -2415,6 +2420,138 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.True(partial.ProviderIds.ContainsKey(RecommendationPlaylistService.PreservedPlaylistProviderKey));
         Assert.False(replacement.ProviderIds.ContainsKey(RecommendationPlaylistService.PreservedPlaylistProviderKey));
         Assert.Equal(owner.Id.ToString("N"), replacement.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey]);
+    }
+
+    [Fact]
+    public async Task DetachedMarkedInventoryCannotRecreateAnotherOwnersCompletedRecoveryGate()
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        var items = new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeIndependentOwners([ownerA, ownerB], items);
+        var failCompletion = true;
+        var replaySnapshot = false;
+        PlaylistCreationJournal.Attempt[]? detached = null;
+        var service = CreateSut(delete: path =>
+        {
+            if (failCompletion) throw new IOException("completion temporarily unavailable");
+            File.Delete(path);
+        }, read: inventory => Volatile.Read(ref replaySnapshot) ? detached! : inventory);
+        var inputB = CreateResult(ownerB.Id, ownerB.Username, 1);
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        var journal = Assert.IsType<PlaylistCreationJournal>(typeof(RecommendationPlaylistService).GetField("_creationJournal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(service));
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var syncA = Task.Run(async () =>
+        {
+            detached = journal.Pending();
+            Assert.True(Assert.Single(detached, attempt => attempt.Owner == ownerB.Id).Marked);
+            captured.TrySetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Volatile.Write(ref replaySnapshot, true);
+            return await service.UpdatePlaylistsForAllUsersAsync([CreateResult(ownerA.Id, ownerA.Username, 1)], TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken);
+        try
+        {
+            await captured.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            failCompletion = false;
+            Assert.True(await service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken));
+            release.TrySetResult();
+            Assert.Equal(1, (await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).PlaylistsCreated);
+            Volatile.Write(ref replaySnapshot, false);
+            var next = await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken);
+            Assert.Equal(1, next.PlaylistsCreated);
+            Assert.Equal(0, next.PlaylistsFailed);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerA.Id)), Times.Once);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerB.Id)), Times.Exactly(2));
+            Assert.False(await service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken));
+            Assert.Empty(journal.Pending());
+        }
+        finally
+        {
+            release.TrySetResult();
+            await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    private void ArrangeIndependentOwners(User[] owners, System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> items)
+    {
+        _userManagerMock.Setup(manager => manager.GetUsers()).Returns(owners);
+        foreach (var owner in owners) _userManagerMock.Setup(manager => manager.GetUserById(owner.Id)).Returns(owner);
+        _libraryManagerMock.Setup(manager => manager.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => items.GetValueOrDefault(id));
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+            items.Values.Where(item => query.User is null || item.OwnerUserId == query.User.Id).Cast<BaseItem>().ToArray());
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>())).Callback<BaseItem, DeleteOptions>((item, options) => items.TryRemove(item.Id, out _));
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            var playlist = new MediaBrowser.Controller.Playlists.Playlist
+            {
+                Id = Guid.NewGuid(), OwnerUserId = request.UserId, Name = request.Name,
+                LinkedChildren = request.ItemIdList.Select(id => LinkedChild.Create(new Movie { Id = id })).ToArray()
+            };
+            items[playlist.Id] = playlist;
+            return Task.FromResult(new PlaylistCreationResult(playlist.Id.ToString()));
+        });
+    }
+
+    [Fact]
+    public async Task CreationCompletionSerializesImportsWithoutCrossOwnerLeaseDeadlock()
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        var items = new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeIndependentOwners([ownerA, ownerB], items);
+        var failCompletion = true;
+        var pauseCompletion = false;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var service = CreateSut(delete: path =>
+        {
+            if (failCompletion) throw new IOException("completion temporarily unavailable");
+            if (pauseCompletion && Path.GetFileName(path) == ownerB.Id.ToString("N") + ".json")
+            {
+                entered.TrySetResult();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            }
+
+            File.Delete(path);
+        });
+        var inputB = CreateResult(ownerB.Id, ownerB.Username, 1);
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        failCompletion = false;
+        pauseCompletion = true;
+        var recovery = Task.Run(() => service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        Task<PlaylistSyncResult>? syncA = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            var gate = Assert.IsType<System.Threading.Lock>(typeof(RecommendationPlaylistService).GetField("_recoveryInitializationGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(service), exactMatch: false);
+            var acquired = gate.TryEnter();
+            if (acquired) gate.Exit();
+            Assert.False(acquired);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            syncA = Task.Run(async () =>
+            {
+                started.TrySetResult();
+                return await service.UpdatePlaylistsForAllUsersAsync([CreateResult(ownerA.Id, ownerA.Username, 1)], TestContext.Current.CancellationToken);
+            }, TestContext.Current.CancellationToken);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.False(syncA.IsCompleted);
+            release.Set();
+            Assert.True(await recovery.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.Equal(1, (await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).PlaylistsCreated);
+            pauseCompletion = false;
+            Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)).PlaylistsCreated);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerA.Id)), Times.Once);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerB.Id)), Times.Exactly(2));
+            Assert.False(await service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            release.Set();
+            await recovery.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (syncA is not null) await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
     }
 
     [Fact]
@@ -4254,7 +4391,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(4, result.Recommendations.Count);
     }
 
-    private RecommendationPlaylistService CreateSut(IUserDataManager? data = null, PlaylistLibraryServices? libraryServices = null, Action<string, string>? write = null, Action<string>? delete = null, long journalBudget = PlaylistCreationJournal.MaximumJournalBytes, bool emulateRegistration = true) =>
+    private RecommendationPlaylistService CreateSut(IUserDataManager? data = null, PlaylistLibraryServices? libraryServices = null, Action<string, string>? write = null, Action<string>? delete = null, long journalBudget = PlaylistCreationJournal.MaximumJournalBytes, bool emulateRegistration = true, Func<PlaylistCreationJournal.Attempt[], PlaylistCreationJournal.Attempt[]>? read = null) =>
         new(
             emulateRegistration ? RegistrationAwarePlaylistManager() : _playlistManagerMock.Object,
             _userManagerMock.Object,
@@ -4267,6 +4404,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
             RecoveryDirectory = _recoveryDirectory,
             WriteCreationState = write ?? ((path, contents) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents)),
             DeleteCreationState = delete ?? File.Delete,
+            ReadCreationInventory = read ?? (static inventory => inventory),
             CreationJournalByteBudget = journalBudget
         };
 

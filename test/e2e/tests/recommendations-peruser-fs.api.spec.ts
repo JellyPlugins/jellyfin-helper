@@ -165,10 +165,8 @@ test.afterAll(async () => {
       await cleanup(async () => {
         await deleteOwnedPlaybackUser(ctx, ownedPlaybackUser!, sharedAuth.userId);
         // Prune owned model artifacts through the normal task, never by rewriting completion evidence.
-        if (dataDir) {
-          await activateRecommendationsOnly();
-          expect((await runCleanupTask(ctx)).LastExecutionResult?.Status).toBe('Completed');
-        }
+        await activateRecommendationsOnly();
+        expect((await runCleanupTask(ctx)).LastExecutionResult?.Status).toBe('Completed');
       });
     }
     for (const seed of createdSeedFiles) {

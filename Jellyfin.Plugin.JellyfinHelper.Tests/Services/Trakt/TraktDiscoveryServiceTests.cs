@@ -213,6 +213,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         _discovery.Setup(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>())).ReturnsAsync(Scored(user, (33, "movie", "Current")));
         var service = CreateServiceWithFactory(factory.Object);
         var pending = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        Exception? failure = null;
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -229,10 +230,15 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
                 Assert.Equal(oldCalls + 2, calls);
             }
         }
+        catch (Exception exception)
+        {
+            failure = exception;
+            throw;
+        }
         finally
         {
             release.TrySetResult();
-            await pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await DrainStartedTasksAsync(failure, pending);
         }
     }
 
@@ -309,26 +315,26 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     {
         var user = Guid.NewGuid();
         var directory = System.IO.Path.Join(System.IO.Path.GetTempPath(), "opencode", "review89-trakt-" + Guid.NewGuid().ToString("N"));
-        System.IO.Directory.CreateDirectory(directory);
-        var path = System.IO.Path.Join(directory, "Trakt.xml");
-        await System.IO.File.WriteAllTextAsync(path, $"<PluginConfiguration><TraktUsers><TraktUser><AccessToken>synthetic</AccessToken><LinkedMbUserId>{user}</LinkedMbUserId><AccessTokenExpiration>2099-01-01T00:00:00Z</AccessTokenExpiration></TraktUser></TraktUsers></PluginConfiguration>", TestContext.Current.CancellationToken);
-        var reader = new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader(() => true, path, _pluginLog, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader>.Instance);
         System.IO.FileStream? locked = null;
-        var reads = 0;
-        var observedTokens = new List<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?>();
-        _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns((Guid owner, DateTimeOffset now) =>
-        {
-            var token = reader.TryGetToken(owner, now);
-            observedTokens.Add(token);
-            if (Interlocked.Increment(ref reads) == 1) locked = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
-            return token;
-        });
-        Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? unused = null;
-        _officialPlugin.Setup(value => value.TryReadToken(user, It.IsAny<DateTimeOffset>(), out unused))
-            .Returns((Guid owner, DateTimeOffset now, out Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? token) => reader.TryReadToken(owner, now, out token));
-        _cache.MarkPersonalFailed(user, TimeSpan.FromMinutes(5), SourceIdentity("synthetic"));
+        System.IO.Directory.CreateDirectory(directory);
         try
         {
+            var path = System.IO.Path.Join(directory, "Trakt.xml");
+            await System.IO.File.WriteAllTextAsync(path, $"<PluginConfiguration><TraktUsers><TraktUser><AccessToken>synthetic</AccessToken><LinkedMbUserId>{user}</LinkedMbUserId><AccessTokenExpiration>2099-01-01T00:00:00Z</AccessTokenExpiration></TraktUser></TraktUsers></PluginConfiguration>", TestContext.Current.CancellationToken);
+            var reader = new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader(() => true, path, _pluginLog, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader>.Instance);
+            var reads = 0;
+            var observedTokens = new List<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?>();
+            _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns((Guid owner, DateTimeOffset now) =>
+            {
+                var token = reader.TryGetToken(owner, now);
+                observedTokens.Add(token);
+                if (Interlocked.Increment(ref reads) == 1) locked = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
+                return token;
+            });
+            Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? unused = null;
+            _officialPlugin.Setup(value => value.TryReadToken(user, It.IsAny<DateTimeOffset>(), out unused))
+                .Returns((Guid owner, DateTimeOffset now, out Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? token) => reader.TryReadToken(owner, now, out token));
+            _cache.MarkPersonalFailed(user, TimeSpan.FromMinutes(5), SourceIdentity("synthetic"));
             Assert.Null(await CreateService().GetPersonalAsync(user, TestContext.Current.CancellationToken));
             Assert.Equal(2, observedTokens.Count);
             Assert.Equal("synthetic", Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken>(observedTokens[0]).AccessToken);
@@ -346,6 +352,43 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
 
             System.IO.Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScorerReturningInsecureImagesIntoCurrentStrictPolicyPublishesAPosterlessStrictLease(bool personal)
+    {
+        var user = Guid.NewGuid();
+        Plugin.Instance!.Configuration.SeerrSkipCertificateValidation = true;
+        var prediction = Scored(user, (11, "movie", "Prediction"));
+        prediction.ActualPosterSkipCertificateValidation = true;
+        prediction.Recommendations[0].PosterPath = "/insecure-acquisition.jpg";
+        _responses.Enqueue((HttpStatusCode.OK, personal ? MoviesJson : TrendingMoviesJson));
+        _responses.Enqueue((HttpStatusCode.OK, personal ? ShowsJson : TrendingShowsJson));
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            Plugin.Instance!.Configuration.SeerrSkipCertificateValidation = false;
+            return prediction;
+        });
+        TraktCacheService.PredictionLease? published = null;
+        _discovery.Setup(value => value.FilterConsumedItems(user, It.IsAny<DiscoveryResult>())).Returns((Guid _, DiscoveryResult result) =>
+        {
+            published ??= _cache.GetPredictionLease(user, personal, TimeSpan.FromHours(12));
+            return result;
+        });
+        var service = CreateService();
+        var response = personal ? await service.GetPersonalAsync(user, TestContext.Current.CancellationToken) : await service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        Assert.NotNull(published);
+        Assert.Equal(false, published.PosterPolicy);
+        Assert.Null(published.Result.Recommendations[0].PosterPath);
+        Assert.Null(response!.Recommendations[0].PosterPath);
+        var cached = _cache.GetPredictionLease(user, personal, TimeSpan.FromHours(12))!;
+        Assert.Equal(false, cached.PosterPolicy);
+        Assert.Null(cached.Result.Recommendations[0].PosterPath);
+        Assert.Equal(prediction.GeneratedAt, cached.Result.GeneratedAt);
+        Assert.Equal(prediction.Recommendations[0].Score, cached.Result.Recommendations[0].Score);
+        Assert.Equal("/insecure-acquisition.jpg", prediction.Recommendations[0].PosterPath);
     }
 
     [Theory]
@@ -459,6 +502,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         var service = CreateServiceWithFactory(factory.Object);
         var older = Task.Run(() => service.GetPersonalAsync(user, TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
         Task<DiscoveryResult?>? newer = null;
+        Exception? failure = null;
         try
         {
             await observed.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -470,12 +514,16 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             if (pendingFlight) Assert.False(newer.IsCompleted);
             else Assert.True(_cache.IsPersonalBackoffActive(user));
         }
+        catch (Exception exception)
+        {
+            failure = exception;
+            throw;
+        }
         finally
         {
             releaseSnapshot.Set();
             releaseHttp.TrySetResult();
-            await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-            if (newer is not null) await newer.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await DrainStartedTasksAsync(failure, older, newer);
         }
 
         if (pendingFlight) Assert.Same(prediction, await newer!);
@@ -597,7 +645,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             survivor = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
             await cancellation.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
             Assert.False(ownerToken.IsCancellationRequested);
             Assert.False(survivor.IsCompleted);
         }
@@ -623,28 +671,25 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
 
     private static async Task DrainStartedTasksAsync(Exception? failure, params Task?[] tasks)
     {
+        Exception? cleanupFailure = null;
         foreach (var task in tasks)
         {
             if (task is null) continue;
-            // Observe cleanup faults without replacing the already-recorded failure from the test body.
-            var completion = task;
-            if (failure is not null)
-            {
-                completion = task.ContinueWith(completed => { _ = completed.Exception; }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            }
-
+            var completion = task.ContinueWith(completed => completed.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             try
             {
-                await completion.WaitAsync(TimeSpan.FromSeconds(5));
+                var aggregate = await completion.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+                if (aggregate is not null && cleanupFailure is null) cleanupFailure = aggregate.InnerException ?? aggregate;
             }
-            catch (OperationCanceledException) when (task.IsCanceled)
+            catch (TimeoutException exception)
             {
-                // The expected cancelled waiter is already fully drained.
+                cleanupFailure ??= exception;
             }
-            catch (TimeoutException) when (failure is not null)
-            {
-                // Preserve the original gate/assertion failure while draining the remaining tasks.
-            }
+        }
+
+        if (failure is null && cleanupFailure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
         }
     }
 
@@ -1539,7 +1584,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         Assert.NotNull(second);
         Assert.Equal(
             first!.Recommendations.Select(r => r.TmdbId),
-            second!.Recommendations.Select(r => r.TmdbId));
+            second.Recommendations.Select(r => r.TmdbId));
     }
 
     [Fact]

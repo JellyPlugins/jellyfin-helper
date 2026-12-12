@@ -10,10 +10,10 @@
     "versions": [
       {
         "version": "3.1.1.4",
-        "changelog": "v3.1.1.4 - More reliable recommendations, Discovery and recovery\n\n- Recommendation learning retains original feedback dates and working model snapshots; displayed genres and reasons match the metadata used for scoring\n- Discovery keeps accepted requests, dismissals and button state coherent across navigation and user changes\n- Global Trakt Trending remains available without a personal Trakt link when the administrator enables the official source; personal Trakt recommendations still require the user's link\n- Shared metadata and poster recovery respect the transport's original certificate-validation policy\n- Private playlist updates protect unrelated files and unresolved creation attempts; native playback feedback and restored journals retain their original chronology\n- Seerr cleanup skips known incomplete request inventories instead of deleting from a partial scan\n- Failure diagnostics omit private paths and raw exception payloads at the corrected training and Discovery boundaries\n- No media, watch history or settings reset; the V6 model schema remains unchanged\n- Requires Jellyfin 12.4",
+        "changelog": "v3.1.1.4 - Recommendations and Discovery fixes\n\n- More reliable recommendations, Discovery actions and posters\n- Trakt Trending without a personal link when enabled by the administrator\n- Safer playlist recovery and cleanup; media, history and settings are preserved\n- Requires Jellyfin 12.4",
         "targetAbi": "12.4.0.0",
         "sourceUrl": "https://github.com/JellyPlugins/jellyfin-helper/releases/download/3.1.1.4/JellyfinHelper_3.1.1.4.zip",
-        "checksum": "5d41d603749fa8961e8488f29a0fd159",
+        "checksum": "c6f1dfd3022dcb4818965051ca5f642c",
         "timestamp": "2026-12-11T12:23:14Z"
       },
       {

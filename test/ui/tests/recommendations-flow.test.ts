@@ -220,15 +220,47 @@ describe('discovery request through the profile popup', () => {
     const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
     button.click();
     await flush();
-    document.getElementById('JellyfinHelperConfigPage')!.hidden = true;
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.hidden = true;
     if (success) pending[0].resolve({ Success: true });
     else pending[0].reject(new Error('POST failed'));
     await flush();
-    expect(button.disabled).toBe(false);
+    expect(button.disabled).toBe(success);
     expect(button.querySelector('.spinner')).toBeNull();
-    expect(button.classList.contains('discovery-request-done')).toBe(false);
+    expect(button.classList.contains('discovery-request-done')).toBe(success);
     expect(document.getElementById('seerrUserPopup')).toBeNull();
     expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested === true).toBe(success);
+    root.hidden = false;
+    if (success) {
+      button.click();
+      await flush();
+      expect(pending).toHaveLength(1);
+      expect(document.getElementById('seerrUserPopup')).toBeNull();
+    }
+  });
+
+  test('owned accepted-card fade finishes while hidden without leaving an invisible card or stale count', async () => {
+    const pending = deferredRouter(url => url.includes('Discovery/Request'));
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = button.closest('.discovery-card')!;
+    button.click();
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(card.classList.contains('discovery-card-removing')).toBe(true);
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.hidden = true;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(card.isConnected).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('0');
+    root.hidden = false;
+    expect(document.querySelector('.discovery-card-removing')).toBeNull();
+    expect(pending).toHaveLength(1);
   });
 
   test.each([false, true])('successful POST updates the originating cache after selected-user change, profile=%s', async profile => {
@@ -256,10 +288,11 @@ describe('discovery request through the profile popup', () => {
     expect(document.querySelector('#discoveryGrid .discovery-request-btn')).toBeNull();
   });
 
-  test.each(['account', 'token', 'client'])('POST completion cannot update a different %s cache identity', async change => {
+  test.each(['account', 'token', 'client', 'unchanged'])('POST completion follows the authenticated %s cache identity', async change => {
     const routes = fullRoutes();
     routes['Discovery/Services/radarr'] = [];
     const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
     document.body.innerHTML = '<div id="recsContent"></div>';
     ui.initRecommendationsTab();
     await flush();
@@ -272,9 +305,9 @@ describe('discovery request through the profile popup', () => {
     if (change === 'client') (globalThis as any).ApiClient = { ...client };
     pending[0].resolve({ Success: true });
     await flush();
-    expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested).not.toBe(true);
-    expect(button.classList.contains('discovery-request-done')).toBe(false);
-    expect(button.disabled).toBe(false);
+    expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested === true).toBe(change === 'unchanged');
+    expect(button.classList.contains('discovery-request-done')).toBe(change === 'unchanged');
+    expect(button.disabled).toBe(change === 'unchanged');
   });
 
   test.each(['lookup', 'post'])('old %s callback cannot reset a newer operation on the same button', async phase => {

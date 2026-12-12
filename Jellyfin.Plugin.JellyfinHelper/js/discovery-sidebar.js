@@ -1645,33 +1645,45 @@
         pending.keys.add(card.dataset.cardKey);
     }
 
+    function isAcceptedRefillIntentCurrent(source, pending) {
+        return isSameDiscoverySession(pending.request) && source === _activeTab
+            && pending.visit === _discoverySourceVisit && !_discoveryDisabled;
+    }
+
+    function collectAcceptedRefillOwners(source) {
+        return Array.from(document.querySelectorAll('.jfh-ui-surface')).filter(function (surface) {
+            if (!_discoveryContainers.has(surface) || surface._jfhDiscoverySource !== source) return false;
+            var view = captureDiscoveryView(surface);
+            return view.source === source && isCurrentDiscoveryView(surface, view);
+        });
+    }
+
+    function consumePendingDiscoveryCards(surface, keys) {
+        var protectedCards = false;
+        for (var card of surface.querySelectorAll('.jfh-discovery-card')) {
+            if (!keys.has(card.dataset.cardKey)) continue;
+            if (window.JellyfinHelperUi.ownsDialogTrigger(card) || (card._jfhConsuming && card._jfhConsumeView && isCurrentDiscoveryView(surface, card._jfhConsumeView))) {
+                protectedCards = true;
+                continue;
+            }
+            removeDiscoveryCardImmediately(card);
+        }
+        return protectedCards;
+    }
+
     function resumeAcceptedDiscoveryRefills() {
         for (var [source, pending] of _acceptedDiscoveryRefills) {
-            if (!isSameDiscoverySession(pending.request) || source !== _activeTab || pending.visit !== _discoverySourceVisit || _discoveryDisabled) {
+            if (!isAcceptedRefillIntentCurrent(source, pending)) {
                 _acceptedDiscoveryRefills.delete(source);
                 continue;
             }
             if (!isOnHomePage()) continue;
-            var owners = Array.from(document.querySelectorAll('.jfh-ui-surface')).filter(function (owner) {
-                if (!_discoveryContainers.has(owner) || owner._jfhDiscoverySource !== source) return false;
-                var view = captureDiscoveryView(owner);
-                return view.source === source && isCurrentDiscoveryView(owner, view);
-            });
+            var owners = collectAcceptedRefillOwners(source);
             if (!owners.length) continue;
-            var protectedCards = false;
-            for (var owner of owners) {
-                for (var card of owner.querySelectorAll('.jfh-discovery-card')) {
-                    if (!pending.keys.has(card.dataset.cardKey)) continue;
-                    if (window.JellyfinHelperUi.ownsDialogTrigger(card) || (card._jfhConsuming && card._jfhConsumeView && isCurrentDiscoveryView(owner, card._jfhConsumeView))) {
-                        protectedCards = true;
-                        continue;
-                    }
-                    removeDiscoveryCardImmediately(card);
-                }
-            }
+            var protectedCards = owners.map(function (surface) { return consumePendingDiscoveryCards(surface, pending.keys); }).some(Boolean);
             if (protectedCards) continue;
             _acceptedDiscoveryRefills.delete(source);
-            for (var owner of owners) refreshDiscoveryDelivery(owner, captureDiscoveryRequest(), true);
+            for (var refillOwner of owners) refreshDiscoveryDelivery(refillOwner, captureDiscoveryRequest(), true);
         }
     }
 

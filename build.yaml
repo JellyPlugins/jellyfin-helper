@@ -12,14 +12,9 @@ owner: "JellyPlugins"
 artifacts:
   - "Jellyfin.Plugin.JellyfinHelper.dll"
 changelog: |-
-  v3.1.1.4 - More reliable recommendations, Discovery and recovery
+  v3.1.1.4 - Recommendations and Discovery fixes
 
-  - Recommendation learning retains original feedback dates and working model snapshots; displayed genres and reasons match the metadata used for scoring
-  - Discovery keeps accepted requests, dismissals and button state coherent across navigation and user changes
-  - Global Trakt Trending remains available without a personal Trakt link when the administrator enables the official source; personal Trakt recommendations still require the user's link
-  - Shared metadata and poster recovery respect the transport's original certificate-validation policy
-  - Private playlist updates protect unrelated files and unresolved creation attempts; native playback feedback and restored journals retain their original chronology
-  - Seerr cleanup skips known incomplete request inventories instead of deleting from a partial scan
-  - Failure diagnostics omit private paths and raw exception payloads at the corrected training and Discovery boundaries
-  - No media, watch history or settings reset; the V6 model schema remains unchanged
+  - More reliable recommendations, Discovery actions and posters
+  - Trakt Trending without a personal link when enabled by the administrator
+  - Safer playlist recovery and cleanup; media, history and settings are preserved
   - Requires Jellyfin 12.4

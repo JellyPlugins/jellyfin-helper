@@ -30,6 +30,7 @@ internal sealed class PlaylistCreationJournal
     private long _bytes;
     private int _reservedNew;
     private bool _initialAbsence;
+    private Attempt[]? _restoredInventory;
 
     internal PlaylistCreationJournal(string directory, Action<string, string>? write = null, Action<string>? delete = null, Func<string, IEnumerable<string>>? enumerate = null, long byteBudget = MaximumJournalBytes)
     {
@@ -59,20 +60,20 @@ internal sealed class PlaylistCreationJournal
         }
     }
 
-    internal void RefreshInitialAbsence()
+    internal Attempt[]? RefreshInitialAbsence()
     {
         lock (_gate)
         {
             if (!_initialAbsence)
             {
-                return;
+                return _restoredInventory;
             }
 
             // Validate into a separate inventory so a failed reread cannot partially release an owner gate.
             var restored = new PlaylistCreationJournal(_directory, _write, _delete, _enumerate, _byteBudget);
             if (restored._initialAbsence)
             {
-                return;
+                return null;
             }
 
             foreach (var entry in restored._entries)
@@ -87,6 +88,20 @@ internal sealed class PlaylistCreationJournal
 
             _bytes = restored._bytes;
             _initialAbsence = false;
+            _restoredInventory = restored._entries.Values.ToArray();
+            return _restoredInventory;
+        }
+    }
+
+    internal void AcknowledgeRestoredInventory(Attempt[] inventory)
+    {
+        ArgumentNullException.ThrowIfNull(inventory);
+        lock (_gate)
+        {
+            if (ReferenceEquals(_restoredInventory, inventory))
+            {
+                _restoredInventory = null;
+            }
         }
     }
 
