@@ -1009,12 +1009,17 @@ function handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation) 
 }
 
 function completeAdminDiscoveryCardRemoval(card, btn, operation, grid, countSpan) {
-    if (!card.isConnected || !grid?.isConnected || !grid.contains(card)) return;
+    if (!card.isConnected) return;
     if (operation && (btn._adminDiscoveryOperation !== operation || !isSameAdminDiscoveryIdentity(operation.origin))) {
         if (btn._adminDiscoveryOperation === operation) card.classList.remove('discovery-card-removing');
         return;
     }
+    if (grid ? !grid.isConnected || !grid.contains(card) : card.closest('.discovery-grid')) {
+        card.classList.remove('discovery-card-removing');
+        return;
+    }
     card.remove();
+    if (!grid) return;
     if (countSpan?.isConnected && (!operation?.origin.content || operation.origin.content.contains(countSpan))) {
         var current = Number.parseInt(countSpan.textContent, 10) || 0;
         countSpan.textContent = '' + Math.max(0, current - 1);
