@@ -1456,6 +1456,41 @@ describe('Discovery delivery-bound impressions', () => {
     },
   );
 
+  test('accepted late request refills only the Discovery host and never turns its toast into a grid', async () => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let accept!: (result: unknown) => void;
+    client.ajax = (options: any) => {
+      const result = ajax(options);
+      return options.type === 'POST' ? new Promise(resolve => { accept = resolve; }) : result;
+    };
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    const card = gridHost.querySelector('.jfh-discovery-card')!;
+    ui.submitRequest(Number((card as HTMLElement).dataset.tmdb), 'movie', null, null, null, card.querySelector('[data-jfh-action="request"]'));
+    await flush();
+    window.location.hash = '#/home?tab=3';
+    ui.syncDiscoveryLifecycle();
+    accept({ Success: true, AlreadyRequested: true });
+    await flush();
+    const toast = document.querySelector('.jfh-discovery-toast')!;
+    expect(toast).not.toBeNull();
+    const message = toast.textContent;
+    expect(pending).toHaveLength(1);
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9, Title: 'Discovery-only refill' }] };
+    pending[0].resolve(data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect(toast.isConnected).toBe(true);
+    expect(document.querySelector('.jfh-discovery-toast')).toBe(toast);
+    expect(toast.parentElement!.querySelector('.jfh-discovery-grid, .jfh-discovery-card')).toBeNull();
+    expect(toast.textContent).toBe(message);
+    expect(toast.querySelector('.jfh-discovery-grid, .jfh-discovery-card')).toBeNull();
+    expect(calls.filter(call => call.method === 'POST')).toHaveLength(1);
+  });
+
   test.each(['source', 'account', 'token', 'client'])('late action refill cannot transfer across a changed %s', async boundary => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();

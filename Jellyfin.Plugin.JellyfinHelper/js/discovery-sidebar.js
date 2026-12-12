@@ -41,6 +41,7 @@
     var _discoverySourceVisit = 0;
     var _consumedDiscoveryItems = new Set();
     var _acceptedDiscoveryRefills = new Map();
+    var _discoveryContainers = new WeakSet();
 
     function currentDiscoveryUserId() {
         return (typeof ApiClient !== 'undefined' && ApiClient.getCurrentUserId?.()) || '';
@@ -1140,6 +1141,7 @@
     // Cards and their interaction/animation state belong to one source. Same-source refreshes
     // reconcile in place; source changes must not transplant a pending or completed request.
     function setDiscoverySource(container) {
+        _discoveryContainers.add(container);
         if (container._jfhDiscoverySource && container._jfhDiscoverySource !== _activeTab) {
             container._jfhDiscoveryViewVersion = (container._jfhDiscoveryViewVersion || 0) + 1;
             stopDiscoveryImpressions(container);
@@ -1651,6 +1653,7 @@
             }
             if (!isOnHomePage()) continue;
             var owners = Array.from(document.querySelectorAll('.jfh-ui-surface')).filter(function (owner) {
+                if (!_discoveryContainers.has(owner) || owner._jfhDiscoverySource !== source) return false;
                 var view = captureDiscoveryView(owner);
                 return view.source === source && isCurrentDiscoveryView(owner, view);
             });

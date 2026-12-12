@@ -5409,11 +5409,6 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             return null;
         }
 
-        if (expectedSkipCertificateValidation.HasValue && current.SeerrSkipCertificateValidation != expectedSkipCertificateValidation.Value)
-        {
-            return null;
-        }
-
         var captured = new PluginConfiguration
         {
             SeerrUrl = current.SeerrUrl,
@@ -5423,6 +5418,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             SonarrInstances = CaptureInstances(current.GetEffectiveSonarrInstances()),
             TraktSourcingEnabled = current.TraktSourcingEnabled
         };
+
+        if (expectedSkipCertificateValidation.HasValue && captured.SeerrSkipCertificateValidation != expectedSkipCertificateValidation.Value)
+        {
+            return null;
+        }
+
         try
         {
             var (configuredUri, configuredKey) = ValidateSeerrConfig(captured.SeerrUrl, _secretProtector.Unprotect(captured.SeerrApiKey));

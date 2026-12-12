@@ -7,6 +7,7 @@ using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.Arr;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
@@ -54,6 +55,74 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     }
 
     private static readonly string TraktScope = TitleMetadataCache.SourceDigest(new("trakt", "https://api.trakt.tv", "public-metadata"), null);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CapturedMetadataConfigurationNeverReturnsTheOppositeTlsPolicyDuringConcurrentMutation(bool expectedSkip)
+    {
+        var service = CreateService();
+        var current = Plugin.Instance!.Configuration;
+        var capture = typeof(SeerrDiscoveryService).GetMethod("CurrentMetadataConfiguration", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var started = new ManualResetEventSlim();
+        using var stop = new ManualResetEventSlim();
+        var flips = 0;
+        var mutator = Task.Factory.StartNew(() =>
+        {
+            while (!stop.IsSet)
+            {
+                current.SeerrSkipCertificateValidation = !current.SeerrSkipCertificateValidation;
+                Thread.MemoryBarrier();
+                if (Interlocked.Increment(ref flips) == 100) started.Set();
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var snapshots = new List<PluginConfiguration?>();
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            for (var iteration = 0; iteration < 100; iteration++)
+            {
+                snapshots.Add((PluginConfiguration?)capture.Invoke(service, [new Uri("https://seerr.example.com/"), "seerr-key", expectedSkip]));
+            }
+        }
+        finally
+        {
+            stop.Set();
+            await mutator.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(100, snapshots.Count);
+        Assert.True(Volatile.Read(ref flips) >= 100);
+        Assert.All(snapshots.OfType<PluginConfiguration>(), snapshot => Assert.Equal(expectedSkip, snapshot.SeerrSkipCertificateValidation));
+        current.SeerrSkipCertificateValidation = expectedSkip;
+        var stable = Assert.IsType<PluginConfiguration>(capture.Invoke(service, [new Uri("https://seerr.example.com/"), "seerr-key", expectedSkip]));
+        Assert.Equal(expectedSkip, stable.SeerrSkipCertificateValidation);
+        Assert.NotSame(current, stable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MetadataConfigurationValidatesTheDetachedPolicyAndPreservesNormalReuse(bool expectedSkip)
+    {
+        var service = CreateService();
+        var current = Plugin.Instance!.Configuration;
+        current.SeerrSkipCertificateValidation = expectedSkip;
+        current.RadarrInstances = [new() { Url = "https://radarr.example.test", ApiKey = "arr-key", SkipCertificateValidation = true }];
+        var capture = typeof(SeerrDiscoveryService).GetMethod("CurrentMetadataConfiguration", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var snapshot = Assert.IsType<PluginConfiguration>(capture.Invoke(service, [new Uri("https://seerr.example.com/"), "seerr-key", expectedSkip]));
+        var scope = TitleMetadataCache.SeerrScope(snapshot, null);
+        Assert.Null(capture.Invoke(service, [new Uri("https://seerr.example.com/"), "seerr-key", !expectedSkip]));
+        Assert.Null(capture.Invoke(service, [new Uri("https://other.example.test/"), "seerr-key", expectedSkip]));
+        Assert.Null(capture.Invoke(service, [new Uri("https://seerr.example.com/"), "other-key", expectedSkip]));
+        current.SeerrSkipCertificateValidation = !expectedSkip;
+        current.RadarrInstances[0].Url = "https://changed.example.test";
+        Assert.Equal(expectedSkip, snapshot.SeerrSkipCertificateValidation);
+        Assert.NotEqual(scope, TitleMetadataCache.SeerrScope(current, null));
+        Assert.Equal("https://radarr.example.test", Assert.Single(snapshot.RadarrInstances).Url);
+        Assert.True(snapshot.RadarrInstances[0].SkipCertificateValidation);
+        Assert.NotSame(current.RadarrInstances[0], snapshot.RadarrInstances[0]);
+    }
 
     [Theory]
     [InlineData(false, "Action")]

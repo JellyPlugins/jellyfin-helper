@@ -2120,16 +2120,18 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
 
         var fileDeletionGuard = CaptureFileDeletionGuard(playlist, userId);
+        var fileDeletionAuthorized = false;
         try
         {
-            var deleteFiles = fileDeletionGuard();
+            fileDeletionAuthorized = fileDeletionGuard.Registered();
             if (canDelete?.Invoke() == false)
             {
                 return false;
             }
 
-            _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = deleteFiles && fileDeletionGuard() });
-            if (!deleteFiles)
+            fileDeletionAuthorized = fileDeletionAuthorized && fileDeletionGuard.Registered();
+            _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = fileDeletionAuthorized });
+            if (!fileDeletionAuthorized)
             {
                 LogRetainedPlaylistFolder(playlist);
             }
@@ -2146,11 +2148,11 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            return TryRemovePlaylistFallback(playlist, userId, canDelete, removeOrphanedFolder, fileDeletionGuard, ex);
+            return TryRemovePlaylistFallback(playlist, userId, canDelete, removeOrphanedFolder, fileDeletionGuard, fileDeletionAuthorized, ex);
         }
     }
 
-    private bool TryRemovePlaylistFallback(BaseItem playlist, Guid userId, Func<bool>? canDelete, bool removeOrphanedFolder, Func<bool> fileDeletionGuard, Exception exception)
+    private bool TryRemovePlaylistFallback(BaseItem playlist, Guid userId, Func<bool>? canDelete, bool removeOrphanedFolder, PlaylistDeletionGuard fileDeletionGuard, bool fileDeletionAuthorized, Exception exception)
     {
         if (canDelete?.Invoke() == false)
         {
@@ -2162,9 +2164,9 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         {
             _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = false });
             fellBack = true;
-            if (removeOrphanedFolder && canDelete?.Invoke() != false && fileDeletionGuard())
+            if (removeOrphanedFolder && fileDeletionAuthorized && canDelete?.Invoke() != false && fileDeletionGuard.AfterDbRemoval())
             {
-                RemoveOrphanedPlaylistFolder(playlist, fileDeletionGuard);
+                RemoveOrphanedPlaylistFolder(playlist, fileDeletionGuard.AfterDbRemoval);
             }
         }
         catch (Exception inner) when (!inner.IsFatal() && inner is not OperationCanceledException)
@@ -2193,18 +2195,30 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         return false;
     }
 
-    private Func<bool> CaptureFileDeletionGuard(BaseItem playlist, Guid owner)
+    private PlaylistDeletionGuard CaptureFileDeletionGuard(BaseItem playlist, Guid owner)
     {
         var id = playlist.Id;
         var path = playlist.Path;
         var marker = playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey);
         var attempt = playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey);
         var proof = playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey);
-        return () => id != Guid.Empty && ReferenceEquals(_libraryManager.GetItemById(id), playlist)
-            && IsSafeUninstallPlaylistPath(path, owner) && playlist.Id == id && playlist.Path == path
-            && HasManagedOwner(playlist, owner) && playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey) == marker
-            && playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) == attempt
-            && playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey) == proof;
+        bool Guard(bool allowRemovedItem)
+        {
+            if (id == Guid.Empty)
+            {
+                return false;
+            }
+
+            var current = _libraryManager.GetItemById(id);
+            return (ReferenceEquals(current, playlist) || (allowRemovedItem && current is null))
+                && IsSafeUninstallPlaylistPath(path, owner) && playlist.Id == id && playlist.Path == path
+                && HasManagedOwner(playlist, owner) && playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey) == marker
+                && playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) == attempt
+                && playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey) == proof;
+        }
+
+        // Only confirmed DB removal releases registration; captured ownership and current file safety remain mandatory.
+        return new(() => Guard(false), () => Guard(true));
     }
 
     private void RemoveOrphanedPlaylistFolder(BaseItem playlist, Func<bool> fileDeletionGuard)
@@ -2244,4 +2258,6 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     private sealed record CreationProof(Guid Attempt, BaseItem Item);
 
     private sealed record DeliveryContext(Jellyfin.Database.Implementations.Entities.User? User, LibraryRootScope? Scope, bool VerifyLive, Lazy<MovieSequenceSnapshot> SequenceMovies);
+
+    private sealed record PlaylistDeletionGuard(Func<bool> Registered, Func<bool> AfterDbRemoval);
 }

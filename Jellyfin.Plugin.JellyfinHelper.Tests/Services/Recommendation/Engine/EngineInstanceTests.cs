@@ -27,6 +27,48 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 public sealed class EngineInstanceTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TransientFinalPermissionFaultRejectsTheWholePublicBatchWithoutRebuildingProfiles(bool warm, bool unauthorized)
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/current.mkv", Genres = ["Drama"], CommunityRating = 8 };
+        var profiles = new[] { new UserWatchProfile { UserId = Guid.NewGuid() }, new UserWatchProfile { UserId = Guid.NewGuid() } };
+        foreach (var profile in profiles)
+        {
+            profile.AccessibleItemIds = new HashSet<Guid> { movie.Id };
+            if (warm) profile.WatchedItems.Add(new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"], LastPlayedDate = DateTime.UtcNow.AddDays(-1) });
+            harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(profile.UserId)).Returns((true, null));
+        }
+
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns(new Collection<UserWatchProfile>(profiles));
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(profiles[0].UserId)).Returns(profiles[0].AccessibleItemIds);
+        Exception fault = new IOException("PRIVATE_PR499_SENTINEL", new UnauthorizedAccessException("PRIVATE_PR499_SENTINEL"));
+        if (unauthorized) fault = new UnauthorizedAccessException("PRIVATE_PR499_SENTINEL");
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(profiles[1].UserId)).Throws(fault);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? new BaseItem[] { movie } : []);
+
+        var failure = Assert.Throws<InvalidOperationException>(() => engine.GetAllRecommendations(1, TestContext.Current.CancellationToken));
+        Assert.Contains("incomplete batch publication is deferred", failure.Message, StringComparison.Ordinal);
+        Assert.Null(failure.InnerException);
+        Assert.DoesNotContain("PRIVATE_PR499_SENTINEL", failure.ToString(), StringComparison.Ordinal);
+        harness.WatchHistory.Verify(history => history.GetUserWatchProfile(It.IsAny<Guid>()), Times.Never);
+        foreach (var profile in profiles)
+        {
+            harness.WatchHistory.Verify(history => history.GetUserParentalPolicy(profile.UserId), Times.Once);
+            harness.WatchHistory.Verify(history => history.GetCurrentAccessibleItemIds(profile.UserId), Times.Once);
+        }
+
+        Assert.All(harness.PluginLog.Invocations, call =>
+        {
+            Assert.DoesNotContain("PRIVATE_PR499_SENTINEL", string.Join(" ", call.Arguments.Select(argument => argument?.ToString())), StringComparison.Ordinal);
+        });
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void CollaborativeMaximumReadsTheCapturedValuesOnceInOrderAndIgnoresNonFiniteValues(bool noPositive)

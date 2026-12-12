@@ -161,12 +161,7 @@ test.afterAll(async () => {
   };
   try {
     if (ownedPlaybackUser) {
-      for (const id of seededPlayedIds) {
-        await cleanup(async () => expect((await ctx.delete(`/UserPlayedItems/${id}?userId=${auth.userId}`)).ok()).toBe(true));
-      }
-      for (const id of seededFavoriteIds) {
-        await cleanup(async () => expect((await ctx.delete(`/UserFavoriteItems/${id}?userId=${auth.userId}`)).ok()).toBe(true));
-      }
+      // Account deletion removes its user data; resetting flags first queues host notifications for a deleted user.
       await cleanup(async () => {
         await deleteOwnedPlaybackUser(ctx, ownedPlaybackUser!, sharedAuth.userId);
         // Prune owned model artifacts through the normal task, never by rewriting completion evidence.

@@ -120,6 +120,8 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         {
             CompletionHistory = history.Object,
             ReceiptTimeProvider = clock,
+            // This checks queue capacity and original proof, not the separate caller wait deadline.
+            WaitTimeProvider = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider(),
             WriteFeedback = (path, text) =>
             {
                 if (Interlocked.Increment(ref writes) == 1)

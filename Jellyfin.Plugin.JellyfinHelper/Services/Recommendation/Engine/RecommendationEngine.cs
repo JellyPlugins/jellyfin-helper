@@ -1236,7 +1236,8 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         catch (Exception exception) when (!exception.IsFatal() && exception is IOException or UnauthorizedAccessException)
         {
             _pluginLog.LogWarning(LogCategory, $"Current recommendation delivery eligibility unavailable. (HResult 0x{exception.HResult:X8})", null, _logger);
-            return ((false, null), null);
+            // A transient lookup failure is not an empty library; fail generation to defer batch publication.
+            throw new InvalidOperationException("Current recommendation delivery eligibility could not be observed; generation is deferred.");
         }
     }
 

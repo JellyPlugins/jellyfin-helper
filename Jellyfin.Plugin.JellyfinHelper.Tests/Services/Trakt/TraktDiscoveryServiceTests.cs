@@ -183,6 +183,8 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     [InlineData("empty", true)]
     [InlineData("transport", false)]
     [InlineData("transport", true)]
+    [InlineData("mapping-fault", false)]
+    [InlineData("mapping-fault", true)]
     [InlineData("source-disabled", true)]
     public async Task TrendingBackoffCanOnlyBePublishedByTheCurrentRawOwner(string boundary, bool revoked)
     {
@@ -242,17 +244,22 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         }
 
         var failed = call <= oldCalls && boundary != "empty" && call == blockedCall;
+        if (boundary == "mapping-fault") failed = false;
         var body = request.RequestUri!.AbsolutePath.Contains("movies", StringComparison.Ordinal) ? TrendingMoviesJson : TrendingShowsJson;
         if (call <= oldCalls && boundary == "empty")
         {
             body = "[]";
+        }
+        else if (call <= oldCalls && boundary == "mapping-fault")
+        {
+            body = "[null]";
         }
 
         return new HttpResponseMessage(failed ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK) { Content = new StringContent(body) };
     }
 
     [Fact]
-    public async Task LinkedButInconclusiveSourceResolutionPreservesTheExistingCooldown()
+    public async Task InconclusiveTransitionReadPreservesTheExistingCooldown()
     {
         var user = Guid.NewGuid();
         _cache.MarkPersonalFailed(user, TimeSpan.FromMinutes(5), SourceIdentity());
@@ -261,6 +268,21 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             .Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null);
         Assert.Null(await CreateService().GetPersonalAsync(user, TestContext.Current.CancellationToken));
         Assert.True(_cache.IsPersonalBackoffActive(user));
+        _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task InconclusiveEntryReadPreservesTheExistingCooldown()
+    {
+        var user = Guid.NewGuid();
+        _cache.MarkPersonalFailed(user, TimeSpan.FromMinutes(5), SourceIdentity());
+        _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null);
+        Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? absent = null;
+        _officialPlugin.Setup(value => value.TryReadToken(user, It.IsAny<DateTimeOffset>(), out absent)).Returns(false);
+        Assert.Null(await CreateService().GetPersonalAsync(user, TestContext.Current.CancellationToken));
+        Assert.True(_cache.IsPersonalBackoffActive(user));
+        _officialPlugin.Verify(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>()), Times.Once);
+        _officialPlugin.Verify(value => value.TryReadToken(user, It.IsAny<DateTimeOffset>(), out absent), Times.Once);
         _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
     }
 
@@ -293,9 +315,11 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         var reader = new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader(() => true, path, _pluginLog, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader>.Instance);
         System.IO.FileStream? locked = null;
         var reads = 0;
+        var observedTokens = new List<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?>();
         _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns((Guid owner, DateTimeOffset now) =>
         {
             var token = reader.TryGetToken(owner, now);
+            observedTokens.Add(token);
             if (Interlocked.Increment(ref reads) == 1) locked = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
             return token;
         });
@@ -306,6 +330,10 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         try
         {
             Assert.Null(await CreateService().GetPersonalAsync(user, TestContext.Current.CancellationToken));
+            Assert.Equal(2, observedTokens.Count);
+            Assert.Equal("synthetic", Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken>(observedTokens[0]).AccessToken);
+            Assert.Null(observedTokens[1]);
+            Assert.NotNull(locked);
             Assert.True(_cache.IsPersonalBackoffActive(user));
             _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
         }
@@ -560,27 +588,64 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             });
         var service = CreateServiceWithFactory(factory.Object);
         using var cancellation = new CancellationTokenSource();
-        var cancelled = service.GetTrendingAsync(user, cancellation.Token);
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        var survivor = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
-        await cancellation.CancelAsync();
+        Task<DiscoveryResult?>? cancelled = null;
+        Task<DiscoveryResult?>? survivor = null;
+        Exception? failure = null;
         try
         {
+            cancelled = service.GetTrendingAsync(user, cancellation.Token);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            survivor = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+            await cancellation.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
             Assert.False(ownerToken.IsCancellationRequested);
             Assert.False(survivor.IsCompleted);
         }
+        catch (Exception exception)
+        {
+            failure = exception;
+            throw;
+        }
         finally
         {
             release.TrySetResult();
+            await DrainStartedTasksAsync(failure, cancelled, survivor);
         }
 
+        Assert.NotNull(survivor);
         Assert.NotNull(await survivor.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
         Assert.NotNull(await service.GetTrendingAsync(user, TestContext.Current.CancellationToken));
         Assert.Equal(2, httpCalls);
         Assert.Same(prediction, _cache.GetTrending(user, TimeSpan.FromHours(12)));
         _discovery.Verify(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Once);
         Assert.Equal(0, _cache.CaptureStatistics().ActivePersonalReservations);
+    }
+
+    private static async Task DrainStartedTasksAsync(Exception? failure, params Task?[] tasks)
+    {
+        foreach (var task in tasks)
+        {
+            if (task is null) continue;
+            // Observe cleanup faults without replacing the already-recorded failure from the test body.
+            var completion = task;
+            if (failure is not null)
+            {
+                completion = task.ContinueWith(completed => { _ = completed.Exception; }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+
+            try
+            {
+                await completion.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (OperationCanceledException) when (task.IsCanceled)
+            {
+                // The expected cancelled waiter is already fully drained.
+            }
+            catch (TimeoutException) when (failure is not null)
+            {
+                // Preserve the original gate/assertion failure while draining the remaining tasks.
+            }
+        }
     }
 
     [Fact]
@@ -612,7 +677,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         var prediction = Scored(user, (11, "movie", "Prediction"));
         Plugin.Instance!.Configuration.SeerrSkipCertificateValidation = changesDuringHydration;
         var provider = new Mock<ISeerrDiscoveryService> { CallBase = true };
-        provider.Setup(value => value.HydratePosterPathsAsync(user, prediction, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        provider.Setup(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
             Plugin.Instance!.Configuration.SeerrSkipCertificateValidation = false;
             var hydrated = prediction.Clone();
@@ -623,7 +688,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         Assert.Null(response.Recommendations[0].PosterPath);
         Assert.NotSame(prediction, response);
         Assert.Equal(prediction.ActualPosterSkipCertificateValidation, response.ActualPosterSkipCertificateValidation);
-        provider.Verify(value => value.HydratePosterPathsAsync(user, prediction, It.IsAny<CancellationToken>()), Times.Never);
+        provider.Verify(value => value.HydratePosterPathsAsync(user, It.IsAny<DiscoveryResult>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]
@@ -2941,10 +3006,14 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         // service-level invalidation, cancelling the running flight so no stale result or backoff is written for
         // a user who just unlinked and may relink.
         var userId = Guid.NewGuid();
-        var scoringGate = new TaskCompletionSource();
+        var scoringGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken scoringToken = default;
         _discovery.Setup(d => d.ScoreExternalCandidatesAsync(userId, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
-            .Returns(async (Guid u, IReadOnlyList<ExternalDiscoveryCandidate> c, CancellationToken _) =>
+            .Returns(async (Guid u, IReadOnlyList<ExternalDiscoveryCandidate> c, CancellationToken token) =>
             {
+                scoringToken = token;
+                entered.TrySetResult();
                 await scoringGate.Task.ConfigureAwait(false);
                 return Scored(u, (11, "movie", "Alpha"));
             });
@@ -2952,15 +3021,30 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         _responses.Enqueue((HttpStatusCode.OK, ShowsJson));
         var sut = CreateService();
 
-        var fetch = sut.GetPersonalAsync(userId, CancellationToken.None);
-
-        // A concurrent call now sees the user unlinked (the official plugin no longer holds a token) and invalidates.
-        _officialPlugin.Setup(p => p.TryGetToken(It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()))
-            .Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null);
-        Assert.Null(await sut.GetPersonalAsync(userId, CancellationToken.None));
-
-        scoringGate.SetResult();
-        await fetch;
+        Task<DiscoveryResult?>? fetch = null;
+        Exception? failure = null;
+        try
+        {
+            fetch = sut.GetPersonalAsync(userId, CancellationToken.None);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            _officialPlugin.Setup(p => p.TryGetToken(It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()))
+                .Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null);
+            Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? absent = null;
+            _officialPlugin.Setup(p => p.TryReadToken(userId, It.IsAny<DateTimeOffset>(), out absent)).Returns(true);
+            Assert.Null(await sut.GetPersonalAsync(userId, CancellationToken.None));
+            Assert.True(scoringToken.IsCancellationRequested);
+            Assert.False(scoringGate.Task.IsCompleted);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+            throw;
+        }
+        finally
+        {
+            scoringGate.TrySetResult();
+            await DrainStartedTasksAsync(failure, fetch);
+        }
 
         Assert.Null(_cache.GetPersonal(userId, TimeSpan.FromHours(12)));
         Assert.False(_cache.IsPersonalBackoffActive(userId));

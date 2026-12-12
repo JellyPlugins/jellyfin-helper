@@ -138,6 +138,35 @@ describe('recommendations tab flow', () => {
 });
 
 describe('discovery request through the profile popup', () => {
+  test.each([false, true])('admin request cache belongs to authenticated A while selected display is B, profile=%s', async profile => {
+    const routes = { 'Discovery/Services/radarr': profile ? [{ id: 0, profiles: [{ id: 4, name: 'HD' }] }] : [], ...fullRoutes() };
+    routes['JellyfinHelper/Discovery'].push({ UserId: 'u2', Recommendations: [{ Title: 'Displayed B title', TmdbId: 5, MediaType: 'movie', Score: 0.8 }] });
+    const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="recsContent"></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const select = document.getElementById('recsUserSelect') as HTMLSelectElement;
+    select.value = '1';
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    await flush();
+    if (profile) (document.querySelector('.discovery-popup-user') as HTMLElement).click();
+    select.value = '0';
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested).toBe(true);
+    expect(routes['JellyfinHelper/Discovery'][1].Recommendations[0].AlreadyRequested).not.toBe(true);
+    expect(button.classList.contains('discovery-request-done')).toBe(false);
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    expect(document.querySelector('#discoveryGrid .discovery-request-btn')).toBeNull();
+  });
+
   test('an earlier lookup feedback timer cannot repaint a newer in-flight operation', async () => {
     const pending = deferredRouter(url => url.includes('Discovery/Services'));
     document.body.innerHTML = '<div id="recsContent"></div>';
@@ -184,6 +213,7 @@ describe('discovery request through the profile popup', () => {
     const routes = fullRoutes();
     routes['Discovery/Services/radarr'] = [];
     const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
     document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
     ui.initRecommendationsTab();
     await flush();
@@ -204,6 +234,7 @@ describe('discovery request through the profile popup', () => {
   test.each([false, true])('successful POST updates the originating cache after selected-user change, profile=%s', async profile => {
     const routes = { 'Discovery/Services/radarr': profile ? [{ id: 0, profiles: [{ id: 4, name: 'HD' }] }] : [], ...fullRoutes() };
     const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
     document.body.innerHTML = '<div id="recsContent"></div>';
     ui.initRecommendationsTab();
     await flush();

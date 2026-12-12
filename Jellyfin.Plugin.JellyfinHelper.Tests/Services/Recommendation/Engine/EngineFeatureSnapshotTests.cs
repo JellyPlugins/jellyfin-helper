@@ -646,9 +646,25 @@ public sealed class EngineFeatureSnapshotTests
         var scenario = CreateSeriesDeliveryScenario(optionalUnavailable, boundary);
         using var engine = scenario.Harness.Engine;
         RecommendationResult? Generate() => engine.GetRecommendations(scenario.UserId, 1, TestContext.Current.CancellationToken);
-        if (boundary == "cancel") Assert.Same(scenario.Cancellation, Assert.Throws<OperationCanceledException>(Generate));
-        else if (boundary == "fault") Assert.Throws<InvalidOperationException>(Generate);
-        else AssertSeriesDeliveryResult(boundary, optionalUnavailable, scenario, Assert.IsType<RecommendationResult>(Generate()));
+        if (boundary == "cancel")
+        {
+            Assert.Same(scenario.Cancellation, Assert.Throws<OperationCanceledException>(Generate));
+        }
+        else if (boundary == "fault")
+        {
+            Assert.Throws<InvalidOperationException>(Generate);
+        }
+        else if (boundary is "io" or "policy-io")
+        {
+            var failure = Assert.Throws<InvalidOperationException>(Generate);
+            Assert.Contains("generation is deferred", failure.Message, StringComparison.Ordinal);
+            Assert.Null(failure.InnerException);
+            Assert.DoesNotContain("PRIVATE_DELIVERY_SENTINEL", failure.ToString(), StringComparison.Ordinal);
+        }
+        else
+        {
+            AssertSeriesDeliveryResult(boundary, optionalUnavailable, scenario, Assert.IsType<RecommendationResult>(Generate()));
+        }
         AssertSeriesDeliveryReads(boundary, optionalUnavailable, scenario);
     }
 

@@ -618,7 +618,8 @@ function isSameAdminDiscoveryIdentity(origin) {
 function beginAdminDiscoveryOperation(btn, origin) {
     var operation = { origin: origin };
     var selected = document.getElementById('recsUserSelect');
-    operation.targetUser = selected && _recsResults?.[Number.parseInt(selected.value, 10)]?.UserId;
+    operation.displayTargetUser = selected && _recsResults?.[Number.parseInt(selected.value, 10)]?.UserId;
+    operation.requestUser = origin.user;
     btn._adminDiscoveryOperation = operation;
     if (btn._discoveryErrorTimer) {
         clearTimeout(btn._discoveryErrorTimer);
@@ -643,8 +644,8 @@ function finishAdminDiscoveryOperation(btn, operation) {
 
 function completeAdminDiscoveryPost(res, btn, tmdbId, mediaType, operation) {
     var origin = operation.origin;
-    if (res?.Success && isSameAdminDiscoveryIdentity(origin)) {
-        markDiscoveryItemRequested(tmdbId, mediaType, operation.targetUser);
+    if (res?.Success && operation.requestUser && isSameAdminDiscoveryIdentity(origin)) {
+        markDiscoveryItemRequested(tmdbId, mediaType, operation.requestUser);
     }
     if (!finishAdminDiscoveryOperation(btn, operation) || !isCurrentAdminDiscoveryOrigin(btn, origin)) return;
     handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation);
@@ -980,7 +981,7 @@ function handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation) 
         btn.disabled = true;
         btn.classList.add('discovery-request-done');
         btn.innerHTML = mi('check_circle') + ' ' + T('discoveryRequested', 'Requested');
-        markDiscoveryItemRequested(tmdbId, mediaType, operation?.targetUser);
+        if (!operation) markDiscoveryItemRequested(tmdbId, mediaType);
 
         // Fade out and remove the card after brief success display. Guard: only decrement the counter if the card is still in the DOM when the timeout fires (prevents incorrect counter updates if the user switches profiles before the animation completes).
         var card = btn.closest('.discovery-card');
