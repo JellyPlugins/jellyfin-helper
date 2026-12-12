@@ -729,6 +729,38 @@ describe.each([false, true])('shipped Discovery lifecycle with modern layout %s'
     expect(client.w.document.querySelectorAll('.jfhelper-nav-discovery')).toHaveLength(1);
   });
 
+  test('a linked-to-unlinked account transition hides only personal and retains recipient trending', async () => {
+    let linked = true;
+    const client = clientDocument({ modern, responses: {
+      [externalLinksPath]: () => Promise.resolve({ TraktEnabled: true }),
+      [personalPath]: () => Promise.resolve(linked
+        ? { Linked: true, Result: recommendations('Previous personal recommendations', undefined, 777) }
+        : { Linked: false, Result: null }),
+      [trendingPath]: () => Promise.resolve(recommendations(linked ? 'Previous trending' : 'Global trending for unlinked recipient', undefined, 888)),
+    } });
+    await settle();
+    (client.w as any).JellyfinHelperTabs.focus('discovery');
+    await settle();
+    (client.panel()!.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    await settle();
+    expect(client.panel()!.textContent).toContain('Previous personal recommendations');
+    linked = false;
+    client.setSession('unlinked-recipient');
+    client.route('#/home?recipient=unlinked');
+    await settle();
+    expect(client.panel()!.querySelector('[data-tab="trakt"]')).toBeNull();
+    const trending = client.panel()!.querySelector('[data-tab="trending"]') as HTMLElement;
+    expect(trending).not.toBeNull();
+    expect(client.requests().filter(request => request.url === trendingPath)).toHaveLength(2);
+    trending.click();
+    await settle();
+    expect(client.panel()!.querySelector('.jfh-discovery-card')!.textContent).toContain('Global trending for unlinked recipient');
+    expect(client.panel()!.textContent).not.toContain('Previous personal recommendations');
+    expect(client.panel()!.textContent).not.toContain('Previous trending');
+    expect(client.requests().filter(request => request.url === trendingPath)).toHaveLength(2);
+    expect(client.requests().filter(request => request.type === 'POST')).toHaveLength(0);
+  });
+
   test.each(staleResponseCases)('late $source $outcome cannot affect a replacement $transition session', async ({ path, oldResponse, transition, outcome }) => {
     const pending = deferred<unknown>();
     const responses = currentResponses();

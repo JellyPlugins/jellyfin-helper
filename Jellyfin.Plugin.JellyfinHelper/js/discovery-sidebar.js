@@ -40,6 +40,8 @@
     var _discoveryViewGeneration = 0;
     var _discoverySourceVisit = 0;
     var _consumedDiscoveryItems = new Set();
+    var _acceptedDiscoveryRefills = new Map();
+    var _discoveryContainers = new WeakSet();
 
     function currentDiscoveryUserId() {
         return (typeof ApiClient !== 'undefined' && ApiClient.getCurrentUserId?.()) || '';
@@ -1139,6 +1141,7 @@
     // Cards and their interaction/animation state belong to one source. Same-source refreshes
     // reconcile in place; source changes must not transplant a pending or completed request.
     function setDiscoverySource(container) {
+        _discoveryContainers.add(container);
         if (container._jfhDiscoverySource && container._jfhDiscoverySource !== _activeTab) {
             container._jfhDiscoveryViewVersion = (container._jfhDiscoveryViewVersion || 0) + 1;
             stopDiscoveryImpressions(container);
@@ -1205,6 +1208,7 @@
         }
         bindSidebarCardHandlers(container);
         observeVisibleDiscoveryCards(container);
+        resumeAcceptedDiscoveryRefills();
     }
 
     function observeVisibleDiscoveryCards(container) {
@@ -1501,6 +1505,10 @@
             if (!isCurrentDiscoverySourceRequest(request) || !isCurrentDiscoveryView(container, view) || _discoveryDisabled) return;
             if (source === TAB_TRAKT && response?.Linked !== true) { renderTraktNotLinked(container); return; }
             var data = source === TAB_TRAKT ? response.Result : response;
+            if (!data || !Array.isArray(data.Recommendations)) {
+                if (refill && !container.querySelector('.jfh-discovery-card')) renderEmptySidebarCards(container);
+                return;
+            }
             if (source === TAB_TRAKT) _traktPersonalCache = makeTraktCacheEntry(data, request.userId);
             else if (source === TAB_TRENDING) _traktTrendingCache = makeTraktCacheEntry(data, request.userId);
             else setCachedDiscoveryResult(data);
@@ -1617,12 +1625,66 @@
             if ((scheduled && isSameDiscoverySession(scheduled.request) && isCurrentDiscoveryView(owner, scheduled.view))
                 || (deferred.refill && isCurrentDiscoveryView(owner, deferred.view))) refreshDiscoveryDelivery(owner, captureDiscoveryRequest(), true);
             else observeVisibleDiscoveryCards(owner);
+            resumeAcceptedDiscoveryRefills();
         });
     }
 
-    function rememberDiscoveryRemovalRefill(card, view) {
+    function rememberDiscoveryRemovalRefill(card, view, request) {
         var owner = card?.closest('.jfh-ui-surface');
-        if (owner && isCurrentDiscoveryView(owner, view)) card._jfhRemovalRefill = { request: captureDiscoveryRequest(), view: view };
+        if (owner && isCurrentDiscoveryView(owner, view)) {
+            card._jfhRemovalRefill = { request: captureDiscoveryRequest(), view: view };
+            return;
+        }
+        if (!view || !card?.dataset.cardKey || !request || !isSameDiscoverySession(request)
+            || view.source !== _activeTab || view.visit !== _discoverySourceVisit) return;
+        var pending = _acceptedDiscoveryRefills.get(view.source);
+        if (!pending || !isSameDiscoverySession(pending.request) || pending.visit !== view.visit) {
+            pending = { request: request, visit: view.visit, keys: new Set() };
+            _acceptedDiscoveryRefills.set(view.source, pending);
+        }
+        pending.keys.add(card.dataset.cardKey);
+    }
+
+    function isAcceptedRefillIntentCurrent(source, pending) {
+        return isSameDiscoverySession(pending.request) && source === _activeTab
+            && pending.visit === _discoverySourceVisit && !_discoveryDisabled;
+    }
+
+    function collectAcceptedRefillOwners(source) {
+        return Array.from(document.querySelectorAll('.jfh-ui-surface')).filter(function (surface) {
+            if (!_discoveryContainers.has(surface) || surface._jfhDiscoverySource !== source) return false;
+            var view = captureDiscoveryView(surface);
+            return view.source === source && isCurrentDiscoveryView(surface, view);
+        });
+    }
+
+    function consumePendingDiscoveryCards(surface, keys) {
+        var protectedCards = false;
+        for (var card of surface.querySelectorAll('.jfh-discovery-card')) {
+            if (!keys.has(card.dataset.cardKey)) continue;
+            if (window.JellyfinHelperUi.ownsDialogTrigger(card) || (card._jfhConsuming && card._jfhConsumeView && isCurrentDiscoveryView(surface, card._jfhConsumeView))) {
+                protectedCards = true;
+                continue;
+            }
+            removeDiscoveryCardImmediately(card);
+        }
+        return protectedCards;
+    }
+
+    function resumeAcceptedDiscoveryRefills() {
+        for (var [source, pending] of _acceptedDiscoveryRefills) {
+            if (!isAcceptedRefillIntentCurrent(source, pending)) {
+                _acceptedDiscoveryRefills.delete(source);
+                continue;
+            }
+            if (!isOnHomePage()) continue;
+            var owners = collectAcceptedRefillOwners(source);
+            if (!owners.length) continue;
+            var protectedCards = owners.map(function (surface) { return consumePendingDiscoveryCards(surface, pending.keys); }).some(Boolean);
+            if (protectedCards) continue;
+            _acceptedDiscoveryRefills.delete(source);
+            for (var refillOwner of owners) refreshDiscoveryDelivery(refillOwner, captureDiscoveryRequest(), true);
+        }
     }
 
     function renderSidebarExternalLinksHtml(r, mediaType) {
@@ -2019,6 +2081,7 @@
         var focusTarget = triggerBtn?.disabled ? triggerBtn.closest('.jfh-discovery-card')?.querySelector('[data-jfh-action="poster"]') : triggerBtn;
         focusTarget?.focus();
         settleDeferredDiscoveryConsumption();
+        resumeAcceptedDiscoveryRefills();
         resumeDiscoveryImpressions();
     }
 
@@ -2082,8 +2145,9 @@
                 consumeDiscoveryItem(tmdbId, mediaType);
                 markDiscoveryRequestDone(btn);
                 updateVisibleRequestedCards(tmdbId, mediaType, card);
+                rememberDiscoveryRemovalRefill(card, deliveryView, request);
                 reconcileConsumedDiscoveryCards(tmdbId, mediaType, card, deliveryView);
-                rememberDiscoveryRemovalRefill(card, deliveryView);
+                resumeAcceptedDiscoveryRefills();
                 // After 5 seconds: fade out and remove the card (consumed from pool)
                 if (card?.isConnected && deliveryContainer && isCurrentDiscoveryView(deliveryContainer, deliveryView)
                     && !deferProtectedDiscoveryConsumption(card, deliveryView, true)) {
@@ -2228,7 +2292,7 @@
         var subtitle = document.createElement('div');
         subtitle.className = 'jfh-discovery-popup-subtitle';
         subtitle.textContent = title
-            ? t('discoveryDismissConfirmText', 'This will hide "{0}" from future suggestions. It won\'t be shown again.').replace('{0}', title)
+            ? t('discoveryDismissConfirmText', 'This will hide "{0}" from future suggestions. It won\'t be shown again.').replace('{0}', function () { return title; })
             : t('discoveryDismissConfirmGeneric', 'This item will be hidden from future suggestions.');
         popup.appendChild(subtitle);
 
@@ -2273,8 +2337,9 @@
         }).then(function () {
             if (!isSameDiscoverySession(request) || _discoveryDisabled) return;
             consumeDiscoveryItem(tmdbId, mediaType);
+            rememberDiscoveryRemovalRefill(card, deliveryView, request);
             reconcileConsumedDiscoveryCards(tmdbId, mediaType, card, deliveryView, true);
-            rememberDiscoveryRemovalRefill(card, deliveryView);
+            resumeAcceptedDiscoveryRefills();
             // Remove the card with a fade-out animation
             if (card?.isConnected && deliveryContainer && isCurrentDiscoveryView(deliveryContainer, deliveryView)
                 && !deferProtectedDiscoveryConsumption(card, deliveryView, true)) {
@@ -2546,6 +2611,7 @@
         _strings = null;
         _permCache = {};
         _consumedDiscoveryItems.clear();
+        _acceptedDiscoveryRefills.clear();
         _reportedImpressions = new WeakMap();
         _pendingImpressions = new WeakMap();
         _invalidDiscoveryDeliveries.clear();
@@ -2667,6 +2733,7 @@
             resumeDiscoveryRefills(unfinishedRefills);
             resumeDiscoveryImpressions();
         }
+        resumeAcceptedDiscoveryRefills();
         // The drawer can mount or change its links without changing the session or route.
         if (_bootstrapped) injectNavigation();
     }

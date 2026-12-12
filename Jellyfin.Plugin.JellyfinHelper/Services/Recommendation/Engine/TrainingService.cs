@@ -507,7 +507,7 @@ internal sealed class TrainingService : IDisposable
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            _pluginLog.LogWarning(LogSource, "Training deferred: permanent observation or choice bindings are unavailable; existing models retained.", exception, _logger);
+            LogTrainingFailure("Training deferred: permanent observation or choice bindings are unavailable; existing models retained", exception.HResult);
             return new TrainingBatch([], scopedResults);
         }
 
@@ -996,16 +996,15 @@ internal sealed class TrainingService : IDisposable
             }
             catch (Exception ex) when (!ex.IsFatal())
             {
-                _pluginLog.LogWarning(
-                    LogSource,
-                    $"Could not load discovery feedback for training: {ex.Message}",
-                    ex,
-                    _logger);
+                LogTrainingFailure("Could not load discovery feedback for training", ex.HResult);
             }
         }
 
         return discoveryFeedback;
     }
+
+    private void LogTrainingFailure(string operation, int hResult)
+        => _pluginLog.LogWarning(LogSource, $"{operation} (HResult: {hResult}).", null, _logger);
 
     /// <summary>
     ///     Keeps recent examples and deterministically selects a fraction of older ones using cryptographic hash priorities.

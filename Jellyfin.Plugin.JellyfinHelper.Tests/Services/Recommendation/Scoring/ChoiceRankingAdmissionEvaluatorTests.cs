@@ -296,6 +296,44 @@ public sealed class ChoiceRankingAdmissionEvaluatorTests
         Assert.All(calibration.Where(row => row.Choice is null), row => Assert.Equal(latestLabel, row.Label));
     }
 
+    [Theory]
+    [InlineData(.85, .6)]
+    [InlineData(.85, .7)]
+    [InlineData(1, .6)]
+    [InlineData(1, .7)]
+    public void UnknownAgeCurrentViewsCannotRelabelCertifiedChoiceLossOrReceipt(double originalLabel, double currentLabel)
+    {
+        var user = Guid.NewGuid();
+        var calibration = Rows(user, 24);
+        var acceptance = Rows(user, 24);
+        foreach (var row in calibration.Concat(acceptance)) row.Label = originalLabel;
+        var current = acceptance.Select(original => new TrainingExample
+        {
+            Features = original.Features.Copy(), UserId = user, ObservationId = original.ObservationId,
+            HasStableObservationId = true, Label = currentLabel, GeneratedAtUtc = Now.AddDays(-1), HasUnknownOutcomeAge = true
+        }).ToArray();
+        var models = new AdmissionModels(Predictor(_ => .4), Predictor(features => features.GenreSimilarity > .5 ? .9 : .1));
+        var baseline = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, acceptance, models, Now, (.75, 0), null)!;
+        var reserved = new HashSet<Guid>();
+        var decision = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, current.Concat(acceptance).ToArray(), models, Now, (.75, 0),
+            ids => { reserved.UnionWith(ids); return null; })!;
+        Assert.Equal(baseline.Utility.CandidateLoss, decision.Utility.CandidateLoss);
+        Assert.Equal(baseline.Utility, decision.Utility);
+        Assert.Equal(baseline.Candidate, decision.Candidate);
+        Assert.True(decision.Accepted);
+        Assert.Equal("AcceptedChoiceRanking", decision.Reason);
+        Assert.Equal(acceptance.Select(row => row.ObservationId).Order(), reserved.Order());
+        Assert.Equal(reserved.Order(), decision.ExaminedObservationIds.Order());
+        Assert.All(acceptance, row => Assert.Equal(originalLabel, row.Label));
+        Assert.All(current, row =>
+        {
+            Assert.Equal(currentLabel, row.Label);
+            Assert.True(row.HasUnknownOutcomeAge);
+            Assert.Null(row.OutcomeAtUtc);
+            Assert.Null(row.Choice);
+        });
+    }
+
     [Fact]
     public void RealHeldOutChoicesPermitRankingLearningWithoutExplicitNegativeRatings()
     {

@@ -1398,9 +1398,8 @@ public sealed class LearnedScoringStrategy : IScoringStrategy, ITrainableStrateg
         if (new FileInfo(weightsPath).Length > MaxWeightsFileSizeBytes)
         {
             _logger?.LogWarning(
-                "LearnedScoringStrategy: Weights file exceeds {LimitMB}MB ({Path}). Skipping load.",
-                MaxWeightsFileSizeBytes / (1024 * 1024),
-                weightsPath);
+                "LearnedScoringStrategy: Weights file exceeds {LimitMB}MB. Skipping load.",
+                MaxWeightsFileSizeBytes / (1024 * 1024));
             return false;
         }
 

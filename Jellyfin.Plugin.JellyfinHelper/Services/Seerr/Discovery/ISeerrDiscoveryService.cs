@@ -68,18 +68,12 @@ public interface ISeerrDiscoveryService
     /// <param name="expectedSkipCertificateValidation">The immutable transport policy captured by the caller.</param>
     /// <param name="cancellationToken">The existing bounded hydration token.</param>
     /// <returns>Optional images acquired under the captured policy; otherwise the original prediction.</returns>
-    async Task<DiscoveryResult> HydratePosterPathsAsync(Guid jellyfinUserId, DiscoveryResult result, bool expectedSkipCertificateValidation, CancellationToken cancellationToken)
+    Task<DiscoveryResult> HydratePosterPathsAsync(Guid jellyfinUserId, DiscoveryResult result, bool expectedSkipCertificateValidation, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(result);
         cancellationToken.ThrowIfCancellationRequested();
-        if (Plugin.Instance?.Configuration.SeerrSkipCertificateValidation != expectedSkipCertificateValidation)
-        {
-            return result.Clone();
-        }
-
-        var hydrated = await HydratePosterPathsAsync(jellyfinUserId, result, cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        return Plugin.Instance?.Configuration.SeerrSkipCertificateValidation == expectedSkipCertificateValidation ? hydrated : result.Clone();
+        // Legacy implementations cannot attest which transport acquired their images.
+        return Task.FromResult(result.Clone());
     }
 
     /// <summary>

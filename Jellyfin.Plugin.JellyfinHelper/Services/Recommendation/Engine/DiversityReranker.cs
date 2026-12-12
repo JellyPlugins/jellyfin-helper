@@ -33,15 +33,16 @@ internal static class DiversityReranker
     /// </summary>
     /// <param name="scored">The scored candidate list (may contain duplicate series).</param>
     /// <param name="providerIdentity">Optional verified title identity from the generation's captured alias lookup.</param>
+    /// <param name="titleKey">Optional frozen typed-title key, including native and physical fallbacks.</param>
     /// <returns>A deduplicated list with at most one entry per series.</returns>
     internal static List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>
         DeduplicateSeries(
-            List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> scored, Func<BaseItem, int>? providerIdentity = null)
+            List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> scored, Func<BaseItem, int>? providerIdentity = null, Func<BaseItem, string>? titleKey = null)
     {
         var result = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>(scored.Count);
         var bestPerSeries = new Dictionary<string, int>(StringComparer.Ordinal);
 
-        foreach (var entry in scored.OrderByDescending(entry => entry.Score).ThenBy(entry => StableTitleKey(entry.Item, providerIdentity?.Invoke(entry.Item) ?? 0), StringComparer.Ordinal).ThenBy(entry => entry.Item.Id))
+        foreach (var entry in scored.OrderByDescending(entry => entry.Score).ThenBy(entry => titleKey?.Invoke(entry.Item) ?? StableTitleKey(entry.Item, providerIdentity?.Invoke(entry.Item) ?? 0), StringComparer.Ordinal).ThenBy(entry => entry.Item.Id))
         {
             Guid? seriesId = ResolveSeriesId(entry.Item);
 
@@ -51,15 +52,7 @@ internal static class DiversityReranker
                 continue;
             }
 
-            var canonical = DirectTmdbId(entry.Item);
-            if (canonical <= 0)
-            {
-                canonical = providerIdentity?.Invoke(entry.Item) ?? 0;
-            }
-
-            var key = entry.Item is Series && canonical is > 0 and var tmdb
-                ? "tmdb:tv:" + tmdb.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                : "physical:tv:" + seriesId.Value.ToString("N");
+            var key = ResolveCanonicalSeriesKey(entry.Item, seriesId.Value, providerIdentity, titleKey);
             if (bestPerSeries.TryGetValue(key, out var existingIdx))
             {
                 if (entry.Score > result[existingIdx].Score)
@@ -78,14 +71,31 @@ internal static class DiversityReranker
         return result;
     }
 
+    private static string ResolveCanonicalSeriesKey(BaseItem item, Guid seriesId, Func<BaseItem, int>? providerIdentity, Func<BaseItem, string>? titleKey)
+    {
+        if (titleKey is not null && item is Series)
+        {
+            return titleKey(item);
+        }
+
+        var canonical = providerIdentity?.Invoke(item) ?? 0;
+        if (canonical <= 0)
+        {
+            canonical = DirectTmdbId(item);
+        }
+
+        return item is Series && canonical is > 0 and var tmdb
+            ? "tmdb:tv:" + tmdb.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : "physical:tv:" + seriesId.ToString("N");
+    }
+
     /// <summary>Provides a stable typed-title tie key, with unknown titles isolated by their physical key.</summary>
     /// <param name="item">The candidate physical title.</param>
     /// <param name="verifiedTmdbId">Optional independently verified alias identity from the captured generation.</param>
     /// <returns>A process-independent title ordering key.</returns>
     internal static string StableTitleKey(BaseItem item, int verifiedTmdbId = 0)
     {
-        var direct = DirectTmdbId(item);
-        var tmdb = direct > 0 ? direct : verifiedTmdbId;
+        var tmdb = verifiedTmdbId > 0 ? verifiedTmdbId : DirectTmdbId(item);
         if (tmdb <= 0)
         {
             return "physical:" + item.Id.ToString("N");
@@ -162,12 +172,12 @@ internal static class DiversityReranker
 
         if (candidates.Count <= count)
         {
-            return candidates.OrderByDescending(c => c.Score - ExposurePenalty(metadata.ExposurePenalties, c.Item.Id)).ThenBy(c => StableTitleKey(c.Item, producerMetadata?.Invoke(c.Item)?.TmdbId ?? 0), StringComparer.Ordinal).ThenBy(c => c.Item.Id).DistinctBy(candidate => candidate.Item.Id).ToList();
+            return candidates.OrderByDescending(c => c.Score - ExposurePenalty(metadata.ExposurePenalties, c.Item.Id)).ThenBy(c => metadata.TitleKey?.Invoke(c.Item) ?? StableTitleKey(c.Item, producerMetadata?.Invoke(c.Item)?.TmdbId ?? 0), StringComparer.Ordinal).ThenBy(c => c.Item.Id).DistinctBy(candidate => candidate.Item.Id).ToList();
         }
 
         var selected = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>(count);
         // Rank the entire candidate list once and split into two disjoint pools: * mmrPool: top count·MmrPoolFactor for the diversity-aware relevance selection.
-        var ranked = candidates.OrderByDescending(c => c.Score - ExposurePenalty(metadata.ExposurePenalties, c.Item.Id)).ThenBy(c => StableTitleKey(c.Item, producerMetadata?.Invoke(c.Item)?.TmdbId ?? 0), StringComparer.Ordinal).ThenBy(c => c.Item.Id).DistinctBy(candidate => candidate.Item.Id).ToList();
+        var ranked = candidates.OrderByDescending(c => c.Score - ExposurePenalty(metadata.ExposurePenalties, c.Item.Id)).ThenBy(c => metadata.TitleKey?.Invoke(c.Item) ?? StableTitleKey(c.Item, producerMetadata?.Invoke(c.Item)?.TmdbId ?? 0), StringComparer.Ordinal).ThenBy(c => c.Item.Id).DistinctBy(candidate => candidate.Item.Id).ToList();
         var suitable = ranked.Where(candidate => candidate.Score >= EngineConstants.MinimumPersonalSelectionScore).ToList();
         if (suitable.Count >= count)
         {
@@ -183,7 +193,7 @@ internal static class DiversityReranker
         var remaining = ranked.Where((candidate, rank) => rank < mmrPoolSize || contentSupported?.Contains(candidate.Item.Id) == true).ToList();
 
         // Multi-dimensional similarity caches: genre (50% weight), studio (30% weight), production year (20% weight).
-        var similarity = new SimilarityCache(producerMetadata, metadata.ExposurePenalties);
+        var similarity = new SimilarityCache(producerMetadata, metadata.ExposurePenalties, metadata.TitleKey);
 
         // Fill most slots via MMR, reserving the last few slots for random exploration picks. This guarantees the model receives diverse feedback while keeping the list relevance-dominated.
         var proportionalCap = Math.Max(1, count / EngineConstants.ExplorationSlotDivisor);
@@ -411,6 +421,7 @@ internal static class DiversityReranker
     {
         private readonly Func<BaseItem, TitleMetadataSnapshot?>? _producerMetadata;
         private readonly IReadOnlyDictionary<Guid, double>? _exposurePenalties;
+        private readonly Func<BaseItem, string>? _titleKey;
 
         private readonly Dictionary<Guid, HashSet<string>> _genreSetCache = new();
         private readonly Dictionary<Guid, HashSet<string>> _studioSetCache = new();
@@ -427,10 +438,11 @@ internal static class DiversityReranker
         {
         }
 
-        internal SimilarityCache(Func<BaseItem, TitleMetadataSnapshot?>? producerMetadata, IReadOnlyDictionary<Guid, double>? exposurePenalties)
+        internal SimilarityCache(Func<BaseItem, TitleMetadataSnapshot?>? producerMetadata, IReadOnlyDictionary<Guid, double>? exposurePenalties, Func<BaseItem, string>? titleKey = null)
         {
             _producerMetadata = producerMetadata;
             _exposurePenalties = exposurePenalties;
+            _titleKey = titleKey;
         }
 
         internal double SelectionUtility(Guid item, double score) => score - ExposurePenalty(_exposurePenalties, item);
@@ -439,7 +451,7 @@ internal static class DiversityReranker
         {
             if (!_titleKeyCache.TryGetValue(item.Id, out var key))
             {
-                key = StableTitleKey(item, _producerMetadata?.Invoke(item)?.TmdbId ?? 0);
+                key = _titleKey?.Invoke(item) ?? StableTitleKey(item, _producerMetadata?.Invoke(item)?.TmdbId ?? 0);
                 _titleKeyCache[item.Id] = key;
             }
 
@@ -548,5 +560,5 @@ internal static class DiversityReranker
     }
 
     /// <summary>Groups captured interest and producer evidence without changing the selection algorithm.</summary>
-    internal sealed record SelectionMetadata(int? Seed = null, IReadOnlySet<Guid>? ContentSupported = null, IReadOnlyDictionary<Guid, Guid>? TasteLanes = null, double? TargetSeriesShare = null, IReadOnlySet<Guid>? RetainedInterests = null, Func<BaseItem, TitleMetadataSnapshot?>? ProducerMetadata = null, IReadOnlyDictionary<Guid, double>? ExposurePenalties = null);
+    internal sealed record SelectionMetadata(int? Seed = null, IReadOnlySet<Guid>? ContentSupported = null, IReadOnlyDictionary<Guid, Guid>? TasteLanes = null, double? TargetSeriesShare = null, IReadOnlySet<Guid>? RetainedInterests = null, Func<BaseItem, TitleMetadataSnapshot?>? ProducerMetadata = null, IReadOnlyDictionary<Guid, double>? ExposurePenalties = null, Func<BaseItem, string>? TitleKey = null);
 }

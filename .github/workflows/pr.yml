@@ -286,7 +286,12 @@ jobs:
       # time, so a scanner release could turn a PR red without a single commit.
       run: dotnet tool install --global dotnet-sonarscanner --version "$SONARSCANNER_VERSION"
 
-    - name: SonarCloud analysis
+    - name: Explain unavailable SonarCloud analysis
+      if: ${{ env.SONAR_TOKEN == '' }}
+      run: echo "::notice::SonarCloud analysis was not started because SONAR_TOKEN is unavailable."
+
+    - name: Begin SonarCloud analysis
+      id: sonar_begin
       # No secret -> skip cleanly (forks / when SONAR_TOKEN is not yet configured) instead of
       # failing the whole PR check.
       if: ${{ env.SONAR_TOKEN != '' }}
@@ -311,11 +316,32 @@ jobs:
           /d:sonar.exclusions="**/PluginPages/configPage.html,docs/**,test/ui/**,**/bin/**,**/obj/**,**/node_modules/**" \
           /d:sonar.coverage.exclusions="test/e2e/**,test/ui/**,**/PluginPages/js/**,**/PluginPages/css/**,**/PluginPages/configPage.html,Jellyfin.Plugin.JellyfinHelper/js/**,docs/**" \
           /d:sonar.cs.cobertura.reportsPaths="**/coverage.cobertura.xml"
-        dotnet build --configuration Release --no-incremental
+    - name: Build SonarCloud sources
+      id: sonar_build
+      if: ${{ steps.sonar_begin.outcome == 'success' }}
+      run: dotnet build --configuration Release --no-incremental
+
+    - name: Test SonarCloud sources
+      if: ${{ steps.sonar_build.outcome == 'success' }}
+      run: |
         dotnet test --configuration Release --no-build --verbosity normal \
           --collect:"XPlat Code Coverage" \
           --results-directory "./TestResults/Sonar"
+
+    - name: Finish SonarCloud analysis
+      id: sonar_end
+      if: ${{ always() && steps.sonar_begin.outcome == 'success' && steps.sonar_build.outcome == 'success' }}
+      run: |
         dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN"
+
+    - name: Upload SonarCloud task receipt
+      if: ${{ always() && steps.sonar_end.outcome == 'success' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: sonar-task-receipt
+        path: .sonarqube/out/.sonar/report-task.txt
+        include-hidden-files: true
+        if-no-files-found: error
 
   # Keeps the README E2E-count badge in sync automatically. xUnit/UI counts come from
   # Codecov, so the only hand-maintained count left is the Playwright suite. Discovery is

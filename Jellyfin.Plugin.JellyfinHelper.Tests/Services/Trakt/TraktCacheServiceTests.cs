@@ -14,6 +14,76 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt;
 /// </summary>
 public sealed class TraktCacheServiceTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PosterPolicyMismatchUnderTheSameEntryIdNeverReturnsNewPolicyImagesToAnOlderLease(bool personal)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var original = Result(user);
+        original.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, MediaType = "movie", PosterPath = "/strict.jpg" });
+        if (personal) cache.SetPersonalWithLease(user, original, "producer", false);
+        else cache.SetTrending(user, original, false);
+        var strict = cache.GetPredictionLease(user, personal, _ttl)!;
+        var insecure = cache.BindPosterPolicy(user, personal, strict, true)!;
+        await cache.HydratePostersAsync(user, personal, insecure, (copy, _) =>
+        {
+            copy.Recommendations[0].PosterPath = "/insecure.jpg";
+            copy.ActualPosterSkipCertificateValidation = true;
+            return Task.FromResult(copy);
+        }, TestContext.Current.CancellationToken);
+        var calls = 0;
+        var mismatched = await cache.HydratePostersAsync(user, personal, strict, (copy, _) =>
+        {
+            calls++;
+            return Task.FromResult(copy);
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal(0, calls);
+        Assert.Null(mismatched.Recommendations[0].PosterPath);
+        Assert.Equal(strict.EntryId, cache.GetPredictionLease(user, personal, _ttl)!.EntryId);
+        Assert.Equal("/insecure.jpg", cache.GetPredictionLease(user, personal, _ttl)!.Result.Recommendations[0].PosterPath);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PreCancelledDirectPosterEntryDoesNotCreateAFlightOrConsumeRetry(bool personal, bool leaseOverload)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var prediction = Result(user);
+        prediction.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, MediaType = "movie" });
+        if (personal) cache.SetPersonal(user, prediction);
+        else cache.SetTrending(user, prediction);
+        var lease = cache.GetPredictionLease(user, personal, _ttl)!;
+        var cancelledCalls = 0;
+        Task<DiscoveryResult> CancelledHydrate(DiscoveryResult copy, CancellationToken token)
+        {
+            Interlocked.Increment(ref cancelledCalls);
+            return Task.FromResult(copy);
+        }
+
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaseOverload
+            ? cache.HydratePostersAsync(user, personal, lease, CancelledHydrate, cancelled.Token)
+            : cache.HydratePostersAsync(user, personal, prediction, CancelledHydrate, cancelled.Token));
+        var validCalls = 0;
+        var response = await cache.HydratePostersAsync(user, personal, lease, (copy, _) =>
+        {
+            Interlocked.Increment(ref validCalls);
+            copy.Recommendations[0].PosterPath = "/valid.jpg";
+            return Task.FromResult(copy);
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal(0, cancelledCalls);
+        Assert.Equal(1, validCalls);
+        Assert.Equal("/valid.jpg", response.Recommendations[0].PosterPath);
+        Assert.Equal(lease.EntryId, cache.GetPredictionLease(user, personal, _ttl)!.EntryId);
+    }
+
     [Fact]
     public async Task PosterPolicyRebindRevokesTheOldFlightWithoutRevokingProducerOrPrediction()
     {
@@ -35,6 +105,7 @@ public sealed class TraktCacheServiceTests
                 entered.TrySetResult();
                 await release.Task;
                 copy.Recommendations[0].PosterPath = "/old-policy.jpg";
+                copy.ActualPosterSkipCertificateValidation = true;
                 return copy;
             },
             TestContext.Current.CancellationToken);
@@ -49,6 +120,7 @@ public sealed class TraktCacheServiceTests
             (copy, _) =>
             {
                 copy.Recommendations[0].PosterPath = "/current-policy.jpg";
+                copy.ActualPosterSkipCertificateValidation = false;
                 return Task.FromResult(copy);
             },
             TestContext.Current.CancellationToken);
@@ -140,7 +212,7 @@ public sealed class TraktCacheServiceTests
 
     private TraktCacheService Create() => new(() => _now);
 
-    private static DiscoveryResult Result(Guid userId) => new() { UserId = userId };
+    private static DiscoveryResult Result(Guid userId) => new() { UserId = userId, ActualPosterSkipCertificateValidation = false };
 
     [Theory]
     [InlineData(false)]
@@ -293,6 +365,133 @@ public sealed class TraktCacheServiceTests
         Assert.Equal("/personal.jpg", cache.GetPersonal(first, _ttl)!.Recommendations[0].PosterPath);
         Assert.Equal("/trending.jpg", cache.GetTrending(first, _ttl)!.Recommendations[0].PosterPath);
         Assert.Null(cache.GetPersonal(second, _ttl)!.Recommendations[0].PosterPath);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SuccessfulUncooperativeLatePosterCannotOverwriteTheReplacement(bool invalidateFirst)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var original = Result(user);
+        original.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, Score = 0.1 });
+        var oldLease = cache.SetPersonalWithLease(user, original, "old-producer", false);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<DiscoveryResult>? actualProducer = null;
+        async Task<DiscoveryResult> Produce(DiscoveryResult copy)
+        {
+            await release.Task;
+            copy.Recommendations[0].PosterPath = "/successfully-completed-old.jpg";
+            return copy;
+        }
+
+        var owner = cache.HydratePostersAsync(user, true, oldLease, (copy, _) =>
+        {
+            actualProducer = Produce(copy);
+            entered.TrySetResult();
+            return actualProducer;
+        }, TestContext.Current.CancellationToken);
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            var producer = actualProducer!;
+            var newer = Result(user);
+            newer.GeneratedAt = original.GeneratedAt.AddMinutes(1);
+            newer.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, Score = 0.9 });
+            if (invalidateFirst) cache.InvalidatePersonal(user);
+            var currentLease = cache.SetPersonalWithLease(user, newer, "new-producer", false);
+            await owner.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.False(producer.IsCompleted);
+            await cache.HydratePostersAsync(user, true, currentLease, (copy, _) =>
+            {
+                copy.Recommendations[0].PosterPath = "/current.jpg";
+                return Task.FromResult(copy);
+            }, TestContext.Current.CancellationToken);
+            release.TrySetResult();
+            var lateSuccess = await producer.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal("/successfully-completed-old.jpg", lateSuccess.Recommendations[0].PosterPath);
+            Assert.Equal(TaskStatus.RanToCompletion, producer.Status);
+            var current = cache.GetPredictionLease(user, true, _ttl)!;
+            Assert.Equal(currentLease.EntryId, current.EntryId);
+            Assert.Equal("new-producer", current.ProducerIdentity);
+            Assert.Equal("/current.jpg", current.Result.Recommendations[0].PosterPath);
+            Assert.Equal(0.9, current.Result.Recommendations[0].Score);
+            Assert.Equal(newer.GeneratedAt, current.Result.GeneratedAt);
+            Assert.False(cache.IsCurrentPrediction(user, true, oldLease, _ttl));
+        }
+        catch (Exception exception) when (exception is Xunit.Sdk.XunitException or OperationCanceledException or TimeoutException or IOException or InvalidOperationException)
+        {
+            failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await DrainStartedTasksAsync(failure, actualProducer, owner);
+        }
+
+        failure?.Throw();
+    }
+
+    private static async Task DrainStartedTasksAsync(System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure, params Task?[] tasks)
+    {
+        var cleanupFailures = new List<Exception>();
+        foreach (var task in tasks)
+        {
+            if (task is null) continue;
+            var completion = task.ContinueWith(completed => completed.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            try
+            {
+                var aggregate = await completion.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+                if (aggregate is not null) cleanupFailures.Add(aggregate);
+                else if (task.IsCanceled) cleanupFailures.Add(new TaskCanceledException(task));
+            }
+            catch (TimeoutException exception)
+            {
+                cleanupFailures.Add(exception);
+            }
+        }
+
+        if (cleanupFailures.Count == 0) return;
+        var cleanupFailure = new AggregateException("Started tasks failed to drain cleanly.", cleanupFailures);
+        if (failure is not null) failure.SourceException.Data["Task cleanup failures"] = cleanupFailure;
+        else System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TaskCleanupObservesBothFailuresAndPreservesTheOriginalAssertion(bool originalFailure, bool cancelledProducer)
+    {
+        var assertion = new InvalidOperationException("original assertion");
+        var captured = originalFailure ? System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(assertion) : null;
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        var producerFailure = new IOException("producer failed");
+        var ownerFailure = new IOException("owner failed");
+        var producer = cancelledProducer ? Task.FromCanceled(cancelled.Token) : Task.FromException(producerFailure);
+        var owner = Task.FromException(ownerFailure);
+        var observed = await Record.ExceptionAsync(async () =>
+        {
+            await DrainStartedTasksAsync(captured, producer, owner);
+            captured?.Throw();
+        });
+
+        var cleanup = originalFailure
+            ? Assert.IsType<AggregateException>(assertion.Data["Task cleanup failures"])
+            : Assert.IsType<AggregateException>(observed);
+        Assert.Equal(2, cleanup.InnerExceptions.Count);
+        var failures = cleanup.Flatten().InnerExceptions;
+        Assert.Contains(ownerFailure, failures);
+        if (cancelledProducer) Assert.Contains(failures, exception => exception is TaskCanceledException);
+        else Assert.Contains(producerFailure, failures);
+        if (originalFailure) Assert.Same(assertion, observed);
+        Assert.True(producer.IsCompleted);
+        Assert.True(owner.IsCompleted);
     }
 
     [Fact]

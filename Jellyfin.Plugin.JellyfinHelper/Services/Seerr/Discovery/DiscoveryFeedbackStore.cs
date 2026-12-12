@@ -56,7 +56,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     private readonly Lock _writerGate = new();
     private readonly Queue<PendingWrite> _writes = new();
     private readonly Queue<PendingWrite> _retryWrites = new();
-    private readonly Dictionary<ReceiptKey, DateTime> _rejectedReceipts = new();
+    private readonly Dictionary<ReceiptKey, RejectedReceipt> _rejectedReceipts = new();
     private readonly Dictionary<ReceiptKey, PredictionReplay> _predictionReplays = new();
     private readonly Dictionary<ReceiptKey, Receipt> _completionReplays = new();
     private readonly Lock _recoveryInitializationGate = new();
@@ -853,7 +853,11 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 continue;
             }
 
-            _rejectedReceipts[receipt.Key] = RetainedReceiptTime(receipt);
+            RejectedReceipt original = default;
+            var retainOriginal = receipt.Key.Kind == ReceiptKind.Request && _rejectedReceipts.TryGetValue(receipt.Key, out original);
+            var baseline = retainOriginal ? original.Baseline : receipt.Baseline;
+            var baselineSource = retainOriginal ? original.BaselineSource : receipt.BaselineSource;
+            _rejectedReceipts[receipt.Key] = new RejectedReceipt(RetainedReceiptTime(receipt), baseline, baselineSource);
             if (receipt.Key.Kind == ReceiptKind.ConfirmedWatch)
             {
                 // Later snapshots cannot reconstruct this exact event; the bounded ledger owns its retry inputs.
@@ -1045,7 +1049,11 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     {
         var kind = ticket.Kind == nameof(ReceiptKind.RequestIntent) ? ReceiptKind.Request : Enum.Parse<ReceiptKind>(ticket.Kind);
         var key = new ReceiptKey(new TitleKey(ticket.User, ticket.Tmdb, ticket.Type), kind);
-        var receipt = new Receipt(key, ticket.Acquired, null, ticket.Hash, ticket, key.Kind == ReceiptKind.Impression ? new ReceiptProcessing() : null) { Journal = journal };
+        var receipt = new Receipt(key, ticket.Acquired, null, ticket.Hash, ticket, key.Kind == ReceiptKind.Impression ? new ReceiptProcessing() : null)
+        {
+            Journal = journal,
+            BaselineSource = key.Kind == ReceiptKind.Request ? new RetainedRequestBaseline(journal, ticket) : null
+        };
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _ = completion.Task.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         var write = new PendingWrite(() => ReplayPrediction(receipt), true, completion, [receipt], [], priority);
@@ -1115,6 +1123,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         var payload = JsonSerializer.Deserialize<PredictionPayload>(bytes, JsonOptions)!;
         payload.Item.KnownPeople = payload.KnownPeople?.ToArray();
         var baseline = payload.Baseline is { } capturedBaseline ? (capturedBaseline.Epoch, capturedBaseline.Sequence) : (CompletionBaseline?)null;
+        receipt.BaselineSource?.Publish(baseline);
         return receipt.Key.Kind == ReceiptKind.Impression
             ? RecordImpressionsCore(receipt.Key.Title.User, [payload.Item], payload.GeneratedAt, receipt.Acquired, [receipt])
             : RecordReceiptActionCore(receipt with { Baseline = baseline }, payload.Item, payload.GeneratedAt);
@@ -1127,21 +1136,25 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         {
             lock (_writerGate)
             {
-                var rejectedAt = _rejectedReceipts.GetValueOrDefault(receipt.Key, outcomeAt);
+                var rejectedAt = _rejectedReceipts.TryGetValue(receipt.Key, out var rejected) ? rejected.Acquired : outcomeAt;
                 outcomeAt = rejectedAt > outcomeAt ? rejectedAt : outcomeAt;
             }
         }
 
-        return RecordActionCore(receipt.Key.Title.User, receipt.Key.Title.TmdbId, receipt.Key.Title.MediaType, receipt.Key.Kind == ReceiptKind.Request, item, generatedAt, new ActionTiming(receipt.Acquired, outcomeAt, receipt.RecoveryTicket?.AdmissionEpoch ?? Guid.Empty, receipt.RecoveryTicket?.AdmissionOrder ?? 0, receipt.Baseline, receipt.RecoveryTicket?.RequestSourceScope is not null));
+        // An unread original is not a captured unknown watermark. Resolve it before
+        // an identity-only retry can publish a request that later hydration cannot repair.
+        var baseline = receipt.BaselineSource is { } source ? source.Resolve() : receipt.Baseline;
+        return RecordActionCore(receipt.Key.Title.User, receipt.Key.Title.TmdbId, receipt.Key.Title.MediaType, receipt.Key.Kind == ReceiptKind.Request, item, generatedAt, new ActionTiming(receipt.Acquired, outcomeAt, receipt.RecoveryTicket?.AdmissionEpoch ?? Guid.Empty, receipt.RecoveryTicket?.AdmissionOrder ?? 0, baseline, receipt.RecoveryTicket?.RequestSourceScope is not null));
     }
 
     private DateTime RetainedReceiptTime(Receipt receipt)
     {
-        if (!_rejectedReceipts.TryGetValue(receipt.Key, out var previous))
+        if (!_rejectedReceipts.TryGetValue(receipt.Key, out var rejected))
         {
             return receipt.Acquired;
         }
 
+        var previous = rejected.Acquired;
         // Request intent is idempotent; repeated observed actions retain their later age.
         if (receipt.Key.Kind is ReceiptKind.Request or ReceiptKind.Impression)
         {
@@ -1456,7 +1469,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
     private void RetireCoveredRejection(Receipt receipt)
     {
-        if (!_rejectedReceipts.TryGetValue(receipt.Key, out var rejectedAt) || !CoversRejectedReceipt(receipt, rejectedAt))
+        if (!_rejectedReceipts.TryGetValue(receipt.Key, out var rejected) || !CoversRejectedReceipt(receipt, rejected.Acquired))
         {
             return;
         }
@@ -1939,29 +1952,28 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         var acquired = ReceiptTimeProvider.GetUtcNow().UtcDateTime;
         mediaType = NormalizeMediaType(mediaType);
         var key = new ReceiptKey(new TitleKey(userId, tmdbId, mediaType), ReceiptKind.Request);
-        acquired = FirstRequestTime(key, acquired);
-        var receipt = new Receipt(key, acquired);
-        var captured = false;
-        Func<bool> operation = () =>
+        acquired = FirstRequestTime(key, acquired, out var retainedOriginal, out var baseline, out var baselineSource);
+        // Retain original proof, including unknown, rather than borrowing a later source watermark.
+        if (!retainedOriginal)
         {
-            if (!captured)
-            {
-                captured = true;
-                receipt = receipt with { Baseline = CompletionHistory?.CaptureCompletionBaseline(userId) };
-            }
+            baseline = CompletionHistory?.GetPublishedCompletionBaseline(userId, acquired);
+        }
 
-            return RecordReceiptActionCore(receipt, null, null);
-        };
+        var receipt = new Receipt(key, acquired) { Baseline = baseline, BaselineSource = baselineSource };
+        Func<bool> operation = () => RecordReceiptActionCore(receipt, null, null);
         return RunWriteAsync(operation, [receipt], observed: true, cancellationToken, canAdmit);
     }
 
-    private DateTime FirstRequestTime(ReceiptKey key, DateTime acquired)
+    private DateTime FirstRequestTime(ReceiptKey key, DateTime acquired, out bool retainedOriginal, out CompletionBaseline? baseline, out RetainedRequestBaseline? baselineSource)
     {
         lock (_writerGate)
         {
-            if (_rejectedReceipts.TryGetValue(key, out var rejectedAt) && rejectedAt < acquired)
+            retainedOriginal = _rejectedReceipts.TryGetValue(key, out var rejected);
+            baseline = rejected.Baseline;
+            baselineSource = rejected.BaselineSource;
+            if (retainedOriginal && rejected.Acquired < acquired)
             {
-                acquired = rejectedAt;
+                acquired = rejected.Acquired;
             }
         }
 
@@ -1974,9 +1986,12 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         var acquired = ReceiptTimeProvider.GetUtcNow().UtcDateTime;
         mediaType = NormalizeMediaType(mediaType);
         var key = new ReceiptKey(new TitleKey(userId, tmdbId, mediaType), requested ? ReceiptKind.Request : ReceiptKind.Dismissal);
+        var retainedOriginal = false;
+        CompletionBaseline? baseline = null;
+        RetainedRequestBaseline? baselineSource = null;
         if (requested && snapshot is null)
         {
-            acquired = FirstRequestTime(key, acquired);
+            acquired = FirstRequestTime(key, acquired, out retainedOriginal, out baseline, out baselineSource);
         }
 
         Receipt receipt;
@@ -1986,8 +2001,12 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
         }
         else
         {
-            var baseline = requested ? CompletionHistory?.CaptureCompletionBaseline(userId) : null;
-            receipt = new Receipt(key, acquired) { Baseline = baseline };
+            if (requested && !retainedOriginal)
+            {
+                baseline = CompletionHistory?.CaptureCompletionBaseline(userId);
+            }
+
+            receipt = new Receipt(key, acquired) { Baseline = baseline, BaselineSource = baselineSource };
         }
 
         var write = new PendingWrite(
@@ -3047,11 +3066,15 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
     private readonly record struct ReceiptKey(TitleKey Title, ReceiptKind Kind, DateTime? PlaybackAt = null, Guid? CompletionEpoch = null, long? CompletionSequence = null);
 
+    private readonly record struct RejectedReceipt(DateTime Acquired, CompletionBaseline? Baseline, RetainedRequestBaseline? BaselineSource);
+
     private readonly record struct Receipt(ReceiptKey Key, DateTime Acquired, byte[]? Prediction = null, string? PredictionHash = null, DiscoveryFeedbackRecoveryJournal.Ticket? RecoveryTicket = null, ReceiptProcessing? Processing = null)
     {
         internal DiscoveryFeedbackRecoveryJournal? Journal { get; init; }
 
         internal CompletionBaseline? Baseline { get; init; }
+
+        internal RetainedRequestBaseline? BaselineSource { get; init; }
 
         internal ConfirmedCompletionEvidence? Completion { get; init; }
     }
@@ -3063,6 +3086,38 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
     private sealed record PredictionPayload(DiscoveryRecommendation Item, DateTime GeneratedAt, IReadOnlyList<string>? KnownPeople, StoredCompletionBaseline? Baseline = null);
 
     private sealed record StoredCompletionBaseline(Guid Epoch, long Sequence);
+
+    private sealed class RetainedRequestBaseline(DiscoveryFeedbackRecoveryJournal journal, DiscoveryFeedbackRecoveryJournal.Ticket ticket)
+    {
+        private readonly Lock _gate = new();
+        private bool _resolved;
+        private CompletionBaseline? _baseline;
+
+        internal CompletionBaseline? Resolve()
+        {
+            lock (_gate)
+            {
+                if (!_resolved)
+                {
+                    var payload = JsonSerializer.Deserialize<PredictionPayload>(journal.Read(ticket), JsonOptions)
+                        ?? throw new IOException("Original request prediction could not be read.");
+                    _baseline = payload.Baseline is { } baseline ? (baseline.Epoch, baseline.Sequence) : null;
+                    _resolved = true;
+                }
+
+                return _baseline;
+            }
+        }
+
+        internal void Publish(CompletionBaseline? baseline)
+        {
+            lock (_gate)
+            {
+                _baseline = baseline;
+                _resolved = true;
+            }
+        }
+    }
 
     private sealed record PredictionReplay(string Hash, DateTime Acquired, byte[]? Payload)
     {

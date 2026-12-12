@@ -155,7 +155,7 @@ function getPathSegments(fullPath, rootPaths) {
 // Builds a nested tree structure from a list of paths. The optional meta map
 // (path -> short label such as "1920x800") attaches a per-file detail to each leaf.
 function buildPathTree(paths, rootPaths, meta) {
-    var root = {name: 'root', children: {}, items: []};
+    var root = {name: 'root', children: Object.create(null), items: []};
     for (const path of paths) {
         var segments = getPathSegments(path, rootPaths || []);
         var currentNode = root;
@@ -163,7 +163,7 @@ function buildPathTree(paths, rootPaths, meta) {
         for (var j = 0; j < segments.length - 1; j++) {
             var segment = segments[j];
             if (!currentNode.children[segment]) {
-                currentNode.children[segment] = {name: segment, children: {}, items: []};
+                currentNode.children[segment] = {name: segment, children: Object.create(null), items: []};
             }
             currentNode = currentNode.children[segment];
         }

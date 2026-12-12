@@ -39,6 +39,9 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
     private readonly NeuralScoringStrategy _neural;
     private readonly EnsembleScoringStrategy _ensemble;
     private readonly PerUserEnsembleRegistry _perUserRegistry;
+    private readonly Mock<IPluginLogService> _pluginLog = new();
+    private readonly Mock<ILogger<SeerrDiscoveryService>> _logger = new();
+    private readonly PluginLogService _export = new(Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess.IPluginConfigurationService>()) { TestMinLevelOverride = "DEBUG" };
 
     public SeerrDiscoveryReconcileFailureTests()
     {
@@ -54,8 +57,13 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
             .Setup(f => f.CreateClient(It.IsAny<string>()))
             .Returns(() => new HttpClient(_handler, disposeHandler: false));
 
-        var pluginLog = new Mock<IPluginLogService>();
+        var pluginLog = _pluginLog;
+        pluginLog.Setup(log => log.LogWarning(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Exception?>(), It.IsAny<ILogger?>()))
+            .Callback<string, string, Exception?, ILogger?>((source, message, exception, logger) => _export.LogWarning(source, message, exception, logger));
+        pluginLog.Setup(log => log.LogDebug(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ILogger?>()))
+            .Callback<string, string, ILogger?>((source, message, logger) => _export.LogDebug(source, message, logger));
         _cache = new DiscoveryCacheService(pluginLog.Object, new Mock<ILogger<DiscoveryCacheService>>().Object, filePath: Path.GetTempFileName());
+        Assert.True(_cache.Save([]));
 
         _feedbackStore = new Mock<IDiscoveryFeedbackStore>();
         _feedbackStore.Setup(store => store.RecordRequestedAsync(It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -87,7 +95,7 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
         _sut = new SeerrDiscoveryService(
             new(httpFactory.Object, new Mock<IWatchHistoryService>().Object, new Mock<IArrIntegrationService>().Object, libraryManager.Object),
             new(perUserRegistry, _cache, _feedbackStore.Object),
-            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), new Mock<ILogger<SeerrDiscoveryService>>().Object));
+            new(pluginLog.Object, TestFixtures.TestMockFactory.CreateSecretProtector(), TestFixtures.TestMockFactory.CreateVirtualItemDetector(), _logger.Object));
     }
 
     public void Dispose()
@@ -144,12 +152,13 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
         RegisterRequestPage((100, "movie"));
         // The already-recorded lookup fails; reconciliation must fall back to an empty set and proceed.
         _feedbackStore.Setup(f => f.GetRequestedItems(JellyfinUserId))
-            .Throws(new InvalidOperationException("feedback read failed"));
+            .Throws(new IOException("PRIVATE_RECONCILE_SENTINEL", new UnauthorizedAccessException("PRIVATE_RECONCILE_SENTINEL")));
 
         var count = await _sut.ReconcileRequestedItemsAsync(JellyfinUserId, CancellationToken.None);
 
         Assert.Equal(1, count);
         _feedbackStore.Verify(f => f.RecordRequestedAsync(JellyfinUserId, 100, "movie", It.IsAny<CancellationToken>()), Times.Once);
+        AssertPrivateReconciliationLogs();
     }
 
     [Theory]
@@ -164,7 +173,7 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
         _feedbackStore.Setup(store => store.GetPendingRequestedItems(JellyfinUserId)).Returns(() =>
         {
             if (cancel) throw new OperationCanceledException(cancellation.Token);
-            throw new IOException("pending evidence is unavailable");
+            throw new IOException("PRIVATE_RECONCILE_SENTINEL", new UnauthorizedAccessException("PRIVATE_RECONCILE_SENTINEL"));
         });
         if (cancel)
         {
@@ -178,6 +187,7 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
             Assert.True(Assert.Single(Assert.Single(await _cache.LoadAsync(TestContext.Current.CancellationToken)).Recommendations).AlreadyRequested);
             _feedbackStore.Verify(store => store.RecordRequestedAsync(JellyfinUserId, 100, "tv", It.IsAny<CancellationToken>()), Times.Never);
             _feedbackStore.Verify(store => store.RecordRequestedAsync(JellyfinUserId, 999, "movie", It.IsAny<CancellationToken>()), Times.Never);
+            AssertPrivateReconciliationLogs();
         }
     }
 
@@ -190,12 +200,97 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
         // The durable feedback signal is written first and throws, so the cache mark never runs.
         // The item is not counted and the cache stays unstamped, so the next reconciliation retries.
         _feedbackStore.Setup(f => f.RecordRequestedAsync(JellyfinUserId, 100, "movie", It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("feedback write failed"));
+            .ThrowsAsync(new IOException("PRIVATE_RECONCILE_SENTINEL", new UnauthorizedAccessException("PRIVATE_RECONCILE_SENTINEL")));
 
         var count = await _sut.ReconcileRequestedItemsAsync(JellyfinUserId, CancellationToken.None);
 
         Assert.Equal(0, count);
         Assert.False(_cache.Load().First(r => r.UserId == JellyfinUserId).Recommendations.Single().AlreadyRequested);
+        AssertPrivateReconciliationLogs();
+    }
+
+    [Fact]
+    public async Task Reconcile_ActualOriginalDormancyFailureRetainsEvidenceWithoutPrivateDiagnostics()
+    {
+        RegisterUserResolution();
+        RegisterRequestPage();
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "PRIVATE_RECONCILE_SENTINEL-" + Guid.NewGuid().ToString("N"));
+        var scope = SeerrDiscoveryService.RequestSourceScope(Plugin.Instance!.Configuration)!;
+        var now = DateTimeOffset.UtcNow;
+        var clock = new Mock<TimeProvider>();
+        clock.Setup(time => time.GetUtcNow()).Returns(() => now);
+        try
+        {
+            using (var original = new DiscoveryFeedbackStore(_pluginLog.Object, Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory) { ReceiptTimeProvider = clock.Object })
+            {
+                var prepared = original.PrepareRequestedCard(JellyfinUserId, new() { TmdbId = 100, MediaType = "movie", ScoringFeatures = new CandidateFeatures() }, now.UtcDateTime, scope);
+                original.MarkPreparedSubmission(prepared);
+            }
+
+            now = now.AddMinutes(20);
+            using var restored = new DiscoveryFeedbackStore(_pluginLog.Object, Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
+            {
+                ReceiptTimeProvider = clock.Object,
+                WriteRecovery = (_, _) => throw new IOException("PRIVATE_RECONCILE_SENTINEL", new UnauthorizedAccessException("PRIVATE_RECONCILE_SENTINEL"))
+            };
+            var http = new Mock<IHttpClientFactory>();
+            http.Setup(factory => factory.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(_handler, disposeHandler: false));
+            var service = new SeerrDiscoveryService(
+                new(http.Object, Mock.Of<IWatchHistoryService>(), Mock.Of<IArrIntegrationService>(), TestMockFactory.CreateLibraryManager().Object),
+                new(_perUserRegistry, _cache, restored),
+                new(_pluginLog.Object, TestMockFactory.CreateSecretProtector(), TestMockFactory.CreateVirtualItemDetector(), _logger.Object));
+
+            Assert.Equal(0, await service.ReconcileRequestedItemsAsync(JellyfinUserId, TestContext.Current.CancellationToken));
+            Assert.Contains(_pluginLog.Invocations, call => call.Method.Name == nameof(IPluginLogService.LogWarning));
+            Assert.Contains((100, "movie"), restored.GetPreparedRequestItems(JellyfinUserId, scope));
+            AssertPrivateReconciliationLogs();
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private void AssertPrivateReconciliationLogs()
+    {
+        Assert.NotEmpty(_export.GetEntries());
+        Assert.DoesNotContain("PRIVATE_RECONCILE_SENTINEL", _export.ExportAsText(), StringComparison.Ordinal);
+        Assert.All(_export.GetEntries(), entry => Assert.Null(entry.Exception));
+        Assert.All(_pluginLog.Invocations.Where(call => call.Method.Name == nameof(IPluginLogService.LogWarning)), call => Assert.Null(call.Arguments[2]));
+        Assert.All(_logger.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)), call =>
+        {
+            Assert.Null(call.Arguments[3]);
+            Assert.DoesNotContain("PRIVATE_RECONCILE_SENTINEL", Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+        });
+    }
+
+    [Theory]
+    [InlineData("transport")]
+    [InlineData("body")]
+    [InlineData("configuration")]
+    public async Task ReconciliationRosterFailuresRetainTheOriginalPoolWithoutPrivateNestedDiagnostics(string failure)
+    {
+        SeedCache(100, "movie");
+        if (failure == "transport")
+        {
+            _handler.ThrowNext = new HttpRequestException("PRIVATE_RECONCILE_SENTINEL", new IOException("PRIVATE_RECONCILE_SENTINEL"));
+        }
+        else if (failure == "body")
+        {
+            _handler.RegisterResponse(HttpMethod.Get, "/api/v1/user", HttpStatusCode.OK, "PRIVATE_RECONCILE_SENTINEL");
+        }
+        else
+        {
+            Plugin.Instance!.Configuration.SeerrUrl = "PRIVATE_RECONCILE_SENTINEL";
+        }
+
+        Assert.Equal(0, await _sut.ReconcileRequestedItemsAsync(JellyfinUserId, TestContext.Current.CancellationToken));
+        var original = Assert.Single(Assert.Single(_cache.Load()).Recommendations);
+        Assert.Equal(100, original.TmdbId);
+        Assert.False(original.AlreadyRequested);
+        _feedbackStore.Verify(store => store.RecordRequestedAsync(It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.DoesNotContain(_handler.Requests, request => request.Path.Contains("requestedBy", StringComparison.Ordinal));
+        AssertPrivateReconciliationLogs();
     }
 
     [Fact]
@@ -206,7 +301,7 @@ public sealed class SeerrDiscoveryReconcileFailureTests : IDisposable
         RegisterRequestPage((100, "movie"));
         _feedbackStore.Setup(store => store.RecordRequestedAsync(JellyfinUserId, 100, "movie", It.IsAny<CancellationToken>())).ReturnsAsync(false);
         Assert.Equal(0, await _sut.ReconcileRequestedItemsAsync(JellyfinUserId, TestContext.Current.CancellationToken));
-        Assert.False(Assert.Single(Assert.Single(_cache.Load()).Recommendations).AlreadyRequested);
+        Assert.False(Assert.Single(Assert.Single(await _cache.LoadAsync(TestContext.Current.CancellationToken)).Recommendations).AlreadyRequested);
         _feedbackStore.Verify(store => store.RecordRequestedAsync(JellyfinUserId, 100, "movie", It.IsAny<CancellationToken>()), Times.Once);
     }
 

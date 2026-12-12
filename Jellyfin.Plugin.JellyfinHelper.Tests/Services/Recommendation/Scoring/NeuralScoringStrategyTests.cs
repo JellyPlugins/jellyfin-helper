@@ -1786,7 +1786,7 @@ public sealed class NeuralScoringStrategyTests : IDisposable
     {
         // A weights file above the 10 MB DoS ceiling must be rejected before any parse so the
         // in-memory defaults are left untouched.
-        var weightsPath = Path.Join(_tempDir, "oversized.json");
+        var weightsPath = Path.Join(_tempDir, "PRIVATE_OVERSIZE_SENTINEL_ml_weights_11111111222233334444555555555555.json");
         File.WriteAllText(weightsPath, new string('a', 11 * 1024 * 1024));
 
         var loggerMock = TestMockFactory.CreateLogger();
@@ -1798,6 +1798,13 @@ public sealed class NeuralScoringStrategyTests : IDisposable
 
         VerifyWarningLogContains(loggerMock, "exceeds");
         VerifyWarningLogContains(loggerMock, "Skipping load");
+        Assert.Equal(11 * 1024 * 1024, new FileInfo(weightsPath).Length);
+        Assert.All(loggerMock.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)), call =>
+        {
+            Assert.Null(call.Arguments[3]);
+            Assert.DoesNotContain("PRIVATE_OVERSIZE_SENTINEL", Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+            Assert.DoesNotContain(_tempDir, Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+        });
     }
 
     [Fact]

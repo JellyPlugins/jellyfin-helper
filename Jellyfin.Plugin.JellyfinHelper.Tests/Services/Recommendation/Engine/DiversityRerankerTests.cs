@@ -11,6 +11,24 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public class DiversityRerankerTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CapturedTvIdentitySurvivesLiveProviderChangesForGroupingAndOrdering(bool sameCapturedTitle)
+    {
+        var first = new Series { Id = new Guid(1, 0, 0, new byte[8]), ProviderIds = new() { ["Tmdb"] = "901" } };
+        var second = new Series { Id = new Guid(2, 0, 0, new byte[8]), ProviderIds = new() { ["Tmdb"] = "900" } };
+        int Captured(BaseItem item) => item.Id == first.Id || sameCapturedTitle ? 900 : 901;
+        var candidates = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> { (second, .8, "", "", null), (first, .8, "", "", null) };
+        var selected = DiversityReranker.DeduplicateSeries(candidates, Captured);
+        Assert.Equal(sameCapturedTitle ? 1 : 2, selected.Count);
+        Assert.Equal(first.Id, selected[0].Item.Id);
+        Assert.Equal("tv:0000000900", DiversityReranker.StableTitleKey(first, Captured(first)));
+        first.ProviderIds["Tmdb"] = "999";
+        second.ProviderIds["Tmdb"] = "999";
+        Assert.Equal(selected.Select(item => item.Item.Id), DiversityReranker.DeduplicateSeries(candidates, Captured).Select(item => item.Item.Id));
+    }
+
     [Fact]
     public void ExactMmrTieComparisonPreservesZeroAndInfinityWithoutMergingAdjacentValuesOrNaN()
     {

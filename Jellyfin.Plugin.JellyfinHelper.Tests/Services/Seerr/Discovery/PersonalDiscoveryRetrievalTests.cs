@@ -11,6 +11,47 @@ public sealed class PersonalDiscoveryRetrievalTests
     private static readonly DateTime Now = new(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
 
     [Theory]
+    [InlineData("future", false, 91)]
+    [InlineData("unknown", false, 91)]
+    [InlineData("past", false, 90)]
+    [InlineData("future", true, 90)]
+    public void ExplicitPositiveEvidenceRemainsValidButOnlyActualPastPlaybackSuppliesCapturedSeedFreshness(string age, bool favorite, int expected)
+    {
+        var future = Watch(90, "Movie", Now.AddDays(1));
+        future.UserRating = 9;
+        future.IsFavorite = favorite;
+        future.PlayCount = 100;
+        if (age == "unknown") future.LastPlayedDate = null;
+        if (age == "past") future.LastPlayedDate = Now;
+        var past = Watch(91, "Movie", Now.AddDays(-1));
+        var profile = new UserWatchProfile { WatchedItems = [future, past] };
+        Assert.Equal(expected, PersonalDiscoveryRetrieval.Seeds(profile, Now)["movie"]);
+        Assert.Equal(age == "unknown" && !favorite ? 91 : 90, PersonalDiscoveryRetrieval.Seeds(profile)["movie"]);
+        past.TmdbId = 0;
+        Assert.Equal(90, PersonalDiscoveryRetrieval.Seeds(profile, Now)["movie"]);
+    }
+
+    [Theory]
+    [InlineData(double.PositiveInfinity, false, false, false)]
+    [InlineData(double.NegativeInfinity, false, false, false)]
+    [InlineData(double.NaN, false, false, false)]
+    [InlineData(8, false, false, true)]
+    [InlineData(double.PositiveInfinity, true, false, true)]
+    [InlineData(double.PositiveInfinity, false, true, true)]
+    public void NonFiniteRatingCannotTurnResumeOnlyHistoryIntoAPositiveSeed(double rating, bool favorite, bool played, bool authorized)
+    {
+        var candidate = Watch(90, "Movie", Now);
+        candidate.Played = played;
+        candidate.IsFavorite = favorite;
+        candidate.UserRating = rating;
+        candidate.PlayCount = 1;
+        var support = Watch(91, "Movie", Now.AddDays(-1));
+        var seeds = PersonalDiscoveryRetrieval.Seeds(new() { WatchedItems = [candidate, support] }, Now);
+        Assert.Equal(authorized, seeds.ContainsKey("movie") && seeds["movie"] == 90);
+        Assert.DoesNotContain("movie:anime", seeds.Keys);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void FuturePlaybackCannotOutrankCapturedPlaybackButExplicitPositiveEvidenceRemains(bool favorite)

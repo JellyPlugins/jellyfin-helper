@@ -870,35 +870,100 @@ public sealed class RecommendationChoiceHistoryTests
         return id;
     }
 
-    [Fact]
-    public void ReplayedDatedChoiceDoesNotBorrowAnUndatedCurrentOpinion()
+    [Theory]
+    [InlineData(.85, .6)]
+    [InlineData(.85, .7)]
+    [InlineData(1, .6)]
+    [InlineData(1, .7)]
+    public void ReplayedDatedChoiceDoesNotBorrowAnUndatedCurrentOpinion(double originalLabel, double currentLabel)
     {
         var now = DateTime.UtcNow;
-        var original = Observation(Guid.NewGuid(), Identity(false), now, true);
-        var current = original.WithUncertifiedCompletion();
-        current.Label = .6;
-        var result = new List<TrainingExample> { current };
-        Assert.True(RecommendationChoiceHistory.AddChoiceView(result, original, now));
-        Assert.Equal(original.Label, result[1].Label);
-        Assert.Equal(original.OutcomeAtUtc, result[1].OutcomeAtUtc);
-        Assert.Equal(current.Features.ToVector(), result[0].Features.ToVector());
-        Assert.Equal(current.SampleWeight, result.Sum(row => row.SampleWeight), 12);
+        var user = Guid.NewGuid();
+        TrainingExample[] Slice(bool calibration) => Enumerable.Range(0, 24).Select(_ =>
+        {
+            Guid id;
+            do { id = Identity(true); } while (((System.Security.Cryptography.SHA256.HashData(id.ToByteArray())[0] & 1) == 0) != calibration);
+            var row = Observation(user, id, now, true);
+            row.Label = originalLabel;
+            row.PredictionAtUtc = row.Choice!.RecommendedAtUtc;
+            return row;
+        }).ToArray();
+        var calibration = Slice(true);
+        var originals = Slice(false);
+        var current = originals.Select(original => new TrainingExample
+        {
+            Features = new CandidateFeatures { HasGenreEvidence = true, GenreSimilarity = .9 }, UserId = user,
+            ObservationId = original.ObservationId, HasStableObservationId = true, Label = currentLabel,
+            GeneratedAtUtc = now.AddDays(-1), HasUnknownOutcomeAge = true
+        }).ToArray();
         var files = new MockFileSystem();
         var path = Path.GetFullPath(Path.Join(Path.GetTempPath(), "dated-choice-undated-opinion.json"));
         var history = new RecommendationChoiceHistory(files, path);
-        history.Merge([original], new HashSet<Guid> { original.UserId }, now);
+        history.Merge(originals, new HashSet<Guid> { user }, now);
         Assert.True(history.Save());
+        var heuristic = new Mock<IScoringStrategy>();
+        heuristic.Setup(strategy => strategy.Score(It.IsAny<CandidateFeatures>())).Returns(.4);
+        var learned = new Mock<IScoringStrategy>();
+        learned.Setup(strategy => strategy.Score(It.IsAny<CandidateFeatures>())).Returns<CandidateFeatures>(features => features.GenreSimilarity < .5 ? .9 : .1);
+        var models = new AdmissionModels(heuristic.Object, learned.Object);
         for (var generation = 0; generation < 2; generation++)
         {
             history = new RecommendationChoiceHistory(files, path);
-            var merged = history.Merge([current], new HashSet<Guid> { original.UserId }, now.AddDays(generation));
-            var replay = Assert.Single(merged, row => row.Choice is not null);
-            Assert.Equal(original.Label, replay.Label);
-            Assert.Equal(original.OutcomeAtUtc, replay.OutcomeAtUtc);
-            Assert.Equal(original.Features.ToVector(), replay.Features.ToVector());
-            Assert.Equal(original.GeneratedAtUtc, replay.GeneratedAtUtc);
-            Assert.Equal(.6, Assert.Single(merged, row => row.Choice is null && row.IsObserved).Label);
-            Assert.True(merged.Where(row => row.IsObserved).Sum(row => row.SampleWeight) <= current.SampleWeight);
+            var reference = now.AddDays(generation);
+            var merged = history.Merge(current, new HashSet<Guid> { user }, reference);
+            Assert.Equal(48, merged.Count);
+            Assert.All(merged, row =>
+            {
+                Assert.True(row.IsObserved);
+                Assert.True(row.IsPermanentHoldout);
+                Assert.Equal(1, System.Security.Cryptography.SHA256.HashData(row.ObservationId.ToByteArray())[0] & 1);
+                Assert.True(row.ComputeEffectiveWeight(reference) >= LearnedScoringStrategy.MinSampleWeight);
+            });
+            foreach (var original in originals)
+            {
+                var views = merged.Where(row => row.ObservationId == original.ObservationId).ToArray();
+                var replay = Assert.Single(views, row => row.Choice is not null);
+                var opinion = Assert.Single(views, row => row.Choice is null);
+                Assert.Equal(originalLabel, replay.Label);
+                Assert.Equal(original.OutcomeAtUtc, replay.OutcomeAtUtc);
+                Assert.Equal(original.PredictionAtUtc, replay.PredictionAtUtc);
+                Assert.Equal(original.GeneratedAtUtc, replay.GeneratedAtUtc);
+                Assert.Equal(original.Features.ToVector(), replay.Features.ToVector());
+                Assert.Equal(original.Choice!.RecommendedAtUtc, replay.Choice!.RecommendedAtUtc);
+                Assert.Equal(original.Choice.ChosenAtUtc, replay.Choice.ChosenAtUtc);
+                Assert.Equal(1, replay.CompletionProofVersion);
+                Assert.Equal(original.CompletionEpoch, replay.CompletionEpoch);
+                Assert.Equal(1, replay.ChoiceProofVersion);
+                Assert.True(replay.HasRecommendationUtilityProof);
+                Assert.False(replay.HasUnknownOutcomeAge);
+                Assert.Equal(currentLabel, opinion.Label);
+                Assert.True(opinion.HasUnknownOutcomeAge);
+                Assert.Null(opinion.OutcomeAtUtc);
+                Assert.False(opinion.HasRecommendationUtilityProof);
+                Assert.Equal(0, opinion.CompletionProofVersion);
+                Assert.Equal(0, opinion.ChoiceProofVersion);
+                Assert.InRange(opinion.ComputeTemporalWeight(reference), .25, .5);
+                Assert.Equal(1, views.Sum(row => row.SampleWeight));
+            }
+
+            var block = EnsembleAdmissionEvaluator.SelectEvaluationBlock(merged, reference);
+            Assert.Equal(24, block.Length);
+            Assert.All(block, row => Assert.Equal(originalLabel, row.Label));
+            var baseline = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, merged.Where(row => row.Choice is not null).ToArray(), models, reference, (.75, 0), null)!;
+            var reserved = new HashSet<Guid>();
+            var decision = EnsembleAdmissionEvaluator.Evaluate(calibration, block, models, reference, .75, 0,
+                ids => { reserved.UnionWith(ids); return null; });
+            Assert.True(decision.Accepted);
+            Assert.Equal("AcceptedChoiceRanking", decision.Reason);
+            Assert.Equal(baseline.Utility, decision.Utility);
+            Assert.Equal(baseline.Candidate, decision.Candidate);
+            Assert.Equal(originals.Select(row => row.ObservationId).Order(), reserved.Order());
+            Assert.Equal(reserved.Order(), decision.ExaminedObservationIds.Order());
+            var raw = ChoiceRankingAdmissionEvaluator.Evaluate(calibration, merged, models, reference, (.75, 0), null)!;
+            Assert.Equal(baseline.Utility, raw.Utility);
+            Assert.Equal(baseline.Candidate, raw.Candidate);
+            Assert.All(current, row => { Assert.Equal(currentLabel, row.Label); Assert.True(row.HasUnknownOutcomeAge); Assert.Equal(1, row.SampleWeight); });
+            Assert.All(originals, row => { Assert.Equal(originalLabel, row.Label); Assert.Equal(1, row.SampleWeight); });
             Assert.True(history.Save());
         }
     }

@@ -24,6 +24,39 @@ public sealed class TraktPersonalSourceServiceTests
     private TraktPersonalSourceService CreateService()
         => new(_officialPlugin.Object, () => FarFuture);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyACompleteInventoryCanConfirmAnUnlink(bool complete)
+    {
+        var user = Guid.NewGuid();
+        _officialPlugin.Setup(value => value.IsPresent()).Returns(true);
+        OfficialTraktToken? token = null;
+        _officialPlugin.Setup(value => value.TryReadToken(user, It.IsAny<DateTimeOffset>(), out token)).Returns(complete);
+        Assert.Equal(complete, CreateService().IsConfirmedUnlinked(user, new PluginConfiguration()));
+    }
+
+    [Theory]
+    [InlineData("expected", true)]
+    [InlineData("renewed", false)]
+    [InlineData(null, false)]
+    public void TransitionRevalidationRequiresTheSameCurrentCredential(string? current, bool matches)
+    {
+        var user = Guid.NewGuid();
+        _officialPlugin.Setup(value => value.IsPresent()).Returns(true);
+        _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns(current is null ? null : new OfficialTraktToken(current, FarFuture));
+        var expected = new TraktPersonalSource(OfficialTraktPluginReader.OfficialTraktClientId, "expected");
+        Assert.Equal(matches, CreateService().IsCurrentSource(user, new PluginConfiguration(), expected));
+    }
+
+    [Fact]
+    public void NewSourceChecksRejectNullConfiguration()
+    {
+        var service = CreateService();
+        Assert.Throws<ArgumentNullException>(() => service.IsConfirmedUnlinked(Guid.NewGuid(), null!));
+        Assert.Throws<ArgumentNullException>(() => service.IsCurrentSource(Guid.NewGuid(), null!, new TraktPersonalSource("client", "synthetic")));
+    }
+
     [Fact]
     public void Ctor_NullDependency_Throws()
         => Assert.Throws<ArgumentNullException>(() => new TraktPersonalSourceService(null!));

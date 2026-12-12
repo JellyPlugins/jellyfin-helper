@@ -844,6 +844,64 @@ describe('request flow', () => {
 });
 
 describe('dismiss flow', () => {
+  test('literal confirmation keeps the active trending origin and ignores a stale user callback', async () => {
+    const ui = freshDiscoveryHelpers();
+    const title = 'Trending $&';
+    const calls = ajaxRouter({
+      'Discovery/My/Trakt/Trending': { Recommendations: [rec({ Title: title }), rec({ TmdbId: 604 })] },
+      'Discovery/My/Trakt': { Linked: true, Result: { Recommendations: [] } },
+      'Discovery/My': { Recommendations: [rec({ TmdbId: 605 })] },
+      '/Dismiss': {},
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    ui.renderDiscovery(host, true);
+    await flush();
+    (host.querySelector('[data-tab="trending"]') as HTMLElement).click();
+    await flush();
+    const button = host.querySelector('.jfh-discovery-btn-dismiss') as HTMLButtonElement;
+    button.click();
+    expect(document.querySelector('.jfh-discovery-popup-subtitle')!.textContent).toContain(title);
+    (document.querySelector('.jfh-discovery-popup-item') as HTMLElement).click();
+    await flush();
+    expect(calls.filter(call => call.type === 'POST')).toHaveLength(1);
+    expect(host.querySelector('.jfh-discovery-tab-active')?.getAttribute('data-tab')).toBe('trending');
+    expect(ui.getCachedDiscoveryResult().Recommendations.map((item: any) => item.TmdbId)).toEqual([605]);
+    const remaining = host.querySelectorAll('.jfh-discovery-btn-dismiss')[1] as HTMLButtonElement;
+    remaining.click();
+    const staleConfirm = document.querySelector('.jfh-discovery-popup-item') as HTMLElement;
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u2';
+    staleConfirm.click();
+    await flush();
+    expect(calls.filter(call => call.type === 'POST')).toHaveLength(1);
+  });
+
+  test.each(['Cost $&', 'Cost $`', "Cost $'", 'Cost $$', 'Plain title', '<b>Literal</b>'].flatMap(title =>
+    [false, true].map(translated => ({ title, translated }))))('confirmation preserves $title literally, translated=$translated', async ({ title, translated }) => {
+    const ui = freshDiscoveryHelpers();
+    const template = translated ? 'Translated before "{0}" after.' : 'This will hide "{0}" from future suggestions. It won\'t be shown again.';
+    const calls = ajaxRouter({ Translations: translated ? { discoveryDismissConfirmText: template } : {}, '/Dismiss': {} });
+    await ui.loadStrings(() => {});
+    const payload = { Recommendations: [rec({ Title: title }), rec({ TmdbId: 604, Title: 'Remaining' })] };
+    ui.setCachedDiscoveryResult(payload);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    ui.renderCards(host, payload);
+    const button = host.querySelector('.jfh-discovery-btn-dismiss') as HTMLButtonElement;
+    button.click();
+    const subtitle = document.querySelector('.jfh-discovery-popup-subtitle')!;
+    expect(subtitle.textContent).toBe(template.split('{0}').join(title));
+    expect(subtitle.children).toHaveLength(0);
+    expect(calls.filter(call => call.type === 'POST')).toHaveLength(0);
+    (document.querySelector('.jfh-discovery-popup-item') as HTMLElement).click();
+    await flush();
+    expect(calls.filter(call => call.type === 'POST' && call.url.includes('/Dismiss'))).toEqual([
+      expect.objectContaining({ body: { TmdbId: 603, MediaType: 'movie' } }),
+    ]);
+    expect(ui.getCachedDiscoveryResult().Recommendations.map((item: any) => item.TmdbId)).toEqual([604]);
+    expect(document.getElementById('jfhDiscoveryPopup')).toBeNull();
+  });
+
   test('handleDismissClick opens the confirmation; confirming posts Dismiss', async () => {
     const ui = freshDiscoveryHelpers();
     const calls = ajaxRouter({ '/Dismiss': {} }, { userId: 'u1' });
@@ -1017,11 +1075,12 @@ describe('renderDiscovery trakt probe', () => {
     expect(labels).toContain('Trakt trending');
   });
 
-  test('an unlinked probe hides the personal tab (two tabs only)', async () => {
+  test('an unlinked probe hides only personal and preloads clickable global trending', async () => {
     const ui = freshDiscoveryHelpers();
-    ajaxRouter(
+    const calls = ajaxRouter(
       {
-        'Discovery/My/Trakt': { Linked: false },
+        'Discovery/My/Trakt/Trending': { Recommendations: [rec({ TmdbId: 604, Title: 'Global recipient trending' })] },
+        'Discovery/My/Trakt': { Linked: false, Result: null },
         'Discovery/My': { Recommendations: [rec()] },
       },
       { userId: 'u1' },
@@ -1033,6 +1092,13 @@ describe('renderDiscovery trakt probe', () => {
     const labels = Array.from(el.querySelectorAll('.jfh-discovery-tab')).map((t) => t.textContent);
     expect(labels).not.toContain('Trakt for you');
     expect(labels).toContain('Trakt trending');
+    expect(el.querySelectorAll('.jfh-discovery-tab')).toHaveLength(2);
+    expect(calls.filter(call => call.url.includes('Trakt/Trending'))).toHaveLength(1);
+    (el.querySelector('[data-tab="trending"]') as HTMLElement).click();
+    await flush();
+    expect(el.querySelector('.jfh-discovery-card[data-tmdb="604"]')!.textContent).toContain('Global recipient trending');
+    expect(el.querySelector('[data-tab="trakt"]')).toBeNull();
+    expect(calls.filter(call => call.url.includes('Trakt/Trending'))).toHaveLength(1);
   });
 
   test('a 403 probe keeps the single own grid with no tab bar', async () => {

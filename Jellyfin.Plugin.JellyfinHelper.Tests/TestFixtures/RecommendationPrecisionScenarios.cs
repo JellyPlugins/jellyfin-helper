@@ -34,6 +34,8 @@ internal static class RecommendationPrecisionScenarios
         watchHistory.Setup(service => service.GetUserWatchProfile(input.Profile.UserId)).Returns(input.Profile);
         watchHistory.Setup(service => service.GetAllUserWatchProfiles()).Returns(new Collection<UserWatchProfile> { input.Profile });
         watchHistory.Setup(service => service.GetAllUserIds()).Returns([input.Profile.UserId]);
+        watchHistory.Setup(service => service.GetUserParentalPolicy(input.Profile.UserId)).Returns((true, input.Profile.MaxParentalRating));
+        watchHistory.Setup(service => service.GetCurrentAccessibleItemIds(input.Profile.UserId)).Returns(input.Profile.AccessibleItemIds ?? input.Candidates.Select(item => item.Id).ToHashSet());
         var library = new Mock<ILibraryManager>();
         library.Setup(service => service.GetVirtualFolders()).Returns([]);
         library.Setup(service => service.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => Items(input, query, reverse));
@@ -48,7 +50,7 @@ internal static class RecommendationPrecisionScenarios
         selector.Setup(service => service.GetCohortName(It.IsAny<Guid>())).Returns("control");
         var feedback = new Mock<IDiscoveryFeedbackStore>();
         feedback.Setup(service => service.LoadAll()).Returns([]);
-        using var engine = new RecommendationEngine(watchHistory.Object, library.Object, configuration.Object, Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationEngine>>(), heuristic, selector.Object, registry.Object, feedback.Object);
+        using var engine = new RecommendationEngine((watchHistory.Object, library.Object, null, null), (heuristic, selector.Object, registry.Object), (configuration.Object, feedback.Object), Mock.Of<IPluginLogService>(), Mock.Of<ILogger<RecommendationEngine>>());
         var result = batch ? engine.GetAllRecommendations(input.Maximum, cancellationToken).Single() : engine.GetRecommendations(input.Profile.UserId, input.Maximum, cancellationToken)!;
         return Measure(scenario, result, input);
     }

@@ -24,6 +24,10 @@ public sealed class DiscoveryResult
     [JsonIgnore]
     public string UserName { get; set; } = string.Empty;
 
+    /// <summary>Gets or sets the actual Seerr image-acquisition transport policy; null means no transport witness.</summary>
+    [JsonIgnore]
+    internal bool? ActualPosterSkipCertificateValidation { get; set; }
+
     /// <summary>
     ///     Gets or sets the list of discovery recommendations for this user.
     /// </summary>
@@ -65,6 +69,7 @@ public sealed class DiscoveryResult
         {
             UserId = UserId,
             UserName = UserName,
+            ActualPosterSkipCertificateValidation = ActualPosterSkipCertificateValidation,
             GeneratedAt = GeneratedAt,
             TargetSeriesShare = TargetSeriesShare,
             DeliveryId = DeliveryId,
