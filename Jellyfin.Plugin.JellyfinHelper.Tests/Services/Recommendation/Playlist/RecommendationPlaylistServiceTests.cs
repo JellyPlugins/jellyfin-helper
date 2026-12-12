@@ -1932,8 +1932,10 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(contents, File.ReadAllText(path));
     }
 
-    [Fact]
-    public void FailedFirstWriteStillReloadsTheRestoredAttemptOnTheSameJournal()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedFirstWriteStillReloadsTheRestoredAttemptOnTheSameJournal(bool leavesEmptyDirectory)
     {
         var owner = Guid.NewGuid();
         var original = new PlaylistCreationJournal(_recoveryDirectory);
@@ -1949,6 +1951,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
             if (++writes == 1)
             {
                 Assert.Throws<IOException>(() => cold!.Begin(Guid.NewGuid(), new HashSet<Guid>()));
+                if (leavesEmptyDirectory) Directory.CreateDirectory(_recoveryDirectory);
                 throw new IOException("first durable write failed");
             }
             Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
@@ -1957,9 +1960,12 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         {
             Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
             Assert.Empty(cold.Pending());
+            Assert.Null(cold.RefreshInitialAbsence());
+            Assert.Empty(cold.Pending());
         }
         finally
         {
+            if (leavesEmptyDirectory) Directory.Delete(_recoveryDirectory);
             Directory.Move(parked, _recoveryDirectory);
         }
 
@@ -1969,6 +1975,18 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(contents, File.ReadAllText(path));
         var other = cold.Begin(Guid.NewGuid(), new HashSet<Guid>());
         Assert.Equal(other.Id, cold.Get(other.Owner)!.Id);
+    }
+
+    [Fact]
+    public void AnEmptyDirectoryRefreshStillAllowsTheNormalFirstCreation()
+    {
+        var journal = new PlaylistCreationJournal(_recoveryDirectory);
+        Directory.CreateDirectory(_recoveryDirectory);
+        Assert.Null(journal.RefreshInitialAbsence());
+        var owner = Guid.NewGuid();
+        var attempt = journal.Begin(owner, new HashSet<Guid>());
+        Assert.Equal(attempt.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(owner)!.Id);
+        Assert.Null(journal.RefreshInitialAbsence());
     }
 
     [Theory]
@@ -2648,6 +2666,95 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
             await recovery.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
             if (syncA is not null) await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         }
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("cancel")]
+    [InlineData("first-write-fails")]
+    public async Task APublicSyncWaitsForAnotherOwnersFirstWriteWithoutImportingItsReservation(string outcome)
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        var items = new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeIndependentOwners([ownerA, ownerB], items);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var writes = 0;
+        var service = CreateSut(write: (path, text) => WriteGatedFirstCreation(path, text, ownerA.Id, outcome, writing, release, ref writes));
+        service.RecoveryGateContended = () => waiting.TrySetResult();
+        var inputA = CreateResult(ownerA.Id, ownerA.Username, 1);
+        var inputB = CreateResult(ownerB.Id, ownerB.Username, 1);
+        var syncA = Task.Run(() => service.UpdatePlaylistsForAllUsersAsync([inputA], TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        Task<PlaylistSyncResult>? syncB = null;
+        try
+        {
+            await writing.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            syncB = service.UpdatePlaylistsForAllUsersAsync([inputB], cancellation.Token);
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.False(syncA.IsCompleted);
+            Assert.False(syncB.IsCompleted);
+            Assert.False(File.Exists(Path.Join(_recoveryDirectory, ownerB.Id.ToString("N") + ".json")));
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Never);
+            if (outcome == "cancel")
+            {
+                await cancellation.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => syncB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                Assert.False(syncA.IsCompleted);
+                _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Never);
+            }
+
+            release.Set();
+            var resultA = await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.Equal(outcome == "first-write-fails" ? 1 : 0, resultA.PlaylistsFailed);
+            Assert.Equal(outcome == "first-write-fails" ? 0 : 1, resultA.PlaylistsCreated);
+            var resultB = outcome == "cancel"
+                ? await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)
+                : await syncB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.Equal(1, resultB.PlaylistsCreated);
+            Assert.Equal(0, resultB.PlaylistsFailed);
+            if (outcome == "first-write-fails")
+            {
+                Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputA], TestContext.Current.CancellationToken)).PlaylistsCreated);
+            }
+
+            Assert.Equal(2, items.Count);
+            var restored = new PlaylistCreationJournal(_recoveryDirectory);
+            Assert.Empty(restored.Pending());
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var live = Assert.IsType<PlaylistCreationJournal>(typeof(RecommendationPlaylistService).GetField("_creationJournal", flags)!.GetValue(service));
+            var bytes = typeof(PlaylistCreationJournal).GetField("_bytes", flags)!;
+            Assert.Equal(bytes.GetValue(restored), bytes.GetValue(live));
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerA.Id)), Times.Once);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerB.Id)), Times.Once);
+        }
+        finally
+        {
+            release.Set();
+            await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (syncB is not null && outcome != "cancel") await syncB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    private void WriteGatedFirstCreation(string path, string text, Guid owner, string outcome, TaskCompletionSource writing, ManualResetEventSlim release, ref int writes)
+    {
+        if (Path.GetFileName(path) == owner.ToString("N") + ".json" && Interlocked.Increment(ref writes) == 1)
+        {
+            if (outcome == "first-write-fails") Directory.CreateDirectory(_recoveryDirectory);
+            else Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+            writing.TrySetResult();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            if (outcome == "first-write-fails")
+            {
+                throw new IOException("first durable write failed after creating its directory");
+            }
+
+            return;
+        }
+
+        Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
     }
 
     [Fact]
@@ -4160,6 +4267,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     [InlineData("artifacts", true)]
     [InlineData("mixed", false)]
     [InlineData("changed", false)]
+    [InlineData("changed-before-return", false)]
     public async Task FailedMarkerRollbackUsesVerifiedReceiptWithoutDeletingMixedOrChangedLocations(string location, bool deleteFiles)
     {
         var owner = new User("viewer", "test", "test");
@@ -4182,6 +4290,14 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         {
             replacement.LinkedChildren = request.ItemIdList.Select(id => LinkedChild.Create(new Movie { Id = id })).ToArray();
             items[replacement.Id] = replacement;
+            SignalHostedRegistration(replacement, request);
+            if (location == "changed-before-return")
+            {
+                replacement.Path = Path.Join(root, "changed");
+                Directory.CreateDirectory(replacement.Path);
+                File.WriteAllText(Path.Join(replacement.Path, "playlist.xml"), "unrelated artifact");
+            }
+
             return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
         });
         _libraryManagerMock.Setup(manager => manager.UpdateItemAsync(replacement, It.IsAny<BaseItem>(), It.IsAny<ItemUpdateType>(), It.IsAny<CancellationToken>())).Returns(() =>
@@ -4195,15 +4311,28 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
 
             return Task.FromException(new IOException("marker persistence failed"));
         });
-        var result = await CreateSut().UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken);
+        var service = CreateSut();
+        var result = await service.UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken);
         Assert.Equal(1, result.PlaylistsFailed);
-        Assert.Equal(incumbent.Id, Assert.Single(items.Keys));
+        Assert.True(items.ContainsKey(incumbent.Id));
+        Assert.Equal(!deleteFiles, items.ContainsKey(replacement.Id));
+        Assert.Equal(deleteFiles ? 1 : 2, items.Count);
         Assert.Empty(replacement.ProviderIds);
-        _libraryManagerMock.Verify(manager => manager.DeleteItem(replacement, It.Is<DeleteOptions>(options => options.DeleteFileLocation == deleteFiles)), Times.Once);
+        if (deleteFiles)
+        {
+            _libraryManagerMock.Verify(manager => manager.DeleteItem(replacement, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Once);
+        }
+        else
+        {
+            _libraryManagerMock.Verify(manager => manager.DeleteItem(replacement, It.IsAny<DeleteOptions>()), Times.Never);
+            var receipts = Assert.IsType<System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid>>(typeof(RecommendationPlaylistService).GetField("_unmarkedReplacements", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(service));
+            Assert.Equal(owner.Id, receipts[replacement.Id]);
+            Assert.Equal(replacement.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(owner.Id)!.ReturnedId);
+        }
         _libraryManagerMock.Verify(manager => manager.DeleteItem(incumbent, It.IsAny<DeleteOptions>()), Times.Never);
         Assert.Equal(!deleteFiles, File.Exists(Path.Join(path, "playlist.xml")));
         if (location == "mixed") Assert.True(File.Exists(Path.Join(path, "movie.mkv")));
-        if (location == "changed") Assert.True(File.Exists(Path.Join(replacement.Path, "playlist.xml")));
+        if (location is "changed" or "changed-before-return") Assert.True(File.Exists(Path.Join(replacement.Path, "playlist.xml")));
     }
 
     [Fact]

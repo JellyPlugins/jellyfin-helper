@@ -1128,6 +1128,11 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             return BuildRecommendedItem(scoredItem, peopleLookup, candidateBoxSetLookup, snapshot);
         }
 
+        // Pin native fallbacks before a scorer or selected capture can refresh live provider IDs.
+        var titleIdentities = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => contentAffinityLookup.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId ?? ResolveTitleTmdbId(item));
+        var titleKeys = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => DiversityReranker.StableTitleKey(item, titleIdentities[item.Id]));
+        string CapturedTitleKey(BaseItem item) => titleKeys[item.Id];
+
         ScoreCandidatesAgainstContext(
             allCandidates,
             userProfile,
@@ -1144,22 +1149,21 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         var retainedInterests = ranking.RetainedInterests;
 
         // A canonical title must not lose its eligible copy to an ineligible physical representative.
-        var selectionPool = DiversityReranker.DeduplicateSeries(scored.Where(candidate => contentEligible.Contains(candidate.Item.Id)).ToList(), item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata?.TmdbId ?? ResolveTitleTmdbId(item));
-        scored = DiversityReranker.DeduplicateSeries(scored, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata?.TmdbId ?? ResolveTitleTmdbId(item));
-        var sequenceIdentity = new MovieSequencePolicy.SelectionIdentity(item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata?.TmdbId ?? 0);
+        var selectionPool = DiversityReranker.DeduplicateSeries(scored.Where(candidate => contentEligible.Contains(candidate.Item.Id)).ToList(), titleKey: CapturedTitleKey);
+        scored = DiversityReranker.DeduplicateSeries(scored, titleKey: CapturedTitleKey);
+        var sequenceIdentity = new MovieSequencePolicy.SelectionIdentity(item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, item => titleIdentities[item.Id], CapturedTitleKey);
         var targetSeriesShare = MediaTypeBalance.TargetSeriesShare(userProfile, scoringAt);
-        var selected = DiversityReranker.ApplyDiversityWithMetadata(selectionPool, maxResults, new DiversityReranker.SelectionMetadata(selectionContext.Seed, contentSupported, tasteLanes, targetSeriesShare, retainedInterests, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata));
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(selectionPool, maxResults, new DiversityReranker.SelectionMetadata(selectionContext.Seed, contentSupported, tasteLanes, targetSeriesShare, retainedInterests, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata, TitleKey: CapturedTitleKey));
         selected = MovieSequencePolicy.Apply(selected, selectionPool, userProfile, maxResults, sequenceIdentity, ct);
         var selectedIds = selected.Select(item => item.Item.Id).ToHashSet();
         ReserveSelectedRankingTrace(rankingTrace, selected, selectedIds);
         var topItems = selected
             .Select(s => CaptureSelected(s.Item, explain: true))
             .OrderByDescending(item => item.Score)
-            .ThenBy(item => item.ItemType, StringComparer.Ordinal).ThenBy(item => item.TmdbId).ThenBy(item => item.ItemId)
+            .ThenBy(item => titleKeys[item.ItemId], StringComparer.Ordinal).ThenBy(item => item.ItemId)
             .ToList();
 
         var contrastSeed = (selectionContext.Seed ?? ComputeStableSeed(userProfile.UserId, maxResults)).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        string CapturedTitleKey(BaseItem item) => DiversityReranker.StableTitleKey(item, GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata?.TmdbId ?? 0);
         var selectedTvTitles = selected.Where(item => item.Item is Series).Select(item => CapturedTitleKey(item.Item)).ToHashSet(StringComparer.Ordinal);
         // Stable hash priorities keep the sample reproducible without an insecure random generator.
         var contrasts = new Collection<RecommendedItem>(scored.Where(item => !selectedIds.Contains(item.Item.Id) && (item.Item is not Series || !selectedTvTitles.Contains(CapturedTitleKey(item.Item))))
@@ -1193,7 +1197,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             PlaylistTargetSeriesShare = targetSeriesShare,
             PlaylistSelectionSeed = selectionContext.Seed,
             TrainingContrasts = contrasts,
-            RankingDiagnostics = BuildRankingDiagnostics(ranking.Scored, selectionPool, rankingTrace, selectedIds, maxResults, item => contentAffinityLookup.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId ?? 0),
+            RankingDiagnostics = BuildRankingDiagnostics(ranking.Scored, selectionPool, rankingTrace, selectedIds, maxResults, CapturedTitleKey),
             GeneratedAt = DateTime.UtcNow,
             ScoringStrategy = strategy.Name,
             ScoringStrategyKey = strategy.NameKey,
@@ -1356,16 +1360,16 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         Dictionary<Guid, CandidateRankingEntry> trace,
         HashSet<Guid> selected,
         int count,
-        Func<BaseItem, int> providerIdentity)
+        Func<BaseItem, string> titleKey)
     {
         var poolRanks = selectionPool.OrderByDescending(item => item.Score)
-            .ThenBy(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), StringComparer.Ordinal).ThenBy(item => item.Item.Id)
+            .ThenBy(item => titleKey(item.Item), StringComparer.Ordinal).ThenBy(item => item.Item.Id)
             .Select((item, index) => (item.Item, Rank: index + 1)).ToDictionary(item => item.Item.Id, item => item.Rank);
         var seriesRanks = selectionPool.Where(item => item.Item is Series)
-            .ToDictionary(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), item => poolRanks[item.Item.Id], StringComparer.Ordinal);
+            .ToDictionary(item => titleKey(item.Item), item => poolRanks[item.Item.Id], StringComparer.Ordinal);
         var entries = new List<CandidateRankingEntry>(trace.Count);
         var rank = 0;
-        foreach (var item in scored.OrderByDescending(item => item.Score).ThenBy(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), StringComparer.Ordinal).ThenBy(item => item.Item.Id).Select(candidate => candidate.Item))
+        foreach (var item in scored.OrderByDescending(item => item.Score).ThenBy(item => titleKey(item.Item), StringComparer.Ordinal).ThenBy(item => item.Item.Id).Select(candidate => candidate.Item))
         {
             var itemId = item.Id;
             rank++;
@@ -1373,7 +1377,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             {
                 // Physical ranks describe the full trace; pool membership follows eligible canonical selection.
                 var poolRank = item is Series
-                    ? seriesRanks.GetValueOrDefault(DiversityReranker.StableTitleKey(item, providerIdentity(item)), int.MaxValue)
+                    ? seriesRanks.GetValueOrDefault(titleKey(item), int.MaxValue)
                     : poolRanks.GetValueOrDefault(itemId, int.MaxValue);
                 entries.Add(entry with
                 {

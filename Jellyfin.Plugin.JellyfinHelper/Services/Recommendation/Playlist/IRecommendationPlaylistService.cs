@@ -25,7 +25,7 @@ public interface IRecommendationPlaylistService
     ///     Called when the playlist sync feature is disabled.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>The number of playlists removed.</returns>
+    /// <returns>The number of playlists removed; retained native definitions do not count as successful removal.</returns>
     Task<int> RemoveAllRecommendationPlaylistsAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Resolves an administrator-acknowledged ambiguous creation attempt without deleting any playlist.</summary>

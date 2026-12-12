@@ -297,6 +297,58 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRemovalRetainsItsItemWhenTheNativeDefinitionCannotBeSafelyRemoved(bool filePath)
+    {
+        var owner = Guid.NewGuid();
+        SetupUserManagerSingleUser(owner, "Alice");
+        var folder = Path.Join(_playlistsRoot, "legacy");
+        Directory.CreateDirectory(folder);
+        var definition = Path.Join(folder, "playlist.xml");
+        await File.WriteAllTextAsync(definition, "original legacy playlist", TestContext.Current.CancellationToken);
+        var playlist = BuildManagedPlaylist("Alice", filePath ? definition : folder);
+        playlist.OwnerUserId = owner;
+        SetupPlaylistLookup([playlist]);
+        SetupRegisteredPlaylist(playlist);
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.User == null))).Returns([]);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder()).Returns(new Folder { Path = _playlistsRoot });
+
+        Assert.Equal(0, await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("original legacy playlist", await File.ReadAllTextAsync(definition, TestContext.Current.CancellationToken));
+        Assert.Same(playlist, _libraryManagerMock.Object.GetItemById(playlist.Id));
+        Assert.Empty(_deletedItems);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task DbFallbackDoesNotReportPermanentRemovalWhenItsNativeDefinitionSurvives()
+    {
+        var owner = Guid.NewGuid();
+        SetupUserManagerSingleUser(owner, "Alice");
+        var folder = Path.Join(_playlistsRoot, "changed-during-delete");
+        Directory.CreateDirectory(folder);
+        var definition = Path.Join(folder, "playlist.xml");
+        await File.WriteAllTextAsync(definition, "original definition", TestContext.Current.CancellationToken);
+        var playlist = BuildManagedPlaylist("Alice", folder);
+        SetupNativeDeletionIdentity(playlist, owner);
+        SetupPlaylistLookup([playlist]);
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.Is<InternalItemsQuery>(query => query.User == null))).Returns([]);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder()).Returns(new Folder { Path = _playlistsRoot });
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)))
+            .Callback(() => WriteForeignPlaylistMedia(Path.Join(folder, "foreign.mkv")))
+            .Throws(new IOException("native deletion failed"));
+
+        Assert.Equal(0, await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("original definition", await File.ReadAllTextAsync(definition, TestContext.Current.CancellationToken));
+        Assert.Equal("foreign media", await File.ReadAllTextAsync(Path.Join(folder, "foreign.mkv"), TestContext.Current.CancellationToken));
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), Times.Once);
+    }
+
+    private static void WriteForeignPlaylistMedia(string path)
+        => File.WriteAllText(path, "foreign media");
+
+    [Theory]
     [InlineData("mixed")]
     [InlineData("outside")]
     [InlineData("changed")]
@@ -374,7 +426,8 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
         });
         try
         {
-            Assert.Equal(1, await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken));
+            // A retained native definition can be rediscovered; DB deletion alone is not completion.
+            Assert.Equal(change == "absent" ? 1 : 0, await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken));
             _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Once);
             _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), Times.Once);
             Assert.Same(replacement, _libraryManagerMock.Object.GetItemById(id));

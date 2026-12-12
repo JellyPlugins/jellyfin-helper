@@ -3067,6 +3067,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         var sut = CreateService();
 
         Task<DiscoveryResult?>? fetch = null;
+        Task<DiscoveryResult?>? unlink = null;
         Exception? failure = null;
         try
         {
@@ -3076,7 +3077,8 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
                 .Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null);
             Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? absent = null;
             _officialPlugin.Setup(p => p.TryReadToken(userId, It.IsAny<DateTimeOffset>(), out absent)).Returns(true);
-            Assert.Null(await sut.GetPersonalAsync(userId, CancellationToken.None));
+            unlink = sut.GetPersonalAsync(userId, CancellationToken.None);
+            Assert.Null(await unlink.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
             Assert.True(scoringToken.IsCancellationRequested);
             Assert.False(scoringGate.Task.IsCompleted);
         }
@@ -3088,7 +3090,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         finally
         {
             scoringGate.TrySetResult();
-            await DrainStartedTasksAsync(failure, fetch);
+            await DrainStartedTasksAsync(failure, fetch, unlink);
         }
 
         Assert.Null(_cache.GetPersonal(userId, TimeSpan.FromHours(12)));

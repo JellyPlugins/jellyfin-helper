@@ -45,6 +45,7 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
     }
 
     private static readonly DateTimeOffset Now = new(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+    private static readonly Guid InventoryOwner = new("11111111-2222-3333-4444-555555555555");
 
     private static OfficialTraktPluginReader Create(Func<bool> isPresent, string? configPath)
         => new(
@@ -88,7 +89,39 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
         { "<PluginConfiguration><TraktUsers> <!-- empty --> </TraktUsers></PluginConfiguration>", true },
         { "<PluginConfiguration><TraktUsers><TraktUser/></TraktUsers></PluginConfiguration>", true },
         { "<PluginConfiguration xmlns='urn:official'><TraktUsers/></PluginConfiguration>", true },
+        { CredentialLayout("AccessToken", nested: true), false },
+        { CredentialLayout("LinkedMbUserId", nested: true), false },
+        { CredentialLayout("AccessTokenExpiration", nested: true), false },
+        { "<PluginConfiguration><TraktUsers><TraktUser><Credentials><AccessToken>synthetic</AccessToken><LinkedMbUserId>" + InventoryOwner + "</LinkedMbUserId><AccessTokenExpiration>" + Iso(Now.AddHours(1)) + "</AccessTokenExpiration></Credentials></TraktUser></TraktUsers></PluginConfiguration>", false },
+        { CredentialLayout("AccessToken", nested: false), false },
+        { CredentialLayout("LinkedMbUserId", nested: false), false },
+        { CredentialLayout("AccessTokenExpiration", nested: false), false },
+        { CredentialLayout("AccessToken", nested: false, validPrefix: true), false },
+        { CredentialLayout("LinkedMbUserId", nested: false, validPrefix: true), false },
+        { CredentialLayout("AccessTokenExpiration", nested: false, validPrefix: true), false },
+        { OneUser(InventoryOwner, string.Empty, "unused", Iso(Now.AddHours(1))), true },
+        { OneUser(InventoryOwner, "   ", "unused", Iso(Now.AddHours(1))), true },
+        { OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(-1))), true },
+        { OneUser(InventoryOwner, "synthetic", "unused", string.Empty), true },
+        { OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(1))).Replace(InventoryOwner.ToString(), string.Empty, StringComparison.Ordinal), true },
     };
+
+    private static string CredentialLayout(string fieldName, bool nested, bool validPrefix = false)
+    {
+        var value = fieldName switch
+        {
+            "AccessToken" => "synthetic",
+            "LinkedMbUserId" => InventoryOwner.ToString(),
+            _ => Iso(Now.AddHours(1)),
+        };
+        var field = $"<{fieldName}>{value}</{fieldName}>";
+        var body = $"<AccessToken>synthetic</AccessToken><LinkedMbUserId>{InventoryOwner}</LinkedMbUserId><AccessTokenExpiration>{Iso(Now.AddHours(1))}</AccessTokenExpiration>";
+        var changedField = nested
+            ? $"<Credentials>{field}</Credentials>"
+            : $"<{fieldName} xmlns='urn:changed'>{value}</{fieldName}>";
+        var prefix = validPrefix ? $"<TraktUser>{body}</TraktUser>" : string.Empty;
+        return $"<PluginConfiguration><TraktUsers>{prefix}<TraktUser>{body.Replace(field, changedField, StringComparison.Ordinal)}</TraktUser></TraktUsers></PluginConfiguration>";
+    }
 
     [Theory]
     [MemberData(nameof(InventoryLayouts))]
@@ -96,7 +129,7 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
     {
         WriteConfig(xml);
         var reader = Create(() => true, _configPath);
-        Assert.Equal(conclusive, reader.TryReadToken(Guid.NewGuid(), Now, out var token));
+        Assert.Equal(conclusive, reader.TryReadToken(InventoryOwner, Now, out var token));
         Assert.Null(token);
         Assert.Empty(reader.GetLinkedUserIds(Now));
         Assert.Equal(xml, File.ReadAllText(_configPath));
@@ -110,8 +143,8 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
         try
         {
             Plugin.Instance!.Configuration.TraktSourcingEnabled = true;
-            var owner = Guid.NewGuid();
-            WriteConfig(OneUser(owner, "synthetic", "unused", Iso(Now.AddHours(1))));
+            var owner = InventoryOwner;
+            await File.WriteAllTextAsync(_configPath, OneUser(owner, "synthetic", "unused", Iso(Now.AddHours(1))), TestContext.Current.CancellationToken);
             var reader = Create(() => true, _configPath);
             var sources = new TraktPersonalSourceService(reader, () => Now);
             var source = Assert.IsType<TraktPersonalSource>(await sources.ResolveAsync(owner, Plugin.Instance.Configuration, TestContext.Current.CancellationToken));
@@ -125,7 +158,7 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
             var scoring = new Mock<ISeerrDiscoveryService>(MockBehavior.Strict);
             var service = new TraktDiscoveryService(factory.Object, sources, scoring.Object, cache,
                 TestMockFactory.CreatePluginLogService(), Mock.Of<IUserManager>(), TestMockFactory.CreateLogger<TraktDiscoveryService>().Object);
-            WriteConfig(xml);
+            await File.WriteAllTextAsync(_configPath, xml, TestContext.Current.CancellationToken);
 
             Assert.Equal(conclusive, sources.IsConfirmedUnlinked(owner, Plugin.Instance.Configuration));
             Assert.Null(await service.GetPersonalAsync(owner, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));

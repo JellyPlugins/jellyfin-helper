@@ -18,6 +18,98 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 public sealed class EngineRankingDiagnosticsTests
 {
     [Theory]
+    [InlineData(false, false, false, false)]
+    [InlineData(false, false, false, true)]
+    [InlineData(false, false, true, false)]
+    [InlineData(false, false, true, true)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, true, false, true)]
+    [InlineData(false, true, true, false)]
+    [InlineData(false, true, true, true)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, false, true, false)]
+    [InlineData(true, false, true, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, true, false, true)]
+    [InlineData(true, true, true, false)]
+    [InlineData(true, true, true, true)]
+    public void NativeFallbackTitleKeysSurviveScorerAndSelectedCaptureIdentityMutations(bool batch, bool duringSelectedCapture, bool collapseIds, bool verifiedMetadata)
+    {
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://fallback-identity.example.test", SeerrApiKey = "synthetic" };
+        var metadata = new TitleMetadataCache();
+        var candidates = new[] { CreateRankedTitle(2, true), CreateRankedTitle(1, true) };
+        candidates[0].ProviderIds["Tmdb"] = "1";
+        candidates[1].ProviderIds["Tmdb"] = "2";
+        ConfigureIdentityProbeMetadata(configuration, metadata, verifiedMetadata);
+
+        var mutated = false;
+        void Mutate() => MutateProbeIdentity(candidates, collapseIds, ref mutated);
+
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("fallback identity probe");
+        strategy.SetupGet(value => value.NameKey).Returns("fallback identity probe");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns(() =>
+        {
+            if (!duringSelectedCapture) Mutate();
+            return .8;
+        });
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(() =>
+        {
+            if (duringSelectedCapture) Mutate();
+            return new ScoreExplanation { FinalScore = .8 };
+        });
+        var harness = EngineTestFactory.Create(strategy.Object, titleMetadataCache: metadata);
+        using var engine = harness.Engine;
+        var user = Guid.NewGuid();
+        var permitted = candidates.Select(item => item.Id).ToHashSet();
+        var profile = new UserWatchProfile { UserId = user, AccessibleItemIds = permitted, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(configuration);
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(user)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(user)).Returns((true, null));
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Returns(permitted);
+        var episodes = candidates.Select(item => (BaseItem)new Episode { Id = Guid.NewGuid(), SeriesId = item.Id, Path = item.Path + "/episode.mkv" }).ToArray();
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Series)) return candidates;
+            return query.IncludeItemTypes.Contains(BaseItemKind.Episode) ? episodes : [];
+        });
+
+        var result = batch
+            ? Assert.Single(engine.GetAllRecommendations(2, TestContext.Current.CancellationToken))
+            : Assert.IsType<RecommendationResult>(engine.GetRecommendations(user, 2, TestContext.Current.CancellationToken));
+        Assert.True(mutated);
+        Assert.Equal(2, result.Recommendations.Count);
+        Assert.Equal(candidates.Select(item => item.Id), result.Recommendations.Select(item => item.ItemId));
+        Assert.All(result.Recommendations, item => Assert.Equal(verifiedMetadata, item.TitleMetadata is not null));
+        var trace = Assert.IsType<CandidateRankingDiagnostics>(result.RankingDiagnostics);
+        Assert.True(trace.IsComplete);
+        Assert.Equal(2, trace.ScoredCandidateCount);
+        Assert.Equal(candidates.Select(item => item.Id), trace.Entries.Select(item => item.ItemId));
+        Assert.Equal(new[] { 1, 2 }, trace.Entries.Select(item => item.InitialRank));
+        Assert.All(trace.Entries, item => { Assert.Equal("Selected", item.SelectionStage); Assert.Equal(.8, item.InitialScore); });
+        Assert.Equal("2", candidates[0].ProviderIds["Tmdb"]);
+        Assert.Equal(collapseIds ? "2" : "1", candidates[1].ProviderIds["Tmdb"]);
+    }
+
+    private static void ConfigureIdentityProbeMetadata(Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration configuration, TitleMetadataCache metadata, bool verifiedMetadata)
+    {
+        if (verifiedMetadata)
+        {
+            foreach (var id in new[] { 1, 2 }) metadata.Store(configuration, new() { TmdbId = id, MediaType = "tv", Source = "seerr", FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) });
+        }
+    }
+
+    private static void MutateProbeIdentity(BaseItem[] candidates, bool collapseIds, ref bool mutated)
+    {
+        if (mutated) return;
+        mutated = true;
+        candidates[0].ProviderIds["Tmdb"] = "2";
+        candidates[1].ProviderIds["Tmdb"] = collapseIds ? "2" : "1";
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void PhysicalSeriesCopiesCannotPushAnEligibleCanonicalTitleOutsideItsActualSelectionPool(bool duplicateFirstTitle)
@@ -68,7 +160,7 @@ public sealed class EngineRankingDiagnosticsTests
     public void EqualScoreDiagnosticRanksUseTheSameCapturedTitleIdentityAsSelection(bool television, bool capturedIdentity, bool changeLiveIds)
     {
         var (result, candidates) = GenerateIdentityProbe(television, capturedIdentity, changeLiveIds);
-        var expected = Enumerable.Range(1, 6).OrderBy(index => ExpectedIdentityRank(index, capturedIdentity, changeLiveIds)).ToArray();
+        var expected = Enumerable.Range(1, 6).ToArray();
         Assert.Equal(candidates[expected[0] - 1].Id, Assert.Single(result.Recommendations).ItemId);
         Assert.Equal(.8, result.Recommendations[0].Score);
         var trace = Assert.IsType<CandidateRankingDiagnostics>(result.RankingDiagnostics);
@@ -280,10 +372,4 @@ public sealed class EngineRankingDiagnosticsTests
         item.ProviderIds["Tmdb"] = index.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return item;
     }
-
-    private static int SwappedRank(int index)
-        => index switch { 1 => 6, 6 => 1, _ => index };
-
-    private static int ExpectedIdentityRank(int index, bool capturedIdentity, bool changeLiveIds)
-        => capturedIdentity || !changeLiveIds ? index : SwappedRank(index);
 }

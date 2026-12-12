@@ -23,6 +23,98 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task RecoveryIdentityRetryResolvesTheOriginalPayloadBaselineBeforeCardHydration(bool baselineKnown)
+    {
+        var user = Guid.NewGuid();
+        var epoch = Guid.NewGuid();
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-3) };
+        var acquired = clock.Now;
+        var generated = acquired.AddMinutes(-1);
+        var directory = Path.Join(_tempDir, "jellyfin-helper-feedback-recovery");
+        var item = new DiscoveryRecommendation { TmdbId = 700, MediaType = "movie", Title = "original card", KnownPeople = ["original person"], ScoringFeatures = new CandidateFeatures { GenreSimilarity = .7 } };
+        object? watermark = baselineKnown ? new { Epoch = epoch, Sequence = 0L } : null;
+        var payload = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { Item = item, GeneratedAt = generated, KnownPeople = item.KnownPeople, Baseline = watermark }, CompactJsonOptions);
+        var original = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text));
+        var ticket = original.Admit(JournalTicket(payload) with { User = user, Tmdb = 700, Type = "movie", Kind = "Request", Acquired = acquired }, payload);
+        var unavailable = true;
+        var failNextRead = false;
+        var reads = 0;
+        var journal = new DiscoveryFeedbackRecoveryJournal(directory, (path, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text))
+        {
+            OpenEnvelopeRead = path =>
+            {
+                reads++;
+                if (unavailable || failNextRead)
+                {
+                    failNextRead = false;
+                    throw new IOException("Original envelope temporarily unreadable.");
+                }
+
+                return File.OpenRead(path);
+            }
+        };
+        var history = new Mock<IWatchHistoryService>();
+        history.Setup(source => source.CaptureCompletionBaseline(It.IsAny<Guid>())).Returns((epoch, 1L));
+        history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns((epoch, 1L));
+        history.Setup(source => source.GetCompletionSourceEpoch()).Returns(epoch);
+        var retry = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider();
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            ReceiptTimeProvider = clock, RetryTimeProvider = retry, CompletionHistory = history.Object
+        };
+        typeof(DiscoveryFeedbackStore).GetField("_recoveryJournal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(store, journal);
+        Assert.Throws<IOException>(() => store.LoadAll());
+        Assert.False(await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        Assert.Contains((700, "movie"), store.GetPendingRequestedItems(user));
+        Assert.Null(store.LoadForUser(user));
+        clock.Now = acquired.AddMinutes(1);
+        await Assert.ThrowsAsync<IOException>(() => store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+        await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Assert.Null(store.LoadForUser(user));
+        Assert.Equal(ticket, Assert.Single(journal.Pending()));
+        Assert.InRange(RetainedReplayBytes(store), 0, store.ReplayPayloadBudget);
+
+        // The queued card replay still fails first; only the following identity retry
+        // can read the original, so the first committed row is deliberately unhydrated.
+        unavailable = false;
+        failNextRead = true;
+        Assert.True(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+        await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        var identity = Assert.Single(store.LoadForUser(user)!.Entries);
+        Assert.Equal(acquired, identity.RequestedAtUtc);
+        Assert.Equal(baselineKnown ? (epoch, 0L) : ((Guid Epoch, long Sequence)?)null, identity.RequestCompletionBaseline);
+        Assert.False(identity.HasConfirmedPrediction);
+        Assert.Null(identity.ScoringFeatures);
+        Assert.Equal(ticket, Assert.Single(journal.Pending()));
+        Assert.Equal(5, reads);
+        history.Verify(source => source.CaptureCompletionBaseline(It.IsAny<Guid>()), Times.Never);
+        history.Verify(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>()), Times.Never);
+
+        retry.ExpireDeadlines();
+        Assert.True(await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        var hydrated = Assert.Single(store.LoadForUser(user)!.Entries);
+        Assert.True(hydrated.HasConfirmedPrediction);
+        Assert.Equal("original card", hydrated.Title);
+        Assert.Equal(.7, hydrated.ScoringFeatures!.GenreSimilarity);
+        Assert.Equal(new[] { "original person" }, hydrated.KnownPeople);
+        Assert.Equal(generated, hydrated.ShownAtUtc);
+        Assert.Equal(acquired, hydrated.RequestedAtUtc);
+        Assert.Equal(identity.RequestCompletionBaseline, hydrated.RequestCompletionBaseline);
+        Assert.Empty(journal.Pending());
+        clock.Now = acquired.AddMinutes(2);
+        Assert.True(await store.MarkWatchedAsync(user, new Dictionary<(int, string), CompletionEvidence> { [(700, "movie")] = (clock.Now, epoch, 1L) }, TestContext.Current.CancellationToken));
+        var watched = Assert.Single(store.LoadForUser(user)!.Entries);
+        Assert.Equal(baselineKnown, watched.HasCertifiedPostRequestPlayback);
+        Assert.Equal(baselineKnown, watched.WasWatched);
+        Assert.Equal(acquired, watched.RequestedAtUtc);
+        Assert.Equal(identity.RequestCompletionBaseline, watched.RequestCompletionBaseline);
+        history.Verify(source => source.CaptureCompletionBaseline(It.IsAny<Guid>()), Times.Never);
+        history.Verify(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task QueuedIdentityConfirmationKeepsTheRequestTimeNativeWatermark(bool completedBeforeRequest)
     {
         var root = Path.Join(Path.GetTempPath(), "opencode", "review89-native-watermark-" + Guid.NewGuid().ToString("N"));

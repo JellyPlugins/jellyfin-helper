@@ -326,14 +326,14 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
                     BeginUser(reader);
                     reader.Read();
                     break;
-                case "AccessToken" when CanReadField(reader):
-                    _accessToken = reader.ReadElementContentAsString();
+                case "AccessToken":
+                    _accessToken = ReadCredentialField(reader);
                     break;
-                case "LinkedMbUserId" when CanReadField(reader):
-                    _linkedUserId = reader.ReadElementContentAsString();
+                case "LinkedMbUserId":
+                    _linkedUserId = ReadCredentialField(reader);
                     break;
-                case "AccessTokenExpiration" when CanReadField(reader):
-                    _expiration = reader.ReadElementContentAsString();
+                case "AccessTokenExpiration":
+                    _expiration = ReadCredentialField(reader);
                     break;
                 default:
                     reader.Read();
@@ -372,8 +372,15 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
             _insideUser = !reader.IsEmptyElement;
         }
 
-        private bool CanReadField(XmlReader reader)
-            => _insideUser && reader.Depth == 3 && reader.NamespaceURI == _configurationNamespace;
+        private string ReadCredentialField(XmlReader reader)
+        {
+            if (!_insideUser || reader.Depth != 3 || reader.NamespaceURI != _configurationNamespace)
+            {
+                throw new XmlException("Official Trakt credential field location is not recognized.");
+            }
+
+            return reader.ReadElementContentAsString();
+        }
 
         private void Flush()
         {

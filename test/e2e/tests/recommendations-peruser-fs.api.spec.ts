@@ -169,6 +169,11 @@ test.afterAll(async () => {
         // Prune owned model artifacts through the normal task, never by rewriting completion evidence.
         await activateRecommendationsOnly();
         expect((await runCleanupTask(ctx)).LastExecutionResult?.Status).toBe('Completed');
+        const id = ownedPlaybackUser!.auth.userId.replaceAll('-', '').toLowerCase();
+        expect(id, 'owned cleanup must identify one exact user').toMatch(/^[0-9a-f]{32}$/);
+        const artifacts = execInContainer(`find /config \\( -name ${q(`ml_weights_${id}.json*`)} -o -name ${q(`neural_weights_${id}.json*`)} -o -name ${q(`ensemble_state_${id}.json*`)} \\) -print`);
+        expect(artifacts.code, artifacts.stderr).toBe(0);
+        expect(artifacts.stdout.trim(), 'owned model artifacts remain after pruning').toBe('');
       });
     }
     for (const seed of createdSeedFiles) {
