@@ -21,7 +21,7 @@ using Moq;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
 
 /// <summary>
-///     Centralised factory for constructing a fully-mocked RecommendationEngine under test. The engine has eight constructor dependencies.
+    ///     Centralised factory for constructing a fully-mocked RecommendationEngine with typed dependency groups.
 /// </summary>
 internal static class EngineTestFactory
 {
@@ -89,6 +89,21 @@ internal static class EngineTestFactory
             .Setup(lm => lm.GetItemList(It.IsAny<InternalItemsQuery>()))
             .Returns([]);
 
+        // Fixtures without a permission restriction explicitly allow their synthetic library.
+        // Read already returned fixture inputs rather than adding history or library calls.
+        UserWatchProfile? FixtureProfile(Guid user)
+            => watchHistory.Invocations.LastOrDefault(call => call.Method.Name == nameof(IWatchHistoryService.GetUserWatchProfile) && Equals(call.Arguments[0], user))?.ReturnValue as UserWatchProfile
+                ?? watchHistory.Invocations.Where(call => call.Method.Name == nameof(IWatchHistoryService.GetAllUserWatchProfiles))
+                    .Select(call => call.ReturnValue).OfType<Collection<UserWatchProfile>>().LastOrDefault()?.FirstOrDefault(profile => profile.UserId == user);
+        watchHistory.Setup(history => history.GetUserParentalPolicy(It.IsAny<Guid>())).Returns((Guid user) =>
+        {
+            var profile = FixtureProfile(user);
+            return (profile is not null, profile?.MaxParentalRating);
+        });
+        watchHistory.Setup(history => history.GetCurrentAccessibleItemIds(It.IsAny<Guid>())).Returns((Guid user) =>
+            FixtureProfile(user)?.AccessibleItemIds ?? libraryManager.Invocations.Where(call => call.Method.Name == nameof(ILibraryManager.GetItemList))
+                .Select(call => call.ReturnValue).OfType<IEnumerable<BaseItem>>().SelectMany(items => items).Select(item => item.Id).ToHashSet());
+
         // Empty ExcludedLibraries by default so the library filter is a no-op and existing tests are unaffected.
         var configService = new Mock<IPluginConfigurationService>();
         configService.Setup(c => c.GetConfiguration()).Returns(new PluginConfiguration());
@@ -127,17 +142,11 @@ internal static class EngineTestFactory
                      .Returns(new List<DiscoveryFeedbackResult>());
 
         var engine = new RecommendationEngine(
-            watchHistory.Object,
-            libraryManager.Object,
-            configService.Object,
+            (watchHistory.Object, libraryManager.Object, linkedChildren, titleMetadataCache),
+            (strategy, strategySelector.Object, perUserRegistry.Object),
+            (configService.Object, feedbackStore.Object),
             pluginLog.Object,
-            logger.Object,
-            strategy,
-            strategySelector.Object,
-            perUserRegistry.Object,
-            feedbackStore.Object,
-            linkedChildren,
-            titleMetadataCache)
+            logger.Object)
         {
             VirtualItems = virtualItems,
             ChoiceHistory = training.ChoiceHistory,

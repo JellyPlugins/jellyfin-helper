@@ -1129,6 +1129,83 @@ public sealed class EnsembleAdmissionEvaluatorTests
         Assert.NotNull(original.Choice);
     }
 
+    [Theory]
+    [InlineData(.85, .6)]
+    [InlineData(.85, .7)]
+    [InlineData(1, .6)]
+    [InlineData(1, .7)]
+    public void EvaluationBlockKeepsDatedChoiceLabelAgainstNewerUnknownAgeOpinion(double originalLabel, double currentLabel)
+    {
+        var original = new TrainingExample
+        {
+            Features = new CandidateFeatures { GenreSimilarity = .2 }, UserId = Guid.NewGuid(), ObservationId = Guid.NewGuid(),
+            HasStableObservationId = true, Label = originalLabel, GeneratedAtUtc = ReferenceTime.AddDays(-3),
+            PredictionAtUtc = ReferenceTime.AddDays(-3), OutcomeAtUtc = ReferenceTime.AddDays(-2),
+            CompletionProofVersion = 1, ChoiceProofVersion = 1, HasRecommendationUtilityProof = true
+        };
+        original.Choice = new RecommendationChoiceEvidence
+        {
+            ChosenObservationId = original.ObservationId, ChosenFeatures = original.Features.Copy(),
+            RecommendedAtUtc = original.PredictionAtUtc.Value, AvailableAtUtc = ReferenceTime.AddDays(-10), ChosenAtUtc = original.OutcomeAtUtc.Value,
+            Alternatives = [new(Guid.NewGuid(), new CandidateFeatures { GenreSimilarity = .9 })]
+        };
+        var current = new TrainingExample
+        {
+            Features = original.Features.Copy(), UserId = original.UserId, ObservationId = original.ObservationId,
+            HasStableObservationId = true, Label = currentLabel, GeneratedAtUtc = ReferenceTime.AddDays(-1), HasUnknownOutcomeAge = true
+        };
+        var selected = Assert.Single(EnsembleAdmissionEvaluator.SelectEvaluationBlock([current, original], ReferenceTime));
+        Assert.Equal(originalLabel, selected.Label);
+        Assert.Equal(original.GeneratedAtUtc, selected.GeneratedAtUtc);
+        Assert.Equal(original.PredictionAtUtc, selected.PredictionAtUtc);
+        Assert.Equal(original.OutcomeAtUtc, selected.OutcomeAtUtc);
+        Assert.Equal(1, selected.CompletionProofVersion);
+        Assert.Equal(1, selected.ChoiceProofVersion);
+        Assert.True(selected.HasRecommendationUtilityProof);
+        Assert.False(selected.HasUnknownOutcomeAge);
+        Assert.Equal(originalLabel, original.Label);
+        Assert.Equal(currentLabel, current.Label);
+        Assert.True(current.HasUnknownOutcomeAge);
+        Assert.Null(current.OutcomeAtUtc);
+        Assert.Null(current.Choice);
+        Assert.InRange(current.ComputeTemporalWeight(ReferenceTime), .25, .5);
+    }
+
+    [Theory]
+    [InlineData(.6, true)]
+    [InlineData(.1, false)]
+    public void UnknownAgeOpinionCannotHideSeparatelyEstablishedOutcomeSupersession(double datedLabel, bool retainsChoice)
+    {
+        var original = new TrainingExample
+        {
+            Features = new CandidateFeatures(), UserId = Guid.NewGuid(), ObservationId = Guid.NewGuid(),
+            HasStableObservationId = true, Label = .85, GeneratedAtUtc = ReferenceTime.AddDays(-3), OutcomeAtUtc = ReferenceTime.AddDays(-2)
+        };
+        original.Choice = new RecommendationChoiceEvidence
+        {
+            ChosenObservationId = original.ObservationId, ChosenFeatures = original.Features.Copy(),
+            RecommendedAtUtc = original.GeneratedAtUtc, AvailableAtUtc = ReferenceTime.AddDays(-10), ChosenAtUtc = original.OutcomeAtUtc.Value,
+            Alternatives = [new(Guid.NewGuid(), new CandidateFeatures())]
+        };
+        var dated = new TrainingExample
+        {
+            Features = original.Features.Copy(), UserId = original.UserId, ObservationId = original.ObservationId,
+            HasStableObservationId = true, Label = datedLabel, GeneratedAtUtc = ReferenceTime.AddDays(-1),
+            OutcomeAtUtc = ReferenceTime.AddDays(-1)
+        };
+        var unknown = new TrainingExample
+        {
+            Features = original.Features.Copy(), UserId = original.UserId, ObservationId = original.ObservationId,
+            HasStableObservationId = true, Label = .7, GeneratedAtUtc = ReferenceTime, HasUnknownOutcomeAge = true
+        };
+        var selected = Assert.Single(EnsembleAdmissionEvaluator.SelectEvaluationBlock([unknown, original, dated], ReferenceTime));
+        Assert.Equal(datedLabel, selected.Label);
+        Assert.Equal(retainsChoice, selected.Choice is not null);
+        Assert.False(selected.HasUnknownOutcomeAge);
+        Assert.Equal(.85, original.Label);
+        Assert.Equal(.7, unknown.Label);
+    }
+
     [Fact]
     public void AnIneffectiveOldChoiceCannotHideAnEligibleCurrentObservation()
     {

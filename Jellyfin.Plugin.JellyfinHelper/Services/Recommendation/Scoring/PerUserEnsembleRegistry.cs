@@ -129,7 +129,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         }
         catch (ResidentModelCapacityException)
         {
-            _pluginLog.LogDebug(LogSource, "Personal model capacity is full; shared scoring remains available and existing models/evidence are retained.", _logger);
+            _pluginLog.LogDebug(LogSource, "Personal model admission was deferred; shared scoring remains available and existing models/evidence are retained.", _logger);
             return _globalEnsemble;
         }
     }
@@ -170,17 +170,29 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
         // between the check above and the build here, leaving a freshly warm-started ensemble cached for a user
         // who should be back on the global model. If the file has since gone, discard that entry so eviction
         // wins and the user falls back to the global model rather than lingering on a stray per-user instance.
-        if (!HasModelFile(userId) && _perUser.TryRemove(userId, out var stray))
+        if (!HasModelFile(userId))
         {
-            if (stray.IsValueCreated)
-            {
-                stray.Value.Dispose();
-            }
-
+            RemoveResolvedStray(userId, perUser);
             return _globalEnsemble;
         }
 
         return ResolveOperatingEnsemble(perUser);
+    }
+
+    private void RemoveResolvedStray(Guid userId, EnsembleScoringStrategy resolved)
+    {
+        lock (_modelAdmissionGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            // The file check belongs to this scorer's resolved owner, not a later training reservation.
+            if (_perUser.TryGetValue(userId, out var current) && current.IsValueCreated
+                && ReferenceEquals(current.Value, resolved)
+                && !HasModelFile(userId)
+                && _perUser.TryRemove(new KeyValuePair<Guid, Lazy<EnsembleScoringStrategy>>(userId, current)))
+            {
+                resolved.Dispose();
+            }
+        }
     }
 
     private EnsembleScoringStrategy ResolveOperatingEnsemble(EnsembleScoringStrategy personal)
@@ -270,10 +282,7 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
         if (Volatile.Read(ref _disposed) != 0 || !_perUser.TryGetValue(userId, out var current) || !ReferenceEquals(cached, current))
         {
-            // An eviction that won during lazy construction also stops a late training caller.
-            ensemble.Dispose();
-            _perUser.TryRemove(userId, out _);
-            throw new ObjectDisposedException(nameof(PerUserEnsembleRegistry));
+            RejectModelHandoff(userId, cached, ensemble);
         }
 
         lock (_blendBoundsLock)
@@ -284,12 +293,22 @@ public sealed partial class PerUserEnsembleRegistry : IPerUserEnsembleRegistry
 
         if (Volatile.Read(ref _disposed) != 0)
         {
-            ensemble.Dispose();
-            _perUser.TryRemove(userId, out _);
-            throw new ObjectDisposedException(nameof(PerUserEnsembleRegistry));
+            RejectModelHandoff(userId, cached, ensemble);
         }
 
         return ensemble;
+    }
+
+    private void RejectModelHandoff(Guid userId, Lazy<EnsembleScoringStrategy> owner, EnsembleScoringStrategy ensemble)
+    {
+        lock (_modelAdmissionGate)
+        {
+            _perUser.TryRemove(new KeyValuePair<Guid, Lazy<EnsembleScoringStrategy>>(userId, owner));
+            ensemble.Dispose();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            // Eviction supersedes only this reservation; it is a retryable personal-model deferral, not closure.
+            throw new ResidentModelCapacityException("Personal model materialization was superseded by eviction; retry with the current owner.");
+        }
     }
 
     /// <inheritdoc />

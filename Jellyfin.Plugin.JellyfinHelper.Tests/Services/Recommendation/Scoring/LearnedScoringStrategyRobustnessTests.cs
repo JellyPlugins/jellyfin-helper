@@ -45,7 +45,7 @@ public sealed class LearnedScoringStrategyRobustnessTests : IDisposable
     public void TryLoadWeights_OversizedFile_SkipsLoadAndKeepsDefaults()
     {
         // A weights file over the 5 MB ceiling must not be read into memory at all - the guard exists to stop a corrupted/replaced huge file from becoming a DoS.
-        var weightsPath = Path.Join(_tempDir, "oversized.json");
+        var weightsPath = Path.Join(_tempDir, "PRIVATE_OVERSIZE_SENTINEL_ml_weights_11111111222233334444555555555555.json");
         using (var fs = new FileStream(weightsPath, FileMode.CreateNew))
         {
             fs.SetLength((5 * 1024 * 1024) + 1);
@@ -56,6 +56,13 @@ public sealed class LearnedScoringStrategyRobustnessTests : IDisposable
 
         Assert.Equal(DefaultWeights.CreateWeightArray(), strategy.GetCurrentWeights());
         VerifyWarning(logger, "Skipping load");
+        Assert.Equal((5 * 1024 * 1024) + 1, new FileInfo(weightsPath).Length);
+        Assert.All(logger.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)), call =>
+        {
+            Assert.Null(call.Arguments[3]);
+            Assert.DoesNotContain("PRIVATE_OVERSIZE_SENTINEL", Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+            Assert.DoesNotContain(_tempDir, Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+        });
     }
 
     [Theory]

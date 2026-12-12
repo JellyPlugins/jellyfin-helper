@@ -219,7 +219,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _logger.LogWarning(ex, "Could not persist discovery impressions for user {UserId}", userId.Value);
+            LogFeedbackFailure("Could not persist discovery impressions", ex.HResult);
             return StatusCode(503, new RequestResult { Success = false, Message = "Feedback persistence is temporarily unavailable. Admitted original evidence is retained by server recovery; expired delivery tokens cannot be resubmitted." });
         }
 
@@ -327,7 +327,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _logger.LogWarning(ex, "[Discovery] Reconciliation failed for user {UserId}; serving the cached view unchanged.", userId);
+            LogFeedbackFailure("Reconciliation failed; serving the cached view unchanged", ex.HResult);
         }
     }
 
@@ -631,7 +631,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger.LogWarning(exception, "[Discovery] Original request evidence admission failed before Seerr submission");
+            LogFeedbackFailure("Original request evidence admission failed before Seerr submission", exception.HResult);
             return (null, StatusCode(503, new RequestResult { Success = false, Message = "Original request evidence could not be retained. No Seerr request was submitted; please retry." }));
         }
     }
@@ -696,7 +696,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (IOException exception) when (!sendStarted && !cancellationToken.IsCancellationRequested)
         {
-            _logger.LogWarning(exception, "[Discovery] Original submission evidence could not be persisted before the POST boundary");
+            LogFeedbackFailure("Original submission evidence could not be persisted before the POST boundary", exception.HResult);
             return StatusCode(503, new RequestResult { Success = false, Message = "Original request evidence could not be retained. No Seerr request was submitted; please retry." });
         }
         finally
@@ -759,7 +759,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger.LogWarning(exception, "[Discovery] Upstream attempt ended; original evidence remains pending safe retirement");
+            LogFeedbackFailure("Upstream attempt ended; original evidence remains pending safe retirement", exception.HResult);
         }
     }
 
@@ -776,7 +776,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger.LogWarning(exception, "[Discovery] Unaccepted prepared request evidence could not yet be retired");
+            LogFeedbackFailure("Unaccepted prepared request evidence could not yet be retired", exception.HResult);
         }
     }
 
@@ -798,7 +798,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _logger.LogWarning(exception, "[Discovery] Accepted original request evidence remains pending server recovery");
+            LogFeedbackFailure("Accepted original request evidence remains pending server recovery", exception.HResult);
             return StatusCode(503, new RequestResult { Success = false, Message = "Seerr accepted the request; original card evidence remains retained for server recovery." });
         }
     }
@@ -891,7 +891,7 @@ public sealed class UserDiscoveryController : ControllerBase
             return StatusCode(403, new RequestResult { Success = false, Message = "You are not authorized to use this quality profile." });
         }
 
-        if (!matchingProfiles.Any(profile => string.Equals(rootFolder, string.IsNullOrWhiteSpace(profile.RootFolder) ? null : profile.RootFolder.Trim(), StringComparison.Ordinal)))
+        if (!matchingProfiles.Any(profile => string.Equals(rootFolder, string.IsNullOrEmpty(profile.RootFolder) ? null : profile.RootFolder, StringComparison.Ordinal)))
         {
             return StatusCode(403, new RequestResult { Success = false, Message = "You are not authorized to use this root folder." });
         }
@@ -912,7 +912,7 @@ public sealed class UserDiscoveryController : ControllerBase
         catch (Exception ex) when (!ex.IsFatal())
         {
             // Best-effort cache update - log but do not fail the request.
-            _logger.LogWarning(ex, "[Discovery] Failed to mark item {TmdbId}/{MediaType} as requested in cache for user {UserId}", dto.TmdbId, SanitizeForLog(mediaType), currentJellyfinUserId);
+            LogFeedbackFailure("Failed to mark item as requested in cache", ex.HResult);
         }
 
         if (feedbackConfirmed)
@@ -933,7 +933,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _logger.LogWarning(ex, "[Discovery] Failed to record requested item {TmdbId}/{MediaType} for user {UserId}", dto.TmdbId, SanitizeForLog(mediaType), currentJellyfinUserId);
+            LogFeedbackFailure("Failed to record a requested item", ex.HResult);
         }
     }
 
@@ -982,7 +982,7 @@ public sealed class UserDiscoveryController : ControllerBase
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
-            _logger.LogWarning(ex, "[Discovery] Failed to record dismissed item {TmdbId}/{MediaType} for user {UserId}", dto.TmdbId, SanitizeForLog(mediaType), currentUserId);
+            LogFeedbackFailure("Failed to record a dismissed item", ex.HResult);
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new RequestResult { Success = false, Message = "The dismissal could not be saved permanently. Please try again." });
         }
 
@@ -1218,7 +1218,7 @@ public sealed class UserDiscoveryController : ControllerBase
         => DiscoverySupport.BuildExcludedItemKeys(
             _feedbackStore,
             userId,
-            ex => _logger.LogWarning(ex, "[Discovery] Failed to load excluded item keys for user {UserId}", userId));
+            ex => LogFeedbackFailure("Failed to load excluded item keys", ex.HResult));
 
     /// <summary>
     ///     Checks whether the admin has enabled user-level discovery access in plugin settings.
@@ -1233,8 +1233,8 @@ public sealed class UserDiscoveryController : ControllerBase
     /// </summary>
     private Guid? GetCurrentUserId() => DiscoverySupport.GetCurrentUserId(User);
 
-    private static string SanitizeForLog(string value)
-        => value.Replace('\r', ' ').Replace('\n', ' ').Replace('\0', ' ');
+    private void LogFeedbackFailure(string operation, int hResult)
+        => _logger.LogWarning("[Discovery] {Operation} (HResult: {HResult}).", operation, hResult);
 
     private sealed record DeliveredBatch(Dictionary<(int, string), DiscoveryRecommendation> Items, DateTime GeneratedAtUtc, DateTime DeliveredAtUtc);
 

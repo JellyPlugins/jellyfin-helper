@@ -117,6 +117,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     /// <inheritdoc />
     public async Task<DiscoveryResult?> GetPersonalAsync(Guid userId, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var config = GetConfig();
         if (config is null || !config.TraktSourcingEnabled)
         {
@@ -128,29 +129,22 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
-        // Cheap link gate first (memory + file read, no network): unlinked users never fetch, and any
-        // leftover cache from before a disconnect is dropped instead of served stale. Warm responses also
-        // bind to the currently linked credential source; resolution reads official-plugin state without
-        // refreshing tokens or calling the Trakt network.
-        // The resolution rules themselves live in ITraktPersonalSourceService; this method only orchestrates.
-        if (!_personalSources.IsLinked(userId, config))
-        {
-            // Route through the service-level invalidation so a concurrent in-flight fetch is cancelled, not just
-            // the cache dropped; otherwise that fetch could write a stale result for a user who just unlinked.
-            InvalidatePersonal(userId);
-            return null;
-        }
-
+        // One authoritative read per boundary avoids duplicate foreign-config I/O.
+        // The transition gate independently revalidates before revoking any owner.
         var expectedSource = await _personalSources.ResolveAsync(userId, config, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         if (expectedSource is null)
         {
-            InvalidatePersonal(userId);
+            InvalidateConfirmedUnlink(userId, config, cancellationToken);
             LogPersonalOutcome(userId, Stopwatch.GetTimestamp(), fetched: 0, final: 0, "source unresolvable at fetch time");
             return null;
         }
 
         var binding = CurrentSourceBinding(expectedSource);
-        BindPersonalSource(userId, binding);
+        if (!TryBindPersonalSource(userId, config, expectedSource, cancellationToken))
+        {
+            return null;
+        }
 
         var cached = _cache.GetPredictionLease(userId, personal: true, CacheTtl);
         if (cached is not null)
@@ -178,7 +172,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // others; each caller still observes its own cancellation on the WaitAsync below.
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (!TryGetOrStartPersonalFlight(userId, config, expectedSource, binding, out var fetch))
+        if (!TryGetOrStartPersonalFlight(userId, config, expectedSource, binding, cancellationToken, out var fetch))
         {
             return null;
         }
@@ -210,24 +204,52 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         return response;
     }
 
-    private void BindPersonalSource(Guid userId, string binding)
+    private void InvalidateConfirmedUnlink(Guid userId, PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_personalSources.IsConfirmedUnlinked(userId, config))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            InvalidatePersonal(userId);
+        }
+    }
+
+    private bool TryBindPersonalSource(Guid userId, PluginConfiguration config, TraktPersonalSource expectedSource, CancellationToken cancellationToken)
     {
         lock (_personalFlightLock)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            var current = _personalSources.IsCurrentSource(userId, config, expectedSource);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!current)
+            {
+                return false;
+            }
+
+            var binding = CurrentSourceBinding(expectedSource);
             if (_inflightPersonal.TryGetValue(userId, out var previous) && previous.SourceIdentity != binding)
             {
                 RevokePersonalFlight(userId, previous);
             }
 
             _cache.InvalidateMismatchedPersonalSource(userId, binding);
+            return true;
         }
     }
 
-    private bool TryGetOrStartPersonalFlight(Guid userId, PluginConfiguration config, TraktPersonalSource expectedSource, string binding, [NotNullWhen(true)] out Task<PersonalScoredResult?>? fetch)
+    private bool TryGetOrStartPersonalFlight(Guid userId, PluginConfiguration config, TraktPersonalSource expectedSource, string binding, CancellationToken cancellationToken, [NotNullWhen(true)] out Task<PersonalScoredResult?>? fetch)
     {
         fetch = null;
         lock (_personalFlightLock)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            var current = _personalSources.IsCurrentSource(userId, config, expectedSource);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!current)
+            {
+                return false;
+            }
+
             if (_inflightPersonal.TryGetValue(userId, out var currentFlight) && !currentFlight.Task.IsCompleted && currentFlight.SourceIdentity != binding)
             {
                 return false;
@@ -238,6 +260,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             // start exactly-once per burst.
             if (!_inflightPersonal.TryGetValue(userId, out var existing) || existing.Task.IsCompleted)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (_cache.ReservePersonal(userId) is not { } reservation)
                 {
                     _pluginLog.LogDebug(LogSource, "Personal discovery deferred: bounded active-fetch/backoff capacity is full.", _logger);
@@ -385,7 +408,6 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // Resolve this user's personal source from the official Trakt plugin's token (strictly read-only;
         // the sole Trakt source). Resolution is per user, not cached globally.
         var startedAt = Stopwatch.GetTimestamp();
-        var posterPolicy = config.SeerrSkipCertificateValidation;
         var source = await _personalSources.ResolveAsync(userId, config, cancellationToken).ConfigureAwait(false);
         if (source is null)
         {
@@ -466,6 +488,8 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                 return null;
             }
 
+            var posterPolicy = config.SeerrSkipCertificateValidation;
+            result = BindAcquiredPosters(result, posterPolicy);
             var lease = CachePersonalIfValid(userId, flightCts, result, sourceIdentity, posterPolicy);
             if (lease is null)
             {
@@ -489,6 +513,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     /// <inheritdoc />
     public Task<bool> IsLinkedForAsync(Guid userId, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var config = GetConfig();
         if (config is null || !config.TraktSourcingEnabled)
         {
@@ -522,6 +547,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     /// <inheritdoc />
     public async Task<DiscoveryResult?> GetTrendingAsync(Guid userId, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var config = GetConfig();
 
         // Trending is sourceable when the master switch is on AND the official Trakt plugin is present. Trending
@@ -638,7 +664,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
                         _cache.BindPosterPolicy(userId, personal, lease, currentPolicy);
                     }
 
-                    return hydrated;
+                    return BindAcquiredPosters(hydrated, posterPolicy);
                 },
                 cancellationToken).ConfigureAwait(false);
         }
@@ -665,7 +691,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         var policy = GetConfig()?.SeerrSkipCertificateValidation;
         if (policy == lease.PosterPolicy && policy.HasValue)
         {
-            return response;
+            return BindAcquiredPosters(response, policy.Value);
         }
 
         if (policy is { } currentPolicy)
@@ -679,12 +705,31 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             item.PosterPath = null;
         }
 
+        detached.ActualPosterSkipCertificateValidation = null;
+
+        return detached;
+    }
+
+    private static DiscoveryResult BindAcquiredPosters(DiscoveryResult result, bool expectedPolicy)
+    {
+        if (result.ActualPosterSkipCertificateValidation == expectedPolicy || !result.Recommendations.Any(item => !string.IsNullOrEmpty(item.PosterPath)))
+        {
+            return result;
+        }
+
+        var detached = result.Clone();
+        foreach (var item in detached.Recommendations)
+        {
+            item.PosterPath = null;
+        }
+
+        detached.ActualPosterSkipCertificateValidation = null;
         return detached;
     }
 
     private async Task<bool> IsCurrentSourceAsync(Guid userId, PluginConfiguration originalConfig, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
     {
-        if (!IsLiveSourceConfiguration(userId, originalConfig, personal))
+        if (!IsLiveSourceConfiguration(originalConfig))
         {
             return false;
         }
@@ -694,14 +739,14 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return false;
         }
 
-        return IsLiveSourceConfiguration(userId, originalConfig, personal);
+        return IsLiveSourceConfiguration(originalConfig);
     }
 
-    private bool IsLiveSourceConfiguration(Guid userId, PluginConfiguration expected, bool personal)
+    private bool IsLiveSourceConfiguration(PluginConfiguration expected)
     {
         var current = GetConfig();
         return current is not null && ReferenceEquals(current, expected) && current.TraktSourcingEnabled
-            && _personalSources.IsAvailable(current) && (!personal || _personalSources.IsLinked(userId, current));
+            && _personalSources.IsAvailable(current);
     }
 
     // Single-flights the per-user trending scoring, mirroring the personal single-flight: publish/clear the slot
@@ -713,8 +758,10 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         var key = (User: userId, Pool: (object)pool);
         lock (_trendingFlightLock)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_inflightTrending.TryGetValue(key, out var existing) || existing.IsCompleted)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 scoring = StartTrendingScoring(userId, pool);
             }
             else
@@ -760,7 +807,6 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
-        var posterPolicy = config.SeerrSkipCertificateValidation;
         try
         {
             var scored = await _discoveryService.ScoreExternalCandidatesAsync(userId, pool, timeout.Token).ConfigureAwait(false);
@@ -776,6 +822,8 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             }
 
             // The scored ranking is cached per user and never served across users.
+            var posterPolicy = config.SeerrSkipCertificateValidation;
+            scored = BindAcquiredPosters(scored, posterPolicy);
             return _cache.TrySetTrending(userId, scored, pool, CacheTtl, posterPolicy) ? scored : null;
         }
         catch (Exception ex) when (!ex.IsFatal())
@@ -794,6 +842,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
     private async Task RefreshAllCoreAsync(IProgress<double>? progress, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var config = GetConfig();
         if (config is null || !config.TraktSourcingEnabled)
         {
@@ -814,6 +863,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // leave users worse off than before the task ran.
         if (config.RecommendationsTaskMode != TaskMode.DryRun)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _cache.RequestTrendingRefresh();
         }
 
@@ -892,6 +942,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         Task<IReadOnlyList<ExternalDiscoveryCandidate>> fetch;
         lock (_trendingFlightLock)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_cache.GetTrendingPool(CacheTtl) is { } cached)
             {
                 return cached;
@@ -909,6 +960,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
             if (_inflightTrendingPool is not { IsCompleted: false } active)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 fetch = FetchAndCacheTrendingPoolAsync(_cache.CaptureTrendingRevision());
                 _inflightTrendingPool = fetch;
                 _ = fetch.ContinueWith(
@@ -937,10 +989,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
     private async Task<IReadOnlyList<ExternalDiscoveryCandidate>> FetchAndCacheTrendingPoolAsync(long revision)
     {
+        var config = GetConfig();
         using var timeout = new CancellationTokenSource(PersonalFetchTimeout);
         try
         {
-            var candidates = await FetchTrendingAsync(timeout.Token).ConfigureAwait(false);
+            var candidates = await FetchTrendingAsync(revision, config, timeout.Token).ConfigureAwait(false);
             lock (_trendingFlightLock)
             {
                 // Publish under the same gate as the miss/flight decision. A
@@ -955,13 +1008,16 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
         catch (Exception exception) when (!exception.IsFatal())
         {
-            _cache.MarkTrendingFailed(null);
+            MarkTrendingBackoffIfCurrent(revision, config, retryAfter: null, empty: false);
             _pluginLog.LogWarning(LogSource, "Trending refresh unavailable; last-good pool retained.", exception, _logger);
             return [];
         }
     }
 
-    private async Task<List<ExternalDiscoveryCandidate>> FetchTrendingAsync(CancellationToken cancellationToken)
+    private void MarkTrendingBackoffIfCurrent(long revision, PluginConfiguration? config, TimeSpan? retryAfter, bool empty)
+        => _cache.TryMarkTrendingBackoff(revision, retryAfter, empty, () => config is not null && IsLiveSourceConfiguration(config));
+
+    private async Task<List<ExternalDiscoveryCandidate>> FetchTrendingAsync(long revision, PluginConfiguration? config, CancellationToken cancellationToken)
     {
         var all = new List<ExternalDiscoveryCandidate>();
 
@@ -974,7 +1030,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             var (movies, status, retryAfter, acquiredAtUtc) = await SendAndReadAsync<List<TraktTrendingItem>>(movieReq, "/movies/trending", hasBearer: false, userId: null, cancellationToken).ConfigureAwait(false);
             if (!IsSuccessful(status))
             {
-                _cache.MarkTrendingFailed(retryAfter);
+                MarkTrendingBackoffIfCurrent(revision, config, retryAfter, empty: false);
                 return [];
             }
 
@@ -988,7 +1044,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             var (shows, status, retryAfter, acquiredAtUtc) = await SendAndReadAsync<List<TraktTrendingItem>>(showReq, "/shows/trending", hasBearer: false, userId: null, cancellationToken).ConfigureAwait(false);
             if (!IsSuccessful(status))
             {
-                _cache.MarkTrendingFailed(retryAfter);
+                MarkTrendingBackoffIfCurrent(revision, config, retryAfter, empty: false);
                 return [];
             }
 
@@ -1007,7 +1063,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
         if (all.Count == 0)
         {
-            _cache.MarkTrendingEmpty();
+            MarkTrendingBackoffIfCurrent(revision, config, retryAfter: null, empty: true);
         }
 
         return all;

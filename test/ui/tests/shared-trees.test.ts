@@ -51,6 +51,30 @@ describe('aggregateDict', () => {
 });
 
 describe('buildPathTree and countTreeItems', () => {
+  test.each(['constructor', 'toString', '__proto__', 'ordinary'])('valid %s folders work at root and nested levels', name => {
+    const paths = [`/m/${name}/b.mkv`, `/m/${name}/a.mkv`, `/m/parent/${name}/c.mkv`, `/m/${name}/${name}/d.mkv`];
+    const tree = ui.buildPathTree(paths, ['/m']);
+    expect(Object.keys(tree.children)).toEqual([name, 'parent']);
+    expect(tree.children[name].items.map((item: any) => item.fullPath)).toEqual(paths.slice(0, 2));
+    expect(tree.children.parent.children[name].items[0].fullPath).toBe(paths[2]);
+    expect(tree.children[name].children[name].items[0].fullPath).toBe(paths[3]);
+    expect(ui.countTreeItems(tree)).toBe(4);
+    expect(ui.countTreeItems(tree.children[name])).toBe(3);
+    document.body.innerHTML = '<div id="valid-folders"></div>';
+    const host = document.getElementById('valid-folders')!;
+    host.innerHTML = ui.renderFileTree({ movies: paths, rootPaths: { movies: ['/m'] } }, 'Valid folders');
+    ui.bindFileTreeHandlers(host);
+    ui.runTreeAction(host, 'expand', host);
+    expect(host.querySelector('[data-tree-total="4"]')).not.toBeNull();
+    expect(host.querySelectorAll('.tree-leaf')).toHaveLength(4);
+    const orderedPaths = [name, 'parent'].sort((a, b) => a.localeCompare(b))
+      .flatMap(folder => folder === name ? [paths[3], paths[0], paths[1]] : [paths[2]]);
+    expect(Array.from(host.querySelectorAll('.tree-leaf')).map(leaf => leaf.getAttribute('title'))).toEqual(orderedPaths);
+    expect(Array.from(host.querySelectorAll('.tree-leaf-file-name')).map(leaf => leaf.textContent))
+      .toEqual(orderedPaths.map(path => path.split('/').at(-1)));
+    expect(host.textContent).toContain(name);
+  });
+
   test('nests by segments and counts recursively', () => {
     const tree = ui.buildPathTree(['/media/Movies/a.mkv', '/media/Movies/b.mkv', '/media/Music/s.mp3'], ['/media']);
     expect(Object.keys(tree.children).sort()).toEqual(['Movies', 'Music']);

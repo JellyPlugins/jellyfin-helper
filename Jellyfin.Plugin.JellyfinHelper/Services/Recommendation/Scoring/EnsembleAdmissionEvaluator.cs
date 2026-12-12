@@ -366,7 +366,8 @@ internal static class EnsembleAdmissionEvaluator
     internal static TrainingExample SelectObservationView(IEnumerable<TrainingExample> rows, DateTime referenceTime)
     {
         var ordered = rows.OrderByDescending(row => row.GeneratedAtUtc).ToArray();
-        var latestOutcome = ordered.FirstOrDefault(row => row.IsObserved) ?? ordered[0];
+        // An undated fitting opinion cannot borrow a retained outcome's date or choice proof.
+        var latestOutcome = ordered.FirstOrDefault(row => row.IsObserved && !row.HasUnknownOutcomeAge) ?? ordered[0];
         var effective = ordered.Where(row => row.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight).ToArray();
         var fallback = effective.FirstOrDefault() ?? ordered[0];
         // Fresh explicit negative outcomes supersede old positive comparisons. Otherwise

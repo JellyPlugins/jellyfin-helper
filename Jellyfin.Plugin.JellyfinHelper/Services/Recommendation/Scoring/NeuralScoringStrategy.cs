@@ -2123,9 +2123,8 @@ public sealed partial class NeuralScoringStrategy : IScoringStrategy, ITrainable
         if (new FileInfo(_weightsPath).Length > MaxWeightsFileSizeBytes)
         {
             _logger?.LogWarning(
-                "NeuralScoringStrategy: Weights file exceeds {LimitMB}MB ({Path}). Skipping load.",
-                MaxWeightsFileSizeBytes / (1024 * 1024),
-                _weightsPath);
+                "NeuralScoringStrategy: Weights file exceeds {LimitMB}MB. Skipping load.",
+                MaxWeightsFileSizeBytes / (1024 * 1024));
             return;
         }
 

@@ -206,6 +206,117 @@ public partial class SeerrIntegrationServiceTests : IDisposable
     private static string MakeTvDetails(string name) =>
         JsonSerializer.Serialize(new { title = (string?)null, name });
 
+    [Theory]
+    [InlineData(10001, 0, 1)]
+    [InlineData(10000, 1, 0)]
+    [InlineData(0, 0, 0)]
+    public async Task Cleanup_PaginationBudget_OnlyCompleteInventoryCanDelete(int total, int deleted, int failed)
+    {
+        var calls = new List<string>();
+        var remaining = total;
+        var handler = CreateCleanupPaginationHandler(calls, skip => MakeCleanupBudgetPage(skip, total), () => remaining--);
+        var service = CreateService(handler.Object, out _, out _);
+
+        var result = await service.CleanupExpiredRequestsAsync(BaseUrl, ApiKey, 30, false, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(Math.Min(total, 10000), result.TotalChecked);
+        Assert.Equal(total == 0 ? 0 : 1, result.ExpiredFound);
+        Assert.Equal(deleted, result.Deleted);
+        Assert.Equal(failed, result.Failed);
+        Assert.False(result.DryRun);
+        Assert.Equal(total - deleted, remaining);
+        Assert.Equal(total == 0 ? 1 : 200, calls.Count(call => call.StartsWith("GET /api/v1/request?", StringComparison.Ordinal)));
+        Assert.Equal(deleted, calls.Count(call => call.StartsWith("DELETE ", StringComparison.Ordinal)));
+        Assert.Equal(deleted, calls.Count(call => call.StartsWith("GET /api/v1/movie/", StringComparison.Ordinal)));
+        if (deleted > 0)
+        {
+            Assert.Contains("DELETE /api/v1/request/1", calls);
+        }
+    }
+
+    [Theory]
+    [InlineData("{\"pageInfo\":{\"results\":51},\"results\":[]}")]
+    [InlineData("{\"pageInfo\":{\"results\":51},\"results\":null}")]
+    [InlineData("{\"pageInfo\":{\"results\":51}}")]
+    [InlineData("{\"pageInfo\":{\"results\":0},\"results\":[]}")]
+    [InlineData("{\"results\":[]}")]
+    [InlineData("{\"pageInfo\":null,\"results\":[]}")]
+    [InlineData("null")]
+    public async Task Cleanup_LaterEmptyPageWithKnownRemaining_DefersAllDeletion(string laterPage)
+    {
+        var calls = new List<string>();
+        var remaining = 51;
+        var handler = CreateCleanupPaginationHandler(calls, skip => skip == 0 ? MakeCleanupBudgetPage(0, 51) : laterPage, () => remaining--);
+        var service = CreateService(handler.Object, out _, out _);
+
+        var result = await service.CleanupExpiredRequestsAsync(BaseUrl, ApiKey, 30, false, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(50, result.TotalChecked);
+        Assert.Equal(1, result.ExpiredFound);
+        Assert.Equal(0, result.Deleted);
+        Assert.True(result.Failed > 0);
+        Assert.False(result.DryRun);
+        Assert.Equal(51, remaining);
+        Assert.Equal(2, calls.Count);
+        Assert.All(calls, call => Assert.StartsWith("GET /api/v1/request?take=50&skip=", call));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cleanup_CancelledIncompletePagination_NeverDeletes(bool preCancelled)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var calls = new List<string>();
+        var handler = CreateCleanupPaginationHandler(calls, skip =>
+        {
+            if (skip == 50)
+            {
+                cancellation.Cancel();
+                cancellation.Token.ThrowIfCancellationRequested();
+            }
+
+            return MakeCleanupBudgetPage(skip, 51);
+        }, () => Assert.Fail("Incomplete pagination must never delete."));
+        var service = CreateService(handler.Object, out _, out _);
+        if (preCancelled)
+        {
+            await cancellation.CancelAsync();
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.CleanupExpiredRequestsAsync(BaseUrl, ApiKey, 30, false, cancellationToken: cancellation.Token));
+
+        Assert.Equal(preCancelled ? 0 : 2, calls.Count);
+        Assert.All(calls, call => Assert.StartsWith("GET /api/v1/request?take=50&skip=", call));
+    }
+
+    private Mock<HttpMessageHandler> CreateCleanupPaginationHandler(List<string> calls, Func<int, string> page, Action deleted)
+    {
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((request, _) =>
+            {
+                var uri = request.RequestUri!;
+                calls.Add(request.Method.Method + " " + uri.PathAndQuery);
+                if (request.Method == HttpMethod.Delete)
+                {
+                    deleted();
+                    return Task.FromResult(CreateResponse(HttpStatusCode.NoContent, string.Empty));
+                }
+
+                var body = uri.AbsolutePath == "/api/v1/request"
+                    ? page(int.Parse(SkipQueryRegex().Match(uri.Query).Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture))
+                    : MakeMovieDetails("Old pending fixture");
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, body));
+            });
+        return handler;
+    }
+
+    private static string MakeCleanupBudgetPage(int skip, int total)
+        => MakeRequestPage(Enumerable.Range(skip + 1, Math.Min(50, total - skip))
+            .Select(id => (id, id == 1 ? DateTimeOffset.UtcNow.AddDays(-400) : DateTimeOffset.UtcNow.AddDays(-1)))
+            .ToList(), total, (skip / 50) + 1, (total + 49) / 50);
+
     /// <inheritdoc />
     public void Dispose()
     {

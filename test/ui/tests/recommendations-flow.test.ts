@@ -138,6 +138,258 @@ describe('recommendations tab flow', () => {
 });
 
 describe('discovery request through the profile popup', () => {
+  test.each([false, true])('admin request cache belongs to authenticated A while selected display is B, profile=%s', async profile => {
+    const routes = { 'Discovery/Services/radarr': profile ? [{ id: 0, profiles: [{ id: 4, name: 'HD' }] }] : [], ...fullRoutes() };
+    routes['JellyfinHelper/Discovery'].push({ UserId: 'u2', Recommendations: [{ Title: 'Displayed B title', TmdbId: 5, MediaType: 'movie', Score: 0.8 }] });
+    const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="recsContent"></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const select = document.getElementById('recsUserSelect') as HTMLSelectElement;
+    select.value = '1';
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    await flush();
+    if (profile) (document.querySelector('.discovery-popup-user') as HTMLElement).click();
+    select.value = '0';
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested).toBe(true);
+    expect(routes['JellyfinHelper/Discovery'][1].Recommendations[0].AlreadyRequested).not.toBe(true);
+    expect(button.classList.contains('discovery-request-done')).toBe(false);
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    expect(document.querySelector('#discoveryGrid .discovery-request-btn')).toBeNull();
+  });
+
+  test('an earlier lookup feedback timer cannot repaint a newer in-flight operation', async () => {
+    const pending = deferredRouter(url => url.includes('Discovery/Services'));
+    document.body.innerHTML = '<div id="recsContent"></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    pending[0].reject(new Error('first lookup failed'));
+    await flush();
+    button.click();
+    expect(pending).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(button.disabled).toBe(true);
+    expect(button.querySelector('.spinner')).not.toBeNull();
+    pending[1].resolve([{ id: 0, profiles: [{ id: 4, name: 'HD' }] }]);
+    await flush();
+    expect(document.getElementById('seerrUserPopup')).not.toBeNull();
+  });
+
+  test.each([false, true])('hidden profile lookup settles its own button without popup or POST, failed=%s', async failed => {
+    const pending = deferredRouter(url => url.includes('Discovery/Services'));
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.hidden = true;
+    if (failed) pending[0].reject(new Error('lookup failed'));
+    else pending[0].resolve([]);
+    await flush();
+    expect(button.disabled).toBe(false);
+    expect(button.querySelector('.spinner')).toBeNull();
+    expect(document.getElementById('seerrUserPopup')).toBeNull();
+    root.hidden = false;
+    button.click();
+    expect(pending).toHaveLength(2);
+    pending[1].resolve([{ id: 0, profiles: [{ id: 4, name: 'HD' }] }]);
+    await flush();
+    expect(document.getElementById('seerrUserPopup')).not.toBeNull();
+  });
+
+  test.each([false, true])('hidden POST settles without stale presentation, success=%s', async success => {
+    const routes = fullRoutes();
+    routes['Discovery/Services/radarr'] = [];
+    const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    await flush();
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.hidden = true;
+    if (success) pending[0].resolve({ Success: true });
+    else pending[0].reject(new Error('POST failed'));
+    await flush();
+    expect(button.disabled).toBe(success);
+    expect(button.querySelector('.spinner')).toBeNull();
+    expect(button.classList.contains('discovery-request-done')).toBe(success);
+    expect(document.getElementById('seerrUserPopup')).toBeNull();
+    expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested === true).toBe(success);
+    root.hidden = false;
+    if (success) {
+      button.click();
+      await flush();
+      expect(pending).toHaveLength(1);
+      expect(document.getElementById('seerrUserPopup')).toBeNull();
+    }
+  });
+
+  test.each(['hidden', 'aria-hidden', 'display'])('owned accepted-card removal starts while collapsed before its timer, %s', async visibility => {
+    const pending = deferredRouter(url => url.includes('Discovery/Request'));
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = button.closest('.discovery-card')!;
+    button.click();
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(1000);
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    if (visibility === 'hidden') root.hidden = true;
+    else if (visibility === 'aria-hidden') root.setAttribute('aria-hidden', 'true');
+    else root.style.display = 'none';
+    await vi.advanceTimersByTimeAsync(4300);
+    expect(card.isConnected).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('0');
+    root.hidden = false;
+    root.removeAttribute('aria-hidden');
+    root.style.display = '';
+    expect(document.querySelector('.discovery-card')).toBeNull();
+    expect(pending).toHaveLength(1);
+  });
+
+  test.each(['account', 'token', 'operation', 'view'])('collapsed cleanup still rejects a changed %s', async change => {
+    const pending = deferredRouter(url => url.includes('Discovery/Request'));
+    const client = (globalThis as any).ApiClient;
+    client.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = button.closest('.discovery-card')!;
+    button.click();
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.hidden = true;
+    if (change === 'account') client.getCurrentUserId = () => 'u2';
+    else if (change === 'token') client.accessToken = () => 'new-token';
+    else if (change === 'operation') (button as any)._adminDiscoveryOperation = {};
+    else root.dispatchEvent(new Event('viewhide'));
+    await vi.advanceTimersByTimeAsync(5300);
+    expect(card.isConnected).toBe(true);
+    expect(card.classList.contains('discovery-card-removing')).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('1');
+  });
+
+  test('owned accepted-card fade finishes while hidden without leaving an invisible card or stale count', async () => {
+    const pending = deferredRouter(url => url.includes('Discovery/Request'));
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = button.closest('.discovery-card')!;
+    button.click();
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(card.classList.contains('discovery-card-removing')).toBe(true);
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.hidden = true;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(card.isConnected).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('0');
+    root.hidden = false;
+    expect(document.querySelector('.discovery-card-removing')).toBeNull();
+    expect(pending).toHaveLength(1);
+  });
+
+  test.each([false, true])('successful POST updates the originating cache after selected-user change, profile=%s', async profile => {
+    const routes = { 'Discovery/Services/radarr': profile ? [{ id: 0, profiles: [{ id: 4, name: 'HD' }] }] : [], ...fullRoutes() };
+    const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="recsContent"></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    await flush();
+    if (profile) (document.querySelector('.discovery-popup-user') as HTMLElement).click();
+    const select = document.getElementById('recsUserSelect') as HTMLSelectElement;
+    select.value = '1';
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    expect(button.classList.contains('discovery-request-done')).toBe(false);
+    expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested).toBe(true);
+    select.value = '0';
+    select.dispatchEvent(new Event('change'));
+    await flush();
+    expect(document.querySelector('#discoveryGrid .discovery-request-btn')).toBeNull();
+  });
+
+  test.each(['account', 'token', 'client', 'unchanged'])('POST completion follows the authenticated %s cache identity', async change => {
+    const routes = fullRoutes();
+    routes['Discovery/Services/radarr'] = [];
+    const pending = deferredRouter(url => url.includes('Discovery/Request'), routes);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="recsContent"></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    if (change === 'account') client.getCurrentUserId = () => 'different-account';
+    if (change === 'token') client.accessToken = () => 'different-token';
+    if (change === 'client') (globalThis as any).ApiClient = { ...client };
+    pending[0].resolve({ Success: true });
+    await flush();
+    expect(routes['JellyfinHelper/Discovery'][0].Recommendations[0].AlreadyRequested === true).toBe(change === 'unchanged');
+    expect(button.classList.contains('discovery-request-done')).toBe(change === 'unchanged');
+    expect(button.disabled).toBe(change === 'unchanged');
+  });
+
+  test.each(['lookup', 'post'])('old %s callback cannot reset a newer operation on the same button', async phase => {
+    const routes = fullRoutes();
+    routes['Discovery/Services/radarr'] = [];
+    const pending = deferredRouter(url => url.includes(phase === 'lookup' ? 'Discovery/Services' : 'Discovery/Request'), routes);
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    button.click();
+    await flush();
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.dispatchEvent(new Event('viewhide'));
+    root.dispatchEvent(new Event('viewshow'));
+    button.disabled = false;
+    ui.showSeerrUserPopup(5, 'movie', button);
+    await flush();
+    expect(pending).toHaveLength(2);
+    pending[0].reject(new Error('old operation'));
+    await flush();
+    expect(button.disabled).toBe(true);
+    expect(button.querySelector('.spinner')).not.toBeNull();
+    if (phase === 'lookup') pending[1].resolve([{ id: 0, profiles: [{ id: 4, name: 'HD' }] }]);
+    else pending[1].resolve({ Success: true });
+    await flush();
+    if (phase === 'lookup') expect(document.getElementById('seerrUserPopup')).not.toBeNull();
+    else expect(button.classList.contains('discovery-request-done')).toBe(true);
+  });
+
   // Specific Discovery sub-routes must precede the generic all-users Discovery
   // key: insertion-order substring routing would otherwise answer the service
   // lookup and the request POST with the user-discovery payload.
@@ -421,23 +673,27 @@ describe('discovery request through the profile popup', () => {
     expect(calls.filter((c) => c.url.includes('Discovery/Request'))).toHaveLength(1);
   });
 
-  test('a detached trigger keeps spinner state on lookup failure', async () => {
+  test('a detached trigger cleans up its failed lookup without submitting', async () => {
     const calls = ajaxRouter({}, ['Discovery/Services']);
     document.body.innerHTML = '';
     const btn = document.createElement('button');
     expect(() => ui.showSeerrUserPopup(9, 'movie', btn)).not.toThrow();
     await flush();
-    expect(btn.innerHTML).toContain('spinner');
+    expect(btn.querySelector('.spinner')).toBeNull();
+    expect(btn.disabled).toBe(false);
+    expect(document.querySelector('#seerrUserPopup')).toBeNull();
     expect(calls.some((c) => c.url.includes('Discovery/Request'))).toBe(false);
   });
 
-  test('a detached trigger is left untouched after a successful lookup', async () => {
-    ajaxRouter({ 'Discovery/Services/radarr': [{ id: 1, profiles: [{ id: 4, name: 'HD' }] }] });
+  test('a detached trigger cleans up its successful lookup without presenting or submitting', async () => {
+    const calls = ajaxRouter({ 'Discovery/Services/radarr': [{ id: 1, profiles: [{ id: 4, name: 'HD' }] }] });
     const btn = document.createElement('button');
     ui.showSeerrUserPopup(9, 'movie', btn);
     await flush();
     expect(document.querySelector('#seerrUserPopup')).toBeNull();
-    expect(btn.disabled).toBe(true);
+    expect(btn.disabled).toBe(false);
+    expect(btn.querySelector('.spinner')).toBeNull();
+    expect(calls.some(c => c.url.includes('Discovery/Request'))).toBe(false);
   });
 
   test('request handler ignores disabled and malformed buttons', () => {

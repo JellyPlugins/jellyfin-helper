@@ -70,6 +70,59 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExplicitFutureRatingCannotBorrowPlaybackFreshnessForTheActualPersonalSeedQuery(bool ratingOnlyCopy)
+    {
+        var captured = DateTime.UtcNow;
+        var profile = NewProfile();
+        var future = new WatchedItemInfo
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 90, Played = true, PlayCount = 100,
+            UserRating = 9, LastPlayedDate = captured.AddDays(1), Genres = ["Action"], Tags = ["pirate", "friendship"]
+        };
+        var past = new WatchedItemInfo
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 91, Played = true, PlayCount = 1,
+            LastPlayedDate = captured.AddDays(-1), Genres = ["Action"], Tags = ["pirate", "friendship"]
+        };
+        profile.WatchedItems.Add(future);
+        profile.WatchedItems.Add(past);
+        if (ratingOnlyCopy)
+        {
+            profile.WatchedItems.Add(new WatchedItemInfo
+            {
+                ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 90, UserRating = 9,
+                LastPlayedDate = captured, Genres = ["Action"], Tags = ["pirate", "friendship"]
+            });
+        }
+
+        _history.Setup(history => history.GetAllUserWatchProfiles()).Returns(Profiles(profile));
+        _history.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        _history.Setup(history => history.GetUserParentalPolicy(profile.UserId)).Returns((true, (int?)null));
+        _handler.ResponseOverride = (request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = path.EndsWith("/recommendations", StringComparison.Ordinal)
+                ? BuildDiscoverJson([28], Candidate(501, 8))
+                : "{\"results\":[],\"pageInfo\":{\"results\":0}}";
+            if (path.EndsWith("/501", StringComparison.Ordinal)) body = "{\"id\":501,\"voteAverage\":8,\"genres\":[{\"id\":28,\"name\":\"Action\"}]}";
+            return Task.FromResult(_handler.CreateResponse(HttpStatusCode.OK, body));
+        };
+        await _sut.GenerateDiscoveryRecommendationsAsync(TestContext.Current.CancellationToken);
+        var queries = _handler.Requests.Where(request => request.Path.Contains("/recommendations", StringComparison.Ordinal)).ToArray();
+        Assert.InRange(queries.Length, 1, 3);
+        Assert.Contains("/api/v1/movie/91/recommendations", queries[0].Path, StringComparison.Ordinal);
+        var result = Assert.Single(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(501, Assert.Single(result.Recommendations).TmdbId);
+        Assert.InRange(result.GeneratedAt, captured, DateTime.UtcNow);
+        Assert.Equal(captured.AddDays(1), future.LastPlayedDate);
+        Assert.Equal(100, future.PlayCount);
+        Assert.Equal(9, future.UserRating);
+        Assert.Equal(captured.AddDays(-1), past.LastPlayedDate);
+    }
+
+    [Theory]
     [InlineData(200, false)]
     [InlineData(404, false)]
     [InlineData(429, false)]

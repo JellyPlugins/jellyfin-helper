@@ -88,12 +88,23 @@ jobs:
       - name: Dump Jellyfin server log on failure
         if: failure()
         run: |
+          diagnostics=test/e2e/test-results/container-logs
+          mkdir -p "$diagnostics"
+          docker inspect -f '{{json .State}}' jfh-e2e-jellyfin > "$diagnostics/jellyfin-state.json" 2>&1 || true
           echo "::group::Jellyfin container log"
-          docker logs jfh-e2e-jellyfin 2>&1 | tail -300 || true
+          docker logs jfh-e2e-jellyfin 2>&1 | tail -300 | tee "$diagnostics/jellyfin.log" || true
           echo "::endgroup::"
           echo "::group::mock-arr log"
-          docker logs jfh-e2e-mock-arr 2>&1 | tail -100 || true
+          docker logs jfh-e2e-mock-arr 2>&1 | tail -100 | tee "$diagnostics/mock-arr.log" || true
           echo "::endgroup::"
           echo "::group::mock-seerr log"
-          docker logs jfh-e2e-mock-seerr 2>&1 | tail -100 || true
+          docker logs jfh-e2e-mock-seerr 2>&1 | tail -100 | tee "$diagnostics/mock-seerr.log" || true
           echo "::endgroup::"
+
+      - name: Upload container failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-container-diagnostics
+          path: test/e2e/test-results/container-logs/
+          if-no-files-found: error

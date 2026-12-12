@@ -449,6 +449,11 @@ public sealed class TitleMetadataCache
         }
 
         var key = Key(config, snapshot.TmdbId, snapshot.MediaType, requestedLanguage);
+        if (snapshot.ObservationScope is { } scope && scope != key.Split(':')[0])
+        {
+            return null;
+        }
+
         return StoreEntry(key, snapshot);
     }
 
@@ -949,7 +954,7 @@ public sealed class TitleMetadataCache
 
     private static string Key(PluginConfiguration config, int tmdbId, string mediaType, string? metadataLanguage)
     {
-        var context = string.Join('\n', config.SeerrUrl, config.SeerrApiKey, metadataLanguage);
+        var context = string.Join('\n', config.SeerrUrl, config.SeerrApiKey, metadataLanguage, config.SeerrSkipCertificateValidation.ToString());
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(context))) + ":" + mediaType + ":" + tmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 

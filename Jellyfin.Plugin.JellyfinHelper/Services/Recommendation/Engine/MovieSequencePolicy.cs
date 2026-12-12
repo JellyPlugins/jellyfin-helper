@@ -123,11 +123,11 @@ internal static class MovieSequencePolicy
         }
 
         var movies = eligible.Where(row => row.Item is Movie && MovieId(row.Item) > 0)
-            .GroupBy(row => MovieId(row.Item)).ToDictionary(group => group.Key, group => group.OrderByDescending(row => row.Score).ThenBy(row => DiversityReranker.StableTitleKey(row.Item, identity.Title?.Invoke(row.Item) ?? 0), StringComparer.Ordinal).ThenBy(row => row.Item.Id).First());
+            .GroupBy(row => MovieId(row.Item)).ToDictionary(group => group.Key, group => group.OrderByDescending(row => row.Score).ThenBy(row => identity.TitleKey?.Invoke(row.Item) ?? DiversityReranker.StableTitleKey(row.Item, identity.Title?.Invoke(row.Item) ?? 0), StringComparer.Ordinal).ThenBy(row => row.Item.Id).First());
         var result = new List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)>();
         var used = new HashSet<Guid>();
         var usedMovies = new HashSet<int>();
-        foreach (var original in selected.Concat(eligible.OrderByDescending(row => row.Score).ThenBy(row => DiversityReranker.StableTitleKey(row.Item, identity.Title?.Invoke(row.Item) ?? 0), StringComparer.Ordinal).ThenBy(row => row.Item.Id)))
+        foreach (var original in selected.Concat(eligible.OrderByDescending(row => row.Score).ThenBy(row => identity.TitleKey?.Invoke(row.Item) ?? DiversityReranker.StableTitleKey(row.Item, identity.Title?.Invoke(row.Item) ?? 0), StringComparer.Ordinal).ThenBy(row => row.Item.Id)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (result.Count >= count)
@@ -175,5 +175,5 @@ internal static class MovieSequencePolicy
     private static int MovieId(BaseItem item)
         => item is Movie && int.TryParse(item.ProviderIds.GetValueOrDefault("Tmdb"), out var id) && id > 0 ? id : 0;
 
-    internal sealed record SelectionIdentity(Func<BaseItem, int> Collection, Func<BaseItem, int>? Title = null);
+    internal sealed record SelectionIdentity(Func<BaseItem, int> Collection, Func<BaseItem, int>? Title = null, Func<BaseItem, string>? TitleKey = null);
 }

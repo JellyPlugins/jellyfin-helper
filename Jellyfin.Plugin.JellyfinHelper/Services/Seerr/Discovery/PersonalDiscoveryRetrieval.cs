@@ -71,17 +71,33 @@ internal static class PersonalDiscoveryRetrieval
 
     private static IEnumerable<(string Type, int Id, WatchedItemInfo[] Rows)> OrderedSeedTitles(UserWatchProfile profile, DateTime? referenceTimeUtc)
         => profile.WatchedItems.Where(row => row.HasMeaningfulInteraction())
-            .Where(row => !referenceTimeUtc.HasValue || !row.LastPlayedDate.HasValue || row.LastPlayedDate.Value <= referenceTimeUtc.Value || row.IsFavorite || row.UserRating is > 5)
+            .Where(row => !referenceTimeUtc.HasValue || !row.LastPlayedDate.HasValue || row.LastPlayedDate.Value <= referenceTimeUtc.Value || row.IsFavorite || HasPositiveRating(row))
             .Select(row => (Row: row, Type: MediaType(row), Id: HasSeriesParent(row) ? row.SeriesTmdbId : row.TmdbId))
             .Where(item => item.Type is not null && item.Id > 0)
             .GroupBy(item => (Type: item.Type!, item.Id))
-            .Where(group => group.Any(item => item.Row.IsFavorite || item.Row.UserRating is > 5
-                    || (item.Row.Played && (!referenceTimeUtc.HasValue || !item.Row.LastPlayedDate.HasValue || item.Row.LastPlayedDate <= referenceTimeUtc)))
-                && group.Where(item => item.Row.UserRating is > 0 && double.IsFinite(item.Row.UserRating.Value))
-                    .Select(item => item.Row.UserRating!.Value).DefaultIfEmpty(10).Average() > 5)
-            .Select(group => new { group.Key, Rows = group.Select(item => item.Row).ToArray(), Favorite = group.Any(item => item.Row.IsFavorite), LastPlay = group.Max(item => !referenceTimeUtc.HasValue || item.Row.LastPlayedDate <= referenceTimeUtc ? item.Row.LastPlayedDate : null) })
-            .OrderByDescending(title => title.Favorite).ThenByDescending(title => title.LastPlay).ThenBy(title => title.Key.Type, StringComparer.Ordinal).ThenBy(title => title.Key.Id)
+            .Select(group => new
+            {
+                group.Key,
+                Rows = group.Select(item => item.Row).ToArray(),
+                Favorite = group.Any(item => item.Row.IsFavorite),
+                Playback = PlaybackEvidence(group.Select(item => item.Row), referenceTimeUtc)
+            })
+            .Where(title => HasPositiveSeedEvidence(title.Rows, title.Playback.Count)
+                && title.Rows.Where(row => row.UserRating is > 0 && double.IsFinite(row.UserRating.Value))
+                    .Select(row => row.UserRating!.Value).DefaultIfEmpty(10).Average() > 5)
+            .OrderByDescending(title => title.Favorite).ThenByDescending(title => title.Playback.LastPlay).ThenBy(title => title.Key.Type, StringComparer.Ordinal).ThenBy(title => title.Key.Id)
             .Select(title => (title.Key.Type, title.Key.Id, title.Rows));
+
+    private static (int Count, DateTime? LastPlay) PlaybackEvidence(IEnumerable<WatchedItemInfo> rows, DateTime? referenceTimeUtc)
+    {
+        // Explicit preferences remain useful without making their dates or copies evidence of playback.
+        var eligible = rows.Where(row => row.HasPlaybackActivity()
+            && (!referenceTimeUtc.HasValue || (row.LastPlayedDate is { } date && date <= referenceTimeUtc.Value))).ToArray();
+        return (eligible.Count(row => row.Played), eligible.Max(row => row.LastPlayedDate));
+    }
+
+    private static bool HasPositiveSeedEvidence(WatchedItemInfo[] rows, int playbackCount)
+        => playbackCount > 0 || rows.Any(row => row.IsFavorite || HasPositiveRating(row) || (row.Played && !row.LastPlayedDate.HasValue));
 
     private static bool HasIndependentTheme(UserWatchProfile profile, WatchedItemInfo[] rows, ContentFitProfile.SourceCache sourceCache, DateTime? referenceTimeUtc)
     {
@@ -101,6 +117,8 @@ internal static class PersonalDiscoveryRetrieval
     }
 
     private static bool HasSeriesParent(WatchedItemInfo row) => row.SeriesId is { } parent && parent != Guid.Empty;
+
+    private static bool HasPositiveRating(WatchedItemInfo row) => row.UserRating is > 5 && double.IsFinite(row.UserRating.Value);
 
     private static string? MediaType(WatchedItemInfo row)
     {

@@ -93,5 +93,14 @@ internal sealed class ModelTrainingAssessment
     {
         /// <summary>Gets the revision-zero Learned starting coordinates, separate from acceptance reservation digests.</summary>
         public string? LearnedSeedDigest { get; init; }
+
+        /// <summary>Gets the optimizer-input proof version; absent legacy proofs cannot establish unchanged fitting.</summary>
+        public int OptimizerInputVersion { get; init; }
+
+        /// <summary>Gets the exact absolute effective fitting weights used by the optimizer, without mass normalization.</summary>
+        public string? EffectiveFittingWeightDigest { get; init; }
+
+        /// <summary>Gets the requested Neural fitting mode; absent legacy mode remains unknown.</summary>
+        public bool? TrainNeural { get; init; }
     }
 }

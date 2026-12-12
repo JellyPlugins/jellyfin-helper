@@ -16,6 +16,7 @@ describe('UI prepared source cache', () => {
   let file: string;
   const source = "(function () {\nvar count = 0;\nfunction bump() { return ++count; }\nfunction schedule() { setTimeout(bump, 10); }\nfunction current() { return count; }\nbootstrap();\n})();";
   const drops: Array<[RegExp, string]> = [[/^bootstrap\(\);$/m, 'bootstrap']];
+  const instrumented = process.env.JFH_UI_NO_COVERAGE !== '1';
 
   beforeEach(() => {
     directory = '';
@@ -57,7 +58,7 @@ describe('UI prepared source cache', () => {
     expect(prepareUiTestSource(file)).not.toBe(first);
     writeFileSync(file, source);
     expect(prepareUiTestSource(file)).toBe(first);
-    expect(spy).toHaveBeenCalledTimes(3);
+    expect(spy).toHaveBeenCalledTimes(instrumented ? 3 : 0);
   });
 
   test('guard labels and wrapped versus unwrapped shapes never reuse incompatible transforms', () => {
@@ -69,7 +70,7 @@ describe('UI prepared source cache', () => {
     const wrapped = prepareUiTestSource(file);
     expect(wrapped).not.toBe(normal);
     expect(prepareUnwrappedUiTestSource(file, drops)).toBe(normal);
-    expect(spy).toHaveBeenCalledTimes(4);
+    expect(spy).toHaveBeenCalledTimes(instrumented ? 4 : 0);
   });
 
   test.each(['open', 'close', 'drop'])('cached unwrapped preparation still validates the %s anchor', (anchor) => {
@@ -85,7 +86,7 @@ describe('UI prepared source cache', () => {
     const spy = transforms();
     const changed = prepareUnwrappedUiTestSource(file, [...drops, [/function schedule\(\) \{[^\n]+\}/, 'schedule']]);
     expect(changed).not.toBe(first);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(instrumented ? 1 : 0);
   });
 
   test('raw source changes invalidate even when dropped text produces the same transformed source', () => {
@@ -94,14 +95,14 @@ describe('UI prepared source cache', () => {
     const spy = transforms();
     writeFileSync(file, source.replace('bootstrap();', 'bootstrap(1);'));
     expect(prepareUnwrappedUiTestSource(file, flexibleDrops)).toBe(first);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(instrumented ? 1 : 0);
   });
 
   test('equivalent transformed text still invalidates when the unwrap anchor shape changes', () => {
     const first = prepareUnwrappedUiTestSource(file, drops);
     const spy = transforms();
     expect(prepareUnwrappedUiTestSource(file, [[/^bootstrap\(\);$/gm, 'bootstrap']])).toBe(first);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(instrumented ? 1 : 0);
   });
 
   test('cached source creates fresh functions, closure state and timers while coverage keeps accruing', () => {
@@ -112,17 +113,20 @@ describe('UI prepared source cache', () => {
     expect(first).not.toBe(second);
     expect(first.bump).not.toBe(second.bump);
     const coverage = (globalThis as any).__coverage__;
-    const key = Object.keys(coverage).find(key => key.endsWith('/' + directory.split(/[\\/]/).pop() + '/fixture.js'))!;
-    const hits = () => Object.values(coverage[key].s).reduce((sum: number, count: any) => sum + count, 0);
+    const key = Object.keys(coverage ?? {}).find(key => key.endsWith('/' + directory.split(/[\\/]/).pop() + '/fixture.js'));
+    expect(key !== undefined).toBe(instrumented);
+    const hits = () => key ? Object.values(coverage[key].s).reduce((sum: number, count: any) => sum + count, 0) : 0;
     const before = hits();
     first.schedule();
     vi.advanceTimersByTime(10);
     expect(first.current()).toBe(1);
     expect(second.current()).toBe(0);
     const afterFirst = hits();
-    expect(afterFirst).toBeGreaterThan(before);
+    if (instrumented) expect(afterFirst).toBeGreaterThan(before);
+    else expect(afterFirst).toBe(0);
     expect(second.bump()).toBe(1);
-    expect(hits()).toBeGreaterThan(afterFirst);
+    if (instrumented) expect(hits()).toBeGreaterThan(afterFirst);
+    else expect(hits()).toBe(0);
   });
 
   test('real config and Discovery bridges stay fresh after preparation is warm', () => {
@@ -682,7 +686,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect((gridHost.querySelector('.jfh-discovery-card') as any)._jfhDeliveryId).toBe(SECOND);
   });
 
-  test('immediate reconciliation transfers focus without invoking an earlier view refill', async () => {
+  test('immediate reconciliation transfers focus while the current view owns the refill', async () => {
     render(FIRST, [1, 4]);
     const client = (globalThis as any).ApiClient;
     const ajax = client.ajax;
@@ -695,11 +699,14 @@ describe('Discovery delivery-bound impressions', () => {
     ui.executeDismiss(1, 'movie', card.querySelector('[data-jfh-action="dismiss"]'));
     window.location.hash = '#/home?tab=3';
     ui.syncDiscoveryLifecycle();
+    await flush();
+    const sourceGetsBeforeCompletion = calls.filter(call => call.method === 'GET' && call.url === '/JellyfinHelper/Discovery/My').length;
     (card.querySelector('[data-jfh-action="poster"]') as HTMLButtonElement).focus();
     resolve({ Success: true });
     await flush();
     expect(card.isConnected).toBe(false);
     expect(host.querySelector('.jfh-discovery-card[data-tmdb="4"]')!.contains(document.activeElement)).toBe(true);
+    expect(calls.filter(call => call.method === 'GET' && call.url === '/JellyfinHelper/Discovery/My')).toHaveLength(sourceGetsBeforeCompletion + 1);
   });
 
   test.each(['trakt', 'trending'])('older %s responses cannot replace a newer source cache or delivery', async source => {
@@ -991,7 +998,8 @@ describe('Discovery delivery-bound impressions', () => {
     const ajax = client.ajax;
     client.ajax = (options: any) => {
       const response = ajax(options);
-      return options.type === 'POST' ? new Promise(done => { resolve = done; }) : response;
+      if (options.type === 'POST') return new Promise(done => { resolve = done; });
+      return options.url === '/JellyfinHelper/Discovery/My' ? Promise.resolve(data) : response;
     };
     const card = gridHost.querySelector('[data-tmdb="1"]')!;
     const button = card.querySelector(`[data-jfh-action="${action}"]`)!;
@@ -1007,7 +1015,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
     await vi.advanceTimersByTimeAsync(5300);
     expect(calls.filter(call => call.method === 'POST' && !call.url.endsWith('/Impressions'))).toHaveLength(1);
-    expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
+    expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets + 1);
   });
 
   test.each(['request', 'dismiss'])('a successful %s from a replaced Home panel reconciles only the current matching key', async action => {
@@ -1037,10 +1045,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(current.querySelector('[data-tmdb="1"]')).not.toBeNull();
     resolve({ Success: true });
     await flush();
-    if (action === 'request') {
-      expect((current.querySelector('[data-tmdb="1"] [data-jfh-action="request"]') as HTMLButtonElement).disabled).toBe(true);
-      expect((current.querySelector('[data-tmdb="1"]') as any)._jfhConsumeTimer).toBeFalsy();
-    } else expect(current.querySelector('.jfh-discovery-card[data-tmdb="1"]')).toBeNull();
+    expect(current.querySelector('.jfh-discovery-card[data-tmdb="1"]')).toBeNull();
     expect(current.querySelector('[data-tmdb="4"]')).not.toBeNull();
     await vi.advanceTimersByTimeAsync(5300);
     expect(calls.filter(call => call.method === 'POST' && !call.url.endsWith('/Impressions'))).toHaveLength(1);
@@ -1403,6 +1408,112 @@ describe('Discovery delivery-bound impressions', () => {
     await flush();
     expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
     expect((gridHost as any)._jfhDiscoverySource).toBe(source);
+  });
+
+  test.each(['own', 'trakt', 'trending'].flatMap(source => ['request', 'dismiss'].flatMap(action => ['home', 'leave-return'].map(navigation => [source, action, navigation]))))(
+    'a late accepted %s %s owns its refill after %s navigation', async (source, action, navigation) => {
+      const gridHost = await mountTabs(true);
+      ui.syncDiscoveryLifecycle();
+      await flush();
+      if (source !== 'own') switchTab(source);
+      await flush();
+      const client = (globalThis as any).ApiClient;
+      const ajax = client.ajax;
+      let accept!: (result: unknown) => void;
+      client.ajax = (options: any) => {
+        const result = ajax(options);
+        return options.type === 'POST' ? new Promise(resolve => { accept = resolve; }) : result;
+      };
+      const endpoint = '/JellyfinHelper/Discovery/My' + (source === 'own' ? '' : '/Trakt' + (source === 'trending' ? '/Trending' : ''));
+      const pending = deferGets(endpoint);
+      const card = gridHost.querySelector('.jfh-discovery-card')!;
+      const id = Number((card as HTMLElement).dataset.tmdb);
+      const button = card.querySelector(`[data-jfh-action="${action}"]`)!;
+      if (action === 'request') ui.submitRequest(id, 'movie', null, null, null, button);
+      else ui.executeDismiss(id, 'movie', button);
+      await flush();
+      expect(calls.filter(call => call.method === 'POST')).toHaveLength(1);
+      window.location.hash = navigation === 'home' ? '#/home?tab=3' : '#/details?id=1';
+      ui.syncDiscoveryLifecycle();
+      accept({ Success: true });
+      await flush();
+      if (navigation === 'leave-return') {
+        expect(pending).toHaveLength(0);
+        window.location.hash = '#/home';
+        ui.syncDiscoveryLifecycle();
+        await flush();
+      }
+      expect(card.isConnected).toBe(false);
+      expect(pending).toHaveLength(1);
+      const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9, Title: 'Owned refill' }] };
+      pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+      await flush();
+      await vi.advanceTimersByTimeAsync(5300);
+      expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+      expect((gridHost as any)._jfhDiscoverySource).toBe(source);
+      expect(pending).toHaveLength(1);
+      expect(calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    },
+  );
+
+  test('accepted late request refills only the Discovery host and never turns its toast into a grid', async () => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let accept!: (result: unknown) => void;
+    client.ajax = (options: any) => {
+      const result = ajax(options);
+      return options.type === 'POST' ? new Promise(resolve => { accept = resolve; }) : result;
+    };
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    const card = gridHost.querySelector('.jfh-discovery-card')!;
+    ui.submitRequest(Number((card as HTMLElement).dataset.tmdb), 'movie', null, null, null, card.querySelector('[data-jfh-action="request"]'));
+    await flush();
+    window.location.hash = '#/home?tab=3';
+    ui.syncDiscoveryLifecycle();
+    accept({ Success: true, AlreadyRequested: true });
+    await flush();
+    const toast = document.querySelector('.jfh-discovery-toast')!;
+    expect(toast).not.toBeNull();
+    const message = toast.textContent;
+    expect(pending).toHaveLength(1);
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9, Title: 'Discovery-only refill' }] };
+    pending[0].resolve(data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect(toast.isConnected).toBe(true);
+    expect(document.querySelector('.jfh-discovery-toast')).toBe(toast);
+    expect(toast.parentElement!.querySelector('.jfh-discovery-grid, .jfh-discovery-card')).toBeNull();
+    expect(toast.textContent).toBe(message);
+    expect(toast.querySelector('.jfh-discovery-grid, .jfh-discovery-card')).toBeNull();
+    expect(calls.filter(call => call.method === 'POST')).toHaveLength(1);
+  });
+
+  test.each(['source', 'account', 'token', 'client'])('late action refill cannot transfer across a changed %s', async boundary => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let accept!: (result: unknown) => void;
+    client.ajax = (options: any) => {
+      const result = ajax(options);
+      return options.type === 'POST' ? new Promise(resolve => { accept = resolve; }) : result;
+    };
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    const card = gridHost.querySelector('.jfh-discovery-card')!;
+    ui.executeDismiss(Number((card as HTMLElement).dataset.tmdb), 'movie', card.querySelector('[data-jfh-action="dismiss"]'));
+    await flush();
+    if (boundary === 'source') { switchTab('trakt'); await flush(); }
+    if (boundary === 'account') client.getCurrentUserId = () => 'different-account';
+    if (boundary === 'token') client.accessToken = () => 'different-token';
+    if (boundary === 'client') (globalThis as any).ApiClient = { ...client };
+    accept({ Success: true });
+    await flush();
+    expect(pending.filter(request => request.url === '/JellyfinHelper/Discovery/My')).toHaveLength(0);
+    expect((gridHost as any)._jfhDiscoverySource).toBe(boundary === 'source' ? 'trakt' : 'own');
   });
 
   test.each(['own', 'trakt', 'trending'].flatMap(source => ['request', 'dismiss'].map(action => [source, action])))('a surviving %s panel takes over %s refill before delayed removal completes', async (source, action) => {

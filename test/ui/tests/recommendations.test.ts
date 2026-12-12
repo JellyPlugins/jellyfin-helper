@@ -856,6 +856,32 @@ describe('discovery card removal animation', () => {
     expect(document.querySelectorAll('.discovery-request-btn')).toHaveLength(0);
   });
 
+  test('standalone removal leaves unrelated grid cards and counters intact', async () => {
+    document.body.innerHTML = '<div class="discovery-card"><button class="discovery-request-btn">R</button></div>'
+      + '<div class="discovery-grid"><div class="discovery-card">Unrelated</div></div>'
+      + '<span id="discoveryCount">1</span>';
+    const btn = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    ui.handleDiscoveryRequestResponse({ Success: true }, btn, 5, 'movie');
+    await vi.advanceTimersByTimeAsync(5300);
+    expect(btn.isConnected).toBe(false);
+    expect(document.querySelector('.discovery-grid')!.textContent).toBe('Unrelated');
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('1');
+  });
+
+  test('a standalone card moved into a grid during its fade is not removed', async () => {
+    document.body.innerHTML = '<div class="discovery-card"><button class="discovery-request-btn">R</button></div>'
+      + '<div class="discovery-grid"></div><span id="discoveryCount">1</span>';
+    const btn = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = btn.closest('.discovery-card')!;
+    ui.handleDiscoveryRequestResponse({ Success: true }, btn, 5, 'movie');
+    await vi.advanceTimersByTimeAsync(5000);
+    document.querySelector('.discovery-grid')!.appendChild(card);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(btn.isConnected).toBe(true);
+    expect(card.classList.contains('discovery-card-removing')).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('1');
+  });
+
   test('success without a card only marks the button', async () => {
     document.body.innerHTML = '<button id="solo">R</button>';
     const btn = document.getElementById('solo') as HTMLButtonElement;

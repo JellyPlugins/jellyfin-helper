@@ -1607,7 +1607,7 @@ while the editor closes, including after Escape.
 - `ProviderPersonIdentity.cs`
 - `ContentScoring.cs`
 - `DiversityReranker.cs`
-- `RecommendationEngine.cs` - Public orchestrator implementing the stable recommendation interfaces; its concrete type, logger and interface contracts are covered by `Services/Recommendation/Engine/EngineInstanceTests.cs` alongside the existing engine pipeline tests. The concrete type and its generic logger category replace `Engine`; external direct consumers must update.
+- `RecommendationEngine.cs` - Public orchestrator implementing the stable recommendation interfaces; its concrete type, logger and interface contracts are covered by `Services/Recommendation/Engine/EngineInstanceTests.cs` alongside the existing engine pipeline tests. The concrete type and its generic logger category replace `Engine`; external direct consumers must update. Its single public constructor now accepts named, fully typed library (history/manager/relationships/metadata), scoring (strategy/selector/registry) and feedback (configuration/store) tuple groups plus the direct plugin log and `ILogger<RecommendationEngine>`; this authorized concrete-constructor ABI change leaves namespaces, interfaces and HTTP contracts unchanged.
 - `EngineConstants.cs`
 - `PreferenceBuilder.cs`
 - `ReasonResolver.cs`

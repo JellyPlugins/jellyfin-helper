@@ -157,7 +157,17 @@ public sealed class ContentFitProfileTests
             return features;
         }
 
-        Assert.Equal(Score(_ => null).ToVector(), Score(_ => ["preschool", "children's television"]).ToVector());
+        var unavailable = Score(_ => null);
+        var matching = Score(_ => ["courtroom", "justice"]);
+        Assert.Null(unavailable.ContentFitSupport);
+        Assert.Null(matching.ContentFitSupport);
+        Assert.Equal(unavailable.ToVector(), matching.ToVector());
+        Assert.Equal(unavailable.ToVector(), Score(_ => ["preschool", "children's television"]).ToVector());
+        var captured = new CandidateFeatures { GenreSimilarity = 1 };
+        ContentFitProfile.Create(profile, metadataCutoff: clock, referenceTimeUtc: clock,
+            recordedTags: new Dictionary<Guid, (DateTime, IReadOnlyList<string>)> { [row.ItemId] = (clock.AddDays(-2), ["courtroom", "justice"]) })
+            .Apply(captured, ["Drama"], ["courtroom", "justice"], null, new Dictionary<string, double> { ["Drama"] = 1 });
+        Assert.Equal(Math.Pow(0.5, 1.0 / EngineConstants.GenreDecayHalfLifeDays), captured.ContentFitSupport);
     }
 
     [Theory]

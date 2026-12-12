@@ -22,6 +22,209 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.WatchHist
 
 public sealed class WatchHistoryServiceTests
 {
+    [Fact]
+    public void PublishedNativeWatermarkRequiresDurableOriginalAndNeverBorrowsFutureState()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "review89-native-watermark-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Join(directory, "completions.json");
+        var user = CreateTestUser("native snapshot owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        try
+        {
+            using var service = NativeService(new Mock<ISessionManager>(), path);
+            service.CompletionClock = clock;
+            IWatchHistoryService source = service;
+            Assert.Null(source.GetPublishedCompletionBaseline(user.Id, clock.Now));
+            var baseline = service.CaptureCompletionBaseline(user.Id)!.Value;
+            service.WriteCompletions = (_, _) => throw new IOException("snapshot reads must not persist");
+            Assert.Equal(baseline, source.GetPublishedCompletionBaseline(user.Id, clock.Now));
+            Assert.Null(source.GetPublishedCompletionBaseline(user.Id, clock.Now.AddSeconds(-1)));
+            Assert.Null(source.GetPublishedCompletionBaseline(user.Id, clock.Now.AddSeconds(1)));
+            Assert.Null(source.GetPublishedCompletionBaseline(Guid.Empty, clock.Now));
+            Assert.Null(source.GetPublishedCompletionBaseline(user.Id, DateTime.SpecifyKind(clock.Now, DateTimeKind.Unspecified)));
+            var originalAt = clock.Now;
+            service.WriteCompletions = (target, text) =>
+            {
+                clock.Now = clock.Now.AddSeconds(1);
+                Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+            };
+            Assert.NotNull(service.CaptureCompletionBaseline(user.Id));
+            Assert.Null(source.GetPublishedCompletionBaseline(user.Id, originalAt));
+            Assert.Equal(baseline, source.GetPublishedCompletionBaseline(user.Id, clock.Now));
+            clock.Now = originalAt.AddSeconds(-1);
+            Assert.Null(source.GetPublishedCompletionBaseline(user.Id, clock.Now));
+            service.Dispose();
+            Assert.Null(source.GetPublishedCompletionBaseline(user.Id, clock.Now.AddSeconds(1)));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task IdentityConfirmationDoesNotWaitForNativePublicationIoOrUpgradeUnknownOriginalProof()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "review89-native-watermark-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Join(directory, "completions.json");
+        var user = CreateTestUser("native snapshot owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        using var service = NativeService(new Mock<ISessionManager>(), path);
+        service.CompletionClock = clock;
+        service.CaptureCompletionBaseline(user.Id);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        service.WriteCompletions = (target, text) =>
+        {
+            entered.TrySetResult();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+        };
+        using var store = new Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.DiscoveryFeedbackStore(_mockPluginLog.Object,
+            Mock.Of<ILogger<Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery.DiscoveryFeedbackStore>>(), Path.Join(directory, "feedback")) { CompletionHistory = service, ReceiptTimeProvider = clock };
+        var publication = Task.Run(() => service.CaptureCompletionBaseline(user.Id), TestContext.Current.CancellationToken);
+        Task<bool>? confirmation = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            confirmation = Task.Run(() => store.RecordRequestedAsync(user.Id, 700, "movie", TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+            Assert.True(await confirmation.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.Null(((IWatchHistoryService)service).GetPublishedCompletionBaseline(user.Id, clock.Now));
+            Assert.Contains((700, "movie"), store.GetRequestedItems(user.Id));
+            release.Set();
+            Assert.NotNull(await publication.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.NotNull(((IWatchHistoryService)service).GetPublishedCompletionBaseline(user.Id, clock.Now));
+            Assert.Null(Assert.Single(store.LoadForUser(user.Id)!.Entries).RequestCompletionBaseline);
+            clock.Now = clock.Now.AddSeconds(1);
+            Assert.True(await store.RecordRequestedAsync(user.Id, 700, "movie", TestContext.Current.CancellationToken));
+            Assert.Null(Assert.Single(store.LoadForUser(user.Id)!.Entries).RequestCompletionBaseline);
+        }
+        finally
+        {
+            release.Set();
+            await publication.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (confirmation is not null) await confirmation.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            store.Dispose();
+            service.Dispose();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PublishedNativeWatermarkDoesNotReadUnknownColdJournals(bool unavailable)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "review89-native-watermark-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Join(directory, "completions.json");
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(path, "{");
+        FileStream? locked = unavailable ? new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null;
+        try
+        {
+            using var service = NativeService(new Mock<ISessionManager>(), path);
+            service.WriteCompletions = (_, _) => throw new IOException("unknown snapshot must not persist");
+            Assert.Null(((IWatchHistoryService)service).GetPublishedCompletionBaseline(Guid.NewGuid(), DateTime.UtcNow));
+        }
+        finally
+        {
+            locked?.Dispose();
+            Assert.Equal("{", File.ReadAllText(path));
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ColdAbsentNativeJournalAdoptsRestoredOriginalBeforePublication(bool missingParent, bool readEpochBeforeRestore)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "review86-native-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Join(directory, "completions.json");
+        var parked = directory + "-parked";
+        var user = CreateTestUser("restored owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = 100 };
+        var clock = new NativeCompletionClock { Now = DateTime.UtcNow.AddHours(-2) };
+        try
+        {
+            var sessions = new Mock<ISessionManager>();
+            using var original = NativeService(sessions, path);
+            original.CompletionClock = clock;
+            var baseline = original.CaptureCompletionBaseline(user.Id)!.Value;
+            Stop(sessions, new PlaybackStopEventArgs { Item = item, Users = [user], PlayedToCompletion = true, PlaybackPositionTicks = 95 });
+            var contents = File.ReadAllText(path);
+            if (missingParent) Directory.Move(directory, parked);
+            else File.Move(path, path + ".parked");
+            using var cold = new WatchHistoryService(_mockLibraryManager.Object, _mockConfigService.Object, _mockUserManager.Object, _mockUserDataManager.Object,
+                _mockPluginLog.Object, _mockLogger.Object, completionContext: (null, new Mock<ISessionManager>().Object, path)) { CompletionClock = clock };
+            if (readEpochBeforeRestore) _ = cold.GetCompletionSourceEpoch();
+            if (missingParent) Directory.Move(parked, directory);
+            else File.Move(path + ".parked", path);
+            Assert.Equal((baseline.Epoch, 1L), cold.CaptureCompletionBaseline(user.Id));
+            Assert.Equal(clock.Now, NativeRow(cold, user, item).ConfirmedCompletedAtUtc);
+            Assert.Equal(contents, File.ReadAllText(path));
+        }
+        finally
+        {
+            if (Directory.Exists(parked)) Directory.Move(parked, directory);
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public void ColdAbsentNativeJournalPreservesMalformedReturnedBytes()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "review86-native-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Join(directory, "completions.json");
+        var user = CreateTestUser("restored owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        try
+        {
+            using var cold = NativeService(new Mock<ISessionManager>(), path);
+            File.WriteAllText(path, "{");
+            Assert.Null(cold.CaptureCompletionBaseline(user.Id));
+            Assert.Equal("{", File.ReadAllText(path));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public void ColdAbsentNativeJournalRetriesUnavailableReturnedOriginalWithoutOverwritingIt()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "review86-native-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Join(directory, "completions.json");
+        var user = CreateTestUser("restored owner");
+        _mockUserManager.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+        try
+        {
+            using var original = NativeService(new Mock<ISessionManager>(), path);
+            var baseline = original.CaptureCompletionBaseline(user.Id)!.Value;
+            var contents = File.ReadAllText(path);
+            File.Move(path, path + ".parked");
+            using var cold = NativeService(new Mock<ISessionManager>(), path);
+            File.Move(path + ".parked", path);
+            using (var locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Null(cold.CaptureCompletionBaseline(user.Id));
+            }
+
+            Assert.Equal(contents, File.ReadAllText(path));
+            Assert.Equal(baseline, cold.CaptureCompletionBaseline(user.Id));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
     [Theory]
     [InlineData(false, 95L, 100L)]
     [InlineData(true, null, 100L)]

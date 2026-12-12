@@ -225,7 +225,9 @@ public sealed class DiscoveryCacheServiceTests : IDisposable
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _sut.SaveAsync([], cancellation.Token));
-        File.WriteAllText(_cacheFilePath, "file instead of directory");
+        // Argument validation and cancelled writes do not create the fixture's parent directory.
+        Directory.CreateDirectory(Assert.IsType<string>(Path.GetDirectoryName(_cacheFilePath)));
+        await File.WriteAllTextAsync(_cacheFilePath, "file instead of directory", TestContext.Current.CancellationToken);
         using var blocked = new DiscoveryCacheService(new Mock<IPluginLogService>().Object, new Mock<ILogger<DiscoveryCacheService>>().Object, Path.Join(_cacheFilePath, "results.json"));
         Assert.False(await blocked.SaveAsync([], TestContext.Current.CancellationToken));
     }

@@ -20,6 +20,7 @@ public sealed partial class EnsembleScoringStrategy
     private const int MaximumReservedOperatingInputs = 256;
     private const double ProvisionalRefreshLossTolerance = 1e-12;
     internal const int CurrentProvisionalOperatingPolicyVersion = 3;
+    internal const int CurrentOperatingOptimizerInputVersion = 1;
     private static readonly JsonSerializerOptions AssessmentJsonOptions = new() { NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals };
     private readonly HashSet<Guid> _spentAcceptanceObservations = [];
     private readonly HashSet<string> _reservedOperatingInputs = new(StringComparer.Ordinal);
@@ -62,6 +63,9 @@ public sealed partial class EnsembleScoringStrategy
 
     /// <summary>Gets the assessment writer for deterministic pre/post-publication storage faults.</summary>
     internal Action<string, string> AssessmentWriter { get; init; } = (path, json) => AtomicFile.WriteAllText(path, json);
+
+    /// <summary>Gets the UTC cycle clock shared by effective-input replay checks and actual challenger fitting.</summary>
+    internal Func<DateTime> ValidationClock { get; init; } = () => DateTime.UtcNow;
 
     /// <summary>Gets the last independent assessment, without confusing a failed challenger with an active model.</summary>
     internal AdmissionDecision? LastAdmission
@@ -323,7 +327,7 @@ public sealed partial class EnsembleScoringStrategy
 
     private bool TrainValidatedCore(IReadOnlyList<TrainingExample> examples, IReadOnlyList<TrainingExample> holdout, bool trainNeural, CancellationToken cancellationToken)
     {
-        var now = DateTime.UtcNow;
+        var now = DateTimeNormalization.ToUtc(ValidationClock());
         var fit = TrainingMath.FilterEffectiveExamples(examples, now, LearnedScoringStrategy.MinSampleWeight);
         holdout = holdout.Where(row => !row.IdentityQuarantined).ToArray();
         if (fit.Select(row => row.ObservationId).Intersect(holdout.Select(row => row.ObservationId)).Any())
@@ -354,14 +358,14 @@ public sealed partial class EnsembleScoringStrategy
             return false;
         }
 
-        if (TrySkipUnchangedOperatingInputs(fit, calibration, freshAcceptance, now, originalCalibration))
+        if (TrySkipUnchangedOperatingInputs(fit, calibration, freshAcceptance, now, originalCalibration, trainNeural))
         {
             return false;
         }
 
         using (var neuralChallenger = CreateNeuralChallenger(trainNeural, derivationVersion))
         {
-            var context = PrepareChallengers(fit, neuralChallenger, now);
+            var context = PrepareChallengers(fit, neuralChallenger, now) with { TrainNeural = trainNeural };
             if (!context.Learned.TrainWithCalibration(fit, calibration, now, context.Bounds.Floor))
             {
                 return false;
@@ -449,7 +453,7 @@ public sealed partial class EnsembleScoringStrategy
         return block;
     }
 
-    private bool TrySkipUnchangedOperatingInputs(IReadOnlyList<TrainingExample> fit, TrainingExample[] calibration, TrainingExample[] acceptance, DateTime referenceTime, TrainingExample[] originalCalibration)
+    private bool TrySkipUnchangedOperatingInputs(IReadOnlyList<TrainingExample> fit, TrainingExample[] calibration, TrainingExample[] acceptance, DateTime referenceTime, TrainingExample[] originalCalibration, bool trainNeural)
     {
         if (EnsembleAdmissionEvaluator.HasIndependentAcceptanceSupport(acceptance, referenceTime))
         {
@@ -491,7 +495,7 @@ public sealed partial class EnsembleScoringStrategy
         {
             var reserved = _reservedOperatingInputs.Contains(digest) || _reservedOperatingInputs.Contains("*")
                 || _reservedOperatingInputs.Count >= MaximumReservedOperatingInputs;
-            var noSelection = HasOperatingNoSelection(digest, calibration, referenceTime);
+            var noSelection = HasOperatingNoSelection(digest, calibration, referenceTime, fit, trainNeural);
             if (!ConfigurationIsCurrent(bounds.Configuration) || !ReferenceEquals(bundle, _acceptedBundle)
                 || !ReferenceEquals(pinned, _pinnedSharedNeuralPrior)
                 || (bundle?.OperatingInputDigest != digest && (legacyDigest is null || bundle?.OperatingInputDigest != legacyDigest) && !_reservedOperatingInputs.Contains(digest) && !noSelection))
@@ -559,7 +563,7 @@ public sealed partial class EnsembleScoringStrategy
         var digest = ComputeOperatingInputDigest(fit, batch.Calibration, context.Bounds, _ownsNeural ? null : candidates.Neural);
         lock (_syncRoot)
         {
-            if ((_acceptedBundle?.OperatingInputDigest == digest && !NeedsProvisionalPolicyUpgrade(_acceptedBundle)) || HasOperatingNoSelection(digest, batch.Calibration, batch.EvaluatedAt) || _reservedOperatingInputs.Contains(digest)
+            if ((_acceptedBundle?.OperatingInputDigest == digest && !NeedsProvisionalPolicyUpgrade(_acceptedBundle)) || HasOperatingNoSelection(digest, batch.Calibration, batch.EvaluatedAt, fit, context.TrainNeural) || _reservedOperatingInputs.Contains(digest)
                 || _reservedOperatingInputs.Contains("*") || _reservedOperatingInputs.Count >= MaximumReservedOperatingInputs)
             {
                 return false;
@@ -598,7 +602,7 @@ public sealed partial class EnsembleScoringStrategy
         var selected = SelectProvisionalServing(context, candidates, batch, mixture, measured);
         if (selected is null)
         {
-            PersistOperatingNoSelection(context, digest, batch.Calibration, batch.EvaluatedAt, cancellationToken);
+            PersistOperatingNoSelection(context, digest, batch.Calibration, batch.EvaluatedAt, fit, context.TrainNeural, cancellationToken);
             return false;
         }
 
@@ -835,10 +839,20 @@ public sealed partial class EnsembleScoringStrategy
         return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(evidence, AssessmentJsonOptions)));
     }
 
-    private bool HasOperatingNoSelection(string digest, IReadOnlyList<TrainingExample> calibration, DateTime evaluatedAt)
+    private static string ComputeEffectiveFittingWeightDigest(IReadOnlyList<TrainingExample> fit, DateTime evaluatedAt)
+    {
+        var weights = fit.OrderBy(row => row.UserId).ThenBy(row => row.ObservationId)
+            .Select(row => new { row.ObservationId, Weight = row.ComputeEffectiveWeight(evaluatedAt) });
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(weights, AssessmentJsonOptions)));
+    }
+
+    private bool HasOperatingNoSelection(string digest, IReadOnlyList<TrainingExample> calibration, DateTime evaluatedAt, IReadOnlyList<TrainingExample> fit, bool trainNeural)
     {
         var effective = ComputeEffectiveOperatingEvidenceDigest(calibration, evaluatedAt);
+        var fitting = ComputeEffectiveFittingWeightDigest(fit, evaluatedAt);
         return _operatingNoSelections.Any(receipt => receipt.InputDigest == digest && receipt.EffectiveEvidenceDigest == effective
+            && receipt.OptimizerInputVersion == CurrentOperatingOptimizerInputVersion
+            && receipt.EffectiveFittingWeightDigest == fitting && receipt.TrainNeural == trainNeural
             && receipt.PolicyVersion == CurrentProvisionalOperatingPolicyVersion && receipt.ModelRevision == (_acceptedBundle?.Revision ?? 0)
             && (receipt.ModelRevision != 0 || receipt.LearnedSeedDigest == ComputeLearnedSeedDigest())
             && evaluatedAt >= receipt.EvaluatedAtUtc);
@@ -853,7 +867,7 @@ public sealed partial class EnsembleScoringStrategy
             },
             AssessmentJsonOptions)));
 
-    private void PersistOperatingNoSelection(ChallengerContext context, string digest, IReadOnlyList<TrainingExample> calibration, DateTime evaluatedAt, CancellationToken cancellationToken)
+    private void PersistOperatingNoSelection(ChallengerContext context, string digest, IReadOnlyList<TrainingExample> calibration, DateTime evaluatedAt, IReadOnlyList<TrainingExample> fit, bool trainNeural, CancellationToken cancellationToken)
     {
         lock (_syncRoot)
         {
@@ -869,9 +883,13 @@ public sealed partial class EnsembleScoringStrategy
             var modelRevision = context.AcceptedBundle?.Revision ?? 0;
             var receipt = new ModelTrainingAssessment.OperatingNoSelection(digest, ComputeEffectiveOperatingEvidenceDigest(calibration, evaluatedAt), CurrentProvisionalOperatingPolicyVersion, modelRevision, evaluatedAt)
             {
-                LearnedSeedDigest = modelRevision == 0 ? context.LearnedSeedDigest : null
+                LearnedSeedDigest = modelRevision == 0 ? context.LearnedSeedDigest : null,
+                OptimizerInputVersion = CurrentOperatingOptimizerInputVersion,
+                EffectiveFittingWeightDigest = ComputeEffectiveFittingWeightDigest(fit, evaluatedAt),
+                TrainNeural = trainNeural
             };
-            var receipts = _operatingNoSelections.Where(previous => previous.ModelRevision == modelRevision && previous.PolicyVersion == CurrentProvisionalOperatingPolicyVersion && previous.InputDigest != digest)
+            var receipts = _operatingNoSelections.Where(previous => previous.ModelRevision == modelRevision && previous.PolicyVersion == CurrentProvisionalOperatingPolicyVersion
+                && (previous.InputDigest != digest || previous.TrainNeural != trainNeural))
                 .TakeLast(MaximumReservedOperatingInputs - 1).Append(receipt).ToArray();
             var assessment = CreateAssessment(evaluatedAt);
             assessment.OperatingNoSelections = receipts;
@@ -1816,6 +1834,7 @@ public sealed partial class EnsembleScoringStrategy
             && assessment.OperatingNoSelections.All(receipt => receipt is not null && ValidDigest(receipt.InputDigest) && ValidDigest(receipt.EffectiveEvidenceDigest)
                 && receipt.PolicyVersion is > 0 and <= CurrentProvisionalOperatingPolicyVersion && receipt.ModelRevision is >= 0 and < long.MaxValue
                 && (receipt.LearnedSeedDigest is null || ValidDigest(receipt.LearnedSeedDigest))
+                && receipt.OptimizerInputVersion >= 0 && (receipt.EffectiveFittingWeightDigest is null || ValidDigest(receipt.EffectiveFittingWeightDigest))
                 && receipt.EvaluatedAtUtc.Kind == DateTimeKind.Utc)
             && assessment.ReservedOperatingInputDigests is { Length: <= MaximumReservedOperatingInputs }
             && !assessment.ReservedOperatingInputDigests.Any(digest => digest is null || (digest != "*" && (digest.Length != 64 || !digest.All(Uri.IsHexDigit))));
@@ -1946,11 +1965,18 @@ public sealed partial class EnsembleScoringStrategy
     }
 
     private bool IsRetiredPublication(AcceptedModelBundle bundle)
-        => (_retiredThroughModelRevision is { } revision && bundle.Revision <= revision)
+    {
+        var approved = _retirementApprovalDigests.Count > 0
+            && _retirementApprovalDigests.Contains(RetirementPublicationDigest(bundle), StringComparer.Ordinal);
+        // A nullable-boundary prewrite can reach the live incumbent's ordinal before replacement commits.
+        // Only its exact already-eligible publication remains exempt, never dormant coordinates at that ordinal.
+        return (_retiredThroughModelRevision is { } revision && bundle.Revision <= revision
+                && !(bundle.Revision == revision && approved))
             || (_modelRetiredAtUtc is { } retiredAt && retiredAt >= (bundle.PublishedAtUtc ?? bundle.TrainedAtUtc)
-                && !(_retiredThroughModelRevision is { } boundary && bundle.Revision > boundary
-                    && (_retirementApprovalDigests.Contains(RetirementPublicationDigest(bundle), StringComparer.Ordinal)
-                        || (_retirementApprovalDigests.Count == 0 && boundary > 0))));
+                && !(_retiredThroughModelRevision is { } boundary
+                    && ((bundle.Revision >= boundary && approved)
+                        || (bundle.Revision > boundary && _retirementApprovalDigests.Count == 0 && boundary > 0))));
+    }
 
     private bool ApplyAssessmentFallback(ModelTrainingAssessment assessment)
     {
@@ -2081,6 +2107,8 @@ public sealed partial class EnsembleScoringStrategy
 
     private readonly record struct ChallengerContext(LearnedScoringStrategy Learned, NeuralScoringStrategy? Neural, AcceptedPrediction Incumbent, PromotionBounds Bounds)
     {
+        public bool TrainNeural { get; init; }
+
         public string? LearnedSeedDigest { get; init; }
 
         public NeuralTrainingPrior? SharedNeuralPrior { get; init; }

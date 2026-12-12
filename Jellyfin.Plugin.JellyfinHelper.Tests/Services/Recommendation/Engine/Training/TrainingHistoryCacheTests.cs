@@ -14,6 +14,50 @@ public sealed class TrainingHistoryCacheTests(ITestOutputHelper output)
     private static readonly DateTime Prediction = new(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
 
     [Theory]
+    [InlineData("Movie", false)]
+    [InlineData("Series", true)]
+    [InlineData("Episode", true)]
+    public void CanonicalOverridesExpandOnlyExcludedPositiveTitlesInTheSameNamespace(string itemType, bool series)
+    {
+        var parent = itemType == "Episode" ? Guid.NewGuid() : (Guid?)null;
+        var target = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = itemType, SeriesId = parent };
+        var duplicate = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = series ? "Series" : "Movie", TmdbId = 77 };
+        var unrelated = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = series ? "Movie" : "Series", TmdbId = 77 };
+        var independent = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = itemType, TmdbId = 88 };
+        var source = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [target, duplicate, unrelated, independent] };
+        var excluded = new HashSet<Guid> { target.ItemId };
+        var expanded = Assert.IsType<IReadOnlySet<Guid>>(TrainingHistory.ExpandTargetExclusions(source, excluded,
+            new HashSet<(int, bool)> { (0, series), (-1, series) }, new Dictionary<Guid, int> { [parent ?? target.ItemId] = 77, [independent.ItemId] = 88 }), exactMatch: false);
+        Assert.Contains(target.ItemId, expanded);
+        Assert.Contains(duplicate.ItemId, expanded);
+        Assert.DoesNotContain(unrelated.ItemId, expanded);
+        Assert.DoesNotContain(independent.ItemId, expanded);
+        Assert.Equal(parent.HasValue ? 3 : 2, expanded.Count);
+        Assert.Equal(target.ItemId, Assert.Single(excluded));
+    }
+
+    [Fact]
+    public void InvalidTargetsAndUnexcludedRowsDoNotAllocateAnExpandedMembership()
+    {
+        var excluded = new HashSet<Guid> { Guid.NewGuid() };
+        var profile = new UserWatchProfile { WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 77 }] };
+        Assert.Same(excluded, TrainingHistory.ExpandTargetExclusions(profile, excluded, new HashSet<(int, bool)> { (0, false), (-77, false) }));
+    }
+
+    [Fact]
+    public void OrphanEpisodeOwnProviderIdCannotExcludeAnUnrelatedTvTitle()
+    {
+        var orphan = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Episode", TmdbId = 77, Played = true, LastPlayedDate = Prediction.AddDays(-1) };
+        var tv = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Series", TmdbId = 77, Played = true, LastPlayedDate = Prediction.AddDays(-1) };
+        var movie = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 77, Played = true, LastPlayedDate = Prediction.AddDays(-1) };
+        var source = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [orphan, tv, movie] };
+        var excluded = TrainingHistory.ExpandTargetExclusions(source, new HashSet<Guid> { orphan.ItemId }, providerIds: new Dictionary<Guid, int> { [orphan.ItemId] = 77 });
+        Assert.Equal(orphan.ItemId, Assert.Single(Assert.IsType<IReadOnlySet<Guid>>(excluded, exactMatch: false)));
+        var history = TrainingHistory.Before(source, Prediction, excluded);
+        Assert.Equal(new[] { tv.ItemId, movie.ItemId }, history.WatchedItems.Select(row => row.ItemId));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void TypedTargetExclusionRemovesEveryPhysicalCopyButNotOtherNamespaces(bool series)

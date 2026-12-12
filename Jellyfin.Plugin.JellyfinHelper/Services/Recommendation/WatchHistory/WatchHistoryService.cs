@@ -48,10 +48,12 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
     private readonly string? _completionPath;
     private readonly Dictionary<(Guid User, Guid Item, string Session), DateTime> _activeCompletions = [];
     private CompletionState _completions = new(2, Guid.NewGuid(), 0, DateTime.UnixEpoch, []);
+    private PublishedCompletionSnapshot? _publishedCompletionSnapshot;
     private CompletionState? _pendingCompletions;
     private int _pendingCompletionCount;
     private bool _completionCorrupt;
     private bool _completionLoadUnavailable;
+    private bool _completionInitialAbsence;
     private long _mediaTargetEpoch;
     private long _policyEpoch;
     private long _libraryEpoch;
@@ -169,6 +171,25 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
 
             return new(_completions.Epoch, _completions.Sequence);
         }
+    }
+
+    /// <inheritdoc />
+    public CompletionBaseline? GetPublishedCompletionBaseline(Guid userId, DateTime acquiredAtUtc)
+    {
+        if (userId == Guid.Empty || acquiredAtUtc.Kind != DateTimeKind.Utc || acquiredAtUtc <= DateTime.UnixEpoch
+            || Volatile.Read(ref _disposed) || _sessions is null || _completionPath is null)
+        {
+            return null;
+        }
+
+        var snapshot = Volatile.Read(ref _publishedCompletionSnapshot);
+        if (snapshot is null || snapshot.PublishedAtUtc > acquiredAtUtc || snapshot.State.HighWaterUtc > acquiredAtUtc
+            || CompletionClock.GetUtcNow().UtcDateTime < acquiredAtUtc)
+        {
+            return null;
+        }
+
+        return new(snapshot.State.Epoch, snapshot.State.Sequence);
     }
 
     /// <inheritdoc />
@@ -306,7 +327,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
 
     private bool CompletionAvailable()
     {
-        if (_completionLoadUnavailable)
+        if (_completionLoadUnavailable || _completionInitialAbsence)
         {
             LoadCompletions();
         }
@@ -353,12 +374,16 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
 
     private bool PublishCompletions(CompletionState state)
     {
+        // A request cannot borrow proof from an in-flight or failed native publication.
+        Volatile.Write(ref _publishedCompletionSnapshot, null);
         try
         {
             WriteCompletions(_completionPath!, JsonSerializer.Serialize(state, JsonDefaults.Options));
             _completions = state;
             _pendingCompletions = null;
             _pendingCompletionCount = 0;
+            _completionInitialAbsence = false;
+            PublishCompletionSnapshot(state);
             return true;
         }
         catch (Exception exception) when (!exception.IsFatal())
@@ -369,6 +394,12 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
         }
     }
 
+    private void PublishCompletionSnapshot(CompletionState state)
+    {
+        var publishedAt = CompletionClock.GetUtcNow().UtcDateTime;
+        Volatile.Write(ref _publishedCompletionSnapshot, state.ClockFault || publishedAt < state.HighWaterUtc ? null : new(state, publishedAt));
+    }
+
     private void LoadCompletions()
     {
         if (_completionPath is null)
@@ -376,6 +407,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             return;
         }
 
+        Volatile.Write(ref _publishedCompletionSnapshot, null);
         try
         {
             using var stream = File.OpenRead(_completionPath);
@@ -385,24 +417,33 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             }
 
             var state = JsonSerializer.Deserialize<CompletionState>(stream, JsonDefaults.Options);
-            if (state is null || state.Version != 2 || state.Epoch == Guid.Empty || state.Sequence < 0 || state.Entries.Length > 4096
-                || state.HighWaterUtc.Kind != DateTimeKind.Utc || state.Entries.Any(entry => entry.User == Guid.Empty || entry.Item == Guid.Empty
-                    || entry.Sequence <= 0 || entry.Epoch == Guid.Empty || (entry.Epoch == state.Epoch && entry.Sequence > state.Sequence) || entry.CompletedAtUtc.Kind != DateTimeKind.Utc
-                    || entry.CompletedAtUtc <= DateTime.UnixEpoch || entry.CompletedAtUtc > state.HighWaterUtc)
-                || state.Entries.Select(entry => (entry.User, entry.Item)).Distinct().Count() != state.Entries.Length)
+            if (!IsValidCompletionState(state))
             {
                 throw new InvalidDataException("Completion journal lacks valid source proof.");
             }
 
-            _completions = state;
+            _completions = state!;
             _completionLoadUnavailable = false;
+            _completionInitialAbsence = false;
+            PublishCompletionSnapshot(_completions);
         }
         catch (FileNotFoundException)
         {
-            _completionLoadUnavailable = false;
+            // Cold absence is provisional until the first publication checks for an intact restored original.
+            if (!_completionLoadUnavailable || _completionInitialAbsence)
+            {
+                _completionInitialAbsence = true;
+                _completionLoadUnavailable = false;
+            }
+        }
+        catch (DirectoryNotFoundException)
+        {
+            _completionInitialAbsence |= !_completionLoadUnavailable;
+            _completionLoadUnavailable = true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            _completionInitialAbsence = false;
             _completionLoadUnavailable = true;
             LogCompletionUnavailable(persistence: false);
         }
@@ -412,6 +453,17 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             LogCompletionUnavailable(persistence: false);
         }
     }
+
+    private static bool IsValidCompletionState(CompletionState? state)
+        => state is not null && state.Version == 2 && state.Epoch != Guid.Empty && state.Sequence >= 0
+            && state.Entries is not null && state.Entries.Length <= 4096 && state.HighWaterUtc.Kind == DateTimeKind.Utc
+            && state.Entries.All(entry => IsValidCompletionRecord(entry, state))
+            && state.Entries.Select(entry => (entry.User, entry.Item)).Distinct().Count() == state.Entries.Length;
+
+    private static bool IsValidCompletionRecord(CompletionRecord? entry, CompletionState state)
+        => entry is not null && entry.User != Guid.Empty && entry.Item != Guid.Empty && entry.Sequence > 0 && entry.Epoch != Guid.Empty
+            && (entry.Epoch != state.Epoch || entry.Sequence <= state.Sequence) && entry.CompletedAtUtc.Kind == DateTimeKind.Utc
+            && entry.CompletedAtUtc > DateTime.UnixEpoch && entry.CompletedAtUtc <= state.HighWaterUtc;
 
     private void LogCompletionUnavailable(bool persistence)
     {
@@ -559,6 +611,7 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
             }
 
             _disposed = true;
+            Volatile.Write(ref _publishedCompletionSnapshot, null);
             _activeCompletions.Clear();
         }
 
@@ -1588,4 +1641,6 @@ public sealed class WatchHistoryService : IWatchHistoryService, IDisposable
     private sealed record CompletionRecord(Guid User, Guid Item, DateTime CompletedAtUtc, long Sequence, Guid Epoch);
 
     private sealed record CompletionState(int Version, Guid Epoch, long Sequence, DateTime HighWaterUtc, CompletionRecord[] Entries, bool ClockFault = false);
+
+    private sealed record PublishedCompletionSnapshot(CompletionState State, DateTime PublishedAtUtc);
 }

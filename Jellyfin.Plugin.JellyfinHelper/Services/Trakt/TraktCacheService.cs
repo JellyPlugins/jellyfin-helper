@@ -190,6 +190,28 @@ public sealed class TraktCacheService
         }
     }
 
+    internal bool TryMarkTrendingBackoff(long revision, TimeSpan? retryAfter, bool empty, Func<bool> isCurrentSource)
+    {
+        lock (_trendingGate)
+        {
+            if (_trendingRevision != revision || !isCurrentSource())
+            {
+                return false;
+            }
+
+            if (empty)
+            {
+                MarkTrendingEmpty();
+            }
+            else
+            {
+                MarkTrendingFailed(retryAfter);
+            }
+
+            return true;
+        }
+    }
+
     internal void RequestTrendingRefresh()
     {
         lock (_trendingGate)
@@ -513,9 +535,11 @@ public sealed class TraktCacheService
 
     internal Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, DiscoveryResult expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         PredictionLease? lease;
         lock (_resultGate)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var cache = personal ? _personal : _trendingScored;
             lease = cache.TryGetValue(userId, out var entry) && (ReferenceEquals(entry.Result, expected) || ReferenceEquals(entry.PosterResult, expected))
                 ? new PredictionLease(expected, entry.Id, entry.ProducerIdentity, entry.PosterPolicy)
@@ -527,10 +551,12 @@ public sealed class TraktCacheService
 
     internal async Task<DiscoveryResult> HydratePostersAsync(Guid userId, bool personal, PredictionLease expected, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var cache = personal ? _personal : _trendingScored;
         Task<DiscoveryResult> flight;
         lock (_resultGate)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!cache.TryGetValue(userId, out var entry) || entry.Id != expected.EntryId)
             {
                 return expected.Result.Clone();
@@ -538,7 +564,7 @@ public sealed class TraktCacheService
 
             if (entry.PosterPolicy != expected.PosterPolicy)
             {
-                return (entry.PosterResult ?? entry.Result).Clone();
+                return WithoutPosters(expected.Result);
             }
 
             if (entry.PosterFlight is { IsCompleted: false } active)
@@ -551,6 +577,7 @@ public sealed class TraktCacheService
             }
             else
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 entry.PosterCancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(SeerrDiscoveryService.MetadataEnrichmentTimeoutMs));
                 flight = HydrateEntryAsync(cache, userId, entry, hydrate, entry.PosterCancellation);
                 entry.PosterFlight = flight;
@@ -564,6 +591,11 @@ public sealed class TraktCacheService
     {
         await Task.Yield();
         var original = (entry.PosterResult ?? entry.Result).Clone();
+        if (entry.PosterPolicy.HasValue && original.ActualPosterSkipCertificateValidation != entry.PosterPolicy)
+        {
+            original = WithoutPosters(original);
+        }
+
         DiscoveryResult? hydrated = null;
         try
         {
@@ -588,8 +620,10 @@ public sealed class TraktCacheService
                 return original;
             }
 
-            if (hydrated?.UserId == userId)
+            if (hydrated?.UserId == userId && (!entry.PosterPolicy.HasValue || hydrated.ActualPosterSkipCertificateValidation == entry.PosterPolicy))
             {
+                var originalHasImages = original.Recommendations.Any(item => !string.IsNullOrEmpty(item.PosterPath));
+                var originalPolicy = original.ActualPosterSkipCertificateValidation;
                 var images = hydrated.Recommendations.Where(item => !string.IsNullOrEmpty(item.PosterPath))
                     .GroupBy(item => (item.TmdbId, item.MediaType)).ToDictionary(group => group.Key, group => group.First().PosterPath);
                 var missingImages = original.Recommendations.Where(item => string.IsNullOrEmpty(item.PosterPath))
@@ -599,6 +633,10 @@ public sealed class TraktCacheService
                 {
                     item.PosterPath = poster;
                 }
+
+                original.ActualPosterSkipCertificateValidation = originalHasImages && originalPolicy != hydrated.ActualPosterSkipCertificateValidation
+                    ? null
+                    : hydrated.ActualPosterSkipCertificateValidation;
             }
 
             entry.PosterResult = original;
@@ -618,26 +656,33 @@ public sealed class TraktCacheService
                 return null;
             }
 
-            if (entry.PosterPolicy != posterPolicy)
+            var images = entry.PosterResult ?? entry.Result;
+            if (entry.PosterPolicy != posterPolicy || (images.ActualPosterSkipCertificateValidation != posterPolicy && images.Recommendations.Any(item => !string.IsNullOrEmpty(item.PosterPath))))
             {
                 var cancellation = entry.PosterCancellation;
                 entry.PosterCancellation = null;
                 entry.PosterFlight = null;
                 entry.PosterRetryAtUtc = default;
                 entry.PosterPolicy = posterPolicy;
-                var detached = (entry.PosterResult ?? entry.Result).Clone();
-                foreach (var item in detached.Recommendations)
-                {
-                    item.PosterPath = null;
-                }
-
-                entry.PosterResult = detached;
+                entry.PosterResult = WithoutPosters(images);
                 // Revoke image ownership before cancellation can complete the old worker inline.
                 cancellation?.Cancel();
             }
 
             return new PredictionLease(entry.PosterResult ?? entry.Result, entry.Id, entry.ProducerIdentity, entry.PosterPolicy);
         }
+    }
+
+    private static DiscoveryResult WithoutPosters(DiscoveryResult result)
+    {
+        var detached = result.Clone();
+        foreach (var item in detached.Recommendations)
+        {
+            item.PosterPath = null;
+        }
+
+        detached.ActualPosterSkipCertificateValidation = null;
+        return detached;
     }
 
     internal sealed record CacheStatistics(int PersonalEntries, int TrendingEntries, int BackoffEntries, int ActivePersonalReservations, int UserEntryCapacity, long CapacityDeferrals);

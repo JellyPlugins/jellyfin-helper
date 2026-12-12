@@ -113,7 +113,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             {
                 WriteRecovery = (path, contents) =>
                 {
-                    if (unavailable) throw new IOException("unavailable");
+                    if (unavailable) throw new IOException("PRIVATE_CONTROLLER_SENTINEL", new UnauthorizedAccessException("PRIVATE_CONTROLLER_SENTINEL"));
                     Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
                 }
             };
@@ -127,6 +127,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             Assert.Equal(unavailable ? 503 : 201, result.StatusCode);
             _discoveryMock.Verify(service => service.SubmitRequestAsync(700, "movie", 42, null, null, null, It.IsAny<CancellationToken>()), unavailable ? Times.Never() : Times.Once());
             if (!unavailable) Assert.Equal(.2, Assert.Single(store.LoadForUser(user)!.Entries).ScoringFeatures!.GenreSimilarity);
+            if (unavailable) AssertPrivateControllerWarnings();
         }
         finally
         {
@@ -252,16 +253,61 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
         var native = CreateAdmissionService(fixture, store);
         var controller = CreateController(fixture.User, store, native);
         var dto = mediaType == "movie" ? delivered.Request : new DiscoveryRequestDto { TmdbId = 700, MediaType = mediaType };
-        var blocker = boundary is "coordinator" or "receipt" ? native.SubmitRequestAsync(700, mediaType, null, null, null, null, TestContext.Current.CancellationToken) : null;
-        if (blocker is not null) await fixture.Entered.Task.WaitAsync(TestContext.Current.CancellationToken);
-        var pending = controller.SubmitMyRequest(dto, TestContext.Current.CancellationToken);
-        await fixture.Entered.Task.WaitAsync(TestContext.Current.CancellationToken);
-        Assert.False(pending.IsCompleted);
-        Assert.Equal(fixture.Certified ? 2 : 1, fixture.Gets);
-        ApplyAdmissionChange(fixture, controller, change);
-        fixture.Release.SetResult();
-        if (blocker is not null) Assert.Equal(boundary == "receipt", (await blocker).Success);
-        AssertAdmissionOutcome(fixture, store, Assert.IsType<ObjectResult>((await pending).Result), change);
+        Task<SeerrRequestResult>? blocker = null;
+        Task<ActionResult<RequestResult>>? pending = null;
+        try
+        {
+            blocker = boundary is "coordinator" or "receipt" ? native.SubmitRequestAsync(700, mediaType, null, null, null, null, TestContext.Current.CancellationToken) : null;
+            if (blocker is not null) await WaitForSubmissionBoundaryAsync(fixture.Entered.Task, blocker);
+            pending = controller.SubmitMyRequest(dto, TestContext.Current.CancellationToken);
+            await WaitForSubmissionBoundaryAsync(fixture.Entered.Task, pending);
+            Assert.False(pending.IsCompleted);
+            Assert.Equal(fixture.Certified ? 2 : 1, fixture.Gets);
+            ApplyAdmissionChange(fixture, controller, change);
+            fixture.Release.TrySetResult();
+            if (blocker is not null) Assert.Equal(boundary == "receipt", (await blocker).Success);
+            AssertAdmissionOutcome(fixture, store, Assert.IsType<ObjectResult>((await pending).Result), change);
+        }
+        finally
+        {
+            fixture.Release.TrySetResult();
+            var work = new List<Task>();
+            if (blocker is not null) work.Add(blocker);
+            if (pending is not null) work.Add(pending);
+            await Task.WhenAll(work);
+        }
+    }
+
+    private static async Task WaitForSubmissionBoundaryAsync<T>(Task boundary, Task<T> pending)
+    {
+        var completed = await Task.WhenAny(boundary, pending).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        if (completed == pending || pending.IsCompleted)
+        {
+            var result = await pending;
+            Assert.Fail("Submission completed before the scripted boundary: " + System.Text.Json.JsonSerializer.Serialize(result));
+        }
+
+        await boundary;
+    }
+
+    [Fact]
+    public async Task SubmissionBoundaryWaitReportsAnActualEarlyResultRatherThanWaitingForAnUnreachableGate()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var error = await Record.ExceptionAsync(() => WaitForSubmissionBoundaryAsync(gate.Task, Task.FromResult(new SeerrRequestResult(false, "actual early rejection"))));
+        Assert.NotNull(error);
+        Assert.Contains("actual early rejection", error.Message, StringComparison.Ordinal);
+        Assert.False(gate.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task SubmissionBoundaryWaitPropagatesTheActualEarlyException()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new InvalidOperationException("actual early dependency failure");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => WaitForSubmissionBoundaryAsync(gate.Task, Task.FromException<SeerrRequestResult>(failure)));
+        Assert.Same(failure, error);
+        Assert.False(gate.Task.IsCompleted);
     }
 
     private SeerrDiscoveryService CreateAdmissionService(SubmissionAdmissionFixture fixture, DiscoveryFeedbackStore store)
@@ -294,7 +340,9 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
         var failureStatus = change is "restrict" or "country" ? 503 : 403;
         Assert.Equal(allowed ? successStatus : failureStatus, response.StatusCode);
         Assert.Equal(fixture.Boundary == "receipt" || (allowed && fixture.Boundary != "existing") ? 1 : 0, fixture.Posts);
-        Assert.InRange(fixture.Gets, fixture.Certified ? 2 : 1, fixture.Certified || fixture.Boundary is "coordinator" or "receipt" ? 2 : 1);
+        var ordinaryGets = (fixture.Boundary is "coordinator" or "receipt") && allowed ? 2 : 1;
+        var expectedGets = fixture.Certified ? 2 : ordinaryGets;
+        Assert.Equal(expectedGets, fixture.Gets);
         Assert.Empty(store.GetPreparedRequestItems(fixture.User, SeerrDiscoveryService.RequestSourceScope(Plugin.Instance!.Configuration)));
         if (!allowed) Assert.Empty(store.LoadAll());
     }
@@ -303,6 +351,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
     {
         private readonly EnsembleScoringStrategy _ensemble = new();
         private readonly ScriptedHttpHandler _handler = new();
+        private readonly CancellationTokenSource _gateDeadline = new(TimeSpan.FromSeconds(30));
 
         internal SubmissionAdmissionFixture(string boundary, string change, string mediaType)
         {
@@ -343,6 +392,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             Registry.Dispose();
             _ensemble.Dispose();
             _handler.Dispose();
+            _gateDeadline.Dispose();
         }
 
         private async Task<HttpResponseMessage> RespondAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -353,20 +403,20 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
                 if (Boundary == "receipt")
                 {
                     Entered.SetResult();
-                    await Release.Task.WaitAsync(cancellationToken);
+                    await Release.Task.WaitAsync(_gateDeadline.Token);
                 }
 
                 return _handler.CreateResponse(HttpStatusCode.Created, "{}");
             }
 
             var path = request.RequestUri!.AbsolutePath;
-            if (path == $"/api/v1/{MediaType}/700") return await RespondToTitleAsync(cancellationToken);
+            if (path == $"/api/v1/{MediaType}/700") return await RespondToTitleAsync();
             return _handler.CreateResponse(HttpStatusCode.OK, path == "/api/v1/user"
                 ? $$"""{"pageInfo":{"pages":1,"results":1},"results":[{"id":42,"permissions":32,"jellyfinUserId":"{{User:N}}"}]}"""
                 : "[]");
         }
 
-        private async Task<HttpResponseMessage> RespondToTitleAsync(CancellationToken cancellationToken)
+        private async Task<HttpResponseMessage> RespondToTitleAsync()
         {
             Gets++;
             if (Certified && Gets == 1)
@@ -379,7 +429,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             if (Boundary != "receipt" && Gets == (Certified ? 2 : 1))
             {
                 Entered.SetResult();
-                await Release.Task.WaitAsync(cancellationToken);
+                await Release.Task.WaitAsync(_gateDeadline.Token);
                 if (Boundary == "coordinator") return _handler.CreateResponse(HttpStatusCode.OK, """{"id":700,"mediaInfo":{"status":5}}""");
             }
 
@@ -412,6 +462,29 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
         var response = await CreateController(user).SubmitMyRequest(new DiscoveryRequestDto { TmdbId = 100, MediaType = "movie", ServerId = 1, ProfileId = 10, RootFolder = root }, TestContext.Current.CancellationToken);
         Assert.Equal(expected, Assert.IsType<ObjectResult>(response.Result).StatusCode);
         _discoveryMock.Verify(service => service.SubmitRequestAsync(100, "movie", 42, 1, 10, normalizedRoot, It.IsAny<CancellationToken>()), expected == 201 ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ConfiguredRootPathsRemainVerbatimWhileClientPaddingIsNormalized(bool reverse, bool exactAlternative)
+    {
+        var user = Guid.NewGuid();
+        var profiles = new List<AllowedQualityProfile>
+        {
+            new() { ServerId = 1, ProfileId = 10, RootFolder = "/movies/hd " },
+            new() { ServerId = exactAlternative ? 1 : 2, ProfileId = 10, RootFolder = "/movies/hd" }
+        };
+        if (reverse) profiles.Reverse();
+        _discoveryMock.Setup(service => service.GetUserRequestPermissionsAsync(user, "movie", "radarr", It.IsAny<CancellationToken>())).ReturnsAsync(new UserRequestPermissionResult { CanRequest = true, Profiles = profiles });
+        _discoveryMock.Setup(service => service.ResolveSeerrUserIdAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(42);
+        _discoveryMock.Setup(service => service.SubmitRequestAsync(100, "movie", 42, 1, 10, "/movies/hd", It.IsAny<CancellationToken>())).ReturnsAsync(new SeerrRequestResult(true, "accepted"));
+
+        var response = await CreateController(user).SubmitMyRequest(new DiscoveryRequestDto { TmdbId = 100, MediaType = "movie", ServerId = 1, ProfileId = 10, RootFolder = " /movies/hd " }, TestContext.Current.CancellationToken);
+        Assert.Equal(exactAlternative ? 201 : 403, Assert.IsType<ObjectResult>(response.Result).StatusCode);
+        _discoveryMock.Verify(service => service.SubmitRequestAsync(100, "movie", 42, 1, 10, "/movies/hd", It.IsAny<CancellationToken>()), exactAlternative ? Times.Once() : Times.Never());
     }
 
     [Theory]
@@ -511,7 +584,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
                 },
                 DeleteRecovery = path =>
                 {
-                    if (retirementUnavailable) throw new IOException("terminal intent retirement unavailable");
+                    if (retirementUnavailable) throw new IOException("PRIVATE_CONTROLLER_SENTINEL", new UnauthorizedAccessException("PRIVATE_CONTROLLER_SENTINEL"));
                     File.Delete(path);
                 }
             };
@@ -545,7 +618,11 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             Assert.True(retainedTicket.LastSubmissionDefinitelyUnaccepted);
             Assert.Equal(prepared.Attempt, retainedTicket.LastSubmissionAttempt);
             Assert.Contains((700, "movie"), store.GetPreparedRequestItems(user, scope));
-            Assert.Contains(_loggerMock.Invocations, invocation => invocation.Method.Name == "Log" && invocation.Arguments[0] is LogLevel.Warning && invocation.Arguments[3] is IOException);
+            var warning = Assert.Single(_loggerMock.Invocations, invocation => invocation.Method.Name == "Log" && invocation.Arguments[0] is LogLevel.Warning);
+            Assert.Null(warning.Arguments[3]);
+            Assert.Contains("Upstream attempt ended", Assert.IsType<string>(Assert.IsType<object>(warning.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+            Assert.Contains("HResult: " + new IOException().HResult, Assert.IsType<string>(Assert.IsType<object>(warning.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+            AssertPrivateControllerWarnings();
             _discoveryMock.Verify(service => service.SubmitRequestAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<int?>(), It.IsAny<int?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
 
             retirementUnavailable = false;
@@ -645,25 +722,26 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
         var retry = new ControlledWaitTimeProvider();
         var failWrite = boundary == "confirm-failure";
         var failIntent = false;
+        var export = new PluginLogService(_configServiceMock.Object) { TestMinLevelOverride = "DEBUG" };
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         try
         {
-            using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
+            using var store = new DiscoveryFeedbackStore(export, Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory)
             {
                 RetryTimeProvider = retry,
                 WriteRecovery = (path, contents) =>
                 {
-                    if (failIntent) throw new IOException("accepted intent transition unavailable");
+                    if (failIntent) throw new IOException("PRIVATE_CONTROLLER_SENTINEL", new UnauthorizedAccessException("PRIVATE_CONTROLLER_SENTINEL"));
                     Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
                 },
                 WriteFeedback = (path, contents) =>
                 {
-                    if (failWrite) throw new IOException("feedback temporarily unavailable");
+                    if (failWrite) throw new IOException("PRIVATE_CONTROLLER_SENTINEL", new UnauthorizedAccessException("PRIVATE_CONTROLLER_SENTINEL"));
                     Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents);
                 },
                 DeleteRecovery = path =>
                 {
-                    if (boundary == "retire-failure") throw new IOException("intent retirement unavailable");
+                    if (boundary == "retire-failure") throw new IOException("PRIVATE_CONTROLLER_SENTINEL", new UnauthorizedAccessException("PRIVATE_CONTROLLER_SENTINEL"));
                     File.Delete(path);
                 }
             };
@@ -673,6 +751,10 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             var response = await request.Controller.SubmitMyRequest(request.Request, cancellation.Token);
             Assert.Equal(status, Assert.IsType<ObjectResult>(response.Result).StatusCode);
             _discoveryMock.Verify(service => service.SubmitRequestAsync(700, "movie", 42, null, null, null, It.IsAny<CancellationToken>()), boundary == "source-changed" ? Times.Never() : Times.Once());
+            if (boundary is "retire-failure" or "intent-confirm-failure") AssertPrivateControllerWarnings();
+            if (boundary == "confirm-failure") Assert.Empty(_loggerMock.Invocations);
+            Assert.DoesNotContain("PRIVATE_CONTROLLER_SENTINEL", export.ExportAsText(), StringComparison.Ordinal);
+            Assert.All(export.GetEntries(), entry => Assert.Null(entry.Exception));
             if (boundary is "confirm-failure" or "intent-confirm-failure")
             {
                 Assert.Contains((700, "movie"), store.GetPendingRequestedItems(user));
@@ -1089,8 +1171,10 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
         _feedbackStoreMock.Verify(f => f.RecordRequested(It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<string>()), Times.Never);
     }
 
-    [Fact]
-    public async Task SubmitMyRequest_HappyPath_SwallowsFeedbackStoreException()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubmitMyRequest_HappyPath_SwallowsFeedbackStoreException(bool alreadyRequested)
     {
         // Even if feedback bookkeeping throws, the 201 must still be returned.
         var userId = Guid.NewGuid();
@@ -1102,18 +1186,20 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
             .ReturnsAsync(42);
         _discoveryMock
             .Setup(d => d.SubmitRequestAsync(100, "movie", 42, null, null, null, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SeerrRequestResult(true, "queued"));
+            .ReturnsAsync(new SeerrRequestResult(true, "queued") { AlreadyRequested = alreadyRequested });
         _feedbackStoreMock
             .Setup(f => f.RecordRequested(userId, 100, "movie"))
-            .Throws(new InvalidOperationException("simulated IO failure"));
+            .Throws(new IOException("PRIVATE_CONTROLLER_SENTINEL", new UnauthorizedAccessException("PRIVATE_CONTROLLER_SENTINEL")));
 
         var dto = new DiscoveryRequestDto { TmdbId = 100, MediaType = "movie" };
         var result = await CreateController(userId).SubmitMyRequest(dto, CancellationToken.None);
 
         var ok = Assert.IsType<ObjectResult>(result.Result);
-        Assert.Equal(201, ok.StatusCode);
+        Assert.Equal(alreadyRequested ? 200 : 201, ok.StatusCode);
         var body = Assert.IsType<RequestResult>(ok.Value);
         Assert.True(body.Success);
+        Assert.Equal(alreadyRequested, body.AlreadyRequested);
+        AssertPrivateControllerWarnings();
     }
 
     [Fact]
@@ -1206,7 +1292,7 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
         var userId = Guid.NewGuid();
         _feedbackStoreMock
             .Setup(f => f.RecordDismissed(userId, 100, "movie"))
-            .Throws(new InvalidOperationException("simulated IO failure"));
+            .Throws(new IOException("PRIVATE_CONTROLLER_SENTINEL", new UnauthorizedAccessException("PRIVATE_CONTROLLER_SENTINEL")));
 
         var dto = new DiscoveryDismissDto { TmdbId = 100, MediaType = "movie" };
         var result = CreateController(userId).DismissItem(dto);
@@ -1214,6 +1300,48 @@ public sealed class UserDiscoveryControllerSubmitTests : IDisposable
         Assert.Equal(StatusCodes.Status503ServiceUnavailable, error.StatusCode);
         var body = Assert.IsType<RequestResult>(error.Value);
         Assert.False(body.Success);
+        AssertPrivateControllerWarnings();
+    }
+
+    private void AssertPrivateControllerWarnings()
+    {
+        var calls = _loggerMock.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)).ToArray();
+        Assert.Contains(calls, call => Assert.IsType<LogLevel>(call.Arguments[0]) == LogLevel.Warning);
+        Assert.All(calls, call =>
+        {
+            Assert.Null(call.Arguments[3]);
+            Assert.DoesNotContain("PRIVATE_CONTROLLER_SENTINEL", Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public async Task ActualImpressionLoadFailureReturns503WithoutExportingPrivateDiagnostics()
+    {
+        var user = Guid.NewGuid();
+        var directory = Path.Join(Path.GetTempPath(), "opencode", "PRIVATE_CONTROLLER_SENTINEL-" + Guid.NewGuid().ToString("N"));
+        _configServiceMock.Object.GetConfiguration().RecommendationsTaskMode = TaskMode.Activate;
+        _discoveryMock.SetupGet(service => service.MaxVisiblePerUser).Returns(10);
+        _discoveryMock.Setup(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>())).Returns((Guid _, DiscoveryResult result) => result);
+        var export = new PluginLogService(_configServiceMock.Object) { TestMinLevelOverride = "DEBUG" };
+        try
+        {
+            Directory.CreateDirectory(directory);
+            await File.WriteAllTextAsync(Path.Join(directory, "jellyfin-helper-discovery-feedback.json"), "malformed PRIVATE_CONTROLLER_SENTINEL", TestContext.Current.CancellationToken);
+            using var store = new DiscoveryFeedbackStore(export, Mock.Of<ILogger<DiscoveryFeedbackStore>>(), directory);
+            Assert.True(await _cache.SaveAsync([new DiscoveryResult { UserId = user, GeneratedAt = DateTime.UtcNow, Recommendations = [new() { TmdbId = 700, MediaType = "movie" }] }], TestContext.Current.CancellationToken));
+            var controller = CreateController(user, store);
+            var delivered = Assert.IsType<DiscoveryResult>(Assert.IsType<OkObjectResult>((await controller.GetMyDiscoveryResults(TestContext.Current.CancellationToken)).Result).Value);
+
+            var result = Assert.IsType<ObjectResult>(controller.RecordImpressions(new DiscoveryImpressionsDto { DeliveryId = delivered.DeliveryId, Items = [new() { TmdbId = 700, MediaType = "movie" }] }));
+            Assert.Equal(503, result.StatusCode);
+            AssertPrivateControllerWarnings();
+            Assert.DoesNotContain("PRIVATE_CONTROLLER_SENTINEL", export.ExportAsText(), StringComparison.Ordinal);
+            Assert.All(export.GetEntries(), entry => Assert.Null(entry.Exception));
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
