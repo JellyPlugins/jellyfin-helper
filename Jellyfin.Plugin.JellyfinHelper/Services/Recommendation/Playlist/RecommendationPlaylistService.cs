@@ -122,9 +122,18 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     /// <summary>Gets the fully reserved creation budget; smaller overrides exercise admission boundaries.</summary>
     internal long CreationJournalByteBudget { get; init; } = PlaylistCreationJournal.MaximumJournalBytes;
 
+    /// <summary>Gets or sets the checkpoint after a recovery-gate acquisition encounters contention.</summary>
+    internal Action? RecoveryGateContended { get; set; }
+
     private PlaylistCreationJournal EnsureCreationRecovery()
     {
-        lock (_recoveryInitializationGate)
+        if (!_recoveryInitializationGate.TryEnter())
+        {
+            RecoveryGateContended?.Invoke();
+            _recoveryInitializationGate.Enter();
+        }
+
+        try
         {
             var directory = RecoveryDirectory ?? throw new IOException("A durable playlist creation recovery directory is required.");
             var initialLoad = _creationJournal is null;
@@ -157,6 +166,10 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
             _creationJournal = journal;
             return journal;
+        }
+        finally
+        {
+            _recoveryInitializationGate.Exit();
         }
     }
 

@@ -2529,13 +2529,13 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
             var acquired = gate.TryEnter();
             if (acquired) gate.Exit();
             Assert.False(acquired);
-            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var contended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            service.RecoveryGateContended = () => contended.TrySetResult();
             syncA = Task.Run(async () =>
             {
-                started.TrySetResult();
                 return await service.UpdatePlaylistsForAllUsersAsync([CreateResult(ownerA.Id, ownerA.Username, 1)], TestContext.Current.CancellationToken);
             }, TestContext.Current.CancellationToken);
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await contended.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
             Assert.False(syncA.IsCompleted);
             release.Set();
             Assert.True(await recovery.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));

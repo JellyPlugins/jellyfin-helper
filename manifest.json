@@ -13,7 +13,7 @@
         "changelog": "v3.1.1.4 - Recommendations and Discovery fixes\n\n- More reliable recommendations, Discovery actions and posters\n- Trakt Trending without a personal link when enabled by the administrator\n- Safer playlist recovery and cleanup; media, history and settings are preserved\n- Requires Jellyfin 12.4",
         "targetAbi": "12.4.0.0",
         "sourceUrl": "https://github.com/JellyPlugins/jellyfin-helper/releases/download/3.1.1.4/JellyfinHelper_3.1.1.4.zip",
-        "checksum": "de951ad8aec0abf752f6cda4d7fdc520",
+        "checksum": "47b4473e67e8b60f67837c6b8a155313",
         "timestamp": "2026-12-11T12:23:14Z"
       },
       {
