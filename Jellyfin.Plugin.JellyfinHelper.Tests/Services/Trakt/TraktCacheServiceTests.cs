@@ -393,6 +393,7 @@ public sealed class TraktCacheServiceTests
             entered.TrySetResult();
             return actualProducer;
         }, TestContext.Current.CancellationToken);
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -421,12 +422,76 @@ public sealed class TraktCacheServiceTests
             Assert.Equal(newer.GeneratedAt, current.Result.GeneratedAt);
             Assert.False(cache.IsCurrentPrediction(user, true, oldLease, _ttl));
         }
+        catch (Exception exception) when (exception is Xunit.Sdk.XunitException or OperationCanceledException or TimeoutException or IOException or InvalidOperationException)
+        {
+            failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception);
+        }
         finally
         {
             release.TrySetResult();
-            if (actualProducer is not null) await actualProducer.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-            await owner.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await DrainStartedTasksAsync(failure, actualProducer, owner);
         }
+
+        failure?.Throw();
+    }
+
+    private static async Task DrainStartedTasksAsync(System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure, params Task?[] tasks)
+    {
+        var cleanupFailures = new List<Exception>();
+        foreach (var task in tasks)
+        {
+            if (task is null) continue;
+            var completion = task.ContinueWith(completed => completed.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            try
+            {
+                var aggregate = await completion.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+                if (aggregate is not null) cleanupFailures.Add(aggregate);
+                else if (task.IsCanceled) cleanupFailures.Add(new TaskCanceledException(task));
+            }
+            catch (TimeoutException exception)
+            {
+                cleanupFailures.Add(exception);
+            }
+        }
+
+        if (cleanupFailures.Count == 0) return;
+        var cleanupFailure = new AggregateException("Started tasks failed to drain cleanly.", cleanupFailures);
+        if (failure is not null) failure.SourceException.Data["Task cleanup failures"] = cleanupFailure;
+        else System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TaskCleanupObservesBothFailuresAndPreservesTheOriginalAssertion(bool originalFailure, bool cancelledProducer)
+    {
+        var assertion = new InvalidOperationException("original assertion");
+        var captured = originalFailure ? System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(assertion) : null;
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        var producerFailure = new IOException("producer failed");
+        var ownerFailure = new IOException("owner failed");
+        var producer = cancelledProducer ? Task.FromCanceled(cancelled.Token) : Task.FromException(producerFailure);
+        var owner = Task.FromException(ownerFailure);
+        var observed = await Record.ExceptionAsync(async () =>
+        {
+            await DrainStartedTasksAsync(captured, producer, owner);
+            captured?.Throw();
+        });
+
+        var cleanup = originalFailure
+            ? Assert.IsType<AggregateException>(assertion.Data["Task cleanup failures"])
+            : Assert.IsType<AggregateException>(observed);
+        Assert.Equal(2, cleanup.InnerExceptions.Count);
+        var failures = cleanup.Flatten().InnerExceptions;
+        Assert.Contains(ownerFailure, failures);
+        if (cancelledProducer) Assert.Contains(failures, exception => exception is TaskCanceledException);
+        else Assert.Contains(producerFailure, failures);
+        if (originalFailure) Assert.Same(assertion, observed);
+        Assert.True(producer.IsCompleted);
+        Assert.True(owner.IsCompleted);
     }
 
     [Fact]

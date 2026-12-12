@@ -239,6 +239,58 @@ describe('discovery request through the profile popup', () => {
     }
   });
 
+  test.each(['hidden', 'aria-hidden', 'display'])('owned accepted-card removal starts while collapsed before its timer, %s', async visibility => {
+    const pending = deferredRouter(url => url.includes('Discovery/Request'));
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = button.closest('.discovery-card')!;
+    button.click();
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(1000);
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    if (visibility === 'hidden') root.hidden = true;
+    else if (visibility === 'aria-hidden') root.setAttribute('aria-hidden', 'true');
+    else root.style.display = 'none';
+    await vi.advanceTimersByTimeAsync(4300);
+    expect(card.isConnected).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('0');
+    root.hidden = false;
+    root.removeAttribute('aria-hidden');
+    root.style.display = '';
+    expect(document.querySelector('.discovery-card')).toBeNull();
+    expect(pending).toHaveLength(1);
+  });
+
+  test.each(['account', 'token', 'operation', 'view'])('collapsed cleanup still rejects a changed %s', async change => {
+    const pending = deferredRouter(url => url.includes('Discovery/Request'));
+    const client = (globalThis as any).ApiClient;
+    client.getCurrentUserId = () => 'u1';
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"></div></div>';
+    ui.initRecommendationsTab();
+    await flush();
+    const button = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = button.closest('.discovery-card')!;
+    button.click();
+    await flush();
+    pending[0].resolve({ Success: true });
+    await flush();
+    const root = document.getElementById('JellyfinHelperConfigPage')!;
+    root.hidden = true;
+    if (change === 'account') client.getCurrentUserId = () => 'u2';
+    else if (change === 'token') client.accessToken = () => 'new-token';
+    else if (change === 'operation') (button as any)._adminDiscoveryOperation = {};
+    else root.dispatchEvent(new Event('viewhide'));
+    await vi.advanceTimersByTimeAsync(5300);
+    expect(card.isConnected).toBe(true);
+    expect(card.classList.contains('discovery-card-removing')).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('1');
+  });
+
   test('owned accepted-card fade finishes while hidden without leaving an invisible card or stale count', async () => {
     const pending = deferredRouter(url => url.includes('Discovery/Request'));
     (globalThis as any).ApiClient.getCurrentUserId = () => 'u1';

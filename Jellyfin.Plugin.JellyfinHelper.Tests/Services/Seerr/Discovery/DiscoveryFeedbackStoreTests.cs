@@ -105,13 +105,17 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             Mock.Of<MediaBrowser.Controller.Library.IUserDataManager>(), Mock.Of<IPluginLogService>(), Mock.Of<ILogger<WatchHistoryService>>(), (null, sessions.Object, path)) { CompletionClock = clock };
     }
 
-    [Fact]
-    public async Task ARejectedUnknownIdentityCannotBorrowPublishedProofFromASameTickRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARejectedIdentityRetainsItsOriginalNullableBaselineAcrossSameTickRetry(bool initiallyKnown)
     {
         var history = new Mock<IWatchHistoryService>();
         var epoch = Guid.NewGuid();
-        var known = false;
-        history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns(() => known ? (epoch, 0L) : null);
+        var known = initiallyKnown;
+        var sequence = 0L;
+        history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns(() => known ? (epoch, sequence) : null);
+        history.Setup(source => source.GetCompletionSourceEpoch()).Returns(epoch);
         var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-2) };
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
@@ -145,11 +149,24 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             Assert.True(await blocker.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
             Assert.All(await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.True(saved));
             known = true;
+            sequence = 1;
             Assert.True(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
-            Assert.Null(Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700).RequestCompletionBaseline);
+            var original = Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+            Assert.Equal(initiallyKnown ? (epoch, 0L) : ((Guid Epoch, long Sequence)?)null, original.RequestCompletionBaseline);
+            Assert.Equal(clock.Now, original.RequestedAtUtc);
+            history.Verify(source => source.GetPublishedCompletionBaseline(user, It.IsAny<DateTime>()), Times.Exactly(65));
+            clock.Now = clock.Now.AddMinutes(1);
+            Assert.True(await store.MarkWatchedAsync(user, new Dictionary<(int, string), (DateTime, Guid, long)> { [(700, "movie")] = (clock.Now, epoch, 0L) }, TestContext.Current.CancellationToken));
+            Assert.False(Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700).HasProvenPostRequestPlayback);
+            clock.Now = clock.Now.AddMinutes(1);
+            Assert.True(await store.MarkWatchedAsync(user, new Dictionary<(int, string), (DateTime, Guid, long)> { [(700, "movie")] = (clock.Now, epoch, 1L) }, TestContext.Current.CancellationToken));
+            var reconciled = Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+            Assert.Equal(initiallyKnown, reconciled.WasWatched);
+            Assert.Equal(initiallyKnown, reconciled.HasProvenPostRequestPlayback);
+            Assert.Equal(initiallyKnown ? clock.Now : (DateTime?)null, reconciled.ConfirmedPlaybackAtUtc);
             Assert.Contains((700, "movie"), store.GetRequestedItems(user));
             Assert.True(await store.RecordRequestedAsync(user, 701, "movie", TestContext.Current.CancellationToken));
-            Assert.Equal((epoch, 0L), Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 701).RequestCompletionBaseline);
+            Assert.Equal((epoch, 1L), Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 701).RequestCompletionBaseline);
             history.Verify(source => source.CaptureCompletionBaseline(It.IsAny<Guid>()), Times.Never);
         }
         finally

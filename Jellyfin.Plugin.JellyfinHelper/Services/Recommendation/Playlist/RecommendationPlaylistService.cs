@@ -277,7 +277,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 {
                     // The final ownership read has no asynchronous handoff before
                     // conditional release. Newly registered IDs force another pass.
-                    return CompleteCreationAttempt(userId, before, current);
+                    return CompleteCreationAttempt(userId, before, current, cancellationToken: cancellationToken);
                 }
 
                 if (!await PreserveNewOwnedPlaylistsAsync(userId, current, inspected, cancellationToken).ConfigureAwait(false))
@@ -406,7 +406,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 return;
             }
 
-            if (!CanCreateReplacement(result.UserId))
+            if (!CanCreateReplacement(result.UserId, cancellationToken))
             {
                 syncResult.PlaylistsFailed++;
                 return;
@@ -554,7 +554,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
     private bool FinishPublishedReplacement(Guid owner, ReplacementCleanupGuard cleanup, IReadOnlySet<Guid> legacyCleanupIds, PlaylistSyncResult sync, CancellationToken cancellationToken)
     {
-        if (!CanReconcileUncertainCreation(owner))
+        if (!CanReconcileUncertainCreation(owner, cancellationToken: cancellationToken))
         {
             sync.PlaylistsFailed++;
             return false;
@@ -704,7 +704,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
 
         var legacyCleanupIds = attempt.BeforeIds.Where(id => journal.AllowsLegacyDeletion(owner, id)).ToHashSet();
-        if (!CanReconcileUncertainCreation(owner))
+        if (!CanReconcileUncertainCreation(owner, cancellationToken: cancellationToken))
         {
             sync.PlaylistsFailed++;
             return true;
@@ -1454,7 +1454,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             return 0;
         }
 
-        if (!CanReconcileUncertainCreation(userId, abandonExposure: policy.RemoveAll))
+        if (!CanReconcileUncertainCreation(userId, abandonExposure: policy.RemoveAll, cancellationToken: cancellationToken))
         {
             return 0;
         }
@@ -1543,9 +1543,8 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
     private bool IsUserManagedPlaylist(BaseItem item, Guid userId, string expectedName, IReadOnlySet<Guid>? legacyDeletionIds, bool removeAll)
         => !IsPreservedPlaylist(item) && !(item is MediaBrowser.Controller.Playlists.Playlist owned && owned.OwnerUserId != Guid.Empty && owned.OwnerUserId != userId)
             && (HasManagedOwner(item, userId) || (IsManagedPlaylistName(item, expectedName)
-                && (removeAll || (legacyDeletionIds is not null
-                    ? legacyDeletionIds.Contains(item.Id)
-                    : EnsureCreationRecovery().AllowsLegacyDeletion(userId, item.Id)))));
+                && (removeAll || ((legacyDeletionIds is null || legacyDeletionIds.Contains(item.Id))
+                    && EnsureCreationRecovery().AllowsLegacyDeletion(userId, item.Id)))));
 
     private static Guid? ParseExcludedPlaylistId(string? playlistId)
         => Guid.TryParse(playlistId, out var id) ? id : null;
@@ -1704,17 +1703,17 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
     }
 
-    private bool CanCreateReplacement(Guid userId)
+    private bool CanCreateReplacement(Guid userId, CancellationToken cancellationToken)
     {
         if (!ClearUnmarkedReplacements(userId))
         {
             return false;
         }
 
-        return CanReconcileUncertainCreation(userId);
+        return CanReconcileUncertainCreation(userId, cancellationToken: cancellationToken);
     }
 
-    private bool CanReconcileUncertainCreation(Guid userId, bool abandonExposure = false)
+    private bool CanReconcileUncertainCreation(Guid userId, bool abandonExposure = false, CancellationToken cancellationToken = default)
     {
         if (!_uncertainCreations.TryGetValue(userId, out var before))
         {
@@ -1735,7 +1734,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 return false;
             }
 
-            return CompleteCreationAttempt(userId, before, current, abandonExposure);
+            return CompleteCreationAttempt(userId, before, current, abandonExposure, cancellationToken);
         }
         catch (Exception ex) when (!ex.IsFatal() && ex is not OperationCanceledException)
         {
@@ -1847,16 +1846,27 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         }
     }
 
-    private bool CompleteCreationAttempt(Guid owner, HashSet<Guid> before, HashSet<Guid> current, bool abandonExposure = false)
+    private bool CompleteCreationAttempt(Guid owner, HashSet<Guid> before, HashSet<Guid> current, bool abandonExposure = false, CancellationToken cancellationToken = default)
     {
         // Durable completion and gate release must not be overtaken by a detached recovery import.
-        lock (_recoveryInitializationGate)
+        if (!_recoveryInitializationGate.TryEnter())
         {
-            return CompleteCreationAttemptCore(owner, before, current, abandonExposure);
+            RecoveryGateContended?.Invoke();
+            _recoveryInitializationGate.Enter();
+        }
+
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return CompleteCreationAttemptCore(owner, before, current, abandonExposure, cancellationToken);
+        }
+        finally
+        {
+            _recoveryInitializationGate.Exit();
         }
     }
 
-    private bool CompleteCreationAttemptCore(Guid owner, HashSet<Guid> before, HashSet<Guid> current, bool abandonExposure)
+    private bool CompleteCreationAttemptCore(Guid owner, HashSet<Guid> before, HashSet<Guid> current, bool abandonExposure, CancellationToken cancellationToken)
     {
         var journal = EnsureCreationRecovery();
         var attempt = journal.Get(owner);
@@ -1872,7 +1882,9 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             return false;
         }
 
-        var completed = (attempt is null || journal.Complete(owner, attempt.Id, abandonExposure || IsVerifiedInactiveOwner(owner)))
+        var inactive = abandonExposure || IsVerifiedInactiveOwner(owner);
+        cancellationToken.ThrowIfCancellationRequested();
+        var completed = (attempt is null || journal.Complete(owner, attempt.Id, inactive, cancellationToken))
             && ((ICollection<KeyValuePair<Guid, HashSet<Guid>>>)_uncertainCreations).Remove(new(owner, before));
         if (completed && attempt?.ReturnedId is { } completedId)
         {
@@ -1900,7 +1912,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
             if (!PrepareStableDelivery(request, attempt, journal, owner, origins, publication, cancellationToken))
             {
-                if (!CanReconcileUncertainCreation(request.UserId))
+                if (!CanReconcileUncertainCreation(request.UserId, cancellationToken: cancellationToken))
                 {
                     throw new IOException("Confirmed-empty creation could not be reconciled safely.");
                 }
@@ -1920,7 +1932,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             {
                 // Captured from this host call's registration event, never from
                 // a later lookup that might already refer to a reused manual ID.
-                _creationProofs.TryAdd(id, new CreationProof(attempt.Id, registered));
+                _creationProofs.TryAdd(id, new CreationProof(attempt.Id, registered, registered.Path));
             }
 
             journal.RecordReturned(request.UserId, attempt.Id, id);
@@ -2094,7 +2106,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
                 continue;
             }
 
-            reconciled ??= CanReconcileUncertainCreation(owner);
+            reconciled ??= CanReconcileUncertainCreation(owner, cancellationToken: cancellationToken);
             if (reconciled == true && TryRemovePlaylist(playlist, owner))
             {
                 removed++;
@@ -2244,6 +2256,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
         var marker = playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey);
         var attempt = playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey);
         var proof = playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey);
+        var receipt = _creationProofs.GetValueOrDefault(id);
         bool Guard(bool allowRemovedItem)
         {
             if (id == Guid.Empty)
@@ -2254,7 +2267,9 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
             var current = _libraryManager.GetItemById(id);
             return (ReferenceEquals(current, playlist) || (allowRemovedItem && current is null))
                 && IsSafeUninstallPlaylistPath(path, owner) && playlist.Id == id && playlist.Path == path
-                && HasManagedOwner(playlist, owner) && playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey) == marker
+                && (HasManagedOwner(playlist, owner) || (receipt is not null && receipt.Path == path
+                    && ReferenceEquals(receipt.Item, playlist) && HasCreationProof(id, owner, playlist)))
+                && !IsPreservedPlaylist(playlist) && playlist.ProviderIds.GetValueOrDefault(ManagedOwnerProviderKey) == marker
                 && playlist.ProviderIds.GetValueOrDefault(CreationAttemptProviderKey) == attempt
                 && playlist.ProviderIds.GetValueOrDefault(PlaylistPublicationProof.ProviderKey) == proof;
         }
@@ -2297,7 +2312,7 @@ public sealed class RecommendationPlaylistService : IRecommendationPlaylistServi
 
     private sealed record MovieSequenceSnapshot(Dictionary<int, Movie> Unseen, HashSet<int> Completed, Dictionary<Guid, int> CollectionIds);
 
-    private sealed record CreationProof(Guid Attempt, BaseItem Item);
+    private sealed record CreationProof(Guid Attempt, BaseItem Item, string? Path);
 
     private sealed record DeliveryContext(Jellyfin.Database.Implementations.Entities.User? User, LibraryRootScope? Scope, bool VerifyLive, Lazy<MovieSequenceSnapshot> SequenceMovies);
 

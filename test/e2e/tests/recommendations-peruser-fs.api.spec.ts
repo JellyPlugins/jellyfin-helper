@@ -154,6 +154,8 @@ test.beforeAll(async () => {
   }
 });
 test.afterAll(async () => {
+  // The unchanged 90-second task wait needs separate room for account, file and configuration cleanup.
+  test.setTimeout(180_000);
   if (!ctx) return;
   const failures: unknown[] = [];
   const cleanup = async (action: () => Promise<unknown>) => {

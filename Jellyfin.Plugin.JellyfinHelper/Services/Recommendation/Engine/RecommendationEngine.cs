@@ -1193,7 +1193,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             PlaylistTargetSeriesShare = targetSeriesShare,
             PlaylistSelectionSeed = selectionContext.Seed,
             TrainingContrasts = contrasts,
-            RankingDiagnostics = BuildRankingDiagnostics(ranking.Scored, rankingTrace, selectedIds, maxResults, item => contentAffinityLookup.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId ?? 0),
+            RankingDiagnostics = BuildRankingDiagnostics(ranking.Scored, selectionPool, rankingTrace, selectedIds, maxResults, item => contentAffinityLookup.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId ?? 0),
             GeneratedAt = DateTime.UtcNow,
             ScoringStrategy = strategy.Name,
             ScoringStrategyKey = strategy.NameKey,
@@ -1352,22 +1352,33 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
 
     private static CandidateRankingDiagnostics BuildRankingDiagnostics(
         List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> scored,
+        List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> selectionPool,
         Dictionary<Guid, CandidateRankingEntry> trace,
         HashSet<Guid> selected,
         int count,
         Func<BaseItem, int> providerIdentity)
     {
+        var poolRanks = selectionPool.OrderByDescending(item => item.Score)
+            .ThenBy(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), StringComparer.Ordinal).ThenBy(item => item.Item.Id)
+            .Select((item, index) => (item.Item, Rank: index + 1)).ToDictionary(item => item.Item.Id, item => item.Rank);
+        var seriesRanks = selectionPool.Where(item => item.Item is Series)
+            .ToDictionary(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), item => poolRanks[item.Item.Id], StringComparer.Ordinal);
         var entries = new List<CandidateRankingEntry>(trace.Count);
         var rank = 0;
-        foreach (var itemId in scored.OrderByDescending(item => item.Score).ThenBy(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), StringComparer.Ordinal).ThenBy(item => item.Item.Id).Select(item => item.Item.Id))
+        foreach (var item in scored.OrderByDescending(item => item.Score).ThenBy(item => DiversityReranker.StableTitleKey(item.Item, providerIdentity(item.Item)), StringComparer.Ordinal).ThenBy(item => item.Item.Id).Select(candidate => candidate.Item))
         {
+            var itemId = item.Id;
             rank++;
             if (trace.TryGetValue(itemId, out var entry))
             {
+                // Physical ranks describe the full trace; pool membership follows eligible canonical selection.
+                var poolRank = item is Series
+                    ? seriesRanks.GetValueOrDefault(DiversityReranker.StableTitleKey(item, providerIdentity(item)), int.MaxValue)
+                    : poolRanks.GetValueOrDefault(itemId, int.MaxValue);
                 entries.Add(entry with
                 {
                     InitialRank = rank,
-                    SelectionStage = entry.ContentFamilyMismatch is >= 0.5 ? "NotSelectedContentFamilyMismatch" : ResolveSelectionStage(selected.Contains(itemId), rank, count)
+                    SelectionStage = entry.ContentFamilyMismatch is >= 0.5 ? "NotSelectedContentFamilyMismatch" : ResolveSelectionStage(selected.Contains(itemId), poolRank, count)
                 });
             }
         }
@@ -2718,7 +2729,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         static ArrInstanceConfig Copy(ArrInstanceConfig instance) => new() { Name = instance.Name, Url = instance.Url, ApiKey = instance.ApiKey, Libraries = instance.Libraries, SkipCertificateValidation = instance.SkipCertificateValidation };
         var configuration = new PluginConfiguration
         {
-            SeerrUrl = source.SeerrUrl, SeerrApiKey = source.SeerrApiKey, TraktSourcingEnabled = source.TraktSourcingEnabled,
+            SeerrUrl = source.SeerrUrl, SeerrApiKey = source.SeerrApiKey, SeerrSkipCertificateValidation = source.SeerrSkipCertificateValidation, TraktSourcingEnabled = source.TraktSourcingEnabled,
             RadarrInstances = source.GetEffectiveRadarrInstances().Select(Copy).ToList(),
             SonarrInstances = source.GetEffectiveSonarrInstances().Select(Copy).ToList()
         };

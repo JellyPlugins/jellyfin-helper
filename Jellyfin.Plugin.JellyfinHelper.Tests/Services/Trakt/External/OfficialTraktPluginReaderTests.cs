@@ -1,6 +1,10 @@
 using System.Globalization;
+using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
+using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External;
 using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
+using MediaBrowser.Controller.Library;
+using Moq;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt.External;
@@ -10,6 +14,7 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt.External;
 ///     official Trakt plugin's config file are strictly read-only, match on the Jellyfin user id, skip expired or
 ///     unusable tokens, and fail closed on a missing, malformed, locked, or hostile config.
 /// </summary>
+[Collection("ConfigOverride")]
 public sealed class OfficialTraktPluginReaderTests : IDisposable
 {
     private readonly string _dir;
@@ -17,7 +22,7 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
 
     public OfficialTraktPluginReaderTests()
     {
-        _dir = Path.Join(Path.GetTempPath(), "jfh-trakt-ext-" + Guid.NewGuid().ToString("N")[..8]);
+        _dir = Path.Join(Path.GetTempPath(), "opencode", "review125-trakt-ext-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_dir);
         _configPath = Path.Join(_dir, OfficialTraktPluginGuids.ConfigFileName);
     }
@@ -66,6 +71,104 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
          """;
 
     private static string Iso(DateTimeOffset value) => value.ToString("o", CultureInfo.InvariantCulture);
+
+    public static TheoryData<string, bool> InventoryLayouts => new()
+    {
+        { "<PluginConfiguration><TraktUsers><LinkedAccount/></TraktUsers></PluginConfiguration>", false },
+        { "<PluginConfiguration><TraktUsers><TraktUser/><LinkedAccount/></TraktUsers></PluginConfiguration>", false },
+        { "<PluginConfiguration><Other><TraktUsers/></Other></PluginConfiguration>", false },
+        { "<Other><TraktUsers/></Other>", false },
+        { "<TraktUsers/>", false },
+        { "<PluginConfiguration><TraktUsers xmlns='urn:changed'/></PluginConfiguration>", false },
+        { "<PluginConfiguration><TraktUsers><x:TraktUser xmlns:x='urn:changed'/></TraktUsers></PluginConfiguration>", false },
+        { "<PluginConfiguration><TraktUsers/><TraktUsers/></PluginConfiguration>", false },
+        { "<PluginConfiguration><TraktUsers/><TraktUser/></PluginConfiguration>", false },
+        { "<PluginConfiguration><TraktUsers><Wrapper><TraktUser/></Wrapper></TraktUsers></PluginConfiguration>", false },
+        { "<PluginConfiguration><TraktUsers/></PluginConfiguration>", true },
+        { "<PluginConfiguration><TraktUsers> <!-- empty --> </TraktUsers></PluginConfiguration>", true },
+        { "<PluginConfiguration><TraktUsers><TraktUser/></TraktUsers></PluginConfiguration>", true },
+        { "<PluginConfiguration xmlns='urn:official'><TraktUsers/></PluginConfiguration>", true },
+    };
+
+    [Theory]
+    [MemberData(nameof(InventoryLayouts))]
+    public void OnlyTheOfficialImmediateRowLayoutIsAConclusiveInventory(string xml, bool conclusive)
+    {
+        WriteConfig(xml);
+        var reader = Create(() => true, _configPath);
+        Assert.Equal(conclusive, reader.TryReadToken(Guid.NewGuid(), Now, out var token));
+        Assert.Null(token);
+        Assert.Empty(reader.GetLinkedUserIds(Now));
+        Assert.Equal(xml, File.ReadAllText(_configPath));
+    }
+
+    [Theory]
+    [MemberData(nameof(InventoryLayouts))]
+    public async Task RealInventoryLayoutPreservesCachesAndCooldownUnlessUnlinkIsConclusive(string xml, bool conclusive)
+    {
+        ControllerTestFactory.InitializePluginInstance();
+        try
+        {
+            Plugin.Instance!.Configuration.TraktSourcingEnabled = true;
+            var owner = Guid.NewGuid();
+            WriteConfig(OneUser(owner, "synthetic", "unused", Iso(Now.AddHours(1))));
+            var reader = Create(() => true, _configPath);
+            var sources = new TraktPersonalSourceService(reader, () => Now);
+            var source = Assert.IsType<TraktPersonalSource>(await sources.ResolveAsync(owner, Plugin.Instance.Configuration, TestContext.Current.CancellationToken));
+            var cacheNow = Now.UtcDateTime;
+            var cache = new TraktCacheService(() => cacheNow);
+            var prediction = new DiscoveryResult { UserId = owner, GeneratedAt = Now.UtcDateTime };
+            var binding = TraktDiscoveryService.CurrentSourceBinding(source);
+            var lease = cache.SetPersonalWithLease(owner, prediction, binding);
+            cache.MarkPersonalFailed(owner, TimeSpan.FromMinutes(5), binding);
+            var factory = new Mock<IHttpClientFactory>(MockBehavior.Strict);
+            var scoring = new Mock<ISeerrDiscoveryService>(MockBehavior.Strict);
+            var service = new TraktDiscoveryService(factory.Object, sources, scoring.Object, cache,
+                TestMockFactory.CreatePluginLogService(), Mock.Of<IUserManager>(), TestMockFactory.CreateLogger<TraktDiscoveryService>().Object);
+            WriteConfig(xml);
+
+            Assert.Equal(conclusive, sources.IsConfirmedUnlinked(owner, Plugin.Instance.Configuration));
+            Assert.Null(await service.GetPersonalAsync(owner, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.Equal(!conclusive, cache.IsPersonalBackoffActive(owner));
+            if (conclusive)
+            {
+                Assert.Null(cache.GetPersonal(owner, TimeSpan.FromHours(12)));
+            }
+            else
+            {
+                Assert.Same(prediction, cache.GetPersonal(owner, TimeSpan.FromHours(12)));
+                var preserved = cache.GetPredictionLease(owner, true, TimeSpan.FromHours(12))!;
+                Assert.Equal(lease.EntryId, preserved.EntryId);
+                Assert.Equal(binding, preserved.ProducerIdentity);
+                cacheNow = cacheNow.AddMinutes(5).AddTicks(-1);
+                Assert.True(cache.IsPersonalBackoffActive(owner));
+                cacheNow = cacheNow.AddTicks(1);
+                Assert.False(cache.IsPersonalBackoffActive(owner));
+            }
+
+            Assert.Equal(xml, await File.ReadAllTextAsync(_configPath, TestContext.Current.CancellationToken));
+            factory.VerifyNoOtherCalls();
+            scoring.VerifyNoOtherCalls();
+        }
+        finally
+        {
+            ControllerTestFactory.TeardownPluginInstance();
+        }
+    }
+
+    [Theory]
+    [InlineData("expired")]
+    [InlineData("missing-token")]
+    [InlineData("different-user")]
+    public void RecognizedUnusableRowsConcludeAnUnlink(string boundary)
+    {
+        var owner = Guid.NewGuid();
+        WriteConfig(OneUser(boundary == "different-user" ? Guid.NewGuid() : owner,
+            boundary == "missing-token" ? string.Empty : "synthetic", "unused",
+            Iso(boundary == "expired" ? Now.AddHours(-1) : Now.AddHours(1))));
+        Assert.True(Create(() => true, _configPath).TryReadToken(owner, Now, out var token));
+        Assert.Null(token);
+    }
 
     [Theory]
     [InlineData("locked")]

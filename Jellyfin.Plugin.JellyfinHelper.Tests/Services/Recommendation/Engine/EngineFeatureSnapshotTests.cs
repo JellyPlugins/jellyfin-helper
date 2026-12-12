@@ -21,6 +21,55 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 public sealed class EngineFeatureSnapshotTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ProductionMetadataCapturePreservesCertificatePartitionsAndInvalidatesChangedSources(bool initialSkip, bool batch)
+    {
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://certificate-partition.example.test", SeerrApiKey = "synthetic", SeerrSkipCertificateValidation = initialSkip };
+        var titles = new TitleMetadataCache();
+        foreach (var skip in new[] { false, true })
+        {
+            configuration.SeerrSkipCertificateValidation = skip;
+            titles.Store(configuration, new() { TmdbId = 101, MediaType = "movie", Source = "seerr", Keywords = [skip ? "skip" : "validate"], FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) });
+        }
+
+        configuration.SeerrSkipCertificateValidation = initialSkip;
+        var harness = EngineTestFactory.Create(titleMetadataCache: titles);
+        using var lifetime = harness.Engine;
+        harness.ConfigService.Setup(service => service.GetConfiguration()).Returns(configuration);
+        var movie = new Mock<Movie> { CallBase = true };
+        movie.Object.Id = Guid.NewGuid();
+        movie.Object.Path = "/media/certificate-partition.mkv";
+        movie.Object.Genres = ["Drama"];
+        movie.Object.ProviderIds["Tmdb"] = "101";
+        var changeDuringScoring = false;
+        movie.Setup(item => item.GetMediaStreams()).Callback(() =>
+        {
+            if (changeDuringScoring)
+            {
+                configuration.SeerrSkipCertificateValidation = !configuration.SeerrSkipCertificateValidation;
+                changeDuringScoring = false;
+            }
+        }).Returns([]);
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie.Object] : []);
+        RecommendationResult Generate() => batch ? Assert.Single(harness.Engine.GetAllRecommendations(1, TestContext.Current.CancellationToken)) : Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken));
+        void AssertPartition(bool skip) => Assert.Equal(new[] { skip ? "skip" : "validate" }, Assert.Single(Generate().Recommendations).TitleMetadata!.Keywords!.Value);
+
+        AssertPartition(initialSkip);
+        AssertPartition(initialSkip);
+        configuration.SeerrSkipCertificateValidation = !initialSkip;
+        AssertPartition(!initialSkip);
+        changeDuringScoring = true;
+        Assert.Throws<InvalidOperationException>(() => Generate());
+        AssertPartition(initialSkip);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(2)]
     [InlineData(3)]

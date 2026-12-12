@@ -18,6 +18,45 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 public sealed class EngineRankingDiagnosticsTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PhysicalSeriesCopiesCannotPushAnEligibleCanonicalTitleOutsideItsActualSelectionPool(bool duplicateFirstTitle)
+    {
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("constant pool probe");
+        strategy.SetupGet(value => value.NameKey).Returns("constant pool probe");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns(.8);
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(new ScoreExplanation { FinalScore = .8 });
+        var metadata = new TitleMetadataCache();
+        var harness = EngineTestFactory.Create(strategy.Object, titleMetadataCache: metadata);
+        using var engine = harness.Engine;
+        var candidates = Enumerable.Range(1, duplicateFirstTitle ? 7 : 2).Select(index => CreateRankedTitle(index, true)).ToArray();
+        foreach (var candidate in candidates[..^1]) candidate.ProviderIds["Tmdb"] = "1";
+        candidates[^1].ProviderIds["Tmdb"] = "2";
+        foreach (var id in new[] { 1, 2 }) metadata.Store(harness.ConfigService.Object.GetConfiguration(), new() { TmdbId = id, MediaType = "tv", FetchedAtUtc = DateTime.UtcNow.AddMinutes(-1) });
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        var episodes = candidates.Select(item => (BaseItem)new Episode { Id = Guid.NewGuid(), SeriesId = item.Id, Path = item.Path + "/episode.mkv" }).ToArray();
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Series)) return candidates;
+            return query.IncludeItemTypes.Contains(BaseItemKind.Episode) ? episodes : [];
+        });
+
+        var result = Assert.IsType<RecommendationResult>(engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken));
+        Assert.Equal(1, Assert.Single(result.Recommendations).TmdbId);
+        var trace = Assert.IsType<CandidateRankingDiagnostics>(result.RankingDiagnostics);
+        Assert.True(trace.IsComplete);
+        Assert.Equal(candidates.Length, trace.ScoredCandidateCount);
+        Assert.Equal(candidates.Select(item => item.Id), trace.Entries.Select(entry => entry.ItemId));
+        Assert.Equal(Enumerable.Range(1, candidates.Length), trace.Entries.Select(entry => entry.InitialRank));
+        Assert.All(trace.Entries, entry => Assert.Equal(.8, entry.InitialScore));
+        Assert.All(trace.Entries.Where(entry => entry.ItemId != result.Recommendations[0].ItemId), entry => Assert.Equal("NotSelectedInMmrPool", entry.SelectionStage));
+        Assert.Equal("NotSelectedInMmrPool", Assert.Single(trace.Entries, entry => entry.ItemId == candidates[^1].Id).SelectionStage);
+    }
+
+    [Theory]
     [InlineData(true, true, true)]
     [InlineData(true, true, false)]
     [InlineData(true, false, true)]

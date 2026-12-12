@@ -352,7 +352,7 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
     {
         var owner = Guid.NewGuid();
         SetupUserManagerSingleUser(owner, "Alice");
-        var folder = Path.Join(_playlistsRoot, "original");
+        var folder = Path.Join(_playlistsRoot, "original&'owned playlist'");
         Directory.CreateDirectory(folder);
         var artifact = Path.Join(folder, "playlist.xml");
         var foreign = Path.Join(_outsideRoot, "foreign-media.mkv");
@@ -416,7 +416,7 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
                 File.Move(foreign, Path.Join(folder, "movie.mkv"));
                 break;
             case "reparse":
-                var target = Path.Join(_outsideRoot, "redirected");
+                var target = Path.Join(_outsideRoot, "redirected&'owned playlist'");
                 Directory.Move(folder, target);
                 CreateDirectoryLink(folder, target);
                 break;
@@ -433,11 +433,43 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
             return;
         }
 
-        var start = new System.Diagnostics.ProcessStartInfo("cmd.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var argument in new[] { "/c", "mklink", "/J", link, target }) start.ArgumentList.Add(argument);
+        // Environment values are data, not shell syntax; junctions do not require symlink privileges.
+        const string script = "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:JFH_JUNCTION_LINK -Target $env:JFH_JUNCTION_TARGET | Out-Null";
+        var start = new System.Diagnostics.ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.Environment["JFH_JUNCTION_LINK"] = link;
+        start.Environment["JFH_JUNCTION_TARGET"] = target;
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script)) }) start.ArgumentList.Add(argument);
         using var process = System.Diagnostics.Process.Start(start)!;
-        Assert.True(process.WaitForExit(10000));
+        var exited = process.WaitForExit(10000);
+        if (!exited) process.Kill(entireProcessTree: true);
+        Assert.True(exited);
         Assert.Equal(0, process.ExitCode);
+        Assert.NotEqual((FileAttributes)0, File.GetAttributes(link) & FileAttributes.ReparsePoint);
+        Assert.Equal(Path.GetFullPath(target), Directory.ResolveLinkTarget(link, returnFinalTarget: true)!.FullName);
+    }
+
+    [Theory]
+    [InlineData("literal&no-spaces")]
+    [InlineData("literal & 'quoted spaces'")]
+    public void DirectoryJunctionUsesLiteralOwnedPaths(string name)
+    {
+        var link = Path.Join(_playlistsRoot, name);
+        var target = Path.Join(_outsideRoot, name);
+        Directory.CreateDirectory(target);
+        var sentinel = Path.Join(target, "playlist.xml");
+        File.WriteAllText(sentinel, "literal target");
+        try
+        {
+            CreateDirectoryLink(link, target);
+            Assert.Equal("literal target", File.ReadAllText(Path.Join(link, "playlist.xml")));
+            Assert.Single(Directory.GetDirectories(_playlistsRoot));
+        }
+        finally
+        {
+            if (Directory.Exists(link)) Directory.Delete(link);
+        }
+
+        Assert.Equal("literal target", File.ReadAllText(sentinel));
     }
 
     [Fact]
@@ -445,8 +477,8 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
     {
         var owner = Guid.NewGuid();
         SetupUserManagerSingleUser(owner, "Alice");
-        var target = Path.Join(_outsideRoot, "target");
-        var link = Path.Join(_playlistsRoot, "linked-playlist");
+        var target = Path.Join(_outsideRoot, "target&'literal'");
+        var link = Path.Join(_playlistsRoot, "linked&'literal'");
         Directory.CreateDirectory(target);
         var sentinel = Path.Join(target, "playlist.xml");
         await File.WriteAllTextAsync(sentinel, "intact target", TestContext.Current.CancellationToken);

@@ -69,6 +69,11 @@ internal sealed class PlaylistCreationJournal
                 return _restoredInventory;
             }
 
+            if (_reservedNew != 0)
+            {
+                throw new IOException("Initial recovery cannot be refreshed while the first durable write is in flight.");
+            }
+
             // Validate into a separate inventory so a failed reread cannot partially release an owner gate.
             var restored = new PlaylistCreationJournal(_directory, _write, _delete, _enumerate, _byteBudget);
             if (restored._initialAbsence)
@@ -145,7 +150,7 @@ internal sealed class PlaylistCreationJournal
     internal Attempt RecordExposureCommitted(Guid owner, Guid attemptId)
         => Save(Require(owner, attemptId) with { ExposureCommitted = true }, creating: false);
 
-    internal bool Complete(Guid owner, Guid attemptId, bool abandonExposure = false)
+    internal bool Complete(Guid owner, Guid attemptId, bool abandonExposure = false, CancellationToken cancellationToken = default)
     {
         Attempt current;
         bool needsOwnerGuard;
@@ -177,6 +182,7 @@ internal sealed class PlaylistCreationJournal
             if (needsOwnerGuard)
             {
                 var guard = GuardContents(current);
+                cancellationToken.ThrowIfCancellationRequested();
                 _write(GuardPathFor(owner), guard);
                 lock (_gate)
                 {
@@ -186,6 +192,7 @@ internal sealed class PlaylistCreationJournal
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             _delete(PathFor(owner));
             lock (_gate)
             {
@@ -255,7 +262,6 @@ internal sealed class PlaylistCreationJournal
             if (creating)
             {
                 _reservedNew++;
-                _initialAbsence = false;
             }
 
             _bytes += growth;
@@ -269,6 +275,7 @@ internal sealed class PlaylistCreationJournal
             lock (_gate)
             {
                 _entries[attempt.Owner] = attempt;
+                _initialAbsence = false;
             }
 
             saved = true;

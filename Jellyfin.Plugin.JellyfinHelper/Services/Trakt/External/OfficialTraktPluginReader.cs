@@ -178,7 +178,6 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
     // GetLinkedUserIds build on this so there is exactly one place that knows the on-disk shape.
     private static List<(Guid UserId, OfficialTraktToken Token)> ParseUsers(string configPath)
     {
-        var result = new List<(Guid, OfficialTraktToken)>();
         using var fileStream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
 
         // Hardened reader: no DTD, no external entity/DOCTYPE resolution, bounded characters. The config lives on
@@ -196,68 +195,145 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
 
         using var reader = XmlReader.Create(fileStream, settings);
 
-        // Element names mirror the foreign plugin's TraktUser properties (standard XmlSerializer output). We read
-        // only the fields we need - the refresh token is intentionally not captured (the Helper never refreshes).
-        string? accessToken = null;
-        string? linkedUserId = null;
-        string? expiration = null;
-        var insideUser = false;
-        var recognizedInventory = false;
-
-        // Flush the fields collected for the current <TraktUser> into the result, then clear them for the next.
-        void Flush()
-        {
-            if (insideUser)
-            {
-                var built = TryBuildEntry(accessToken, linkedUserId, expiration);
-                if (built is not null)
-                {
-                    result.Add(built.Value);
-                }
-            }
-
-            accessToken = null;
-            linkedUserId = null;
-            expiration = null;
-        }
-
-        // NOTE: ReadElementContentAsString() advances the reader PAST the element's end tag, so we must not call
-        // Read() again for that iteration (doing so skips the following sibling). We therefore drive the cursor
-        // manually: read a child's content when we recognize it, otherwise advance by one node. A new <TraktUser>
-        // start flushes the previous user; a final flush after the loop captures the last one. This is robust to
-        // whitespace packing (a brittle end-tag-only scan silently dropped users in minified XML).
         if (!reader.Read())
         {
-            return result;
+            throw new XmlException("Official Trakt token inventory is missing.");
         }
 
+        var inventory = new TokenInventoryParser();
         while (!reader.EOF)
         {
+            inventory.ReadNode(reader);
+        }
+
+        return inventory.GetUsers();
+    }
+
+    // Keep layout and row state together so foreign schema changes cannot look like an empty inventory.
+    private sealed class TokenInventoryParser
+    {
+        private readonly List<(Guid UserId, OfficialTraktToken Token)> _users = [];
+        private string? _accessToken;
+        private string? _linkedUserId;
+        private string? _expiration;
+        private string? _configurationNamespace;
+        private bool _insideUser;
+        private bool _recognizedInventory;
+        private bool _insideInventory;
+
+        public List<(Guid UserId, OfficialTraktToken Token)> GetUsers()
+        {
+            Flush();
+            if (!_recognizedInventory)
+            {
+                throw new XmlException("Official Trakt token inventory is not recognized.");
+            }
+
+            return _users;
+        }
+
+        public void ReadNode(XmlReader reader)
+        {
+            if (reader.NodeType == XmlNodeType.EndElement)
+            {
+                EndElement(reader.Depth);
+            }
+
             if (reader.NodeType != XmlNodeType.Element)
             {
                 reader.Read();
-                continue;
+                return;
             }
 
+            ReadElement(reader);
+        }
+
+        private static (Guid UserId, OfficialTraktToken Token)? TryBuildEntry(
+            string? accessToken,
+            string? linkedUserId,
+            string? expiration)
+        {
+            if (!Guid.TryParse(linkedUserId, out var parsedUserId) || parsedUserId == Guid.Empty)
+            {
+                return null;
+            }
+
+            // A linked user with no usable access token is dropped (no Trakt source usable for them).
+            // Whitespace-only is treated as absent: it would produce a malformed Authorization header, not a token.
+            if (string.IsNullOrWhiteSpace(accessToken))
+            {
+                return null;
+            }
+
+            // The foreign plugin writes AccessTokenExpiration via XmlSerializer from DateTime.Now (LOCAL time, not
+            // UTC - see TraktApi.RefreshUserAccessToken/PollForAccessToken). So:
+            //   - a value carrying an offset (Kind=Local) round-trips to the correct absolute instant;
+            //   - a value with no offset (Kind=Unspecified) must be read as the server's LOCAL time, which is the
+            //     clock the official plugin used. Treating it as UTC here would skew validity by the UTC offset and
+            //     wrongly accept or reject tokens depending on the server timezone.
+            DateTimeOffset expiry;
+            if (!string.IsNullOrEmpty(expiration)
+                && DateTime.TryParse(
+                    expiration,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind,
+                    out var parsedDateTime))
+            {
+                var localized = parsedDateTime.Kind == DateTimeKind.Unspecified
+                    ? DateTime.SpecifyKind(parsedDateTime, DateTimeKind.Local)
+                    : parsedDateTime;
+                expiry = new DateTimeOffset(localized);
+            }
+            else
+            {
+                // No parseable expiry: treat as already expired so callers skip rather than use a token of unknown validity.
+                expiry = DateTimeOffset.MinValue;
+            }
+
+            return (parsedUserId, new OfficialTraktToken(accessToken, expiry));
+        }
+
+        private void EndElement(int depth)
+        {
+            if (depth == 2 && _insideUser)
+            {
+                Flush();
+                _insideUser = false;
+            }
+
+            if (depth == 1 && _insideInventory)
+            {
+                _insideInventory = false;
+            }
+        }
+
+        private void ReadElement(XmlReader reader)
+        {
+            ValidateLayout(reader);
+            if (reader.Depth == 0)
+            {
+                _configurationNamespace = reader.NamespaceURI;
+            }
+
+            // Content reads already advance past the end tag; another Read would skip minified siblings.
             switch (reader.LocalName)
             {
                 case "TraktUsers":
-                    recognizedInventory = true;
+                    BeginInventory(reader);
                     reader.Read();
                     break;
                 case "TraktUser":
-                    Flush();          // close out any previous user
-                    insideUser = true;
+                    BeginUser(reader);
                     reader.Read();
                     break;
-                case "AccessToken" when insideUser:
-                    accessToken = reader.ReadElementContentAsString(); // advances past end tag
+                case "AccessToken" when CanReadField(reader):
+                    _accessToken = reader.ReadElementContentAsString();
                     break;
-                case "LinkedMbUserId" when insideUser:
-                    linkedUserId = reader.ReadElementContentAsString();
+                case "LinkedMbUserId" when CanReadField(reader):
+                    _linkedUserId = reader.ReadElementContentAsString();
                     break;
-                case "AccessTokenExpiration" when insideUser:
-                    expiration = reader.ReadElementContentAsString();
+                case "AccessTokenExpiration" when CanReadField(reader):
+                    _expiration = reader.ReadElementContentAsString();
                     break;
                 default:
                     reader.Read();
@@ -265,57 +341,54 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
             }
         }
 
-        Flush(); // capture the final <TraktUser>
-        if (!recognizedInventory)
+        private void ValidateLayout(XmlReader reader)
         {
-            throw new XmlException("Official Trakt token inventory is not recognized.");
+            if ((reader.Depth == 0 && reader.LocalName != "PluginConfiguration")
+                || (_insideInventory && reader.Depth == 2 && (reader.LocalName != "TraktUser" || reader.NamespaceURI != _configurationNamespace)))
+            {
+                throw new XmlException("Official Trakt token inventory layout is not recognized.");
+            }
         }
 
-        return result;
-    }
-
-    private static (Guid UserId, OfficialTraktToken Token)? TryBuildEntry(
-        string? accessToken,
-        string? linkedUserId,
-        string? expiration)
-    {
-        if (!Guid.TryParse(linkedUserId, out var parsedUserId) || parsedUserId == Guid.Empty)
+        private void BeginInventory(XmlReader reader)
         {
-            return null;
+            if (reader.Depth != 1 || reader.NamespaceURI != _configurationNamespace || _recognizedInventory)
+            {
+                throw new XmlException("Official Trakt token inventory location is not recognized.");
+            }
+
+            _recognizedInventory = true;
+            _insideInventory = !reader.IsEmptyElement;
         }
 
-        // A linked user with no usable access token is dropped (no Trakt source usable for them).
-        // Whitespace-only is treated as absent: it would produce a malformed Authorization header, not a token.
-        if (string.IsNullOrWhiteSpace(accessToken))
+        private void BeginUser(XmlReader reader)
         {
-            return null;
+            if (!_insideInventory || reader.Depth != 2 || reader.NamespaceURI != _configurationNamespace)
+            {
+                throw new XmlException("Official Trakt token row location is not recognized.");
+            }
+
+            Flush();
+            _insideUser = !reader.IsEmptyElement;
         }
 
-        // The foreign plugin writes AccessTokenExpiration via XmlSerializer from DateTime.Now (LOCAL time, not
-        // UTC - see TraktApi.RefreshUserAccessToken/PollForAccessToken). So:
-        //   - a value carrying an offset (Kind=Local) round-trips to the correct absolute instant;
-        //   - a value with no offset (Kind=Unspecified) must be read as the server's LOCAL time, which is the
-        //     clock the official plugin used. Treating it as UTC here would skew validity by the UTC offset and
-        //     wrongly accept or reject tokens depending on the server timezone.
-        DateTimeOffset expiry;
-        if (!string.IsNullOrEmpty(expiration)
-            && DateTime.TryParse(
-                expiration,
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.RoundtripKind,
-                out var parsedDateTime))
-        {
-            var localized = parsedDateTime.Kind == DateTimeKind.Unspecified
-                ? DateTime.SpecifyKind(parsedDateTime, DateTimeKind.Local)
-                : parsedDateTime;
-            expiry = new DateTimeOffset(localized);
-        }
-        else
-        {
-            // No parseable expiry: treat as already expired so callers skip rather than use a token of unknown validity.
-            expiry = DateTimeOffset.MinValue;
-        }
+        private bool CanReadField(XmlReader reader)
+            => _insideUser && reader.Depth == 3 && reader.NamespaceURI == _configurationNamespace;
 
-        return (parsedUserId, new OfficialTraktToken(accessToken, expiry));
+        private void Flush()
+        {
+            if (_insideUser)
+            {
+                var built = TryBuildEntry(_accessToken, _linkedUserId, _expiration);
+                if (built is not null)
+                {
+                    _users.Add(built.Value);
+                }
+            }
+
+            _accessToken = null;
+            _linkedUserId = null;
+            _expiration = null;
+        }
     }
 }
