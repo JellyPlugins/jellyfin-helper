@@ -642,12 +642,20 @@ function finishAdminDiscoveryOperation(btn, operation) {
     return true;
 }
 
+function markAdminDiscoveryButtonAccepted(btn) {
+    btn.disabled = true;
+    btn.classList.add('discovery-request-done');
+    btn.innerHTML = mi('check_circle') + ' ' + T('discoveryRequested', 'Requested');
+}
+
 function completeAdminDiscoveryPost(res, btn, tmdbId, mediaType, operation) {
     var origin = operation.origin;
     if (res?.Success && operation.requestUser && isSameAdminDiscoveryIdentity(origin)) {
         markDiscoveryItemRequested(tmdbId, mediaType, operation.requestUser);
     }
-    if (!finishAdminDiscoveryOperation(btn, operation) || !isCurrentAdminDiscoveryOrigin(btn, origin)) return;
+    if (!finishAdminDiscoveryOperation(btn, operation)) return;
+    if (res?.Success && btn.isConnected && isSameAdminDiscoveryIdentity(origin)) markAdminDiscoveryButtonAccepted(btn);
+    if (!isCurrentAdminDiscoveryOrigin(btn, origin)) return;
     handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation);
 }
 
@@ -978,38 +986,41 @@ function collectSeerrQualityProfiles(services) {
 function handleDiscoveryRequestResponse(res, btn, tmdbId, mediaType, operation) {
     if (res?.Success) {
         if (res.AlreadyRequested === true) window.JellyfinHelperUi.showToast(T('discoveryAlreadyRequested', 'Title has already been requested'));
-        btn.disabled = true;
-        btn.classList.add('discovery-request-done');
-        btn.innerHTML = mi('check_circle') + ' ' + T('discoveryRequested', 'Requested');
+        markAdminDiscoveryButtonAccepted(btn);
         if (!operation) markDiscoveryItemRequested(tmdbId, mediaType);
 
         // Fade out and remove the card after brief success display. Guard: only decrement the counter if the card is still in the DOM when the timeout fires (prevents incorrect counter updates if the user switches profiles before the animation completes).
         var card = btn.closest('.discovery-card');
         if (card) {
+            var originalGrid = card.closest('.discovery-grid');
+            var originalCount = document.getElementById('discoveryCount');
             setTimeout(function () {
                 if (operation && (btn._adminDiscoveryOperation !== operation || !isCurrentAdminDiscoveryOrigin(btn, operation.origin))) return;
                 if (!document.contains(card)) return;
                 card.classList.add('discovery-card-removing');
                 setTimeout(function () {
-                    if (operation && (btn._adminDiscoveryOperation !== operation || !isCurrentAdminDiscoveryOrigin(btn, operation.origin))) return;
-                    if (!document.contains(card)) return;
-                    var grid = card.closest('.discovery-grid');
-                    card.remove();
-                    var countSpan = document.getElementById('discoveryCount');
-                    if (countSpan) {
-                        var current = Number.parseInt(countSpan.textContent, 10) || 0;
-                        countSpan.textContent = '' + Math.max(0, current - 1);
-                    }
-                    // Show empty state when all cards have been removed
-                    if (!document.contains(grid)) return;
-                    if (grid?.querySelectorAll('.discovery-card').length === 0) {
-                        grid.innerHTML = '<div class="recs-empty"><div class="recs-empty-icon">' + mi('smart_toy') + '</div><p>' + T('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.') + '</p></div>';
-                    }
+                    completeAdminDiscoveryCardRemoval(card, btn, operation, originalGrid, originalCount);
                 }, 300);
             }, 5000);
         }
     } else {
         handleDiscoveryRequestError(btn);
+    }
+}
+
+function completeAdminDiscoveryCardRemoval(card, btn, operation, grid, countSpan) {
+    if (!card.isConnected || !grid?.isConnected || !grid.contains(card)) return;
+    if (operation && (btn._adminDiscoveryOperation !== operation || !isSameAdminDiscoveryIdentity(operation.origin))) {
+        if (btn._adminDiscoveryOperation === operation) card.classList.remove('discovery-card-removing');
+        return;
+    }
+    card.remove();
+    if (countSpan?.isConnected && (!operation?.origin.content || operation.origin.content.contains(countSpan))) {
+        var current = Number.parseInt(countSpan.textContent, 10) || 0;
+        countSpan.textContent = '' + Math.max(0, current - 1);
+    }
+    if (grid.querySelectorAll('.discovery-card').length === 0) {
+        grid.innerHTML = '<div class="recs-empty"><div class="recs-empty-icon">' + mi('smart_toy') + '</div><p>' + T('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.') + '</p></div>';
     }
 }
 
