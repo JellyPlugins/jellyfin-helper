@@ -305,7 +305,7 @@
         });
     }
 
-    function removeCard(card, done) {
+    function focusBeforeCardRemoval(card) {
         if (!card?.isConnected) return;
         var grid = card.parentElement;
         var cards = Array.from(grid.children);
@@ -318,6 +318,11 @@
             if (target === grid) grid.tabIndex = -1;
             target.focus({ preventScroll: true });
         }
+    }
+
+    function removeCard(card, done) {
+        if (!card?.isConnected) return;
+        focusBeforeCardRemoval(card);
         card.setAttribute('inert', '');
         card.classList.add('jfh-card-exiting');
         var finished = false;
@@ -420,6 +425,7 @@
         measurePanel: panelFrame,
         syncTabs: syncTabs,
         removeCard: removeCard,
+        focusBeforeCardRemoval: focusBeforeCardRemoval,
         showToast: showToast,
         closeToast: closeToast,
         ownsDialogTrigger: ownsDialogTrigger,

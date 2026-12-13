@@ -1,4 +1,10 @@
 {
+  "recsCalibrationPrevious": "Modelo anterior",
+  "recsCalibrationJoint": "Novos parâmetros e mistura",
+  "recsCalibrationFixed": "Novos parâmetros, mistura anterior",
+  "recsCalibrationSelected": "Modelo selecionado",
+  "recsCalibrationHeading": "MSE de calibração — menor é melhor; não é evidência independente de classificação",
+  "recsCalibrationDecision": "Decisão de treino",
   "recsEnsembleModelPersonal": "Modelo pessoal",
   "recsEnsembleModelGlobal": "Modelo global",
   "recsEnsembleModelPrior": "Modelos globais, mistura pessoal",
