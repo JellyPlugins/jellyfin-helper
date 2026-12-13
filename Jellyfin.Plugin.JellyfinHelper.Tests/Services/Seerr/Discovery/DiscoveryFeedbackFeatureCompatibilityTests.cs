@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Training;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
@@ -319,15 +320,112 @@ public sealed class DiscoveryFeedbackFeatureCompatibilityTests
         };
         Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).TagSimilarity = 1;
         var original = JsonSerializer.Serialize(entry);
+        var originalProfile = JsonSerializer.Serialize(profile);
+        var frames = new[] { TagFrame(User, Assert.Single(profile.WatchedItems).ItemId, Prediction.AddDays(-2), ["pirate", "friendship"]) };
+        var originalFrames = JsonSerializer.Serialize(frames);
         var means = Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray();
-        var example = Build(entry, profile, means);
+        var withoutFrames = Build(entry, profile, means);
+        var example = BuildThroughProducer(entry, profile, frames, means);
+        var raw = example.Features.ToVector();
         var known = acquiredDays < 0 && !wrongTitle;
         var expected = .37;
         if (known) expected = empty ? 0 : 1;
         Assert.Equal(known, example.Features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
         Assert.Equal(expected, example.Features.ToModelVector(means)[(int)FeatureIndex.TagSimilarity]);
+        Assert.Equal(raw, example.Features.ToVector());
+        Assert.Equal(withoutFrames.Label, example.Label);
+        Assert.Equal(withoutFrames.SampleWeight, example.SampleWeight);
+        Assert.Equal(withoutFrames.ObservationId, example.ObservationId);
+        AssertSameNonTagVector(withoutFrames.Features.ToVector(), raw);
         Assert.Equal(original, JsonSerializer.Serialize(entry));
+        Assert.Equal(originalProfile, JsonSerializer.Serialize(profile));
+        Assert.Equal(originalFrames, JsonSerializer.Serialize(frames));
+        Assert.Equal(2, Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).FeatureDerivationVersion);
+        Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, example.Features.FeatureDerivationVersion);
+        Assert.Equal(CandidateFeatures.FeatureCount, example.Features.ToVector().Length);
+        Assert.Equal(Prediction, example.PredictionAtUtc);
         Assert.Equal(Prediction.AddDays(1), example.GeneratedAtUtc);
+    }
+
+    [Theory]
+    [InlineData("missing", 0, false)]
+    [InlineData("undated", 0, false)]
+    [InlineData("future", 0, false)]
+    [InlineData("wrong-user", 0, false)]
+    [InlineData("wrong-item", 0, false)]
+    [InlineData("empty", 0, false)]
+    [InlineData("latest-empty", 0, false)]
+    [InlineData("latest-qualified", 1, false)]
+    [InlineData("latest-qualified", 1, true)]
+    [InlineData("exact-boundary", 1, false)]
+    [InlineData("playback-at-boundary", 0, false)]
+    [InlineData("future-playback", 0, false)]
+    [InlineData("invalid-epoch", 0, false)]
+    [InlineData("invalid-time", 0, false)]
+    [InlineData("keyword-at-boundary", 1, false)]
+    [InlineData("candidate-wrong-type", .37, false)]
+    [InlineData("after-action-only", 0, false)]
+    [InlineData("valid-before", 1, false)]
+    public void LegacyKeywordMatchUsesOnlyOriginalOwnedTagFramesThroughTheRealProducer(string evidence, double expected, bool reverse)
+    {
+        var entry = Entry(2, requested: true);
+        entry.TitleMetadata = new TitleMetadataSnapshot
+        {
+            TmdbId = entry.TmdbId, MediaType = evidence == "candidate-wrong-type" ? "tv" : entry.MediaType,
+            FetchedAtUtc = Prediction.AddDays(-3), Keywords = ["PIRATE", "friendship"],
+            FieldFetchedAtUtc = System.Collections.Immutable.ImmutableDictionary<string, DateTime>.Empty
+                .Add(nameof(TitleMetadataSnapshot.Keywords), evidence == "keyword-at-boundary" ? Prediction : Prediction.AddDays(-1))
+        };
+        Assert.IsType<CandidateFeatures>(entry.ScoringFeatures).TagSimilarity = 1;
+        var profile = Profile();
+        var watched = Assert.Single(profile.WatchedItems);
+        watched.Tags = ["pirate", "friendship"];
+        if (evidence == "playback-at-boundary") watched.LastPlayedDate = Prediction;
+        if (evidence == "future-playback") watched.LastPlayedDate = Prediction.AddDays(1);
+        var frames = TagFrames(evidence, watched.ItemId);
+        if (reverse) Array.Reverse(frames);
+        if (evidence is "valid-before" or "exact-boundary" or "keyword-at-boundary" or "latest-qualified")
+        {
+            watched.Tags = ["later unrelated edit"];
+        }
+        var original = JsonSerializer.Serialize(entry);
+        var originalProfile = JsonSerializer.Serialize(profile);
+        var originalFrames = JsonSerializer.Serialize(frames);
+        var means = Enumerable.Repeat(.37, CandidateFeatures.FeatureCount).ToArray();
+        var withoutFrames = Build(entry, profile, means);
+        var example = BuildThroughProducer(entry, profile, frames, means);
+        var raw = example.Features.ToVector();
+
+        Assert.Equal(evidence != "candidate-wrong-type", example.Features.IsExternalFeatureKnown(FeatureIndex.TagSimilarity));
+        Assert.Equal(expected, example.Features.ToModelVector(means)[(int)FeatureIndex.TagSimilarity]);
+        Assert.Equal(raw, example.Features.ToVector());
+        Assert.Equal(withoutFrames.Label, example.Label);
+        Assert.Equal(withoutFrames.SampleWeight, example.SampleWeight);
+        Assert.Equal(withoutFrames.ObservationId, example.ObservationId);
+        AssertSameNonTagVector(withoutFrames.Features.ToVector(), raw);
+        Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, example.Features.FeatureDerivationVersion);
+        Assert.Equal(CandidateFeatures.FeatureCount, example.Features.ToVector().Length);
+        Assert.Equal(EngineConstants.DiscoveryRequestedLabel, example.Label);
+        Assert.Equal(Prediction, example.PredictionAtUtc);
+        Assert.Equal(Prediction.AddDays(1), example.OutcomeAtUtc);
+        Assert.Equal(Prediction.AddDays(1), example.GeneratedAtUtc);
+        Assert.Equal(original, JsonSerializer.Serialize(entry));
+        Assert.Equal(originalProfile, JsonSerializer.Serialize(profile));
+        Assert.Equal(originalFrames, JsonSerializer.Serialize(frames));
+    }
+
+    [Theory]
+    [InlineData(DateTimeKind.Local)]
+    [InlineData(DateTimeKind.Unspecified)]
+    public void SharedOriginalTagSelectorRejectsUnqualifiedFrameTimeRatherThanNormalizingIt(DateTimeKind kind)
+    {
+        var item = Guid.NewGuid();
+        var frames = new Dictionary<Guid, (Guid ItemId, DateTime CapturedAtUtc, IReadOnlyList<string> Tags)[]>
+        {
+            [User] = [(item, DateTime.SpecifyKind(Prediction.AddDays(-1), kind), new[] { "pirate" })]
+        };
+        Assert.Empty(TrainingHistory.OriginalTagCaptures(frames, User, Prediction));
+        Assert.Equal(kind, Assert.Single(frames[User]).CapturedAtUtc.Kind);
     }
 
     [Theory]
@@ -431,4 +529,48 @@ public sealed class DiscoveryFeedbackFeatureCompatibilityTests
         => Assert.Single(DiscoveryFeedbackExampleBuilder.BuildDiscoveryExamples(
             [new DiscoveryFeedbackResult { UserId = User, Entries = [entry] }],
             new Dictionary<Guid, UserWatchProfile> { [User] = profile }, null, means, TestContext.Current.CancellationToken).Examples);
+
+    private static TrainingExample BuildThroughProducer(DiscoveryFeedbackEntry entry, UserWatchProfile profile, IReadOnlyList<RecommendationResult> frames, IReadOnlyList<double> means)
+    {
+        var result = TrainingDataBuilder.BuildExamples(frames, new System.Collections.ObjectModel.Collection<UserWatchProfile> { profile },
+            [new DiscoveryFeedbackResult { UserId = User, Entries = [entry] }], null, null, (null, means), TestContext.Current.CancellationToken);
+        Assert.Equal(1, result.DiscoveryCount);
+        var id = TrainingExample.CreateProviderObservationId(User, entry.TmdbId, entry.MediaType);
+        return Assert.Single(result.Examples, example => example.UserId == User && example.ObservationId == id);
+    }
+
+    private static RecommendationResult TagFrame(Guid user, Guid item, DateTime capturedAt, IReadOnlyList<string> tags)
+        => new()
+        {
+            UserId = user, GeneratedAt = capturedAt,
+            Recommendations = [new RecommendedItem { ItemId = item, ItemType = "Movie", Genres = ["Action"], Year = 2015, Tags = tags }]
+        };
+
+    private static RecommendationResult[] TagFrames(string evidence, Guid item)
+    {
+        IReadOnlyList<string> matching = ["pirate", "friendship"];
+        return evidence switch
+        {
+            "missing" => [],
+            "undated" or "invalid-time" => [TagFrame(User, item, DateTime.MinValue, matching)],
+            "invalid-epoch" => [TagFrame(User, item, DateTime.UnixEpoch, matching)],
+            "future" => [TagFrame(User, item, Prediction.AddDays(1), matching)],
+            "after-action-only" => [TagFrame(User, item, Prediction.AddDays(2), matching)],
+            "wrong-user" => [TagFrame(Guid.Parse("22222222-3333-4444-5555-666666666666"), item, Prediction.AddDays(-2), matching)],
+            "wrong-item" => [TagFrame(User, Guid.NewGuid(), Prediction.AddDays(-2), matching)],
+            "empty" => [TagFrame(User, item, Prediction.AddDays(-2), [])],
+            "latest-empty" => [TagFrame(User, item, Prediction.AddDays(-4), matching), TagFrame(User, item, Prediction.AddDays(-2), [])],
+            "latest-qualified" => [TagFrame(User, item, Prediction.AddDays(1), ["future"]), TagFrame(User, item, Prediction.AddDays(-4), ["older"]), TagFrame(User, item, Prediction.AddDays(-2), matching)],
+            "exact-boundary" => [TagFrame(User, item, Prediction, matching)],
+            _ => [TagFrame(User, item, Prediction.AddDays(-2), matching)]
+        };
+    }
+
+    private static void AssertSameNonTagVector(double[] original, double[] current)
+    {
+        for (var index = 0; index < CandidateFeatures.FeatureCount; index++)
+        {
+            if (index != (int)FeatureIndex.TagSimilarity) Assert.Equal(original[index], current[index]);
+        }
+    }
 }

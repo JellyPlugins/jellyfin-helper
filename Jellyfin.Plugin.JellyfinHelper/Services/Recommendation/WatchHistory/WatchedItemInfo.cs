@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 
+using ConfirmedCompletionEvidence = (System.DateTime CompletedAtUtc, System.Guid Epoch, long Sequence);
+
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 
 /// <summary>
@@ -43,6 +45,25 @@ public sealed class WatchedItemInfo
     ///     Gets or sets the date the user last played this item (UTC).
     /// </summary>
     public DateTime? LastPlayedDate { get; set; }
+
+    /// <summary>Gets or sets independently confirmed completion time; cumulative played state and last playback never establish this evidence.</summary>
+    public DateTime? ConfirmedCompletedAtUtc
+    {
+        get;
+        set => field = value.HasValue ? DateTimeNormalization.ToUtc(value.Value) : null;
+    }
+
+    /// <summary>Gets or sets the persisted source epoch owning independently confirmed completion.</summary>
+    public Guid? CompletionEpoch { get; set; }
+
+    /// <summary>Gets or sets the durable event order, never a cumulative play count.</summary>
+    public long? CompletionSequence { get; set; }
+
+    /// <summary>Gets independently dated completion proof, absent on legacy or scalar-only snapshots.</summary>
+    internal ConfirmedCompletionEvidence? ConfirmedCompletion => Played && ConfirmedCompletedAtUtc is { } date
+        && date.Kind == DateTimeKind.Utc && date > DateTime.UnixEpoch && CompletionEpoch is { } epoch && epoch != Guid.Empty && CompletionSequence is > 0
+            ? new(date, epoch, CompletionSequence.Value)
+            : null;
 
     /// <summary>
     ///     Gets or sets the playback position in ticks (for partially watched items).

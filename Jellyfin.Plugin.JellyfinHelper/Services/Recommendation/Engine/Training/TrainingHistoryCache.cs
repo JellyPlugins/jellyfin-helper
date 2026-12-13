@@ -46,6 +46,7 @@ internal sealed class TrainingHistoryCache
     internal Inputs Get(Guid userId, DateTime beforeUtc, IReadOnlySet<Guid> excludedIds)
     {
         _cancellationToken.ThrowIfCancellationRequested();
+        excludedIds = TrainingHistory.ExpandTargetExclusions(_source[userId], excludedIds)!;
         var cutoff = DateTimeNormalization.ToUtc(beforeUtc);
         var snapshot = GetSnapshot(cutoff);
         var profile = GetProfile(snapshot, userId, cutoff);

@@ -59,4 +59,19 @@ public interface IWatchHistoryService
     ///     episode appear; callers must treat a missing key as "no progression signal available".
     /// </returns>
     IReadOnlyDictionary<Guid, int> GetSeriesEpisodeCounts();
+
+    /// <summary>Captures a durable completion sequence before a request; unknown or rolled-back clocks fail closed.</summary>
+    /// <param name="userId">The authenticated owning user.</param>
+    /// <returns>The durable source watermark, or null when unavailable.</returns>
+    (Guid Epoch, long Sequence)? CaptureCompletionBaseline(Guid userId) => null;
+
+    /// <summary>Reads an already-durable request-time watermark without I/O or lock waits; unknown sources remain unknown. Account eligibility is checked independently by the caller.</summary>
+    /// <param name="userId">The authenticated request owner.</param>
+    /// <param name="acquiredAtUtc">The original caller acquisition instant, not a queued writer's clock.</param>
+    /// <returns>The source watermark published no later than acquisition, otherwise null.</returns>
+    (Guid Epoch, long Sequence)? GetPublishedCompletionBaseline(Guid userId, DateTime acquiredAtUtc) => null;
+
+    /// <summary>Reads the currently healthy completion source without advancing a request-time watermark.</summary>
+    /// <returns>The current source epoch, or null while chronology is unavailable.</returns>
+    Guid? GetCompletionSourceEpoch() => null;
 }

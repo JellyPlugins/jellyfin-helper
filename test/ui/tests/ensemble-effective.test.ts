@@ -16,6 +16,39 @@ describe('selected-user effective ensemble diagnostics', () => {
 
   const shares = (host: HTMLElement) => Array.from(host.querySelectorAll('.recs-ensemble-blend strong'), el => el.textContent);
 
+  test('calibration comparisons do not imply ranking approval or alter the selected mixture', () => {
+    ui.renderEnsembleDiagnostics(host, { Available: true, Alpha: .75, NeuralBeta: .12, NeuralEnabled: true,
+      EffectiveAlpha: .75, EffectiveNeuralBeta: .12, ValidationLevel: 'Provisional', FeatureDerivationStatus: 'Current',
+      ProvisionalIncumbentCalibrationLoss: .051858, ProvisionalAttemptedCalibrationLoss: .0665,
+      ProvisionalFrozenMixtureCalibrationLoss: .048897, ProvisionalCalibrationLoss: .048897,
+      AdmissionReason: 'ProvisionalFixedMixtureRefresh' });
+    expect(shares(host)).toEqual(['25%', '66%', '9%']);
+    const comparison = host.querySelector('.recs-ensemble-calibration')!.textContent!;
+    expect(comparison).toContain('Previous model: 0.0518580');
+    expect(comparison).toContain('New parameters and mixture: 0.0665000');
+    expect(comparison).toContain('New parameters, previous mixture: 0.0488970');
+    expect(comparison).toContain('Selected model: 0.0488970');
+    expect(comparison).toContain('not independent ranking evidence');
+    expect(host.querySelector('.recs-ensemble-status')!.textContent).toContain('Provisional');
+    expect(host.textContent).toContain('Training decision: ProvisionalFixedMixtureRefresh');
+  });
+
+  test.each([{}, { ProvisionalCalibrationLoss: null }, { ProvisionalCalibrationLoss: '0.01' },
+    { ProvisionalCalibrationLoss: NaN }, { ProvisionalFrozenMixtureCalibrationLoss: Infinity },
+    { ProvisionalCalibrationLoss: -1 }])('legacy or invalid calibration values never invent evidence: %j', data => {
+      ui.renderEnsembleDiagnostics(host, { Available: true, ...data });
+      expect(host.querySelector('.recs-ensemble-calibration')).toBeNull();
+    });
+
+  test('calibration decisions are escaped and bounded while zero remains a real measurement', () => {
+    const decision = '<img src=x onerror=alert(1)>' + 'x'.repeat(200);
+    ui.renderEnsembleDiagnostics(host, { Available: true, ProvisionalCalibrationLoss: 0, AdmissionReason: decision });
+    expect(host.querySelector('img')).toBeNull();
+    expect(host.textContent).toContain('Selected model: 0.00000');
+    expect(host.textContent).toContain(decision.slice(0, 128));
+    expect(host.textContent).not.toContain(decision);
+  });
+
   test('the actual v6 schema and canonical feature list are escaped without changing the mixture', () => {
     const names = Array.from({ length: 41 }, (_, index) => 'feature-' + index);
     names[38] = '"><img src=x onerror=alert(1)>';

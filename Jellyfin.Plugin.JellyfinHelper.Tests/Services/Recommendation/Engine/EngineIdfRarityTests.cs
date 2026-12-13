@@ -16,7 +16,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for the library-wide genre/studio IDF (inverse document frequency) rarity table the recommendation Engine builds in-memory from the allowed Movie/Series items.
+///     Tests for the library-wide genre/studio IDF (inverse document frequency) rarity table RecommendationEngine builds in-memory from the allowed Movie/Series items.
 /// </summary>
 public sealed class EngineIdfRarityTests
 {

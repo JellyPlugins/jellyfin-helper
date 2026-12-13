@@ -15,24 +15,18 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Training;
 
 /// <summary>
-///     Tests the train/serve feature-parity fix: <see cref="TrainingDataBuilder.BuildExamples"/> resolves
-///     watched-item studios/tags from a live-library metadata map merged over the previous-recommendations
-///     cache (library-first), identical to the serve-time candidateLookup used by
-///     <see cref="PreferenceBuilder.BuildStudioPreferenceSet"/> / <see cref="PreferenceBuilder.BuildTagPreferenceSet"/>.
+///     Tests current source parity and conservative historical reconstruction: producer fields retain
+///     acquisition dates, and past tags come from dated original predictions rather than live overlays.
 /// </summary>
 public sealed class TrainingDataBuilderMetadataParityTests
 {
     private static readonly DateTime Anchor = new(2025, 1, 1, 12, 0, 0, DateTimeKind.Utc);
 
     /// <summary>
-    ///     A watched item absent from previous recommendations but present in the library metadata map must
-    ///     contribute its library studios/tags to the preference sets, so a recommendation sharing that
-    ///     studio/tag scores a positive StudioMatch / TagSimilarity - matching serve behaviour, which reads
-    ///     the same metadata from the candidateLookup. Without the map (cache-only) the item contributes
-    ///     nothing, so the match is absent.
+    ///     Dated producer observations can supply past preferences; an undated library tag overlay cannot.
     /// </summary>
     [Fact]
-    public void BuildExamples_WatchedItemOnlyInLibraryMap_ContributesStudiosAndTagsToPreferences()
+    public void BuildExamples_WatchedItemOnlyInLibraryMap_UsesQualifiedStudiosButNotUndatedTags()
     {
         var user = Guid.NewGuid();
         var watchedItemId = Guid.NewGuid();
@@ -82,13 +76,75 @@ public sealed class TrainingDataBuilderMetadataParityTests
 
         var withLibrary = BuildRecExample(results, profiles, libraryMetadata);
         Assert.True(withLibrary.Features.StudioMatch);
-        Assert.True(withLibrary.Features.TagSimilarity > 0.0);
+        Assert.Equal(0, withLibrary.Features.TagSimilarity);
 
         // Cache-only (null map): the organic watched item never entered the cache, so no preference is built.
         var (profiles2, results2) = (CloneProfiles(profiles, user, watchedItemId), CloneResults(user, recItemId));
         var cacheOnly = BuildRecExample(results2, profiles2, libraryItemMetadata: null);
         Assert.False(cacheOnly.Features.StudioMatch);
         Assert.Equal(0.0, cacheOnly.Features.TagSimilarity, 9);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HistoricalTagsCanUseAnOriginalDatedPredictionButNotALaterPredictionOrLibraryOverlay(bool beforeCutoff)
+    {
+        var user = Guid.NewGuid();
+        var watched = Guid.NewGuid();
+        var candidate = Guid.NewGuid();
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = watched, ItemType = "Movie", Played = true, LastPlayedDate = Anchor.AddDays(-1), Genres = ["Action"] }] };
+        var results = CloneResults(user, candidate);
+        results[0].Recommendations[0].Tags = ["heist", "friendship"];
+        results.Add(new RecommendationResult { UserId = user, GeneratedAt = beforeCutoff ? Anchor.AddDays(-2) : Anchor.AddDays(2), Recommendations = [new() { ItemId = watched, ItemType = "Movie", Tags = ["heist", "friendship"] }] });
+        var library = new LibraryItemMetadata(new Dictionary<Guid, IReadOnlyList<string>>(), new Dictionary<Guid, IReadOnlyList<string>> { [watched] = ["heist", "friendship"] }, new Dictionary<Guid, IReadOnlyList<Guid>>());
+        var example = BuildRecExample(results, [profile], library);
+        Assert.Equal(beforeCutoff ? 1 : 0, example.Features.TagSimilarity);
+        if (beforeCutoff) Assert.True(example.Features.ContentFitSupport > 0);
+        else Assert.Null(example.Features.ContentFitSupport);
+        Assert.Equal(BuildRecExample(results, [profile], null).Features.ToVector(), example.Features.ToVector());
+        Assert.Empty(Assert.Single(profile.WatchedItems).Tags);
+        Assert.Equal(Anchor, results[0].GeneratedAt);
+        Assert.Equal(beforeCutoff ? Anchor.AddDays(-2) : Anchor.AddDays(2), results[1].GeneratedAt);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AQualifiedEmptyOriginalTagInputWithdrawsOlderTagsWithoutBorrowingALaterEmptyInput(bool beforeCutoff)
+    {
+        var user = Guid.NewGuid();
+        var watched = Guid.NewGuid();
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new() { ItemId = watched, ItemType = "Movie", Played = true, LastPlayedDate = Anchor.AddDays(-1), Genres = ["Action"], Tags = ["late overlay"] }] };
+        var results = CloneResults(user, Guid.NewGuid());
+        results[0].Recommendations[0].Tags = ["heist", "friendship"];
+        results.Add(new() { UserId = user, GeneratedAt = Anchor.AddDays(-3), Recommendations = [new() { ItemId = watched, ItemType = "Movie", Tags = ["heist", "friendship"] }] });
+        results.Add(new() { UserId = user, GeneratedAt = beforeCutoff ? Anchor.AddDays(-2) : Anchor.AddDays(2), Recommendations = [new() { ItemId = watched, ItemType = "Movie", Tags = [] }] });
+        var example = BuildRecExample(results, [profile], null);
+        Assert.Equal(beforeCutoff ? 0 : 1, example.Features.TagSimilarity);
+        if (beforeCutoff) Assert.Null(example.Features.ContentFitSupport);
+        else Assert.True(example.Features.ContentFitSupport > 0);
+        Assert.Equal("late overlay", Assert.Single(Assert.Single(profile.WatchedItems).Tags));
+    }
+
+    [Fact]
+    public void UntimestampedCurrentRowTagsCannotBorrowAnOldPlaybackDateWhileQualifiedKeywordsRemainUsable()
+    {
+        var user = Guid.NewGuid();
+        var row = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", TmdbId = 900, Played = true, LastPlayedDate = Anchor.AddDays(-1), Genres = ["Action"], Tags = ["heist", "friendship"], TitleMetadata = new() { TmdbId = 900, MediaType = "movie", FetchedAtUtc = Anchor.AddDays(-2), Keywords = ["heist", "friendship"] } };
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [row] };
+        var results = CloneResults(user, Guid.NewGuid());
+        results[0].Recommendations[0].Tags = ["heist", "friendship"];
+        var before = BuildRecExample(results, [profile], null);
+        Assert.Equal(new[] { "heist", "friendship" }, row.Tags);
+        row.Tags = ["preschool", "children's television"];
+        row.OwnTags = row.Tags;
+        var after = BuildRecExample(results, [profile], null);
+        Assert.Equal(before.Features.ToVector(), after.Features.ToVector());
+        Assert.Equal(0, before.Features.TagSimilarity);
+        Assert.True(before.Features.ContentFitSupport > 0);
+        Assert.Equal(Anchor.AddDays(-2), row.TitleMetadata.FetchedAtUtc);
+        Assert.Equal(Anchor.AddDays(-1), row.LastPlayedDate);
     }
 
     /// <summary>
@@ -394,7 +450,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
         {
             ItemId = series ? Guid.NewGuid() : title, ItemType = series ? "Episode" : "Movie", SeriesId = series ? title : null,
             TmdbId = series ? 0 : 20, SeriesTmdbId = series ? 20 : 0, Played = true, LastPlayedDate = Anchor,
-            Genres = ["Action"], Tags = [tag], TitleMetadata = ContextMetadata(20, series)
+            Genres = ["Action"], Tags = [tag], TitleMetadata = ContextMetadata(20, series) with { Keywords = [tag] }
         };
         if (series) target.SeriesCredits = ContextCredits(title);
         else target.Credits = ContextCredits(title);
@@ -419,7 +475,7 @@ public sealed class TrainingDataBuilderMetadataParityTests
         var prior = new WatchedItemInfo
         {
             ItemId = Guid.NewGuid(), TmdbId = 10, ItemType = "Movie", Played = true, LastPlayedDate = Anchor.AddDays(-1),
-            Genres = ["Action"], Tags = ["space pirates"], TitleMetadata = ContextMetadata(10)
+            Genres = ["Action"], Tags = ["space pirates"], TitleMetadata = ContextMetadata(10) with { Keywords = ["space pirates"] }
         };
         prior.Credits = ContextCredits(prior.ItemId);
         return new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [prior] };

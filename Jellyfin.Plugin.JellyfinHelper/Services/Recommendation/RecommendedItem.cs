@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
@@ -69,7 +70,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> Genres
     {
         get => _genres;
-        set => _genres = value ?? [];
+        set => _genres = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -117,7 +118,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> PeopleNames
     {
         get => _peopleNames;
-        set => _peopleNames = value ?? [];
+        set => _peopleNames = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -126,7 +127,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> Studios
     {
         get => _studios;
-        set => _studios = value ?? [];
+        set => _studios = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -135,7 +136,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> Tags
     {
         get => _tags;
-        set => _tags = value ?? [];
+        set => _tags = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -144,7 +145,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> AudioLanguages
     {
         get => _audioLanguages;
-        set => _audioLanguages = value ?? [];
+        set => _audioLanguages = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -153,7 +154,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> SubtitleLanguages
     {
         get => _subtitleLanguages;
-        set => _subtitleLanguages = value ?? [];
+        set => _subtitleLanguages = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -162,7 +163,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<Guid> BoxSetIds
     {
         get => _boxSetIds;
-        set => _boxSetIds = value ?? [];
+        set => _boxSetIds = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -184,7 +185,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> ProductionCountries
     {
         get => _productionCountries;
-        set => _productionCountries = value ?? [];
+        set => _productionCountries = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -193,7 +194,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> InheritedTags
     {
         get => _inheritedTags;
-        set => _inheritedTags = value ?? [];
+        set => _inheritedTags = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -212,7 +213,7 @@ public sealed class RecommendedItem
     public IReadOnlyList<string> WriterNames
     {
         get => _writerNames;
-        set => _writerNames = value ?? [];
+        set => _writerNames = value?.ToArray() ?? [];
     }
 
     /// <summary>
@@ -221,6 +222,6 @@ public sealed class RecommendedItem
     public IReadOnlyList<double> PeopleWeights
     {
         get => _peopleWeights;
-        set => _peopleWeights = value ?? [];
+        set => _peopleWeights = value?.ToArray() ?? [];
     }
 }

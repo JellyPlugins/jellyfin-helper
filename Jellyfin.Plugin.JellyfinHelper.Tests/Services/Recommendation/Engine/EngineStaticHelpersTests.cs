@@ -11,12 +11,12 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for the pure private static parsing/filtering helpers on Engine.
+///     Tests for the pure private static parsing/filtering helpers on RecommendationEngine.
 /// </summary>
 public sealed class EngineStaticHelpersTests
 {
     private static readonly Type EngineType =
-        typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine);
+        typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine);
 
     // CountPlayableEpisodesPerSeries
 

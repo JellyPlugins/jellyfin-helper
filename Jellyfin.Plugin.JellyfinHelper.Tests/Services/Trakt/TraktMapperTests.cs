@@ -14,6 +14,17 @@ public sealed class TraktMapperTests
 {
     private static readonly string[] ExpectedGenres = ["action", "adventure"];
 
+    [Fact]
+    public void ConcatenationOffsetUsesHighestRetainedRankRatherThanFilteredCount()
+    {
+        var movies = TraktMapper.MapMediaItems([Media(null), Media(null), Media(10)], "movie", out var dropped);
+        Assert.Equal(2, dropped);
+        Assert.Equal(3, TraktMapper.NextRankOffset(movies));
+        var shows = TraktMapper.MapMediaItems([Media(20)], "tv", out _, TraktMapper.NextRankOffset(movies));
+        Assert.Equal(3, Assert.Single(shows).SourceRank);
+        Assert.Equal(0, TraktMapper.NextRankOffset([]));
+    }
+
     private static TraktMediaItem Media(int? tmdb, string title = "T", double? rating = 8.0) => new()
     {
         Title = title,

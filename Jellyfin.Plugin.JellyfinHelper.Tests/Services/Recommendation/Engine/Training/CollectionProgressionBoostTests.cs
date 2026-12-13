@@ -64,7 +64,7 @@ public sealed class CollectionProgressionBoostTests
     }
 
     // Diminishing-returns scale contract (must stay in lockstep with
-    // Engine.ComputeCollectionProgressionBoostLive to preserve train/serve parity)
+    // RecommendationEngine.ComputeCollectionProgressionBoostLive to preserve train/serve parity)
 
     [Fact]
     public void WithCounts_OneWatchedSibling_ReturnsBaseBoost()

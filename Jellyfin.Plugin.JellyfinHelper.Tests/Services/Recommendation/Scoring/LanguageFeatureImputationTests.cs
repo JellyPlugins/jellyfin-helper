@@ -172,7 +172,14 @@ public sealed class LanguageFeatureImputationTests
         var prior = savedPrior ? Enumerable.Repeat(.8, CandidateFeatures.FeatureCount).ToArray() : null;
         var examples = LegacyExternalExamples();
         var capturedFeatures = examples.Select(row => JsonSerializer.Serialize(row.Features)).ToArray();
-        var expected = ModelInputFeatures.FitImputation(examples, Enumerable.Range(0, examples.Length).ToArray(), prior);
+        // Public refitting selects policy 1; legacy popularity is not a compatible local-support prior.
+        var expected = ModelInputFeatures.FitImputation(examples, Enumerable.Range(0, examples.Length).ToArray(), prior,
+            modelInputPolicyVersion: ModelInputFeatures.CurrentPolicyVersion, priorPolicyVersion: 0);
+        Assert.Equal(0, expected[(int)FeatureIndex.PopularityScore]);
+        if (savedPrior)
+        {
+            Assert.All(expected.Where((_, index) => index != (int)FeatureIndex.PopularityScore), value => Assert.Equal(.8, value));
+        }
         ITrainableStrategy model = neural ? NeuralWithSeparateMeans(.1, prior) : LearnedWithSeparateMeans(.1, prior);
 
         try
@@ -184,6 +191,7 @@ public sealed class LanguageFeatureImputationTests
                 if (model is NeuralScoringStrategy n)
                 {
                     var checkpoint = n.CaptureTrainingCheckpoint();
+                    Assert.Equal(ModelInputFeatures.CurrentPolicyVersion, checkpoint.ModelInputPolicyVersion);
                     Assert.Equal(expected, checkpoint.ImputationMeans);
                     model = NeuralScoringStrategy.FromParameters(JsonSerializer.Deserialize<NeuralScoringStrategy.NeuralWeightsData>(JsonSerializer.Serialize(checkpoint))!)!;
                     n.Dispose();
@@ -191,6 +199,7 @@ public sealed class LanguageFeatureImputationTests
                 else
                 {
                     var parameters = ((LearnedScoringStrategy)model).CapturePredictionSnapshot().ExportParameters();
+                    Assert.Equal(ModelInputFeatures.CurrentPolicyVersion, parameters.ModelInputPolicyVersion);
                     Assert.Equal(expected, parameters.ImputationMeans);
                     model = LearnedScoringStrategy.FromParameters(JsonSerializer.Deserialize<LearnedScoringStrategy.WeightsData>(JsonSerializer.Serialize(parameters))!)!;
                 }
@@ -210,9 +219,15 @@ public sealed class LanguageFeatureImputationTests
         var snapshot = model.CapturePredictionSnapshot()!;
         var probe = LegacyExternalExamples()[0].Features;
         var pinnedScore = snapshot.Score(probe);
+        var expected = prior.ToArray();
+        expected[(int)FeatureIndex.PopularityScore] = ModelInputFeatures.CreateImputationDefaults()[(int)FeatureIndex.PopularityScore];
 
         Assert.True(model.Train(LegacyExternalExamples()));
-        Assert.Equal(prior, model.CaptureTrainingCheckpoint().ImputationMeans);
+        var checkpoint = model.CaptureTrainingCheckpoint();
+        Assert.Equal(ModelInputFeatures.CurrentPolicyVersion, checkpoint.ModelInputPolicyVersion);
+        Assert.Equal(0, expected[(int)FeatureIndex.PopularityScore]);
+        Assert.Equal(expected, checkpoint.ImputationMeans);
+        Assert.Equal(0, snapshot.ExportParameters().ModelInputPolicyVersion);
         Assert.Equal(prior, snapshot.ExportParameters().ImputationMeans);
         Assert.Equal(pinnedScore, snapshot.Score(probe));
         Assert.Equal(snapshot.Score(probe), snapshot.ScoreWithExplanation(probe).FinalScore);

@@ -217,7 +217,8 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
     {
         var expiredRequests = new List<SeerrRequest>();
         var skip = 0;
-        bool hasMore;
+        var hasMore = false;
+        var totalResults = 0;
         var phaseOneFailed = false;
         const int MaxPages = 200;
 
@@ -252,11 +253,6 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
                 break;
             }
 
-            if (page.Results.Count == 0)
-            {
-                break;
-            }
-
             if (page.PageInfo == null)
             {
                 result.Failed++;
@@ -268,25 +264,49 @@ public sealed class SeerrIntegrationService : ISeerrIntegrationService
                 break;
             }
 
-            foreach (var request in page.Results)
+            if (page.Results.Count == 0)
             {
-                result.TotalChecked++;
-
-                if (!IsExpiredAndDeletable(request, cutoffDate))
-                {
-                    continue;
-                }
-
-                result.ExpiredFound++;
-                expiredRequests.Add(request);
+                hasMore = skip < Math.Max(totalResults, page.PageInfo.Results);
+                break;
             }
 
+            totalResults = page.PageInfo.Results;
+            CollectExpiredPageRequests(page.Results, cutoffDate, result, expiredRequests);
             skip += PageSize;
-            hasMore = skip < page.PageInfo.Results && (skip / PageSize) < MaxPages;
+            hasMore = skip < totalResults;
         }
-        while (hasMore);
+        while (hasMore && (skip / PageSize) < MaxPages);
+
+        if (hasMore && !phaseOneFailed)
+        {
+            result.Failed++;
+            phaseOneFailed = true;
+        }
 
         return (expiredRequests, phaseOneFailed);
+    }
+
+    /// <summary>
+    ///     Separates item accounting from completion checks so incomplete passes retain their scan counts.
+    /// </summary>
+    private static void CollectExpiredPageRequests(
+        List<SeerrRequest> requests,
+        DateTimeOffset cutoffDate,
+        SeerrCleanupResult result,
+        List<SeerrRequest> expiredRequests)
+    {
+        foreach (var request in requests)
+        {
+            result.TotalChecked++;
+
+            if (!IsExpiredAndDeletable(request, cutoffDate))
+            {
+                continue;
+            }
+
+            result.ExpiredFound++;
+            expiredRequests.Add(request);
+        }
     }
 
     /// <summary>

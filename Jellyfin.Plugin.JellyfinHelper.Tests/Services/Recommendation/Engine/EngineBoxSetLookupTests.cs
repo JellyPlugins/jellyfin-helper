@@ -8,7 +8,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for the two private static BoxSet-resolution helpers on Engine: BuildCandidateBoxSetLookupFresh and ResolveBoxSetIds.
+///     Tests for the two private static BoxSet-resolution helpers on RecommendationEngine: BuildCandidateBoxSetLookupFresh and ResolveBoxSetIds.
 /// </summary>
 public sealed class EngineBoxSetLookupTests
 {
@@ -72,7 +72,7 @@ public sealed class EngineBoxSetLookupTests
 
     private static Dictionary<Guid, List<Guid>> InvokeBuildCandidateBoxSetLookupFresh(List<BaseItem> candidates)
     {
-        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod(
                 "BuildCandidateBoxSetLookupFresh",
                 BindingFlags.Static | BindingFlags.NonPublic);
@@ -82,7 +82,7 @@ public sealed class EngineBoxSetLookupTests
 
     private static List<Guid> InvokeResolveBoxSetIds(BaseItem candidate)
     {
-        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod(
                 "ResolveBoxSetIds",
                 BindingFlags.Static | BindingFlags.NonPublic);

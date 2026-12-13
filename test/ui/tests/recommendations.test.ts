@@ -369,6 +369,43 @@ describe('request response handling', () => {
 });
 
 describe('seerr popup fails closed', () => {
+  test.each(['hidden', 'viewhide', 'user', 'token', 'client'].flatMap(boundary => [
+    { boundary, services: [] }, { boundary, services: [{ Profiles: [] }] },
+  ]))('pending lookup cannot submit from stale $boundary origin ($services)', async ({ boundary, services }) => {
+    const calls: any[] = [];
+    let resolveLookup!: (value: unknown) => void;
+    let user = 'admin-a', token = 'token-a';
+    const client = {
+      getUrl: (path: string) => path, getCurrentUserId: () => user, accessToken: () => token,
+      ajax: (options: any) => {
+        calls.push(options);
+        return options.type === 'GET' ? new Promise(resolve => { resolveLookup = resolve; }) : Promise.resolve({ Success: true });
+      },
+    };
+    (globalThis as any).ApiClient = client;
+    document.body.innerHTML = '<div id="JellyfinHelperConfigPage"><div id="recsContent"><button id="b">Request</button></div></div>';
+    const btn = document.getElementById('b') as HTMLButtonElement;
+    ui.showSeerrUserPopup(9, 'movie', btn);
+    if (boundary === 'hidden') document.getElementById('recsContent')!.hidden = true;
+    if (boundary === 'viewhide') document.getElementById('JellyfinHelperConfigPage')!.dispatchEvent(new Event('viewhide'));
+    if (boundary === 'user') user = 'admin-b';
+    if (boundary === 'token') token = 'token-b';
+    if (boundary === 'client') (globalThis as any).ApiClient = { ...client };
+    resolveLookup(services);
+    await flush();
+    expect(btn.isConnected).toBe(true);
+    expect(calls.filter(call => call.type === 'POST')).toHaveLength(0);
+    expect(document.getElementById('seerrUserPopup')).toBeNull();
+  });
+
+  test.each([{ services: [] }, { services: [{ Profiles: [] }] }])('active empty/no-profile lookup still submits with defaults (%j)', async ({ services }) => {
+    const calls = ajaxRouter({ 'Discovery/Services': services, 'Discovery/Request': { Success: true } });
+    document.body.innerHTML = '<button id="b">Request</button>';
+    ui.showSeerrUserPopup(9, 'movie', document.getElementById('b'));
+    await flush();
+    expect(calls.filter(call => call.url.includes('Discovery/Request'))).toHaveLength(1);
+  });
+
   test('profile lookup failure restores the button without submitting', async () => {
     const calls = ajaxRouter({}, ['Discovery/Services']);
     document.body.innerHTML = '<button id="b">Request</button>';
@@ -493,6 +530,28 @@ describe('renderRecommendationCard optional fields', () => {
 });
 
 describe('renderDiscoveryCard optional fields', () => {
+  test.each([[0, true, true], [8, true, true], [8, false, false], [8, undefined, true], [0, undefined, false]])(
+    'rating %s metadata %s is visible=%s in both renderers', (rating, known, visible) => {
+      const rec = { Title: 'T', MediaType: 'movie', TmdbId: 1, TmdbRating: rating, HasRatingMetadata: known };
+      const host = document.createElement('div');
+      host.innerHTML = ui.renderDiscoveryCard(rec, 0);
+      expect(!!host.querySelector('.recs-tag-rating')).toBe(visible);
+      const sidebar = freshDiscoveryHelpers();
+      document.body.appendChild(host);
+      sidebar.renderCards(host, { Recommendations: [rec] });
+      expect(host.querySelector('.jfh-discovery-card-meta')!.textContent!.includes('⭐')).toBe(visible);
+    },
+  );
+
+  test.each(['reasonPersonNamed', 'reasonStudioNamed', 'reasonGenre'])('literal related info survives %s in both renderers', key => {
+    const value = "$&/$'/$`";
+    const sidebar = freshDiscoveryHelpers();
+    expect(sidebar.formatReason(key, 'because {0}', value)).toContain(value);
+    const host = document.createElement('div');
+    host.innerHTML = ui.renderDiscoveryCard({ Title: 'T', MediaType: 'movie', TmdbId: 1, Reason: 'because {0}', RelatedInfo: value }, 0);
+    expect(host.querySelector('.discovery-card-reason')!.textContent).toBe('because ' + value);
+  });
+
   test('tv type, year and rating tags render with genres capped at three', () => {
     const html = ui.renderDiscoveryCard(
       { Title: 'T', MediaType: 'tv', TmdbId: 1, Year: 2022, TmdbRating: 7.28, Genres: ['G1', 'G2', 'G3', 'G4'] },
@@ -795,6 +854,32 @@ describe('discovery card removal animation', () => {
     ui.handleDiscoveryRequestResponse({ Success: true }, btn, 5, 'movie');
     await vi.advanceTimersByTimeAsync(5300);
     expect(document.querySelectorAll('.discovery-request-btn')).toHaveLength(0);
+  });
+
+  test('standalone removal leaves unrelated grid cards and counters intact', async () => {
+    document.body.innerHTML = '<div class="discovery-card"><button class="discovery-request-btn">R</button></div>'
+      + '<div class="discovery-grid"><div class="discovery-card">Unrelated</div></div>'
+      + '<span id="discoveryCount">1</span>';
+    const btn = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    ui.handleDiscoveryRequestResponse({ Success: true }, btn, 5, 'movie');
+    await vi.advanceTimersByTimeAsync(5300);
+    expect(btn.isConnected).toBe(false);
+    expect(document.querySelector('.discovery-grid')!.textContent).toBe('Unrelated');
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('1');
+  });
+
+  test('a standalone card moved into a grid during its fade is not removed', async () => {
+    document.body.innerHTML = '<div class="discovery-card"><button class="discovery-request-btn">R</button></div>'
+      + '<div class="discovery-grid"></div><span id="discoveryCount">1</span>';
+    const btn = document.querySelector('.discovery-request-btn') as HTMLButtonElement;
+    const card = btn.closest('.discovery-card')!;
+    ui.handleDiscoveryRequestResponse({ Success: true }, btn, 5, 'movie');
+    await vi.advanceTimersByTimeAsync(5000);
+    document.querySelector('.discovery-grid')!.appendChild(card);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(btn.isConnected).toBe(true);
+    expect(card.classList.contains('discovery-card-removing')).toBe(false);
+    expect(document.getElementById('discoveryCount')!.textContent).toBe('1');
   });
 
   test('success without a card only marks the button', async () => {

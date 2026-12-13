@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
@@ -29,6 +30,9 @@ internal sealed class PlaylistCreationJournal
     private readonly HashSet<Guid> _writingOwners = [];
     private long _bytes;
     private int _reservedNew;
+    private bool _initialAbsence;
+    private Attempt[]? _restoredInventory;
+    private TaskCompletionSource? _initialWriteCompletion;
 
     internal PlaylistCreationJournal(string directory, Action<string, string>? write = null, Action<string>? delete = null, Func<string, IEnumerable<string>>? enumerate = null, long byteBudget = MaximumJournalBytes)
     {
@@ -40,6 +44,17 @@ internal sealed class PlaylistCreationJournal
         _enumerate = enumerate ?? (path => Directory.EnumerateFiles(path, "*.json"));
         _byteBudget = byteBudget;
         Load();
+    }
+
+    internal Task InitialWriteCompletion
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _initialWriteCompletion?.Task ?? Task.CompletedTask;
+            }
+        }
     }
 
     internal Attempt? Get(Guid owner)
@@ -58,6 +73,71 @@ internal sealed class PlaylistCreationJournal
         }
     }
 
+    internal Attempt[]? RefreshInitialAbsence()
+    {
+        lock (_gate)
+        {
+            if (!_initialAbsence)
+            {
+                return _restoredInventory;
+            }
+
+            if (_reservedNew != 0)
+            {
+                throw new IOException("Initial recovery cannot be refreshed while the first durable write is in flight.");
+            }
+
+            // Validate into a separate inventory so a failed reread cannot partially release an owner gate.
+            var restored = new PlaylistCreationJournal(_directory, _write, _delete, _enumerate, _byteBudget);
+            if (restored._initialAbsence || (restored._entries.Count == 0 && restored._legacyRestrictedOwners.Count == 0))
+            {
+                return null;
+            }
+
+            foreach (var entry in restored._entries)
+            {
+                _entries.Add(entry.Key, entry.Value);
+            }
+
+            foreach (var guard in restored._legacyRestrictedOwners)
+            {
+                _legacyRestrictedOwners.Add(guard.Key, guard.Value);
+            }
+
+            _bytes = restored._bytes;
+            _initialAbsence = false;
+            _restoredInventory = restored._entries.Values.ToArray();
+            return _restoredInventory;
+        }
+    }
+
+    internal bool TryRefreshInitialAbsence(out Attempt[]? inventory)
+    {
+        lock (_gate)
+        {
+            if (_initialAbsence && _reservedNew != 0)
+            {
+                inventory = null;
+                return false;
+            }
+
+            inventory = RefreshInitialAbsence();
+            return true;
+        }
+    }
+
+    internal void AcknowledgeRestoredInventory(Attempt[] inventory)
+    {
+        ArgumentNullException.ThrowIfNull(inventory);
+        lock (_gate)
+        {
+            if (ReferenceEquals(_restoredInventory, inventory))
+            {
+                _restoredInventory = null;
+            }
+        }
+    }
+
     internal Attempt Begin(Guid owner, IReadOnlySet<Guid> before, bool requireExposure = false)
     {
         if (before.Count >= MaximumOwnerIds)
@@ -66,6 +146,27 @@ internal sealed class PlaylistCreationJournal
         }
 
         return Save(new Attempt(Guid.NewGuid(), owner, before.Order().ToImmutableArray()) { ExposureRequired = requireExposure }, creating: true);
+    }
+
+    internal async Task<Attempt> BeginAsync(Guid owner, IReadOnlySet<Guid> before, bool requireExposure, CancellationToken cancellationToken)
+    {
+        if (before.Count >= MaximumOwnerIds)
+        {
+            throw new IOException("The pre-create playlist inventory must leave room for one returned replacement.");
+        }
+
+        var proposed = new Attempt(Guid.NewGuid(), owner, before.Order().ToImmutableArray()) { ExposureRequired = requireExposure };
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var attempt = TrySave(proposed, creating: true, out var completion);
+            if (attempt is not null)
+            {
+                return attempt;
+            }
+
+            await completion!.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>A completed recovery never grants name-only deletion of an uninspected later host registration.</summary>
@@ -98,7 +199,7 @@ internal sealed class PlaylistCreationJournal
     internal Attempt RecordExposureCommitted(Guid owner, Guid attemptId)
         => Save(Require(owner, attemptId) with { ExposureCommitted = true }, creating: false);
 
-    internal bool Complete(Guid owner, Guid attemptId, bool abandonExposure = false)
+    internal bool Complete(Guid owner, Guid attemptId, bool abandonExposure = false, CancellationToken cancellationToken = default)
     {
         Attempt current;
         bool needsOwnerGuard;
@@ -130,6 +231,7 @@ internal sealed class PlaylistCreationJournal
             if (needsOwnerGuard)
             {
                 var guard = GuardContents(current);
+                cancellationToken.ThrowIfCancellationRequested();
                 _write(GuardPathFor(owner), guard);
                 lock (_gate)
                 {
@@ -139,6 +241,7 @@ internal sealed class PlaylistCreationJournal
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             _delete(PathFor(owner));
             lock (_gate)
             {
@@ -169,7 +272,11 @@ internal sealed class PlaylistCreationJournal
     }
 
     private Attempt Save(Attempt attempt, bool creating)
+        => TrySave(attempt, creating, out _) ?? throw new IOException("Initial recovery cannot be refreshed while the first durable write is in flight.");
+
+    private Attempt? TrySave(Attempt attempt, bool creating, out Task? completion)
     {
+        completion = null;
         Validate(attempt);
         var principalLength = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(attempt, PlaylistPredictionCodec.JournalSizingOptions));
         var contents = JsonSerializer.Serialize(attempt, PlaylistPredictionCodec.JournalOptions);
@@ -187,29 +294,14 @@ internal sealed class PlaylistCreationJournal
         long growth;
         lock (_gate)
         {
-            var current = _entries.GetValueOrDefault(attempt.Owner);
-            if ((creating && current is not null) || (!creating && current?.Id != attempt.Id))
+            if (_initialAbsence && _reservedNew != 0)
             {
-                throw new IOException("The playlist owner already has a different creation attempt.");
+                completion = _initialWriteCompletion!.Task;
+                return null;
             }
 
-            previous = current?.ReservedBytes ?? 0;
-            reservation += _legacyRestrictedOwners.ContainsKey(attempt.Owner) ? 0 : Encoding.UTF8.GetByteCount(GuardContents(attempt));
-            reservation = Math.Max(previous, reservation);
-            growth = Math.Max(0, reservation - previous);
-            var ownerSlots = _legacyRestrictedOwners.Count + _entries.Keys.Count(owner => !_legacyRestrictedOwners.ContainsKey(owner)) + _reservedNew;
-            if ((creating && (_entries.Count + _reservedNew >= MaximumAttempts || (!_legacyRestrictedOwners.ContainsKey(attempt.Owner) && ownerSlots >= MaximumAttempts)))
-                || _bytes + growth > _byteBudget || !_writingOwners.Add(attempt.Owner))
-            {
-                throw new IOException("The bounded playlist creation journal is unavailable or full.");
-            }
-
-            if (creating)
-            {
-                _reservedNew++;
-            }
-
-            _bytes += growth;
+            RefreshInitialAbsence();
+            (previous, growth, reservation) = ReserveSave(attempt, creating, reservation);
         }
 
         var saved = false;
@@ -220,6 +312,7 @@ internal sealed class PlaylistCreationJournal
             lock (_gate)
             {
                 _entries[attempt.Owner] = attempt;
+                _initialAbsence = false;
             }
 
             saved = true;
@@ -236,8 +329,45 @@ internal sealed class PlaylistCreationJournal
                 }
 
                 _bytes -= saved ? previous + growth - reservation : growth;
+                if (_reservedNew == 0)
+                {
+                    _initialWriteCompletion?.TrySetResult();
+                    _initialWriteCompletion = null;
+                }
             }
         }
+    }
+
+    private (long Previous, long Growth, long Reservation) ReserveSave(Attempt attempt, bool creating, long reservation)
+    {
+        var current = _entries.GetValueOrDefault(attempt.Owner);
+        if ((creating && current is not null) || (!creating && current?.Id != attempt.Id))
+        {
+            throw new IOException("The playlist owner already has a different creation attempt.");
+        }
+
+        var previous = current?.ReservedBytes ?? 0;
+        reservation += _legacyRestrictedOwners.ContainsKey(attempt.Owner) ? 0 : Encoding.UTF8.GetByteCount(GuardContents(attempt));
+        reservation = Math.Max(previous, reservation);
+        var growth = Math.Max(0, reservation - previous);
+        var ownerSlots = _legacyRestrictedOwners.Count + _entries.Keys.Count(owner => !_legacyRestrictedOwners.ContainsKey(owner)) + _reservedNew;
+        if ((creating && (_entries.Count + _reservedNew >= MaximumAttempts || (!_legacyRestrictedOwners.ContainsKey(attempt.Owner) && ownerSlots >= MaximumAttempts)))
+            || _bytes + growth > _byteBudget || !_writingOwners.Add(attempt.Owner))
+        {
+            throw new IOException("The bounded playlist creation journal is unavailable or full.");
+        }
+
+        if (creating)
+        {
+            _reservedNew++;
+            if (_initialAbsence)
+            {
+                _initialWriteCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        _bytes += growth;
+        return (previous, growth, reservation);
     }
 
     private string PathFor(Guid owner) => Path.Join(_directory, owner.ToString("N") + ".json");
@@ -317,6 +447,7 @@ internal sealed class PlaylistCreationJournal
         {
             // An observed inventory failure cannot release a durable attempt
             // into an empty journal that may overwrite it after restoration.
+            _initialAbsence = true;
             return;
         }
 

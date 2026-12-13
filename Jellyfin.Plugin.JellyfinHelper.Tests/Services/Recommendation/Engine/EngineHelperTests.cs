@@ -6,7 +6,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for the pure-static internal helper methods on Engine.
+///     Tests for the pure-static internal helper methods on RecommendationEngine.
 /// </summary>
 public sealed class EngineHelperTests
 {
@@ -113,11 +113,11 @@ public sealed class EngineHelperTests
         }
     }
 
-    // Reflection helpers - Engine.ComputeStableSeed is `internal static` and the test project has InternalsVisibleTo, so we call it directly.
+    // Reflection helpers - RecommendationEngine.ComputeStableSeed is `internal static` and the test project has InternalsVisibleTo, so we call it directly.
 
     private static int InvokeComputeStableSeed(Guid id, int suffix)
     {
-        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod(
                 "ComputeStableSeed",
                 BindingFlags.Static | BindingFlags.NonPublic,

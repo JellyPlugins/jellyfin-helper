@@ -78,6 +78,46 @@ public sealed class PluginDataCleanerTests : IDisposable
         Assert.Contains(logger.Invocations, invocation => invocation.Method.Name == "Log");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UninstallRemovesNativeCompletionJournalAndAtomicTempsFromCurrentAndFallbackRoots(bool hasCurrentRoot)
+    {
+        var currentPlugins = Path.Join(_root, "current-plugins");
+        var current = Path.Join(currentPlugins, PluginDataManifest.PluginDirectoryName);
+        var owned = new List<string>();
+        var foreign = new List<string>();
+        foreach (var root in hasCurrentRoot ? new[] { Data, current, Helper } : new[] { Data, Helper })
+        {
+            foreach (var name in new[]
+            {
+                "confirmed-completions-v2.json", "confirmed-completions-v2.json.tmp",
+                $"confirmed-completions-v2.json.{Guid.NewGuid():N}.tmp",
+                "confirmed-completions-v2.tmp", $"confirmed-completions-v2.{Guid.NewGuid():N}.tmp"
+            })
+            {
+                owned.Add(Write(Path.Join(root, name), "native user/item completion evidence"));
+            }
+
+            foreach (var name in new[]
+            {
+                "confirmed-completions-v2.json.invalid.tmp", "confirmed-completions-v2-foreign.json",
+                "confirmed-completions-v2.json.user-export.json", "confirmed-completions-v3.json", "movie.mkv"
+            })
+            {
+                foreign.Add(Write(Path.Join(root, name), "foreign data"));
+            }
+        }
+
+        var untrusted = Write(Path.Join(_root, "untrusted", "confirmed-completions-v2.json"), "foreign data");
+        var cleaner = new PluginDataCleaner(Mock.Of<ILogger>());
+        cleaner.Clean(Data, hasCurrentRoot ? current : null, Configuration, currentPlugins, new HashSet<Guid>());
+        cleaner.Clean(Data, Path.GetDirectoryName(untrusted), null, currentPlugins, new HashSet<Guid>());
+
+        Assert.All(owned, file => Assert.False(File.Exists(file), file));
+        Assert.All(foreign.Append(untrusted), file => Assert.Equal("foreign data", File.ReadAllText(file)));
+    }
+
     [Fact]
     public void EmptyPrivateRootsAreRemovedButSharedRootsAndForeignConfigurationAreNeverRemoved()
     {
@@ -95,6 +135,7 @@ public sealed class PluginDataCleanerTests : IDisposable
     {
         var target = Path.Join(_root, "foreign-application");
         var file = Write(Path.Join(target, "title-metadata-v1.json"), "foreign application's data");
+        var native = Write(Path.Join(target, "confirmed-completions-v2.json"), "foreign completion evidence");
         Directory.Delete(Helper, recursive: false);
         DirectoryLinkTestHelper.Create(Helper, target);
         _links.Add(Helper);
@@ -102,6 +143,7 @@ public sealed class PluginDataCleanerTests : IDisposable
         new PluginDataCleaner(Mock.Of<ILogger>()).Clean(Data, Helper, Configuration, Plugins, new HashSet<Guid>());
 
         Assert.Equal("foreign application's data", File.ReadAllText(file));
+        Assert.Equal("foreign completion evidence", File.ReadAllText(native));
         Assert.True(Directory.Exists(Helper));
         Assert.False(File.Exists(Configuration));
     }

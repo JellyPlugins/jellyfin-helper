@@ -160,16 +160,16 @@ internal static class TitleMetadataMerger
         return Combine(scoped.Concat(current.Where(snapshot => snapshot.ObservationScope is null)).ToArray());
     }
 
-    internal static TitleMetadataSnapshot? WithSeerrObservation(TitleMetadataSnapshot current, TitleMetadataSnapshot? previous, DateTime now)
+    internal static TitleMetadataSnapshot? WithSeerrObservation(TitleMetadataSnapshot current, TitleMetadataSnapshot? previous, DateTime now, DateTime? freshnessReferenceUtc = null)
     {
         var prior = previous is null ? [] : Observations(previous).ToArray();
         var sameSource = prior.Where(snapshot => snapshot.Source == "seerr" && snapshot.ObservationScope == current.ObservationScope
             && TitleProviderIdentity.Compatible(snapshot, current) && TitleProviderIdentity.SharesIdentity(snapshot, current));
-        var seerr = TitleMetadataCache.ReconcileSourceObservations(sameSource.Append(current).ToArray(), now);
+        var seerr = TitleMetadataCache.ReconcileSourceObservations(sameSource.Append(current).ToArray(), now, freshnessReferenceUtc);
         // A legacy mixed projection cannot prove which source supplied a retained term.
         // Do not launder superseded Seerr fields through it as independent evidence.
         var independent = prior.Where(snapshot => !snapshot.Source.Split('+').Contains("seerr", StringComparer.Ordinal))
-            .Select(snapshot => TitleMetadataCache.FreshProjection(snapshot, now)).OfType<TitleMetadataSnapshot>();
+            .Select(snapshot => TitleMetadataCache.FreshProjection(snapshot, now, freshnessReferenceUtc)).OfType<TitleMetadataSnapshot>();
         return Combine(independent.Concat(seerr is null ? [] : new[] { seerr }).ToArray());
     }
 

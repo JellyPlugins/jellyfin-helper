@@ -14,6 +14,35 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine.Tr
 /// </summary>
 public sealed class TrainingDataBuilderTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UndatedRecommendedOpinionCannotBorrowTheRecommendationClock(bool rated)
+    {
+        var user = Guid.NewGuid();
+        var item = Guid.NewGuid();
+        var prediction = DateTime.UtcNow.AddDays(-1);
+        var profile = new UserWatchProfile { UserId = user, WatchedItems = [new WatchedItemInfo
+        {
+            ItemId = item, ItemType = "Movie", IsFavorite = !rated, UserRating = rated ? 9 : null
+        }] };
+        var result = new RecommendationResult { UserId = user, GeneratedAt = prediction,
+            Recommendations = { new RecommendedItem { ItemId = item, ItemType = "Movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .7 } } } };
+        var example = Assert.Single(TrainingDataBuilder.BuildExamples([result], new Collection<UserWatchProfile> { profile }, TestContext.Current.CancellationToken).Examples);
+        Assert.True(example.IsObserved);
+        Assert.Equal(prediction, example.GeneratedAtUtc);
+        Assert.Null(example.OutcomeAtUtc);
+        Assert.True(example.HasUnknownOutcomeAge);
+        Assert.InRange(example.ComputeEffectiveWeight(), .25, .5);
+        Assert.Null(example.Choice);
+        Assert.Null(example.FittingOpportunity);
+        Assert.False(example.HasRecommendationUtilityProof);
+        Assert.Equal(prediction, example.PredictionAtUtc);
+        Assert.Equal(PredictionOrigin.Library, example.PredictionOrigin);
+        Assert.Equal(prediction, result.GeneratedAt);
+        Assert.Equal(.7, result.Recommendations[0].ScoringFeatures!.GenreSimilarity);
+    }
+
     [Fact]
     public void BuildExamples_ObservedSignalsAreDeterministicWithoutFabricatedCrossUserNegatives()
     {
@@ -138,8 +167,11 @@ public sealed class TrainingDataBuilderTests
         Assert.Equal(0.65, seriesExample.Label, 9);
     }
 
-    [Fact]
-    public void BuildExamples_RecommendationWithRichMetadata_PopulatesCachedLookups()
+    [Theory]
+    [InlineData(-2, true, true)]
+    [InlineData(1, true, false)]
+    [InlineData(-2, false, false)]
+    public void BuildExamples_RecommendationWithRichMetadata_PopulatesCachedLookups(int tagCaptureDays, bool ownCapture, bool expectedTagMatch)
     {
         // Candidate metadata matches a different title watched before prediction, never the target itself.
         var user = Guid.NewGuid();
@@ -203,9 +235,9 @@ public sealed class TrainingDataBuilderTests
 
         results.Add(new RecommendationResult
         {
-            UserId = user,
-            GeneratedAt = Anchor.AddDays(-2),
-            Recommendations = [new RecommendedItem { ItemId = earlierItem, ItemType = "Movie", Genres = ["Action"], PeopleNames = ["Keanu Reeves"] }]
+            UserId = ownCapture ? user : Guid.NewGuid(),
+            GeneratedAt = Anchor.AddDays(tagCaptureDays),
+            Recommendations = [new RecommendedItem { ItemId = earlierItem, ItemType = "Movie", Genres = ["Action"], Tags = ["heist"], PeopleNames = ["Keanu Reeves"] }]
         });
         results[0].Recommendations[0].Credits = CreditMetadataCapture.Native(new MediaBrowser.Controller.Entities.Movies.Movie { Id = itemId },
             [new MediaBrowser.Controller.Entities.PersonInfo { Name = "Keanu Reeves", Type = Jellyfin.Data.Enums.PersonKind.Actor, SortOrder = 0 }], Anchor.AddDays(-3));
@@ -215,8 +247,11 @@ public sealed class TrainingDataBuilderTests
         var example = Assert.Single(examples, e => e.ObservationId == TrainingExample.CreateObservationId(user, "library:" + itemId.ToString("N")));
         Assert.True(example.Features.StudioMatch);
         Assert.True(example.Features.PeopleSimilarity > 0.0);
-        Assert.True(example.Features.TagSimilarity > 0.0);
+        if (expectedTagMatch) Assert.True(example.Features.TagSimilarity > 0.0);
+        else Assert.Equal(0, example.Features.TagSimilarity);
         Assert.True(example.Features.CollectionProgressionBoost > 0.0);
+        Assert.Equal("heist", Assert.Single(metadata.Tags[earlierItem]));
+        Assert.Equal(Anchor.AddDays(tagCaptureDays), results[^1].GeneratedAt);
     }
 
     [Fact]
@@ -550,7 +585,13 @@ public sealed class TrainingDataBuilderTests
                         ShownAtUtc = Anchor,
                         RequestedAtUtc = Anchor.AddDays(1),
                         WasWatched = true,
-                        WatchedAtUtc = Anchor.AddDays(2)
+                        WatchedAtUtc = Anchor.AddDays(2),
+                        ConfirmedPlaybackAtUtc = Anchor.AddDays(2),
+                        WatchedConfirmedAtUtc = Anchor.AddDays(3),
+                        CompletionEpoch = user,
+                        CompletionSequence = 1,
+                        RequestCompletionBaseline = (user, 0L),
+                        CompletionSourceCurrent = true
                     }
                 }
             }

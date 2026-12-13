@@ -151,9 +151,9 @@ internal sealed class TrainingObservationIdentityStore
             && row.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight))
         {
             view.Pin(row.ObservationId, row.UserId);
-            if (row.Choice?.IsValid(row.ObservationId, referenceTime) == true && row.Choice.HasCompatibleDerivation(CandidateFeatures.CurrentFeatureDerivationVersion))
+            foreach (var choice in ComparisonSnapshots(row).Where(choice => choice.IsValid(row.ObservationId, referenceTime) && choice.HasCompatibleDerivation(CandidateFeatures.CurrentFeatureDerivationVersion)))
             {
-                foreach (var alternative in row.Choice.Alternatives)
+                foreach (var alternative in choice.Alternatives)
                 {
                     // A retained comparison also owns its aliases, even before the optimizer uses it.
                     view.Pin(alternative.ObservationId, row.UserId, alternative.LibraryItemId);
@@ -175,13 +175,26 @@ internal sealed class TrainingObservationIdentityStore
         {
             needed.Add(row.ObservationId);
             needed.UnionWith(row.ObservationAliases ?? []);
-            if (row.Choice?.Alternatives is { IsDefaultOrEmpty: false } alternatives)
+            foreach (var choice in ComparisonSnapshots(row).Where(choice => !choice.Alternatives.IsDefaultOrEmpty))
             {
-                needed.UnionWith(alternatives.OfType<RecommendationChoiceAlternative>().Select(alternative => alternative.ObservationId));
+                needed.UnionWith(choice.Alternatives.OfType<RecommendationChoiceAlternative>().Select(alternative => alternative.ObservationId));
             }
         }
 
         return needed;
+    }
+
+    private static IEnumerable<RecommendationChoiceEvidence> ComparisonSnapshots(TrainingExample row)
+    {
+        if (row.Choice is { } choice)
+        {
+            yield return choice;
+        }
+
+        if (row.FittingOpportunity is { } opportunity)
+        {
+            yield return opportunity;
+        }
     }
 
     private static List<TrainingExample> Project(IReadOnlyList<TrainingExample> examples, BindingView view, bool limited)
@@ -195,7 +208,7 @@ internal sealed class TrainingObservationIdentityStore
         => item is { } source && source != Guid.Empty && blocked.Contains(TrainingExample.CreateLibraryObservationId(user, source));
 
     /// <summary>Projects full original captures without dropping temporarily unbound alternatives or publishing new aliases.</summary>
-    /// <param name="captures">The original chronological choice snapshots.</param>
+    /// <param name="captures">Original certified-choice or inferred fitting-comparison snapshots; projection never upgrades their proof.</param>
     /// <returns>Detached canonical captures with unavailable alternatives retained.</returns>
     internal List<TrainingExample> NormalizeCapturedChoices(IReadOnlyList<TrainingExample> captures)
     {
@@ -216,14 +229,22 @@ internal sealed class TrainingObservationIdentityStore
 
         ValidateOwner(binding, row.UserId);
         var copy = row.WithObservationBinding(binding.Root, aliases[binding.Root], binding.Quarantined);
-        if (row.Choice is { } choice && choice.HasCompatibleDerivation(row.Features.FeatureDerivationVersion))
-        {
-            var alternatives = choice.Alternatives.Select(alternative => ProjectCapturedAlternative(alternative, row.UserId, bindings))
-                .Where(alternative => alternative.ObservationId != binding.Root).DistinctBy(alternative => alternative.ObservationId).ToImmutableArray();
-            copy.Choice = alternatives.IsEmpty ? null : choice with { ChosenObservationId = binding.Root, ChosenFeatures = choice.ChosenFeatures.Copy(), Alternatives = alternatives };
-        }
+        copy.Choice = ProjectCapturedComparison(row.Choice, row, binding, bindings);
+        copy.FittingOpportunity = ProjectCapturedComparison(row.FittingOpportunity, row, binding, bindings);
 
         return copy;
+    }
+
+    private static RecommendationChoiceEvidence? ProjectCapturedComparison(RecommendationChoiceEvidence? choice, TrainingExample row, Binding binding, Dictionary<Guid, Binding> bindings)
+    {
+        if (choice is null || !choice.HasCompatibleDerivation(row.Features.FeatureDerivationVersion))
+        {
+            return null;
+        }
+
+        var alternatives = choice.Alternatives.Select(alternative => ProjectCapturedAlternative(alternative, row.UserId, bindings))
+            .Where(alternative => alternative.ObservationId != binding.Root).DistinctBy(alternative => alternative.ObservationId).ToImmutableArray();
+        return alternatives.IsEmpty ? null : choice with { ChosenObservationId = binding.Root, ChosenFeatures = choice.ChosenFeatures.Copy(), Alternatives = alternatives };
     }
 
     private static RecommendationChoiceAlternative ProjectCapturedAlternative(RecommendationChoiceAlternative alternative, Guid user, Dictionary<Guid, Binding> bindings)
@@ -349,17 +370,25 @@ internal sealed class TrainingObservationIdentityStore
         }
 
         var copy = row.WithObservationBinding(binding.Root, aliases[binding.Root], binding.Quarantined);
-        if (row.Choice is { } choice && choice.HasCompatibleDerivation(row.Features.FeatureDerivationVersion))
-        {
-            var alternatives = choice.Alternatives.Where(alternative => alternative is not null && bindings.TryGetValue(alternative.ObservationId, out var other)
-                && other.User == row.UserId && !other.Quarantined && other.Root != binding.Root && !blocked.Contains(other.Root) && !blocked.Contains(alternative.ObservationId)
-                && !HasBlockedSource(row.UserId, alternative.LibraryItemId, blocked))
-                .Select(alternative => alternative with { ObservationId = bindings[alternative.ObservationId].Root, Features = alternative.Features.Copy() })
-                .DistinctBy(alternative => alternative.ObservationId).ToImmutableArray();
-            copy.Choice = binding.Quarantined || alternatives.IsEmpty ? null : choice with { ChosenObservationId = binding.Root, ChosenFeatures = choice.ChosenFeatures.Copy(), Alternatives = alternatives };
-        }
+        copy.Choice = NormalizeComparison(row.Choice, row, binding, bindings, blocked);
+        copy.FittingOpportunity = NormalizeComparison(row.FittingOpportunity, row, binding, bindings, blocked);
 
         return copy;
+    }
+
+    private static RecommendationChoiceEvidence? NormalizeComparison(RecommendationChoiceEvidence? choice, TrainingExample row, Binding binding, Dictionary<Guid, Binding> bindings, HashSet<Guid> blocked)
+    {
+        if (choice is null || !choice.HasCompatibleDerivation(row.Features.FeatureDerivationVersion))
+        {
+            return null;
+        }
+
+        var alternatives = choice.Alternatives.Where(alternative => alternative is not null && bindings.TryGetValue(alternative.ObservationId, out var other)
+            && other.User == row.UserId && !other.Quarantined && other.Root != binding.Root && !blocked.Contains(other.Root) && !blocked.Contains(alternative.ObservationId)
+            && !HasBlockedSource(row.UserId, alternative.LibraryItemId, blocked))
+            .Select(alternative => alternative with { ObservationId = bindings[alternative.ObservationId].Root, Features = alternative.Features.Copy() })
+            .DistinctBy(alternative => alternative.ObservationId).ToImmutableArray();
+        return binding.Quarantined || alternatives.IsEmpty ? null : choice with { ChosenObservationId = binding.Root, ChosenFeatures = choice.ChosenFeatures.Copy(), Alternatives = alternatives };
     }
 
     private void EnsureLoaded(bool required)
@@ -708,7 +737,7 @@ internal sealed class TrainingObservationIdentityStore
         internal bool HasPublishedSource(TrainingExample row)
             => IsStable(row) && row.Features is not null && Bindings.TryGetValue(row.ObservationId, out var binding)
                 && binding.User == row.UserId && !binding.Quarantined && !Blocked.Contains(row.ObservationId) && !Blocked.Contains(binding.Root)
-                && row.ObservationAliases?.Any(Blocked.Contains) != true && !HasBlockedSource(row.UserId, row.Choice?.ChosenItemId, Blocked);
+                && row.ObservationAliases?.Any(Blocked.Contains) != true && !ComparisonSnapshots(row).Any(choice => HasBlockedSource(row.UserId, choice.ChosenItemId, Blocked));
 
         internal bool CanUse(TrainingExample row) => HasPublishedSource(row) && IsUsed(Bindings[row.ObservationId].Root);
     }

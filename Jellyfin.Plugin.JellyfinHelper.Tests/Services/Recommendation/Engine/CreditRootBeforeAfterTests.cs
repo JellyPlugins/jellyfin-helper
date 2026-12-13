@@ -126,7 +126,7 @@ public sealed class CreditRootBeforeAfterTests
         return new(harness.Engine, profile);
     }
 
-    private sealed record ServingHarness(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine Engine, UserWatchProfile Profile) : IDisposable
+    private sealed record ServingHarness(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine Engine, UserWatchProfile Profile) : IDisposable
     {
         public void Dispose() => Engine.Dispose();
     }

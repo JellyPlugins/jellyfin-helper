@@ -19,7 +19,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Verifies the Engine honors excluded libraries and skips duplicate library entries of watched titles.
+///     Verifies RecommendationEngine honors excluded libraries and skips duplicate library entries of watched titles.
 /// </summary>
 public sealed class EngineExclusionTests
 {

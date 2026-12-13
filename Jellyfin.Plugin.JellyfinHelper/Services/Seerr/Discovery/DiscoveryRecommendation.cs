@@ -15,6 +15,9 @@ public sealed class DiscoveryRecommendation
     /// <summary>Gets or sets the raw features captured when this candidate was scored.</summary>
     public CandidateFeatures? ScoringFeatures { get; set; }
 
+    /// <summary>Gets or initializes the server-owned acquisition route, never inferred from provider metadata.</summary>
+    public PredictionOrigin? PredictionOrigin { get; init; }
+
     /// <summary>Gets or sets immutable provider metadata captured with this prediction, not fetched when feedback arrives.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataSnapshot? TitleMetadata { get; set; }
@@ -152,6 +155,7 @@ public sealed class DiscoveryRecommendation
     /// <returns>A detached copy of this <see cref="DiscoveryRecommendation"/>.</returns>
     public DiscoveryRecommendation Clone() => new()
     {
+        PredictionOrigin = PredictionOrigin,
         TmdbId = TmdbId,
         MediaType = MediaType,
         Title = Title,

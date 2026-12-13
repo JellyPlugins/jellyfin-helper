@@ -6,7 +6,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for the private-static ExceedsMaxRating helper on Engine. BUG SURFACE: this is a SAFETY-CRITICAL guard that decides whether a candidate item is allowed to appear in a user's recommendations based on the user's MaxParentalRating.
+///     Tests for the private-static ExceedsMaxRating helper on RecommendationEngine. BUG SURFACE: this is a SAFETY-CRITICAL guard that decides whether a candidate item is allowed to appear in a user's recommendations based on the user's MaxParentalRating.
 /// </summary>
 public sealed class EngineExceedsMaxRatingTests
 {
@@ -117,7 +117,7 @@ public sealed class EngineExceedsMaxRatingTests
 
     private static bool InvokeExceedsMaxRating(MediaBrowser.Controller.Entities.BaseItem candidate, int? maxRating)
     {
-        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod(
                 "ExceedsMaxRating",
                 BindingFlags.Static | BindingFlags.NonPublic,
@@ -125,7 +125,7 @@ public sealed class EngineExceedsMaxRatingTests
                 types: [typeof(MediaBrowser.Controller.Entities.BaseItem), typeof(int?)],
                 modifiers: null);
         Assert.True(method is not null,
-            "Could not find Engine.ExceedsMaxRating(BaseItem, int?) via reflection. " +
+            "Could not find RecommendationEngine.ExceedsMaxRating(BaseItem, int?) via reflection. " +
             "Check if the method was renamed or its signature (int?) was changed.");
         return (bool)method!.Invoke(null, [candidate, maxRating])!;
     }

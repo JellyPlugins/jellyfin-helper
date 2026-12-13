@@ -433,6 +433,33 @@ public sealed class SeerrDiscoveryServiceHelperTests
         Assert.Contains("API key is required", inner.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ConsolidationRecoversCorrectedYearRegardlessOfInputOrder()
+    {
+        static TmdbDiscoverItem Old() => new() { Id = 7, VoteAverage = 8, ReleaseDate = new DateTime(1980, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
+        static TmdbDiscoverItem Corrected() => new() { Id = 7, VoteAverage = 8, ReleaseDate = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
+        Assert.Equal(2025, Assert.Single(InvokeDeduplicateAndFilter([Old(), Corrected()], [], null, 5, 2025, false)).EffectiveReleaseDate!.Value.Year);
+        Assert.Equal(2025, Assert.Single(InvokeDeduplicateAndFilter([Corrected(), Old()], [], null, 5, 2025, false)).EffectiveReleaseDate!.Value.Year);
+    }
+
+    [Fact]
+    public void ConsolidationRecoversKnownCertificationButNeverWeakensAnActualRestriction()
+    {
+        static TmdbDiscoverItem Unknown() => new() { Id = 7, VoteAverage = 8 };
+        static TmdbDiscoverItem Rated(int rating) => new() { Id = 7, VoteAverage = 8, CertificationScore = rating };
+        Assert.Single(InvokeDeduplicateAndFilter([Unknown(), Rated(6)], [], 6, 5, 0, true));
+        Assert.Empty(InvokeDeduplicateAndFilter([Rated(6), Rated(18)], [], 6, 5, 0, true));
+        Assert.Empty(InvokeDeduplicateAndFilter([Rated(18), Rated(6)], [], 6, 5, 0, true));
+    }
+
+    [Fact]
+    public void MissingListRatingReachesVerificationButMeasuredZeroFailsQualityFloor()
+    {
+        var unknown = new TmdbDiscoverItem { Id = 7 };
+        var zero = new TmdbDiscoverItem { Id = 8, VoteAverage = 0 };
+        Assert.Same(unknown, Assert.Single(InvokeDeduplicateAndFilter([unknown, zero], [], null, 5, 0, false)));
+    }
+
     // Reflection glue
 
     private static void InvokeValidateSeerrConfig(string baseUrl, string apiKey)
@@ -489,12 +516,12 @@ public sealed class SeerrDiscoveryServiceHelperTests
         bool isChildAccount)
     {
         var method = typeof(SeerrDiscoveryService).GetMethod(
-            "DeduplicateAndFilter",
+            "DeduplicateAndFilterAt",
             BindingFlags.Static | BindingFlags.NonPublic);
         Assert.NotNull(method);
 
         // The production signature is HashSet<(int TmdbId, string MediaType)> - tuple element names are metadata only, so a plain HashSet<(int, string)> is castable.
         return (List<TmdbDiscoverItem>)method!.Invoke(null,
-            [candidates, excluded, maxParentalRating, minVoteAverage, avgYear, isChildAccount])!;
+            [candidates, excluded, maxParentalRating, minVoteAverage, avgYear, isChildAccount, DateTime.UtcNow])!;
     }
 }

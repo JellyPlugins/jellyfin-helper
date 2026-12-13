@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
+using Microsoft.Extensions.Logging;
+using Moq;
 using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
@@ -46,6 +48,38 @@ public sealed class AcceptedModelStoreTests : IDisposable
         Array.Fill(restored.Neural.WeightsIH, 99);
         Assert.Equal(expectedL, learned.Score(features));
         Assert.Equal(expectedN, neural.Score(features));
+    }
+
+    [Theory]
+    [InlineData("read")]
+    [InlineData("commit")]
+    [InlineData("history")]
+    public void PersistenceFailuresLogOnlyFixedOperationsAndErrorCodes(string operation)
+    {
+        const string sentinel = "PRIVATE_MODEL_PAYLOAD";
+        var statePath = Path.Join(_directory, sentinel + ".json");
+        var logger = new Mock<ILogger>();
+        var store = new AcceptedModelStore(statePath, logger.Object, (_, _) => throw new IOException(sentinel));
+        if (operation == "read")
+        {
+            File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath)!, "{" + sentinel);
+            Assert.Null(store.Read());
+        }
+        else if (operation == "history")
+        {
+            File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath) + ".history.0.json", "{" + sentinel);
+            Assert.Empty(store.ReadHistory());
+        }
+        else
+        {
+            Assert.False(store.Commit(Bundle()));
+        }
+
+        var entry = Assert.Single(logger.Invocations, invocation => invocation.Method.Name == "Log");
+        Assert.Null(entry.Arguments[3]);
+        var logged = Assert.IsType<string>(Assert.IsType<object>(entry.Arguments[2], exactMatch: false).ToString());
+        Assert.DoesNotContain(sentinel, logged, StringComparison.Ordinal);
+        Assert.Contains("HResult", logged, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -132,6 +166,8 @@ public sealed class AcceptedModelStoreTests : IDisposable
     [InlineData("invalid-state")]
     [InlineData("invalid-retirement")]
     [InlineData("non-utc")]
+    [InlineData("publication-non-utc")]
+    [InlineData("publication-before-fitting")]
     [InlineData("null-history-entry")]
     public void InvalidCandidateCannotOverwriteOrLoadAsAnAcceptedModel(string corruption)
     {
@@ -161,6 +197,8 @@ public sealed class AcceptedModelStoreTests : IDisposable
             case "invalid-state": candidate.State.SchemaVersion = 99; break;
             case "invalid-retirement": candidate.Retired = true; candidate.State.QualityGateFrozen = true; break;
             case "non-utc": candidate.TrainedAtUtc = DateTime.SpecifyKind(candidate.TrainedAtUtc, DateTimeKind.Unspecified); break;
+            case "publication-non-utc": candidate.PublishedAtUtc = DateTime.SpecifyKind(candidate.TrainedAtUtc.AddMinutes(1), DateTimeKind.Unspecified); break;
+            case "publication-before-fitting": candidate.PublishedAtUtc = candidate.TrainedAtUtc.AddTicks(-1); break;
             case "null-history-entry": candidate.State.MetricsHistory = [null!]; break;
         }
 
@@ -180,21 +218,28 @@ public sealed class AcceptedModelStoreTests : IDisposable
     [Theory]
     [InlineData("version")]
     [InlineData("dimension")]
+    [InlineData("publication-before-fitting")]
+    [InlineData("publication-non-utc")]
     public void RejectedPreLedgerParametersKeepValidatedSpentIdentitiesDuringLoadAndReplacement(string rejection)
     {
         var statePath = Path.Join(_directory, "rejected-pre-ledger.json");
         var legacy = Bundle();
         if (rejection == "version") legacy.Learned.Version = 5;
-        else legacy.Learned.Weights = [1];
+        else if (rejection == "dimension") legacy.Learned.Weights = [1];
+        else if (rejection == "publication-before-fitting") legacy.PublishedAtUtc = legacy.TrainedAtUtc.AddTicks(-1);
+        else legacy.PublishedAtUtc = DateTime.SpecifyKind(legacy.TrainedAtUtc.AddTicks(1), DateTimeKind.Unspecified);
         var path = AcceptedModelStore.GetBundlePath(statePath)!;
         File.WriteAllText(path, JsonSerializer.Serialize(legacy));
         var before = File.ReadAllBytes(path);
         var store = new AcceptedModelStore(statePath);
 
-        Assert.Null(store.Read());
+        Assert.Null(store.Read(out var superseded, out var receiptRevision));
+        Assert.Null(superseded);
+        Assert.Equal(legacy.Revision, receiptRevision);
         Assert.Equal(legacy.AcceptanceObservationIds.Order(), store.ReadSpentAcceptanceIds(null).Order());
         using var ensemble = new EnsembleScoringStrategy(new LearnedScoringStrategy(), new HeuristicScoringStrategy(genrePenaltyFloor: 1.0), statePath: statePath);
         Assert.Equal(legacy.AcceptanceObservationIds.Order(), ensemble.GetAcceptedObservationIds()!.Order());
+        Assert.Equal(0, ensemble.GetDiagnosticsSnapshot().EffectiveAlpha);
         Assert.Equal(before, File.ReadAllBytes(path));
         Assert.False(File.Exists(AcceptedModelStore.GetLedgerPath(statePath)));
 
@@ -204,6 +249,193 @@ public sealed class AcceptedModelStoreTests : IDisposable
         var restarted = new AcceptedModelStore(statePath);
         Assert.Equal(legacy.AcceptanceObservationIds.Concat(next.AcceptanceObservationIds).Order(), restarted.ReadSpentAcceptanceIds(restarted.Read()).Order());
         Assert.Empty(restarted.ReadHistory()); // Rejected prediction parameters never become an accepted archive.
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InvalidPublicationNeverGrantsSchemaOnlyRestorationButKeepsItsReceipt(bool requiredLedger)
+    {
+        var statePath = Path.Join(_directory, "invalid-publication-v5.json");
+        var legacy = Bundle();
+        legacy.Revision = 8;
+        legacy.Learned = new LearnedScoringStrategy.WeightsData { Version = 5, TrainingGeneration = 1, Weights = new double[38], Bias = .7 };
+        legacy.Neural = null;
+        legacy.Mixture = new AdmissionMixture(.5, 0);
+        legacy.State.ObservedTrainingIds = legacy.AcceptanceObservationIds;
+        legacy.State.TrainingExampleCount = legacy.AcceptanceObservationIds.Length;
+        legacy.AcceptanceLedgerRequired = requiredLedger;
+        var path = AcceptedModelStore.GetBundlePath(statePath)!;
+        File.WriteAllText(path, JsonSerializer.Serialize(legacy));
+        if (requiredLedger) new AcceptanceObservationLedger(AcceptedModelStore.GetLedgerPath(statePath), File.WriteAllText).Spend(legacy.AcceptanceObservationIds, [], false);
+        var store = new AcceptedModelStore(statePath);
+        Assert.Null(store.Read(out var intact));
+        Assert.NotNull(intact);
+
+        legacy.PublishedAtUtc = legacy.TrainedAtUtc.AddTicks(-1);
+        File.WriteAllText(path, JsonSerializer.Serialize(legacy));
+        Assert.Null(store.Read(out var superseded, out var revision));
+        Assert.Null(superseded);
+        Assert.Equal(legacy.Revision, revision);
+        Assert.Equal(legacy.AcceptanceObservationIds.Order(), store.ReadSpentAcceptanceIds(null).Order());
+        Assert.Equal(legacy.Revision, store.ReadReceipt()!.Revision);
+        var replacement = Bundle();
+        replacement.Revision = revision + 1;
+        replacement.AcceptanceObservationIds = Enumerable.Range(21, 20).Select(value => new Guid(value, 0, 0, new byte[8])).ToArray();
+        Assert.True(store.Commit(replacement));
+        Assert.Equal(40, store.ReadSpentAcceptanceIds(null).Count);
+        Assert.Equal(replacement.Revision, store.Read()!.Revision);
+        Assert.Empty(store.ReadHistory());
+    }
+
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("absent-lineage")]
+    [InlineData("zero-lineage")]
+    [InlineData("same-revision")]
+    [InlineData("future-lineage")]
+    [InlineData("missing-publication")]
+    [InlineData("non-utc-publication")]
+    [InlineData("missing-incumbent-improvement")]
+    [InlineData("missing-fresh-evidence")]
+    public void HistoricalLineageRequiresAnOlderOrdinalAndFreshIndependentApproval(string fault)
+    {
+        var statePath = Path.Join(_directory, "restored-lineage.json");
+        var bundle = Bundle();
+        bundle.Revision = 10;
+        bundle.RestoredFromRevision = 9;
+        bundle.TrainedAtUtc = DateTime.UtcNow.AddDays(2);
+        bundle.PublishedAtUtc = DateTime.UtcNow;
+        bundle.Utility = bundle.Utility! with { LowerIncumbentImprovement = .02 };
+        switch (fault)
+        {
+            case "absent-lineage": bundle.RestoredFromRevision = null; break;
+            case "zero-lineage": bundle.RestoredFromRevision = 0; break;
+            case "same-revision": bundle.RestoredFromRevision = bundle.Revision; break;
+            case "future-lineage": bundle.RestoredFromRevision = bundle.Revision + 1; break;
+            case "missing-publication": bundle.PublishedAtUtc = null; break;
+            case "non-utc-publication": bundle.PublishedAtUtc = DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Unspecified); break;
+            case "missing-incumbent-improvement": bundle.Utility = bundle.Utility with { LowerIncumbentImprovement = null }; break;
+            case "missing-fresh-evidence": bundle.AcceptanceObservationIds = []; break;
+        }
+
+        var store = new AcceptedModelStore(statePath);
+        Assert.Equal(fault == "valid", store.Commit(bundle));
+        if (fault == "valid")
+        {
+            var loaded = store.Read()!;
+            Assert.Equal(bundle.TrainedAtUtc, loaded.TrainedAtUtc);
+            Assert.Equal(bundle.PublishedAtUtc, loaded.PublishedAtUtc);
+            Assert.Equal(bundle.RestoredFromRevision, loaded.RestoredFromRevision);
+        }
+        else if (fault != "missing-fresh-evidence")
+        {
+            File.WriteAllText(AcceptedModelStore.GetBundlePath(statePath)!, JsonSerializer.Serialize(bundle));
+            Assert.Null(store.Read());
+            Assert.Equal(bundle.AcceptanceObservationIds.Order(), store.ReadSpentAcceptanceIds(null).Order());
+        }
+    }
+
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("absent-lineage")]
+    [InlineData("wrong-source")]
+    [InlineData("changed-weights")]
+    [InlineData("changed-neural-weights")]
+    [InlineData("changed-input-policy")]
+    [InlineData("nonfinite-bias")]
+    [InlineData("zero-equivalent")]
+    [InlineData("non-utc-publication")]
+    [InlineData("retired-source")]
+    [InlineData("memory-source")]
+    [InlineData("missing-memory-source")]
+    [InlineData("changed-fitting-time")]
+    [InlineData("missing-calibration")]
+    [InlineData("missing-digest")]
+    [InlineData("borrowed-valid")]
+    [InlineData("borrowed-incompatible")]
+    [InlineData("borrowed-loss")]
+    [InlineData("borrowed-missing-loss")]
+    [InlineData("borrowed-changed-learned")]
+    public void ClockRollbackRequiresAnExplicitUnchangedProvisionalParameterLineage(string fault)
+    {
+        ArgumentNullException.ThrowIfNull(fault);
+        var statePath = Path.Join(_directory, "retained-lineage.json");
+        var original = Bundle();
+        original.Version = 2;
+        original.IsProvisional = true;
+        original.ProvisionalOperatingPolicyVersion = EnsembleScoringStrategy.CurrentProvisionalOperatingPolicyVersion;
+        original.Utility = null;
+        original.CalibrationLoss = .01;
+        original.CalibrationTitleCount = 24;
+        original.OperatingInputDigest = new string('a', 64);
+        original.State.TrainingExampleCount = 100;
+        original.Learned.TrainingGeneration = 1;
+        original.Neural!.TrainingGeneration = 1;
+        original.Revision = 3;
+        original.TrainedAtUtc = DateTime.UtcNow.AddDays(2);
+        original.PublishedAtUtc = original.TrainedAtUtc;
+        if (fault.StartsWith("borrowed-", StringComparison.Ordinal))
+        {
+            original.FeatureDerivationVersion = original.NeuralFeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion;
+        }
+
+        if (fault == "zero-equivalent") original.Learned.Bias = 0.0;
+        if (fault == "retired-source")
+        {
+            original.Retired = true;
+            original.State.QualityGateFrozen = true;
+            original.RetirementUtility = new AdmissionUtility(.01, .9, .02, null, .02);
+        }
+
+        var memoryOnly = fault is "memory-source" or "missing-memory-source";
+        var store = new AcceptedModelStore(memoryOnly ? null : statePath);
+        Assert.True(store.Commit(original));
+        var retained = memoryOnly ? JsonSerializer.Deserialize<AcceptedModelBundle>(JsonSerializer.Serialize(original))! : store.Read()!;
+
+        retained.Revision++;
+        retained.RestoredFromRevision = original.Revision;
+        retained.PublishedAtUtc = DateTime.UtcNow;
+        retained.Retired = false;
+        retained.State.QualityGateFrozen = false;
+        if (fault.StartsWith("borrowed-", StringComparison.Ordinal))
+        {
+            retained.BorrowedNeuralCalibrationLoss = .1;
+            retained.Neural!.BiasOutput += .01;
+            retained.Neural.TrainingGeneration++;
+        }
+
+        switch (fault)
+        {
+            case "absent-lineage": retained.RestoredFromRevision = null; break;
+            case "wrong-source": retained.RestoredFromRevision = original.Revision - 1; break;
+            case "changed-weights": retained.Learned.Weights[0] += .01; break;
+            case "changed-neural-weights": retained.Neural!.BiasOutput += .01; break;
+            case "changed-input-policy": retained.Learned.ModelInputPolicyVersion = 1; break;
+            case "nonfinite-bias": retained.Learned.Bias = double.NaN; break;
+            case "zero-equivalent": retained.Learned.Bias = BitConverter.Int64BitsToDouble(long.MinValue); break;
+            case "non-utc-publication": retained.PublishedAtUtc = DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Local); break;
+            case "changed-fitting-time": retained.TrainedAtUtc = original.TrainedAtUtc.AddTicks(1); break;
+            case "missing-calibration": retained.CalibrationLoss = null; break;
+            case "missing-digest": retained.OperatingInputDigest = null; break;
+            case "borrowed-incompatible": retained.NeuralFeatureDerivationVersion--; break;
+            case "borrowed-loss": retained.BorrowedNeuralCalibrationLoss = .5; break;
+            case "borrowed-missing-loss": retained.BorrowedNeuralCalibrationLoss = null; break;
+            case "borrowed-changed-learned": retained.Learned.Weights[0] += .01; break;
+        }
+
+        if (memoryOnly)
+        {
+            Assert.Equal(fault == "memory-source", store.Commit(retained, fault == "memory-source" ? original : null));
+            return;
+        }
+
+        var expectedPublication = fault is "valid" or "zero-equivalent" or "borrowed-valid";
+        Assert.Equal(expectedPublication, store.Commit(retained));
+        var loaded = store.Read()!;
+        Assert.Equal(original.TrainedAtUtc, loaded.TrainedAtUtc);
+        Assert.Equal(expectedPublication ? retained.Revision : original.Revision, loaded.Revision);
+        Assert.Null(loaded.Utility);
     }
 
     [Fact]
@@ -255,6 +487,7 @@ public sealed class AcceptedModelStoreTests : IDisposable
         var store = new AcceptedModelStore(statePath);
         Assert.Null(store.Read());
         Assert.Throws<InvalidDataException>(() => store.ReadSpentAcceptanceIds(null));
+        Assert.Throws<InvalidDataException>(() => store.ReadReceipt());
         Assert.False(store.Commit(Bundle()));
         Assert.Equal(before, File.ReadAllBytes(path));
         Assert.False(File.Exists(AcceptedModelStore.GetLedgerPath(statePath)));
@@ -271,6 +504,7 @@ public sealed class AcceptedModelStoreTests : IDisposable
         var store = new AcceptedModelStore(statePath);
         Assert.Null(store.Read());
         Assert.Throws<IOException>(() => store.ReadSpentAcceptanceIds(null));
+        Assert.Throws<IOException>(() => store.ReadReceipt());
         Assert.False(store.Commit(Bundle()));
         Assert.False(File.Exists(AcceptedModelStore.GetLedgerPath(statePath)));
     }

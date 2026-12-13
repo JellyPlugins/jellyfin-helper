@@ -75,7 +75,8 @@ internal static class DiscoverySelection
         }
 
         // Diversity determines membership, not the displayed Match order.
-        return selected.OrderByDescending(candidate => candidate.Score).ToList();
+        return selected.OrderByDescending(candidate => candidate.Score)
+            .ThenBy(candidate => candidate.MediaType, StringComparer.Ordinal).ThenBy(candidate => candidate.TmdbId).ToList();
     }
 
     private static int BestCandidate(List<DiscoveryRecommendation> remaining, List<DiscoveryRecommendation> selected, Dictionary<DiscoveryRecommendation, HashSet<string>> genres, Dictionary<int, int> collections, bool coherentOnly = false, HashSet<Guid>? represented = null, double? targetSeriesShare = null)

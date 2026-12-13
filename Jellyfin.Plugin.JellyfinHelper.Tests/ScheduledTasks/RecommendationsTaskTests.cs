@@ -1,13 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.ScheduledTasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.PluginLog;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
+using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
+using Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -23,6 +31,103 @@ public class RecommendationsTaskTests
     private readonly Mock<IRecommendationCacheService> _recsCacheMock = new();
     private readonly Mock<IPluginLogService> _pluginLogMock = new();
     private readonly Mock<ILogger> _loggerMock = new();
+
+    [Theory]
+    [InlineData("io")]
+    [InlineData("unauthorized")]
+    [InlineData("allowed")]
+    [InlineData("unavailable")]
+    [InlineData("denied")]
+    public async Task RealEngineFinalPermissionFaultDefersPublicationAndPreservesIncumbents(string boundary)
+    {
+        var harness = EngineTestFactory.Create();
+        using var engine = harness.Engine;
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/current.mkv", Genres = ["Drama"], CommunityRating = 8 };
+        var profiles = new[] { new UserWatchProfile { UserId = Guid.NewGuid() }, new UserWatchProfile { UserId = Guid.NewGuid() } };
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns(new Collection<UserWatchProfile>(profiles));
+        foreach (var profile in profiles)
+        {
+            profile.AccessibleItemIds = new HashSet<Guid> { movie.Id };
+            harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(profile.UserId)).Returns((true, null));
+            harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(profile.UserId)).Returns(profile.AccessibleItemIds);
+        }
+
+        ConfigureFinalPermissionBoundary(harness, profiles[1].UserId, boundary);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? new BaseItem[] { movie } : []);
+        var original = profiles.Select(profile => new RecommendationResult { UserId = profile.UserId, GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Score = .8 }] }).ToArray();
+        IReadOnlyList<RecommendationResult> workingCache = original;
+        var originalJson = JsonSerializer.Serialize(original);
+        var managedPlaylists = profiles.ToDictionary(profile => profile.UserId, _ => Guid.NewGuid());
+        var originalIds = managedPlaylists.OrderBy(pair => pair.Key).ToArray();
+        var cache = new Mock<IRecommendationCacheService>();
+        cache.Setup(service => service.LoadResults()).Returns(() => workingCache);
+        cache.Setup(service => service.SaveResults(It.IsAny<IReadOnlyList<RecommendationResult>>())).Callback<IReadOnlyList<RecommendationResult>>(results => workingCache = results);
+        var playlists = new Mock<IRecommendationPlaylistService>();
+        playlists.Setup(service => service.UpdatePlaylistsForAllUsersAsync(It.IsAny<IReadOnlyList<RecommendationResult>>(), It.IsAny<CancellationToken>()))
+            .Callback<IReadOnlyList<RecommendationResult>, CancellationToken>((_, _) => managedPlaylists.Clear()).ReturnsAsync(new PlaylistSyncResult());
+        playlists.Setup(service => service.RemoveAllRecommendationPlaylistsAsync(It.IsAny<CancellationToken>())).Callback(() => managedPlaylists.Clear()).ReturnsAsync(2);
+        var export = new PluginLogService(harness.ConfigService.Object) { TestMinLevelOverride = "DEBUG" };
+        harness.PluginLog.Setup(log => log.LogWarning(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Exception?>(), It.IsAny<ILogger?>()))
+            .Callback<string, string, Exception?, ILogger?>((category, message, exception, logger) => export.LogWarning(category, message, exception, logger));
+        var task = new RecommendationsTask(engine, cache.Object, harness.PluginLog.Object, playlists.Object, harness.Logger.Object);
+        await task.ExecuteAsync(new PluginConfiguration { RecommendationsTaskMode = TaskMode.Activate, SyncRecommendationsToPlaylist = true, MaxRecommendationsPerUser = 1 }, new Progress<double>(), TestContext.Current.CancellationToken);
+
+        AssertPublicationOutcome(boundary, cache, playlists, original, workingCache);
+        if (boundary is "io" or "unauthorized")
+        {
+            Assert.Equal(originalJson, JsonSerializer.Serialize(workingCache));
+            Assert.Equal(originalIds, managedPlaylists.OrderBy(pair => pair.Key));
+            harness.PluginLog.Verify(log => log.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains("batch deferred", StringComparison.Ordinal)), It.IsAny<Exception?>(), It.IsAny<ILogger?>()), Times.Once);
+        }
+        else
+        {
+            Assert.Empty(managedPlaylists);
+        }
+        harness.WatchHistory.Verify(history => history.GetUserWatchProfile(It.IsAny<Guid>()), Times.Never);
+        Assert.All(harness.PluginLog.Invocations, call => Assert.DoesNotContain("PRIVATE_PR499_SENTINEL", string.Join(" ", call.Arguments.Select(argument => argument?.ToString())), StringComparison.Ordinal));
+        Assert.DoesNotContain("PRIVATE_PR499_SENTINEL", export.ExportAsText(), StringComparison.Ordinal);
+        Assert.All(harness.Logger.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)), call =>
+            Assert.DoesNotContain("PRIVATE_PR499_SENTINEL", string.Join(" ", call.Arguments.Select(argument => argument?.ToString())), StringComparison.Ordinal));
+    }
+
+    private static void ConfigureFinalPermissionBoundary(EngineTestFactory.EngineHarness harness, Guid user, string boundary)
+    {
+        switch (boundary)
+        {
+            case "io":
+                harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Throws(new IOException("PRIVATE_PR499_SENTINEL", new UnauthorizedAccessException("PRIVATE_PR499_SENTINEL")));
+                break;
+            case "unauthorized":
+                harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Throws(new UnauthorizedAccessException("PRIVATE_PR499_SENTINEL"));
+                break;
+            case "unavailable":
+                harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(user)).Returns((false, null));
+                break;
+            case "denied":
+                harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(user)).Returns(new HashSet<Guid>());
+                break;
+        }
+    }
+
+    private static void AssertPublicationOutcome(string boundary, Mock<IRecommendationCacheService> cache, Mock<IRecommendationPlaylistService> playlists, IReadOnlyList<RecommendationResult> original, IReadOnlyList<RecommendationResult> current)
+    {
+        if (boundary is "io" or "unauthorized")
+        {
+            cache.Verify(service => service.SaveResults(It.IsAny<IReadOnlyList<RecommendationResult>>()), Times.Never);
+            playlists.Verify(service => service.UpdatePlaylistsForAllUsersAsync(It.IsAny<IReadOnlyList<RecommendationResult>>(), It.IsAny<CancellationToken>()), Times.Never);
+            Assert.Same(original, current);
+        }
+        else
+        {
+            cache.Verify(service => service.SaveResults(It.IsAny<IReadOnlyList<RecommendationResult>>()), Times.Once);
+            playlists.Verify(service => service.UpdatePlaylistsForAllUsersAsync(It.IsAny<IReadOnlyList<RecommendationResult>>(), It.IsAny<CancellationToken>()), Times.Once);
+            Assert.Equal(2, current.Count);
+            Assert.Contains(current, result => result.Recommendations.Count == 1);
+            Assert.Equal(boundary == "allowed" ? 0 : 1, current.Count(result => result.Recommendations.Count == 0));
+        }
+
+        playlists.Verify(service => service.RemoveAllRecommendationPlaylistsAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
 
     private RecommendationsTask CreateSut() =>
         new(_recsEngineMock.Object, _recsCacheMock.Object, _pluginLogMock.Object, _loggerMock.Object);

@@ -68,8 +68,8 @@ public sealed class RecommendationTaskEngineTests
         Assert.Contains(100, values);
     }
 
-    private static int BatchCounter(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine engine)
-        => (int)(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetField("_batchGeneration", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(engine) ?? throw new InvalidOperationException("counter unavailable"));
+    private static int BatchCounter(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine engine)
+        => (int)(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetField("_batchGeneration", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(engine) ?? throw new InvalidOperationException("counter unavailable"));
 
     private sealed class InlineProgress(Action<double> action) : IProgress<double>
     {

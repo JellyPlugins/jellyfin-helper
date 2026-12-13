@@ -48,6 +48,32 @@ public sealed class NeuralScoringStrategyTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InternalValidationReturnsUnknownAgePreferencesToFittingWithoutCheckpointProof(bool knownValidation)
+    {
+        var features = new CandidateFeatures { FeatureDerivationVersion = CandidateFeatures.CurrentFeatureDerivationVersion, GenreSimilarity = .7, CombinedCriticScore = .6 };
+        TrainingExample[] examples =
+        [
+            new() { Features = features.Copy(), IsObserved = true },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = true },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = !knownValidation },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = true },
+            new() { Features = features.Copy(), IsObserved = true, HasUnknownOutcomeAge = !knownValidation }
+        ];
+        var method = typeof(NeuralScoringStrategy).GetMethod("RestrictValidationToObservedExamples", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object[] arguments = [examples, new[] { 0 }, new[] { 1, 2, 3, 4 }, true];
+        method.Invoke(null, arguments);
+        var training = Assert.IsType<int[]>(arguments[1]);
+        var validation = Assert.IsType<int[]>(arguments[2]);
+        Assert.Equal(knownValidation, arguments[3]);
+        Assert.Equal(knownValidation ? new[] { 0, 1, 3 } : new[] { 0, 1, 2, 3, 4 }, training);
+        Assert.Equal(knownValidation ? new[] { 2, 4 } : [], validation);
+        Assert.All(validation, index => Assert.False(examples[index].HasUnknownOutcomeAge));
+        Assert.All(new[] { 1, 3 }, index => Assert.Contains(index, training));
+    }
+
     // Name / NameKey
 
     [Fact]
@@ -1611,6 +1637,7 @@ public sealed class NeuralScoringStrategyTests : IDisposable
         var features = GenerateExamples(12).Select(example => example.Features).ToArray();
         var trainedExpected = features.Select(feature => trained.ScoreWithExplanation(feature).FinalScore).ToArray();
         var untrainedExpected = features.Select(feature => untrained.ScoreWithExplanation(feature).FinalScore).ToArray();
+        var trainedParameters = trained.CaptureTrainingCheckpoint();
 
         // Thread-local buffers outlive a strategy; alternating models must not reuse activations.
         for (var iteration = 0; iteration < 24; iteration++)
@@ -1618,7 +1645,7 @@ public sealed class NeuralScoringStrategyTests : IDisposable
             var index = iteration % features.Length;
             Assert.Equal(trainedExpected[index], trained.Score(features[index]));
             Assert.Equal(untrainedExpected[index], untrained.ScoreVector(features[index].ToVector()));
-            Assert.Equal(trainedExpected[index], trained.ScoreVector(features[index].ToVector()));
+            Assert.Equal(trainedExpected[index], trained.ScoreVector(features[index].ToModelVector(trainedParameters.ImputationMeans, trainedParameters.ModelInputPolicyVersion)));
             Assert.Equal(untrainedExpected[index], untrained.Score(features[index]));
         }
     }
@@ -1759,7 +1786,7 @@ public sealed class NeuralScoringStrategyTests : IDisposable
     {
         // A weights file above the 10 MB DoS ceiling must be rejected before any parse so the
         // in-memory defaults are left untouched.
-        var weightsPath = Path.Join(_tempDir, "oversized.json");
+        var weightsPath = Path.Join(_tempDir, "PRIVATE_OVERSIZE_SENTINEL_ml_weights_11111111222233334444555555555555.json");
         File.WriteAllText(weightsPath, new string('a', 11 * 1024 * 1024));
 
         var loggerMock = TestMockFactory.CreateLogger();
@@ -1771,6 +1798,13 @@ public sealed class NeuralScoringStrategyTests : IDisposable
 
         VerifyWarningLogContains(loggerMock, "exceeds");
         VerifyWarningLogContains(loggerMock, "Skipping load");
+        Assert.Equal(11 * 1024 * 1024, new FileInfo(weightsPath).Length);
+        Assert.All(loggerMock.Invocations.Where(call => call.Method.Name == nameof(ILogger.Log)), call =>
+        {
+            Assert.Null(call.Arguments[3]);
+            Assert.DoesNotContain("PRIVATE_OVERSIZE_SENTINEL", Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+            Assert.DoesNotContain(_tempDir, Assert.IsType<string>(Assert.IsType<object>(call.Arguments[2], exactMatch: false).ToString()), StringComparison.Ordinal);
+        });
     }
 
     [Fact]

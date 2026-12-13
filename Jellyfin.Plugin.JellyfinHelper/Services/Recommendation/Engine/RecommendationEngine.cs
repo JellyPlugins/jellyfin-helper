@@ -8,6 +8,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.JellyfinHelper.Configuration;
 using Jellyfin.Plugin.JellyfinHelper.Services.Cleanup;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
@@ -26,12 +27,14 @@ using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using Microsoft.Extensions.Logging;
 
+using ConfirmedCompletionEvidence = (System.DateTime CompletedAtUtc, System.Guid Epoch, long Sequence);
+
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 
 /// <summary>
 ///     Recommendation engine orchestrator. Delegates to specialized components.
 /// </summary>
-public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, IDisposable
+public sealed class RecommendationEngine : IRecommendationEngine, IRecommendationTaskEngine, IDisposable
 {
     // File name for the persisted batch-generation counter. Sits in the plugin data folder.
     private const string BatchGenerationFileName = "jellyfin-helper-batch-generation.txt";
@@ -44,7 +47,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     private readonly ILibraryManager _libraryManager;
     private readonly ILinkedChildrenService? _linkedChildren;
     private readonly IPluginConfigurationService _configService;
-    private readonly ILogger<Engine> _logger;
+    private readonly ILogger<RecommendationEngine> _logger;
     private readonly IPluginLogService _pluginLog;
     private readonly SimilarityComputer _similarityComputer;
     private readonly IScoringStrategy _strategy;
@@ -69,44 +72,32 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     // Monotonic publish-order counter, incremented before EVERY snapshot publish (batch or live-refresh).
     private long _publicationSequence;
 
-    /// <summary>Initializes a new instance of the <see cref="Engine" /> class.</summary>
-    /// <param name="watchHistoryService">The watch history service.</param>
-    /// <param name="libraryManager">The Jellyfin library manager.</param>
-    /// <param name="configService">The plugin configuration service.</param>
+    /// <summary>Initializes a new instance of the <see cref="RecommendationEngine" /> class.</summary>
+    /// <param name="library">Library and watch-history inputs, with optional captured metadata.</param>
+    /// <param name="scoring">Scoring and per-user model selection.</param>
+    /// <param name="feedback">Configuration and observed training feedback.</param>
     /// <param name="pluginLog">The plugin log service.</param>
     /// <param name="logger">The logger instance.</param>
-    /// <param name="strategy">The scoring strategy resolved via DI.</param>
-    /// <param name="strategySelector">The strategy selector for A/B testing.</param>
-    /// <param name="perUserRegistry">The per-user ensemble registry (per-user models + global fallback).</param>
-    /// <param name="discoveryFeedbackStore">The discovery feedback store for training data enrichment.</param>
-    /// <param name="linkedChildren">Jellyfin's authoritative collection relationship service.</param>
-    /// <param name="titleMetadataCache">Shared cached provider metadata; no network calls during recommendation generation.</param>
-    public Engine(
-        IWatchHistoryService watchHistoryService,
-        ILibraryManager libraryManager,
-        IPluginConfigurationService configService,
+    public RecommendationEngine(
+        (IWatchHistoryService WatchHistory, ILibraryManager LibraryManager, ILinkedChildrenService? LinkedChildren, TitleMetadataCache? TitleMetadataCache) library,
+        (IScoringStrategy Strategy, IStrategySelector Selector, IPerUserEnsembleRegistry Registry) scoring,
+        (IPluginConfigurationService Configuration, IDiscoveryFeedbackStore DiscoveryFeedback) feedback,
         IPluginLogService pluginLog,
-        ILogger<Engine> logger,
-        IScoringStrategy strategy,
-        IStrategySelector strategySelector,
-        IPerUserEnsembleRegistry perUserRegistry,
-        IDiscoveryFeedbackStore discoveryFeedbackStore,
-        ILinkedChildrenService? linkedChildren = null,
-        TitleMetadataCache? titleMetadataCache = null)
+        ILogger<RecommendationEngine> logger)
     {
-        _watchHistoryService = watchHistoryService;
-        _libraryManager = libraryManager;
-        _linkedChildren = linkedChildren;
-        _titleMetadataCache = titleMetadataCache;
-        _configService = configService;
-        _pluginLog = pluginLog;
-        _logger = logger;
-        _strategy = strategy;
-        _strategySelector = strategySelector;
-        _perUserRegistry = perUserRegistry;
-        _discoveryFeedbackStore = discoveryFeedbackStore;
-        _similarityComputer = new SimilarityComputer(libraryManager, pluginLog, logger);
-        _trainingService = new TrainingService(watchHistoryService, discoveryFeedbackStore, pluginLog, logger);
+        _watchHistoryService = library.WatchHistory ?? throw new ArgumentNullException(nameof(library));
+        _libraryManager = library.LibraryManager ?? throw new ArgumentNullException(nameof(library));
+        _linkedChildren = library.LinkedChildren;
+        _titleMetadataCache = library.TitleMetadataCache;
+        _configService = feedback.Configuration ?? throw new ArgumentNullException(nameof(feedback));
+        _pluginLog = pluginLog ?? throw new ArgumentNullException(nameof(pluginLog));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _strategy = scoring.Strategy ?? throw new ArgumentNullException(nameof(scoring));
+        _strategySelector = scoring.Selector ?? throw new ArgumentNullException(nameof(scoring));
+        _perUserRegistry = scoring.Registry ?? throw new ArgumentNullException(nameof(scoring));
+        _discoveryFeedbackStore = feedback.DiscoveryFeedback ?? throw new ArgumentNullException(nameof(feedback));
+        _similarityComputer = new SimilarityComputer(_libraryManager, _pluginLog, _logger);
+        _trainingService = new TrainingService(_watchHistoryService, _discoveryFeedbackStore, _pluginLog, _logger);
 
         // Seed the batch counter from disk so the first post-reload batch does not reuse
         // the exploration seed the very first batch ever produced.
@@ -158,6 +149,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
 
         // Live requests get an exploration seed keyed to (userId, current UTC day). This keeps successive same-day requests deterministic without freezing exploration across days.
         var liveSeed = ComputeStableSeed(userId, DateOnly.FromDateTime(DateTime.UtcNow).DayNumber);
+        var coverageSelections = new List<(IReadOnlyList<CandidateFeatures> Features, IScoringStrategy? Strategy)>();
+        void ObserveSelection(RecommendationResult result, IScoringStrategy? scorer)
+            => coverageSelections.Add((result.Recommendations.Select(item => item.ScoringFeatures).OfType<CandidateFeatures>().ToArray(), scorer));
 
         // Read once; library-scope changes invalidate immediately, while ordinary metadata refreshes
         // and additions remain bounded by CandidateSnapshotMaxAge.
@@ -167,18 +161,15 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         {
             // Cold-start: user exists but has no watch history - return popular/trending items, reusing the batch candidates to avoid redundant library queries.
             var communityPopularity = GetOrBuildCommunityPopularity(snapshot);
-            return GenerateColdStartRecommendations(
-                userId,
+            var cold = GenerateColdStartRecommendations(
+                new ColdStartUser(userId, userProfile.UserName, userProfile.MaxParentalRating, userProfile),
                 maxResults,
-                snapshot.ContentAffinityLookup,
-                snapshot.CandidateBoxSetLookup,
-                userProfile.UserName,
-                snapshot.Candidates,
-                userProfile.MaxParentalRating,
-                userProfile,
-                communityPopularity: communityPopularity,
-                selectionContext: new GenerationSelectionContext(liveSeed),
+                new ColdStartInputs(snapshot.Candidates, snapshot.ContentAffinityLookup, snapshot.CandidateBoxSetLookup, communityPopularity),
+                selectionContext: new GenerationSelectionContext(liveSeed, ObserveSelection: ObserveSelection),
                 cancellationToken: cancellationToken);
+            RequireCurrentGeneration(snapshot);
+            Coverage?.RecordLibrarySelections(coverageSelections);
+            return cold;
         }
 
         var allProfiles = _watchHistoryService.GetAllUserWatchProfiles();
@@ -195,23 +186,15 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         // is always an EnsembleScoringStrategy, so the alpha-offset fast path in ScoreCandidate still applies.
         var userStrategy = _perUserRegistry.GetScoringStrategyForUser(userProfile.UserId);
         // Live single-user path: no batch-scoped CollaborativeContext exists, so pass null and let GenerateForUser derive aggregates locally from precomputedUserSets (also null here).
-        return GenerateForUser(
+        var generated = GenerateForUser(
             userProfile,
-            allProfiles,
-            candidates,
-            peopleLookup,
-            boxSetLookup,
-            contentAffinityLookup,
-            snapshot.GenreStudioIdf,
-            seriesEpisodeCounts,
-            maxResults,
-            userStrategy,
-            null,
-            alphaOffset,
-            new GenerationSelectionContext(liveSeed),
-            collaborativeContext: null,
-            collectionContext: new CollectionSelectionContext(snapshot.Continuation, snapshot.BoxSetProviderIds),
+            new GenerationLibrary(candidates, peopleLookup, boxSetLookup, contentAffinityLookup, snapshot.GenreStudioIdf, seriesEpisodeCounts),
+            new GenerationCollaboration(allProfiles, null, null, new CollectionSelectionContext(snapshot.Continuation, snapshot.BoxSetProviderIds)),
+            new GenerationScoring(maxResults, userStrategy, alphaOffset, new GenerationSelectionContext(liveSeed, ObserveSelection: ObserveSelection)),
             ct: cancellationToken);
+        RequireCurrentGeneration(snapshot);
+        Coverage?.RecordLibrarySelections(coverageSelections);
+        return generated;
     }
 
     /// <inheritdoc />
@@ -270,24 +253,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             item => libraryItemMetadata.ProducerMetadata?.GetValueOrDefault(item.Id));
         if (trainingScope.ExcludedNames.Count > 0 || VirtualItems is not null)
         {
-            var allowedItems = allMovies.Concat(allSeries).ToArray();
-            var excludedItems = (_libraryManager.GetItemList(new InternalItemsQuery { IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series], Recursive = true }) ?? [])
-                .Where(item => item.IsVirtualItem || VirtualItems?.IsVirtual(item) == true
-                    || (trainingScope.ExcludedNames.Count > 0 && !LibraryPathResolver.IsAllowed(item.Path, trainingScope.Roots))).ToArray();
-            var configuration = _configService.GetConfiguration();
-            var excludedTitles = TitleProviderIdentity.ResolveTmdbKeys(excludedItems, _titleMetadataCache, configuration, cancellationToken);
-            var titleKeysByItem = TitleProviderIdentity.ResolveTmdbKeysByItem(allowedItems, _titleMetadataCache, configuration, cancellationToken);
-            var allowedTitles = titleKeysByItem.Values.ToHashSet();
-            excludedTitles.ExceptWith(allowedTitles);
-            libraryItemMetadata = libraryItemMetadata with
-            {
-                AllowedItemIds = allowedItems.Select(item => item.Id).ToHashSet(),
-                ExcludedItemIds = excludedItems.Select(item => item.Id).ToHashSet(),
-                ExcludedTitleKeys = excludedTitles,
-                AllowedTitleKeys = allowedTitles,
-                TitleKeysByItemId = titleKeysByItem
-            };
-            previousResults = TrainingService.ScopePreviousResults(previousResults, libraryItemMetadata.AllowedItemIds);
+            libraryItemMetadata = ScopeTrainingLibraryMetadata(libraryItemMetadata, allMovies.Concat(allSeries).ToArray(), trainingScope, cancellationToken);
+            previousResults = TrainingService.ScopePreviousResults(previousResults, libraryItemMetadata.AllowedItemIds
+                ?? throw new InvalidOperationException("Current training library scope is unavailable."));
         }
 
         // Train the global model (learned + neural + global blend) once, then a per-user learned model for
@@ -304,6 +272,26 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         }
 
         return trained;
+    }
+
+    private Training.LibraryItemMetadata ScopeTrainingLibraryMetadata(Training.LibraryItemMetadata metadata, IReadOnlyList<BaseItem> allowedItems, CandidateLibraryScope scope, CancellationToken cancellationToken)
+    {
+        var excludedItems = (_libraryManager.GetItemList(new InternalItemsQuery { IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series], Recursive = true }) ?? [])
+            .Where(item => item.IsVirtualItem || VirtualItems?.IsVirtual(item) == true
+                || (scope.ExcludedNames.Count > 0 && !LibraryPathResolver.IsAllowed(item.Path, scope.Roots))).ToArray();
+        var configuration = _configService.GetConfiguration();
+        var excludedTitles = TitleProviderIdentity.ResolveTmdbKeys(excludedItems, _titleMetadataCache, configuration, cancellationToken);
+        var titleKeysByItem = TitleProviderIdentity.ResolveTmdbKeysByItem(allowedItems, _titleMetadataCache, configuration, cancellationToken);
+        var allowedTitles = titleKeysByItem.Values.ToHashSet();
+        excludedTitles.ExceptWith(allowedTitles);
+        return metadata with
+        {
+            AllowedItemIds = allowedItems.Select(item => item.Id).ToHashSet(),
+            ExcludedItemIds = excludedItems.Select(item => item.Id).ToHashSet(),
+            ExcludedTitleKeys = excludedTitles,
+            AllowedTitleKeys = allowedTitles,
+            TitleKeysByItemId = titleKeysByItem
+        };
     }
 
     private IReadOnlyList<RecommendationResult> ResolvePublishedTrainingSources(IReadOnlyList<RecommendationResult> previous)
@@ -324,7 +312,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             }
             catch (Exception exception) when (!exception.IsFatal() && exception is not OperationCanceledException)
             {
-                _pluginLog.LogWarning(LogCategory, "Owner publication inputs unavailable; retaining other feedback without synthetic playlist outcomes.", exception, _logger);
+                _pluginLog.LogWarning(LogCategory, $"Owner publication inputs unavailable; retaining other feedback without synthetic playlist outcomes. (HResult 0x{exception.HResult:X8})", null, _logger);
                 sources.Add(WithoutPublicationInputs(result));
             }
         }
@@ -452,8 +440,8 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         var peopleLookup = _similarityComputer.BuildCandidatePeopleLookup(candidates);
         var boxSetProviderIds = new Dictionary<Guid, int>();
         var candidateBoxSetLookup = BuildCollectionLookup(candidates, out var collectionIds, out _, out var continuation, allMovies, boxSetProviderIds);
-        var producerState = CaptureProducerState();
-        var contentAffinityLookup = BuildCandidateContentAffinityLookup(candidates, collectionIds);
+        var producerState = CaptureProviderLookup();
+        var contentAffinityLookup = BuildCandidateContentAffinityLookup(candidates, collectionIds, producerState);
 
         // Refresh the library-wide genre/studio IDF rarity table once per batch (shared across users).
         // Kept as a local and handed to the snapshot ctor so the table travels atomically with the
@@ -486,7 +474,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             contentAffinityLookup,
             genreStudioIdf,
             libraryScope,
-            continuation) { ProducerScope = producerState.Scope, ProducerStamp = producerState.Stamp, BoxSetProviderIds = boxSetProviderIds });
+            continuation) { ProducerScope = producerState.Scope, ProducerLanguage = producerState.Language, ProducerStamp = producerState.Stamp, BoxSetProviderIds = boxSetProviderIds });
 
         _pluginLog.LogInfo(
             LogCategory,
@@ -496,6 +484,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         // Process users in parallel - each user's scoring is CPU-bound and independent. ConcurrentBag collects results safely; shared read-only data (candidates, peopleLookup, precomputedUserSets) is never mutated, so no locking.
         TaskWorkProgress.Report(progress, 35);
         var concurrentResults = new ConcurrentBag<RecommendationResult>();
+        var coverageSelections = new ConcurrentBag<(IReadOnlyList<CandidateFeatures> Features, IScoringStrategy? Strategy)>();
+        void ObserveSelection(RecommendationResult result, IScoringStrategy? scorer)
+            => coverageSelections.Add((result.Recommendations.Select(item => item.ScoringFeatures).OfType<CandidateFeatures>().ToArray(), scorer));
         var completedUsers = 0;
         var includePlaylistPool = _configService.GetConfiguration().SyncRecommendationsToPlaylist;
 
@@ -515,33 +506,16 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
                     var batchSeed = ComputeStableSeed(profile.UserId, batchGeneration);
                     var result = !profile.WatchedItems.Any(w => w.HasMeaningfulInteraction()) && !HasOperatingUserPrior(profile.UserId)
                         ? GenerateColdStartRecommendations(
-                            profile.UserId,
+                            new ColdStartUser(profile.UserId, profile.UserName, profile.MaxParentalRating, profile),
                             maxResultsPerUser,
-                            contentAffinityLookup,
-                            candidateBoxSetLookup,
-                            profile.UserName,
-                            candidates,
-                            profile.MaxParentalRating,
-                            profile,
-                            communityPopularity,
-                            selectionContext: new GenerationSelectionContext(batchSeed, includePlaylistPool),
+                            new ColdStartInputs(candidates, contentAffinityLookup, candidateBoxSetLookup, communityPopularity),
+                            selectionContext: new GenerationSelectionContext(batchSeed, includePlaylistPool, ObserveSelection),
                             cancellationToken: cancellationToken)
                         : GenerateForUser(
                             profile,
-                            allProfiles,
-                            candidates,
-                            peopleLookup,
-                            candidateBoxSetLookup,
-                            contentAffinityLookup,
-                            genreStudioIdf,
-                            seriesEpisodeCounts,
-                            maxResultsPerUser,
-                            _perUserRegistry.GetScoringStrategyForUser(profile.UserId),
-                            precomputedUserSets,
-                            _strategySelector.GetAlphaOffset(profile.UserId),
-                            new GenerationSelectionContext(batchSeed, includePlaylistPool),
-                            collaborativeContext,
-                            new CollectionSelectionContext(continuation, boxSetProviderIds),
+                            new GenerationLibrary(candidates, peopleLookup, candidateBoxSetLookup, contentAffinityLookup, genreStudioIdf, seriesEpisodeCounts),
+                            new GenerationCollaboration(allProfiles, precomputedUserSets, collaborativeContext, new CollectionSelectionContext(continuation, boxSetProviderIds)),
+                            new GenerationScoring(maxResultsPerUser, _perUserRegistry.GetScoringStrategyForUser(profile.UserId), _strategySelector.GetAlphaOffset(profile.UserId), new GenerationSelectionContext(batchSeed, includePlaylistPool, ObserveSelection)),
                             cancellationToken);
                     concurrentResults.Add(result);
                     var completed = Interlocked.Increment(ref completedUsers);
@@ -567,7 +541,12 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             throw new InvalidOperationException("A user's recommendation generation failed; incomplete batch publication is deferred.");
         }
 
-        Coverage?.RecordLibrary(results.SelectMany(result => result.Recommendations).Select(item => item.ScoringFeatures).OfType<CandidateFeatures>());
+        if (!ProducerStateCurrent(producerState.Scope, producerState.Stamp, producerState.Language) || !libraryScope.Matches(GetCandidateLibraryScope()))
+        {
+            throw new InvalidOperationException("Recommendation source changed; batch publication is deferred.");
+        }
+
+        Coverage?.RecordLibrarySelections(coverageSelections);
 
         _pluginLog.LogInfo(
             LogCategory,
@@ -579,49 +558,23 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     /// <summary>
     ///     Generates cold-start recommendations for users with no watch history. Uses community ratings and recency as proxy signals since no personal preferences exist.
     /// </summary>
-    /// <param name="userId">The user's ID.</param>
+    /// <param name="user">Captured user identity, rating, and personal scope.</param>
     /// <param name="maxResults">Maximum recommendations to return.</param>
-    /// <param name="contentAffinityLookup">Shared snapshot metadata, including corroborated collection IDs.</param>
-    /// <param name="candidateBoxSetLookup">Shared authoritative collection memberships captured for later training.</param>
-    /// <param name="userName">Optional user display name for the result metadata.</param>
-    /// <param name="preloadedCandidates">
-    ///     Optional pre-loaded candidate list from the batch path.
-    ///     When null, candidates are loaded fresh via <see cref="LoadCandidateItems()" />.
-    /// </param>
-    /// <param name="maxParentalRating">
-    ///     Optional maximum parental rating for the user.
-    ///     Candidates exceeding this rating are excluded from cold-start recommendations.
-    /// </param>
-    /// <param name="userProfile">
-    ///     Optional user watch profile. When provided, a stripped copy is included in the result
-    ///     for consistency with <see cref="GenerateForUser" />. Cold-start users have empty
-    ///     WatchedItems but their profile still carries UserId, UserName, MaxParentalRating etc.
-    /// </param>
-    /// <param name="communityPopularity">
-    ///     Optional community popularity map (itemId -> number of active users who watched it), built
-    ///     from all profiles in the batch path. When provided, the cold-start formula becomes
-    ///     40% rating + 30% recency + 30% community-popularity. When null (on-demand single-user path,
-    ///     or only one user in the system), the classic 60% rating + 40% recency formula is used
-    ///     unchanged for backward compatibility in isolated deployments.
-    /// </param>
+    /// <param name="inputs">Candidate population, detached title/collection metadata and optional community popularity from one generation.</param>
     /// <param name="selectionContext">
     ///     Stable exploration seed and explicit admission of a bounded scheduled publication pool.
     /// </param>
     /// <param name="cancellationToken">Token for cooperative cancellation during large candidate scans.</param>
     /// <returns>A recommendation result with popular/trending items.</returns>
     private RecommendationResult GenerateColdStartRecommendations(
-        Guid userId,
+        ColdStartUser user,
         int maxResults,
-        Dictionary<Guid, CandidateContentAffinity> contentAffinityLookup,
-        Dictionary<Guid, List<Guid>> candidateBoxSetLookup,
-        string? userName = null,
-        List<BaseItem>? preloadedCandidates = null,
-        int? maxParentalRating = null,
-        UserWatchProfile? userProfile = null,
-        IReadOnlyDictionary<Guid, int>? communityPopularity = null,
+        ColdStartInputs inputs,
         GenerationSelectionContext selectionContext = default,
         CancellationToken cancellationToken = default)
     {
+        var (userId, userName, maxParentalRating, userProfile) = user;
+        var (preloadedCandidates, contentAffinityLookup, candidateBoxSetLookup, communityPopularity) = inputs;
         // Cold start does not need SeriesEpisodeCounts (progression signals require watch history,
         // which cold-start users lack). Discard it explicitly.
         var candidates = preloadedCandidates ?? LoadCandidateItems().Candidates;
@@ -665,7 +618,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             => new()
             {
                 ItemId = s.Item.Id,
-                TmdbId = ResolveTitleTmdbId(s.Item),
+                TmdbId = GetCapturedOrLiveContent(s.Item, contentAffinityLookup).TitleMetadata?.TmdbId is > 0 and var titleId ? titleId : ResolveTitleTmdbId(s.Item),
                 Name = s.Item.Name ?? string.Empty,
                 ItemType = s.Item.GetType().Name,
                 Score = Math.Round(s.Score, 4),
@@ -682,7 +635,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
                 PrimaryImageTag = s.Item.HasImage(ImageType.Primary) ? s.Item.Id.ToString("N") : null,
                 PeopleNames = [],
                 Studios = s.Item.Studios ?? [],
-                Tags = s.Item.Tags ?? [],
+                Tags = GetCapturedOrLiveContent(s.Item, contentAffinityLookup).OwnTags,
                 AudioLanguages = ResolveAudioLanguages(s.Item),
                 SubtitleLanguages = ResolveSubtitleLanguages(s.Item),
                 BoxSetIds = candidateBoxSetLookup.GetValueOrDefault(s.Item.Id) ?? [],
@@ -697,9 +650,11 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
                 PeopleWeights = []
             };
 
+        scored = DiversityReranker.DeduplicateSeries(scored, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata?.TmdbId ?? ResolveTitleTmdbId(item));
+        var sequenceIdentity = new MovieSequencePolicy.SelectionIdentity(item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata?.TmdbId ?? 0);
         var selected = DiversityReranker.ApplyDiversityWithMetadata(scored, maxResults, new DiversityReranker.SelectionMetadata(selectionContext.Seed, ProducerMetadata: item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata));
-        selected = MovieSequencePolicy.Apply(selected, scored, userProfile, maxResults, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, cancellationToken);
-        var topItems = selected.Select(CaptureCold).OrderByDescending(item => item.Score).ToList();
+        selected = MovieSequencePolicy.Apply(selected, scored, userProfile, maxResults, sequenceIdentity, cancellationToken);
+        var topItems = selected.Select(CaptureCold).OrderByDescending(item => item.Score).ThenBy(item => item.ItemType, StringComparer.Ordinal).ThenBy(item => item.TmdbId).ThenBy(item => item.ItemId).ToList();
         var publicationPool = selectionContext.IncludePlaylistPool
             ? CapturePlaylistCandidates(
                 MovieSequencePolicy.Apply(
@@ -707,7 +662,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
                     scored,
                     userProfile,
                     Math.Min(EngineConstants.MaximumRankingTraceCandidates, maxResults * DiversityReranker.MmrPoolFactor),
-                    item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId,
+                    sequenceIdentity,
                     cancellationToken),
                 topItems,
                 CaptureCold)
@@ -718,7 +673,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             $"Generated {topItems.Count} cold-start recommendations for user '{userId}' (no watch history)",
             _logger);
 
-        return new RecommendationResult
+        var result = new RecommendationResult
         {
             UserId = userId,
             UserName = userName ?? string.Empty,
@@ -730,6 +685,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             ScoringStrategy = "Cold Start (Popular + Recent)",
             ScoringStrategyKey = "strategyColdStart"
         };
+        var admitted = AdmitDelivery(result, candidates);
+        selectionContext.ObserveSelection?.Invoke(admitted, null);
+        return admitted;
     }
 
     /// <summary>
@@ -1009,61 +967,21 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     ///     Generates recommendations for a single user by scoring all unwatched items.
     /// </summary>
     /// <param name="userProfile">The target user's watch profile.</param>
-    /// <param name="allProfiles">All user watch profiles for collaborative filtering.</param>
-    /// <param name="allCandidates">Pre-loaded candidate items from the library.</param>
-    /// <param name="peopleLookup">Pre-built people lookup (item ID -> person names).</param>
-    /// <param name="candidateBoxSetLookup">Pre-resolved BoxSet IDs per candidate (sparse: only items in BoxSets).</param>
-    /// <param name="contentAffinityLookup">Per-candidate content-affinity source data (5 metadata fields + writers + billing), pre-computed once per snapshot.</param>
-    /// <param name="genreStudioIdf">Library-wide genre/studio IDF rarity table built over the same candidate population, sourced from the resolved snapshot (or a training local) so scoring reads the table that describes the items it is scoring.</param>
-    /// <param name="seriesEpisodeCounts">
-    ///     Per-series total episode count (from <see cref="LoadCandidateItems()"/>) used by
-    ///     <see cref="PreferenceBuilder"/> to weight watched-episode signals by the fraction
-    ///     of the series the user has actually seen. Missing keys treated as "no signal".
-    /// </param>
-    /// <param name="maxResults">Maximum number of recommendations to return.</param>
-    /// <param name="strategy">The scoring strategy to use.</param>
-    /// <param name="precomputedUserSets">
-    ///     Optional pre-computed user watch sets for collaborative filtering performance.
-    ///     Pass null for single-user mode (sets will be built on-the-fly).
-    /// </param>
-    /// <param name="alphaOffset">Alpha offset for cohort-based exploration (0.0 = control group).</param>
-    /// <param name="selectionContext">
-    ///     Optional deterministic seed for the diversity exploration RNG. Live requests pass
-    ///     <c>ComputeStableSeed(userId, DateOnly.FromDateTime(DateTime.UtcNow).DayNumber)</c>,
-    ///     batch runs pass <c>ComputeStableSeed(userId, batchGeneration)</c>. The stable-seed
-    ///     helper is used instead of <see cref="HashCode.Combine{T1,T2}"/> so the value is
-    ///     process-independent - a Jellyfin restart does not reshuffle same-day exploration.
-    ///     Only scheduled playlist-enabled generations admit the private publication pool.
-    /// </param>
-    /// <param name="collaborativeContext">
-    ///     Optional batch-scoped collaborative aggregates (item popularity + trust-gate flag)
-    ///     shared across every user in the same batch. When provided, this method uses the
-    ///     <see cref="CollaborativeFilter.BuildCollaborativeMap(UserWatchProfile, Collection{UserWatchProfile}, CollaborativeFilter.CollaborativeContext)"/>
-    ///     overload so those O(U×M) / O(U) aggregates are not recomputed per user. When null
-    ///     (single-user live path) the method falls back to the legacy overload which derives
-    ///     the aggregates locally from <paramref name="precomputedUserSets"/> or a fresh build.
-    /// </param>
-    /// <param name="collectionContext">Detached collection sequences and observed provider identities from the same snapshot.</param>
+    /// <param name="library">Candidate population, metadata and rarity inputs from one snapshot.</param>
+    /// <param name="collaboration">Captured profiles, optional batch aggregates and collection identities.</param>
+    /// <param name="scoring">Strategy, cohort offset, result limit and deterministic selection settings.</param>
     /// <param name="ct">Cancellation token for cooperative cancellation. Kept last to satisfy CA1068.</param>
     /// <returns>A recommendation result for the user.</returns>
     private RecommendationResult GenerateForUser(
         UserWatchProfile userProfile,
-        Collection<UserWatchProfile> allProfiles,
-        List<BaseItem> allCandidates,
-        Dictionary<Guid, HashSet<string>> peopleLookup,
-        Dictionary<Guid, List<Guid>> candidateBoxSetLookup,
-        Dictionary<Guid, CandidateContentAffinity> contentAffinityLookup,
-        IReadOnlyDictionary<string, double>? genreStudioIdf,
-        IReadOnlyDictionary<Guid, int> seriesEpisodeCounts,
-        int maxResults,
-        IScoringStrategy strategy,
-        Dictionary<Guid, HashSet<Guid>>? precomputedUserSets,
-        double alphaOffset = 0.0,
-        GenerationSelectionContext selectionContext = default,
-        CollaborativeFilter.CollaborativeContext? collaborativeContext = null,
-        CollectionSelectionContext? collectionContext = null,
+        GenerationLibrary library,
+        GenerationCollaboration collaboration,
+        GenerationScoring scoring,
         CancellationToken ct = default)
     {
+        var (allCandidates, peopleLookup, candidateBoxSetLookup, contentAffinityLookup, genreStudioIdf, seriesEpisodeCounts) = library;
+        var (allProfiles, precomputedUserSets, collaborativeContext, collectionContext) = collaboration;
+        var (maxResults, strategy, alphaOffset, selectionContext) = scoring;
         var scoringAt = DateTime.UtcNow;
         var continuation = collectionContext?.Continuation;
         var boxSetProviderIds = collectionContext?.BoxSetProviderIds;
@@ -1160,6 +1078,10 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         // Score each unwatched candidate through the shared per-pass ranking state.
         var ranking = new CandidateRankingState();
         var servingStrategy = strategy is EnsembleScoringStrategy ensembleStrategy ? ensembleStrategy.CaptureServingSnapshot(alphaOffset).Strategy : strategy;
+        // Capture native identity once, including unknown, before scoring can refresh provider IDs.
+        var nativeTitleIdentities = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, ResolveTitleTmdbId);
+        var titleIdentities = BuildCapturedTitleIdentities(allCandidates, contentAffinityLookup, nativeTitleIdentities);
+        var titleKeys = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => DiversityReranker.StableTitleKey(item, titleIdentities[item.Id], useNativeFallback: false));
         var scoringContext = new UserScoringContext
         {
             Profile = userProfile,
@@ -1187,6 +1109,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             WatchedBoxSetCounts = watchedBoxSetCounts,
             CandidateBoxSetLookup = candidateBoxSetLookup,
             ContentAffinityLookup = contentAffinityLookup,
+            NativeTitleIdentities = nativeTitleIdentities,
             PreferredFranchises = preferredFranchises,
             PreferredCountries = preferredCountries,
             PreferredInheritedTags = preferredInheritedTags,
@@ -1207,8 +1130,10 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             // BaseItem metadata can refresh during ranking. Score the selected snapshot itself,
             // so retained evidence always matches the final displayed score rather than a later reconstruction.
             var scoredItem = explain ? ScoreCandidate(candidate, snapshot, scoringContext) : RankCandidate(candidate, snapshot, scoringContext);
-            return BuildRecommendedItem(scoredItem, peopleLookup, candidateBoxSetLookup, snapshot);
+            return BuildRecommendedItem(scoredItem, peopleLookup, candidateBoxSetLookup, snapshot, titleIdentities[candidate.Id]);
         }
+
+        string CapturedTitleKey(BaseItem item) => titleKeys[item.Id];
 
         ScoreCandidatesAgainstContext(
             allCandidates,
@@ -1225,22 +1150,25 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         var tasteLanes = ranking.TasteLanes;
         var retainedInterests = ranking.RetainedInterests;
 
-        scored = DiversityReranker.DeduplicateSeries(scored);
-
-        var selectionPool = scored.Where(candidate => contentEligible.Contains(candidate.Item.Id)).ToList();
+        // A canonical title must not lose its eligible copy to an ineligible physical representative.
+        var selectionPool = DiversityReranker.DeduplicateSeries(scored.Where(candidate => contentEligible.Contains(candidate.Item.Id)).ToList(), titleKey: CapturedTitleKey);
+        scored = DiversityReranker.DeduplicateSeries(scored, titleKey: CapturedTitleKey);
+        var sequenceIdentity = new MovieSequencePolicy.SelectionIdentity(item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, item => titleIdentities[item.Id], CapturedTitleKey);
         var targetSeriesShare = MediaTypeBalance.TargetSeriesShare(userProfile, scoringAt);
-        var selected = DiversityReranker.ApplyDiversityWithMetadata(selectionPool, maxResults, new DiversityReranker.SelectionMetadata(selectionContext.Seed, contentSupported, tasteLanes, targetSeriesShare, retainedInterests, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata));
-        selected = MovieSequencePolicy.Apply(selected, selectionPool, userProfile, maxResults, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId, ct);
+        var selected = DiversityReranker.ApplyDiversityWithMetadata(selectionPool, maxResults, new DiversityReranker.SelectionMetadata(selectionContext.Seed, contentSupported, tasteLanes, targetSeriesShare, retainedInterests, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata, TitleKey: CapturedTitleKey));
+        selected = MovieSequencePolicy.Apply(selected, selectionPool, userProfile, maxResults, sequenceIdentity, ct);
         var selectedIds = selected.Select(item => item.Item.Id).ToHashSet();
-        ReserveSelectedRankingTrace(rankingTrace, selected, selectedIds);
+        ReserveSelectedRankingTrace(rankingTrace, selected, selectedIds, titleIdentities);
         var topItems = selected
             .Select(s => CaptureSelected(s.Item, explain: true))
             .OrderByDescending(item => item.Score)
+            .ThenBy(item => titleKeys[item.ItemId], StringComparer.Ordinal).ThenBy(item => item.ItemId)
             .ToList();
 
         var contrastSeed = (selectionContext.Seed ?? ComputeStableSeed(userProfile.UserId, maxResults)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var selectedTvTitles = selected.Where(item => item.Item is Series).Select(item => CapturedTitleKey(item.Item)).ToHashSet(StringComparer.Ordinal);
         // Stable hash priorities keep the sample reproducible without an insecure random generator.
-        var contrasts = new Collection<RecommendedItem>(scored.Where(item => !selectedIds.Contains(item.Item.Id))
+        var contrasts = new Collection<RecommendedItem>(scored.Where(item => !selectedIds.Contains(item.Item.Id) && (item.Item is not Series || !selectedTvTitles.Contains(CapturedTitleKey(item.Item))))
             .OrderBy(item => TrainingExample.CreateObservationId(userProfile.UserId, $"contrast:{contrastSeed}:{item.Item.Id:N}"))
             .Take(EngineConstants.RandomNegativeSamplesPerUser)
             .Select(item => CaptureSelected(item.Item, explain: false)).ToList());
@@ -1250,7 +1178,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             $"Generated {topItems.Count} recommendations for user '{userProfile.UserName}' using strategy '{strategy.Name}'",
             _logger);
 
-        return new RecommendationResult
+        var result = new RecommendationResult
         {
             UserId = userProfile.UserId,
             UserName = userProfile.UserName,
@@ -1263,7 +1191,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
                         selectionPool,
                         userProfile,
                         Math.Min(EngineConstants.MaximumRankingTraceCandidates, maxResults * DiversityReranker.MmrPoolFactor),
-                        item => GetCapturedOrLiveContent(item, contentAffinityLookup).TmdbCollectionId,
+                        sequenceIdentity,
                         ct),
                     topItems.Concat(contrasts),
                     item => CaptureSelected(item.Item, explain: false))
@@ -1271,12 +1199,69 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             PlaylistTargetSeriesShare = targetSeriesShare,
             PlaylistSelectionSeed = selectionContext.Seed,
             TrainingContrasts = contrasts,
-            RankingDiagnostics = BuildRankingDiagnostics(scored, rankingTrace, selectedIds, maxResults),
+            RankingDiagnostics = BuildRankingDiagnostics(ranking.Scored, selectionPool, rankingTrace, selectedIds, maxResults, CapturedTitleKey),
             GeneratedAt = DateTime.UtcNow,
             ScoringStrategy = strategy.Name,
             ScoringStrategyKey = strategy.NameKey,
             Cohort = _strategySelector.GetCohortName(userProfile.UserId)
         };
+        var admitted = AdmitDelivery(result, allCandidates);
+        selectionContext.ObserveSelection?.Invoke(admitted, servingStrategy);
+        return admitted;
+    }
+
+    private static Dictionary<Guid, int> BuildCapturedTitleIdentities(
+        List<BaseItem> candidates,
+        Dictionary<Guid, CandidateContentAffinity> content,
+        Dictionary<Guid, int> nativeTitleIdentities)
+        => candidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => content.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId is > 0 and var titleId ? titleId : nativeTitleIdentities[item.Id]);
+
+    private RecommendationResult AdmitDelivery(RecommendationResult result, IEnumerable<BaseItem> candidates)
+    {
+        var (policy, accessible) = CaptureDeliveryAccess(result.UserId);
+        var scope = GetCandidateLibraryScope();
+        var current = candidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id);
+        bool Allowed(Guid id) => policy.Available && accessible?.Contains(id) == true
+            && current.TryGetValue(id, out var item) && !ExceedsMaxRating(item, policy.MaximumRating)
+            && !item.IsVirtualItem && VirtualItems?.IsVirtual(item) != true
+            && (scope.ExcludedNames.Count == 0 || LibraryPathResolver.IsAllowed(item.Path, scope.Roots));
+        return new RecommendationResult
+        {
+            UserId = result.UserId, UserName = result.UserName, Profile = policy.Available ? result.Profile : null,
+            Recommendations = new Collection<RecommendedItem>(result.Recommendations.Where(item => Allowed(item.ItemId)).ToList()),
+            PlaylistCandidates = result.PlaylistCandidates?.Where(item => Allowed(item.ItemId)).ToArray(),
+            PlaylistTargetSeriesShare = result.PlaylistTargetSeriesShare, PlaylistSelectionSeed = result.PlaylistSelectionSeed,
+            TrainingContrasts = result.TrainingContrasts is null ? null : new Collection<RecommendedItem>(result.TrainingContrasts.Where(item => Allowed(item.ItemId)).ToList()),
+            RankingDiagnostics = AdmitRankingDiagnostics(result.RankingDiagnostics, Allowed),
+            GeneratedAt = result.GeneratedAt, ScoringStrategy = result.ScoringStrategy, ScoringStrategyKey = result.ScoringStrategyKey, Cohort = result.Cohort
+        };
+    }
+
+    private ((bool Available, int? MaximumRating) Policy, IReadOnlySet<Guid>? ItemIds) CaptureDeliveryAccess(Guid userId)
+    {
+        try
+        {
+            var policy = _watchHistoryService.GetUserParentalPolicy(userId);
+            var accessible = policy.Available ? _watchHistoryService.GetCurrentAccessibleItemIds(userId) : null;
+            return (policy, accessible);
+        }
+        catch (Exception exception) when (!exception.IsFatal() && exception is IOException or UnauthorizedAccessException)
+        {
+            _pluginLog.LogWarning(LogCategory, $"Current recommendation delivery eligibility unavailable. (HResult 0x{exception.HResult:X8})", null, _logger);
+            // A transient lookup failure is not an empty library; fail generation to defer batch publication.
+            throw new InvalidOperationException("Current recommendation delivery eligibility could not be observed; generation is deferred.");
+        }
+    }
+
+    private static CandidateRankingDiagnostics? AdmitRankingDiagnostics(CandidateRankingDiagnostics? diagnostics, Func<Guid, bool> allowed)
+    {
+        if (diagnostics is null)
+        {
+            return null;
+        }
+
+        var entries = diagnostics.Entries.Where(item => allowed(item.ItemId)).ToArray();
+        return diagnostics with { Entries = entries, IsComplete = diagnostics.IsComplete && entries.Length == diagnostics.Entries.Count };
     }
 
     private static RecommendedItem[] CapturePlaylistCandidates(
@@ -1326,7 +1311,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             ranking.Scored.Add(ranked);
             CaptureContentSelectionEvidence(candidate.Id, snapshot.Features, ranking.ContentEligible, ranking.ContentSupported, ranking.TasteLanes);
             CaptureRetainedInterest(candidate.Id, snapshot.Features, ranking.RetainedInterests);
-            CaptureRankingTrace(ranking.RankingTrace, candidate, snapshot.Features, ranked.Score, scoringContext.Strategy);
+            CaptureRankingTrace(ranking.RankingTrace, candidate, snapshot, ranked.Score, scoringContext.Strategy);
         }
     }
 
@@ -1353,18 +1338,19 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         }
     }
 
-    private static void CaptureRankingTrace(Dictionary<Guid, CandidateRankingEntry> trace, BaseItem candidate, CandidateFeatures features, double score, IScoringStrategy strategy)
+    private static void CaptureRankingTrace(Dictionary<Guid, CandidateRankingEntry> trace, BaseItem candidate, CandidateFeatureSnapshot snapshot, double score, IScoringStrategy strategy)
     {
         if (trace.Count >= EngineConstants.MaximumRankingTraceCandidates)
         {
             return;
         }
 
+        var features = snapshot.Features;
         trace[candidate.Id] = new CandidateRankingEntry
         {
             ItemId = candidate.Id,
             Name = candidate.Name ?? string.Empty,
-            TmdbId = ResolveTitleTmdbId(candidate),
+            TmdbId = snapshot.Content.TitleMetadata?.TmdbId is > 0 and var titleId ? titleId : snapshot.ScoringMetadata.TmdbId,
             ItemType = candidate.GetType().Name,
             InitialScore = double.IsFinite(score) ? score : null,
             PreContentScore = strategy is EnsembleScoringStrategy or EnsembleScoringStrategy.ServingScorer or HeuristicScoringStrategy
@@ -1379,21 +1365,33 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
 
     private static CandidateRankingDiagnostics BuildRankingDiagnostics(
         List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> scored,
+        List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> selectionPool,
         Dictionary<Guid, CandidateRankingEntry> trace,
         HashSet<Guid> selected,
-        int count)
+        int count,
+        Func<BaseItem, string> titleKey)
     {
+        var poolRanks = selectionPool.OrderByDescending(item => item.Score)
+            .ThenBy(item => titleKey(item.Item), StringComparer.Ordinal).ThenBy(item => item.Item.Id)
+            .Select((item, index) => (item.Item, Rank: index + 1)).ToDictionary(item => item.Item.Id, item => item.Rank);
+        var seriesRanks = selectionPool.Where(item => item.Item is Series)
+            .ToDictionary(item => titleKey(item.Item), item => poolRanks[item.Item.Id], StringComparer.Ordinal);
         var entries = new List<CandidateRankingEntry>(trace.Count);
         var rank = 0;
-        foreach (var itemId in scored.OrderByDescending(item => item.Score).Select(item => item.Item.Id))
+        foreach (var item in scored.OrderByDescending(item => item.Score).ThenBy(item => titleKey(item.Item), StringComparer.Ordinal).ThenBy(item => item.Item.Id).Select(candidate => candidate.Item))
         {
+            var itemId = item.Id;
             rank++;
             if (trace.TryGetValue(itemId, out var entry))
             {
+                // Physical ranks describe the full trace; pool membership follows eligible canonical selection.
+                var poolRank = item is Series
+                    ? seriesRanks.GetValueOrDefault(titleKey(item), int.MaxValue)
+                    : poolRanks.GetValueOrDefault(itemId, int.MaxValue);
                 entries.Add(entry with
                 {
                     InitialRank = rank,
-                    SelectionStage = entry.ContentFamilyMismatch is >= 0.5 ? "NotSelectedContentFamilyMismatch" : ResolveSelectionStage(selected.Contains(itemId), rank, count)
+                    SelectionStage = entry.ContentFamilyMismatch is >= 0.5 ? "NotSelectedContentFamilyMismatch" : ResolveSelectionStage(selected.Contains(itemId), poolRank, count)
                 });
             }
         }
@@ -1409,7 +1407,8 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     private static void ReserveSelectedRankingTrace(
         Dictionary<Guid, CandidateRankingEntry> trace,
         List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> selected,
-        HashSet<Guid> selectedIds)
+        HashSet<Guid> selectedIds,
+        Dictionary<Guid, int> titleIdentities)
     {
         foreach (var item in selected)
         {
@@ -1429,7 +1428,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             {
                 ItemId = item.Item.Id,
                 Name = item.Item.Name ?? string.Empty,
-                TmdbId = ResolveTitleTmdbId(item.Item),
+                TmdbId = titleIdentities[item.Item.Id],
                 ItemType = item.Item.GetType().Name,
                 InitialScore = double.IsFinite(item.Score) ? item.Score : null
             };
@@ -1459,12 +1458,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     private static double ComputeCollaborativeMax(IReadOnlyDictionary<Guid, double> coOccurrence)
     {
         var collaborativeMax = 0.0;
-        foreach (var v in coOccurrence.Values.Where(double.IsFinite))
+        foreach (var v in coOccurrence.Values.Where(value => double.IsFinite(value) && value > collaborativeMax))
         {
-            if (v > collaborativeMax)
-            {
-                collaborativeMax = v;
-            }
+            collaborativeMax = v;
         }
 
         return collaborativeMax;
@@ -1493,19 +1489,21 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     /// <param name="peopleLookup">Item id -> person name set lookup.</param>
     /// <param name="candidateBoxSetLookup">Item id -> containing BoxSet ids lookup.</param>
     /// <param name="snapshot">Signals reconstructed only for this selected item from the pinned prediction context.</param>
+    /// <param name="titleId">The same captured title identity used by selection and ordering.</param>
     /// <returns>The populated recommendation DTO.</returns>
     private static RecommendedItem BuildRecommendedItem(
         (BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem) s,
         Dictionary<Guid, HashSet<string>> peopleLookup,
         Dictionary<Guid, List<Guid>> candidateBoxSetLookup,
-        CandidateFeatureSnapshot snapshot)
+        CandidateFeatureSnapshot snapshot,
+        int titleId)
     {
         // Resolve the candidate's content-affinity source data ONCE from the per-snapshot precompute (fallback to a live resolve only for a just-added candidate), then reuse it for all seven cached DTO fields below - no per-field GetPeople/GetInheritedTags.
         var content = snapshot.Content;
         return new RecommendedItem
         {
             ItemId = s.Item.Id,
-            TmdbId = ResolveTitleTmdbId(s.Item),
+            TmdbId = titleId,
             Name = s.Item.Name ?? string.Empty,
             ItemType = s.Item.GetType().Name,
             Score = Math.Round(s.Score, 4),
@@ -1523,7 +1521,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             PrimaryImageTag = s.Item.HasImage(ImageType.Primary) ? s.Item.Id.ToString("N") : null,
             PeopleNames = peopleLookup.TryGetValue(s.Item.Id, out var people) ? [.. people] : [],
             Studios = s.Item.Studios ?? [],
-            Tags = s.Item.Tags ?? [],
+            Tags = content.OwnTags,
             AudioLanguages = snapshot.AudioLanguages,
             SubtitleLanguages = snapshot.SubtitleLanguages,
             BoxSetIds = candidateBoxSetLookup.TryGetValue(s.Item.Id, out var bsIds) ? bsIds : [],
@@ -1681,7 +1679,8 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         CancellationToken cancellationToken = default)
     {
         var content = GetCapturedOrLiveContent(candidate, context.ContentAffinityLookup);
-        var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow, context.ScoringAt).WithSupplement(content.TitleMetadata);
+        var native = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow, context.ScoringAt);
+        var numeric = (native with { TmdbId = context.NativeTitleIdentities.GetValueOrDefault(candidate.Id, native.TmdbId) }).WithSupplement(content.TitleMetadata);
         var observedRating = numeric.ObservedCommunityRating(numeric.AcquiredAtUtc);
         var observedYear = numeric.ObservedYear(numeric.AcquiredAtUtc);
         var observedPremiere = numeric.ObservedPremiere(numeric.AcquiredAtUtc);
@@ -1767,6 +1766,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             ProducerAffinity = context.ProducerPreferences.Affinity(content.TitleMetadata, context.ScoringAt, genres, content.OwnTags),
             SeriesAffinity = seriesAffinity,
             PopularityScore = popularityScore,
+            HasPopularityMetadata = true,
             DayOfWeekAffinity = TemporalFeatures.ComputeDayOfWeekAffinity(genres, context.Profile, context.ScoringAt, candidate.Id, candidate is Series ? candidate.Id : null),
             HourOfDayAffinity = TemporalFeatures.ComputeHourOfDayAffinity(genres, context.Profile, context.ScoringAt, candidate.Id, candidate is Series ? candidate.Id : null),
             IsWeekend = TemporalFeatures.ResolveIsWeekend(context.Profile, context.ScoringAt),
@@ -1854,7 +1854,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             context.WatchedBoxSetCounts,
             new ReasonAnchorSources(
                 context.PreferredCountries,
-                context.PreferredWriterWeights,
+                context.CreditPreferences.MatchedDisplayWeights(content.Credits, writers: true),
                 context.PreferredInheritedTags,
                 snapshot.AudioLanguages,
                 context.Profile));
@@ -2189,8 +2189,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     /// </summary>
     /// <param name="candidates">The candidate items in the snapshot.</param>
     /// <param name="collectionIds">Collection identities corroborated by the same query used for progression.</param>
+    /// <param name="provider">Detached lookup sources and the captured metadata boundary.</param>
     /// <returns>Per-item content-affinity source data keyed by item id (dense over readable candidates).</returns>
-    private Dictionary<Guid, CandidateContentAffinity> BuildCandidateContentAffinityLookup(List<BaseItem> candidates, Dictionary<Guid, int> collectionIds)
+    private Dictionary<Guid, CandidateContentAffinity> BuildCandidateContentAffinityLookup(List<BaseItem> candidates, Dictionary<Guid, int> collectionIds, ProviderLookup provider)
     {
         var lookup = new Dictionary<Guid, CandidateContentAffinity>(candidates.Count);
 
@@ -2201,7 +2202,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
                 Resources.RequireCapacity();
             }
 
-            var titleMetadata = CachedTitleMetadata(candidate);
+            var titleMetadata = _titleMetadataCache?.GetForLanguage(provider.Configuration, ResolveTitleTmdbId(candidate), candidate is Series ? "tv" : TmdbLibraryMapper.MovieMediaType, TitleProviderIdentity.Tvdb(candidate), TitleProviderIdentity.Imdb(candidate), provider.Language, provider.ReferenceTimeUtc);
             var effectiveGenres = ResolveEffectiveGenres(candidate, titleMetadata);
             IReadOnlyList<PersonInfo>? people;
             try
@@ -2458,12 +2459,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
 
             // A term counts once per item even if it repeats, so df stays a document frequency.
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var term in terms)
+            foreach (var term in terms.Where(term => !string.IsNullOrWhiteSpace(term) && seen.Add(term)))
             {
-                if (!string.IsNullOrWhiteSpace(term) && seen.Add(term))
-                {
-                    documentFrequency[term] = documentFrequency.GetValueOrDefault(term) + 1;
-                }
+                documentFrequency[term] = documentFrequency.GetValueOrDefault(term) + 1;
             }
         }
 
@@ -2705,8 +2703,8 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             var peopleLookup = _similarityComputer.BuildCandidatePeopleLookup(candidates);
             var boxSetProviderIds = new Dictionary<Guid, int>();
             var boxSetLookup = BuildCollectionLookup(candidates, out var collectionIds, out _, out var continuation, allMovies, boxSetProviderIds);
-            var producerState = CaptureProducerState();
-            var contentAffinityLookup = BuildCandidateContentAffinityLookup(candidates, collectionIds);
+            var producerState = CaptureProviderLookup();
+            var contentAffinityLookup = BuildCandidateContentAffinityLookup(candidates, collectionIds, producerState);
 
             // Build the library-wide genre/studio IDF rarity table over these candidates and hand it to the
             // snapshot ctor so the table travels atomically with the candidate population it describes.
@@ -2729,9 +2727,10 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
                 contentAffinityLookup,
                 genreStudioIdf,
                 libraryScope,
-                continuation) { ProducerScope = producerState.Scope, ProducerStamp = producerState.Stamp, BoxSetProviderIds = boxSetProviderIds };
+                continuation) { ProducerScope = producerState.Scope, ProducerLanguage = producerState.Language, ProducerStamp = producerState.Stamp, BoxSetProviderIds = boxSetProviderIds };
 
             // Republish so subsequent live requests hit the fresh cache without re-entering the slow path. Already inside the refresh lock, so a direct assignment is safe.
+            RequireCurrentGeneration(fresh);
             _cachedSnapshot = fresh;
             return fresh;
         }
@@ -2739,11 +2738,37 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
 
     private bool IsCurrentCandidateSnapshot(CandidateSnapshot? snapshot, CandidateLibraryScope scope)
         => snapshot is not null && DateTime.UtcNow - snapshot.CreatedAtUtc <= CandidateSnapshotMaxAge && snapshot.LibraryScope.Matches(scope)
-            && snapshot.ProducerScope == _titleMetadataCache?.ProducerScope(_configService.GetConfiguration())
-            && (snapshot.ProducerStamp is null || _titleMetadataCache?.IsExclusionStampCurrent(snapshot.ProducerStamp.Value) == true);
+            && ProducerStateCurrent(snapshot.ProducerScope, snapshot.ProducerStamp, snapshot.ProducerLanguage);
 
-    private (string? Scope, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Stamp) CaptureProducerState()
-        => (_titleMetadataCache?.ProducerScope(_configService.GetConfiguration()), _titleMetadataCache?.CaptureExclusionStamp());
+    private ProviderLookup CaptureProviderLookup()
+    {
+        var source = _configService.GetConfiguration();
+        static ArrInstanceConfig Copy(ArrInstanceConfig instance) => new() { Name = instance.Name, Url = instance.Url, ApiKey = instance.ApiKey, Libraries = instance.Libraries, SkipCertificateValidation = instance.SkipCertificateValidation };
+        var configuration = new PluginConfiguration
+        {
+            SeerrUrl = source.SeerrUrl, SeerrApiKey = source.SeerrApiKey, SeerrSkipCertificateValidation = source.SeerrSkipCertificateValidation, TraktSourcingEnabled = source.TraktSourcingEnabled,
+            RadarrInstances = source.GetEffectiveRadarrInstances().Select(Copy).ToList(),
+            SonarrInstances = source.GetEffectiveSonarrInstances().Select(Copy).ToList()
+        };
+        var referenceTimeUtc = DateTime.UtcNow;
+        var language = _titleMetadataCache?.MetadataLanguage;
+        return new(configuration, language, referenceTimeUtc, _titleMetadataCache?.ProducerScope(configuration, language), _titleMetadataCache?.CaptureExclusionStamp());
+    }
+
+    private bool ProducerStateCurrent(string? scope, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? stamp, string? language)
+    {
+        var currentLanguage = _titleMetadataCache?.MetadataLanguage;
+        return language == currentLanguage && scope == _titleMetadataCache?.ProducerScope(_configService.GetConfiguration(), currentLanguage)
+            && (stamp is null || _titleMetadataCache?.IsExclusionStampCurrent(stamp.Value) == true);
+    }
+
+    private void RequireCurrentGeneration(CandidateSnapshot snapshot)
+    {
+        if (!IsCurrentCandidateSnapshot(snapshot, GetCandidateLibraryScope()))
+        {
+            throw new InvalidOperationException("Recommendation source changed; delivery is deferred.");
+        }
+    }
 
     /// <summary>
     ///     Publishes a snapshot to _cachedSnapshot while enforcing monotonic ordering by PublicationSequence.
@@ -2753,6 +2778,11 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
     {
         lock (_snapshotRefreshLock)
         {
+            if (!IsCurrentCandidateSnapshot(candidate, GetCandidateLibraryScope()))
+            {
+                return;
+            }
+
             // Stale-guard: reject if a strictly-newer snapshot was published AFTER this candidate's builder observed the sequence counter (candidate.ObservedSequence, captured at build-start before the slow load).
             var current = _cachedSnapshot;
             if (current is not null && current.PublicationSequence > candidate.ObservedSequence)
@@ -3004,11 +3034,12 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
             }
 
             // For each user in the feedback store, resolve which (TmdbId, MediaType) they've watched
-            foreach (var feedback in allFeedback.Where(f => f.Entries.Any(e => e.RequestedAtUtc.HasValue && !e.WasWatched)))
+            foreach (var feedback in allFeedback.Where(f => f.Entries.Any(e => e.RequestedAtUtc.HasValue && !e.HasCertifiedPostRequestPlayback)))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var requested = feedback.Entries.Where(entry => entry.RequestedAtUtc.HasValue && !entry.WasWatched)
-                    .Select(entry => (entry.TmdbId, MediaType: string.Equals(entry.MediaType, "tv", StringComparison.OrdinalIgnoreCase) ? "tv" : TmdbLibraryMapper.MovieMediaType)).ToHashSet();
+                var requested = feedback.Entries.Where(entry => entry.RequestedAtUtc.HasValue && !entry.HasCertifiedPostRequestPlayback)
+                    .GroupBy(entry => (entry.TmdbId, MediaType: string.Equals(entry.MediaType, "tv", StringComparison.OrdinalIgnoreCase) ? "tv" : TmdbLibraryMapper.MovieMediaType))
+                    .ToDictionary(group => group.Key, group => group.OrderByDescending(entry => entry.RequestedAtUtc).First());
                 if (!UpdateWatchedStatusForUser(feedback.UserId, profileById, tmdbIdByItemId, mediaTypeByItemId, requested, cancellationToken))
                 {
                     return false;
@@ -3028,7 +3059,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         {
             _pluginLog.LogDebug(
                 LogCategory,
-                $"Discovery watched-status update failed (non-critical): {ex.Message}",
+                $"Discovery watched-status update failed (non-critical; HResult: {ex.HResult}).",
                 _logger);
             return false;
         }
@@ -3075,7 +3106,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         Dictionary<Guid, UserWatchProfile> profileById,
         Dictionary<Guid, int> tmdbIdByItemId,
         Dictionary<Guid, string> mediaTypeByItemId,
-        IReadOnlySet<(int TmdbId, string MediaType)> requestedItems,
+        Dictionary<(int TmdbId, string MediaType), DiscoveryFeedbackEntry> requestedItems,
         CancellationToken cancellationToken)
     {
         try
@@ -3088,18 +3119,32 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
 
             // Collect composite (TmdbId, MediaType) keys of items this user has watched.
             // MediaType resolved from library item type (Movie -> "movie", Series -> "tv").
-            var watchedItems = CollectWatchedTmdbKeys(userProfile, tmdbIdByItemId, mediaTypeByItemId);
+            var referenceTime = DateTime.UtcNow;
+            var watchedItems = CollectWatchedTmdbKeys(userProfile, tmdbIdByItemId, mediaTypeByItemId, requestedItems, referenceTime);
             // No-op watches are not lost discovery outcomes. Restrict receipts to
             // this user's requested titles so large libraries cannot saturate the
             // bounded rejection ledger with unrelated played movie/TV identities.
-            watchedItems.IntersectWith(requestedItems);
+            watchedItems = watchedItems.Where(item => requestedItems.ContainsKey(item.Key)).ToDictionary(item => item.Key, item => item.Value);
 
             if (watchedItems.Count > 0)
             {
-                var saved = _discoveryFeedbackStore.MarkWatchedAsync(userId, watchedItems, cancellationToken).GetAwaiter().GetResult();
+                // Snapshot membership preserves consumed-title exclusions, but only a separate completion event can certify chronology.
+                var saved = _discoveryFeedbackStore.MarkWatchedAsync(userId, watchedItems.Keys.ToHashSet(), cancellationToken).GetAwaiter().GetResult();
                 if (!saved)
                 {
-                    _pluginLog.LogWarning(LogCategory, $"Discovery watched-state reconciliation for user '{userId}' is incomplete; fitting deferred.", null, _logger);
+                    _pluginLog.LogWarning(LogCategory, "Discovery watched membership reconciliation is incomplete; completion and fitting deferred.", null, _logger);
+                    return false;
+                }
+
+                var completed = watchedItems.Where(item => item.Value is { } completion && completion.CompletedAtUtc <= referenceTime).ToDictionary(item => item.Key, item => item.Value!.Value);
+                if (completed.Count > 0)
+                {
+                    saved = _discoveryFeedbackStore.MarkWatchedAsync(userId, completed, cancellationToken).GetAwaiter().GetResult();
+                }
+
+                if (!saved)
+                {
+                    _pluginLog.LogWarning(LogCategory, "Discovery watched-state reconciliation is incomplete; fitting deferred.", null, _logger);
                 }
 
                 return saved;
@@ -3115,38 +3160,86 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         {
             _pluginLog.LogDebug(
                 LogCategory,
-                $"Could not update discovery watched status for user '{userId}': {ex.Message}",
+                $"Could not update discovery watched status (HResult: {ex.HResult}).",
                 _logger);
             return false;
         }
     }
 
     /// <summary>
-    ///     Builds composite keys only from Jellyfin-confirmed played items; a favorite or partial playback is not watched.
+    ///     Retains actual dates for Jellyfin-confirmed played titles; undated membership, favorites and partial episodes cannot certify chronology.
     /// </summary>
-    private static HashSet<(int TmdbId, string MediaType)> CollectWatchedTmdbKeys(
+    private static Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?> CollectWatchedTmdbKeys(
         UserWatchProfile userProfile,
         Dictionary<Guid, int> tmdbIdByItemId,
-        Dictionary<Guid, string> mediaTypeByItemId)
+        Dictionary<Guid, string> mediaTypeByItemId,
+        Dictionary<(int TmdbId, string MediaType), DiscoveryFeedbackEntry> requests,
+        DateTime referenceTime)
     {
-        var watchedItems = new HashSet<(int TmdbId, string MediaType)>();
+        var watchedItems = new Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?>();
         foreach (var w in userProfile.WatchedItems.Where(w => w.Played))
         {
+            var played = w.ConfirmedCompletion;
             if (tmdbIdByItemId.TryGetValue(w.ItemId, out var tmdbId))
             {
                 var mt = mediaTypeByItemId.TryGetValue(w.ItemId, out var resolved) ? resolved : TmdbLibraryMapper.MovieMediaType;
-                watchedItems.Add((tmdbId, mt));
+                var key = (tmdbId, mt);
+                RetainLatestCompletion(watchedItems, key, played, requests.GetValueOrDefault(key), referenceTime);
             }
 
             // Also check series-level TMDb IDs (for TV shows)
             if (w.SeriesId.HasValue && tmdbIdByItemId.TryGetValue(w.SeriesId.Value, out var seriesTmdbId))
             {
-                watchedItems.Add((seriesTmdbId, "tv"));
+                var key = (seriesTmdbId, "tv");
+                RetainLatestCompletion(watchedItems, key, played, requests.GetValueOrDefault(key), referenceTime);
             }
         }
 
         return watchedItems;
     }
+
+    private static void RetainLatestCompletion(
+        Dictionary<(int TmdbId, string MediaType), ConfirmedCompletionEvidence?> watchedItems,
+        (int TmdbId, string MediaType) key,
+        ConfirmedCompletionEvidence? played,
+        DiscoveryFeedbackEntry? request,
+        DateTime referenceTime)
+    {
+        if (!watchedItems.TryGetValue(key, out var previous) || (played.HasValue && (!previous.HasValue || IsLaterCompletion(played.Value, previous.Value, request, referenceTime))))
+        {
+            watchedItems[key] = played;
+        }
+    }
+
+    private static bool IsLaterCompletion(ConfirmedCompletionEvidence candidate, ConfirmedCompletionEvidence previous, DiscoveryFeedbackEntry? request, DateTime referenceTime)
+    {
+        var candidateEligible = IsPostRequestCompletion(candidate, request, referenceTime);
+        var previousEligible = IsPostRequestCompletion(previous, request, referenceTime);
+        if (candidateEligible != previousEligible)
+        {
+            return candidateEligible;
+        }
+
+        if (candidate.Epoch == previous.Epoch)
+        {
+            return candidate.Sequence > previous.Sequence;
+        }
+
+        // Sequences only order one epoch. A request's own source proof takes priority over stale retained episodes.
+        var requestEpoch = request?.RequestCompletionBaseline?.Epoch;
+        if (requestEpoch.HasValue && (candidate.Epoch == requestEpoch || previous.Epoch == requestEpoch))
+        {
+            return candidate.Epoch == requestEpoch;
+        }
+
+        return candidate.CompletedAtUtc > previous.CompletedAtUtc
+            || (candidate.CompletedAtUtc == previous.CompletedAtUtc && candidate.Epoch.CompareTo(previous.Epoch) > 0);
+    }
+
+    private static bool IsPostRequestCompletion(ConfirmedCompletionEvidence completion, DiscoveryFeedbackEntry? request, DateTime referenceTime)
+        => request?.RequestedAtUtc is { } requestedAt && request.RequestCompletionBaseline is { } baseline
+            && completion.Epoch == baseline.Epoch && completion.Sequence > baseline.Sequence
+            && completion.CompletedAtUtc > requestedAt && completion.CompletedAtUtc <= referenceTime;
 
     /// <summary>
     ///     Builds the community-popularity map (itemId -> number of users who have watched it) used by GenerateColdStartRecommendations from the current watch profiles.
@@ -3311,7 +3404,7 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         _trainingService.Dispose();
     }
 
-    private readonly record struct GenerationSelectionContext(int? Seed = null, bool IncludePlaylistPool = false);
+    private readonly record struct GenerationSelectionContext(int? Seed = null, bool IncludePlaylistPool = false, Action<RecommendationResult, IScoringStrategy?>? ObserveSelection = null);
 
     /// <summary>Per-pass ranking accumulators populated while scoring candidates against a pinned user context.</summary>
     private sealed class CandidateRankingState
@@ -3425,6 +3518,9 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         /// <summary>Gets the candidate snapshot's prepared content metadata.</summary>
         public required Dictionary<Guid, CandidateContentAffinity> ContentAffinityLookup { get; init; }
 
+        /// <summary>Gets native title IDs captured before ranking, retaining actual unknown identities.</summary>
+        public IReadOnlyDictionary<Guid, int> NativeTitleIdentities { get; init; } = new Dictionary<Guid, int>();
+
         /// <summary>Gets the user's franchise preferences.</summary>
         public required IReadOnlyDictionary<string, double> PreferredFranchises { get; init; }
 
@@ -3460,7 +3556,19 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
 
     private sealed record CollectionSelectionContext(CollectionContinuationCatalog? Continuation, IReadOnlyDictionary<Guid, int>? BoxSetProviderIds);
 
+    private sealed record ColdStartUser(Guid UserId, string? UserName, int? MaximumRating, UserWatchProfile? Profile);
+
+    private sealed record ColdStartInputs(List<BaseItem>? Candidates, Dictionary<Guid, CandidateContentAffinity> Content, Dictionary<Guid, List<Guid>> BoxSets, IReadOnlyDictionary<Guid, int>? CommunityPopularity);
+
+    private sealed record GenerationLibrary(List<BaseItem> Candidates, Dictionary<Guid, HashSet<string>> People, Dictionary<Guid, List<Guid>> BoxSets, Dictionary<Guid, CandidateContentAffinity> Content, IReadOnlyDictionary<string, double>? Idf, IReadOnlyDictionary<Guid, int> EpisodeCounts);
+
+    private sealed record GenerationCollaboration(Collection<UserWatchProfile> Profiles, Dictionary<Guid, HashSet<Guid>>? UserSets, CollaborativeFilter.CollaborativeContext? Collaborative, CollectionSelectionContext? Collections);
+
+    private sealed record GenerationScoring(int MaximumResults, IScoringStrategy Strategy, double AlphaOffset, GenerationSelectionContext Selection);
+
     private sealed record MediaSampleAccess(IReadOnlySet<Guid> ItemIds, CandidateLibraryScope LibraryScope, int? MaximumRating);
+
+    private sealed record ProviderLookup(PluginConfiguration Configuration, string? Language, DateTime ReferenceTimeUtc, string? Scope, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Stamp);
 
     private sealed record ResolvedMediaLanguages(List<string> Audio, List<string> Subtitles, bool AudioKnown, bool SubtitlesKnown, Guid? SampleItemId, DateTime? AcquiredAtUtc, bool IsEpisodeSample);
 
@@ -3589,6 +3697,8 @@ public sealed class Engine : IRecommendationEngine, IRecommendationTaskEngine, I
         CollectionContinuationCatalog Continuation)
     {
         public string? ProducerScope { get; init; }
+
+        public string? ProducerLanguage { get; init; }
 
         public (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? ProducerStamp { get; init; }
         public IReadOnlyDictionary<Guid, int>? BoxSetProviderIds { get; init; }

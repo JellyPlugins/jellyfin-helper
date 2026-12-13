@@ -23,6 +23,39 @@ public sealed class EngineContentFitTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void EligibleTvCopyMustSurviveAnEqualScoreIneligibleCanonicalRepresentative(bool bothEligible)
+    {
+        var strategy = Predictor();
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns(.8);
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(new ScoreExplanation { FinalScore = .8 });
+        var harness = EngineTestFactory.Create(strategy.Object);
+        using var engine = harness.Engine;
+        var watched = Series("Watched", 100, StoryTags, "FSK-12", 7);
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), WatchedItems = [new() { ItemId = watched.Id, ItemType = "Series", TmdbId = 100, Played = true, LastPlayedDate = DateTime.UtcNow.AddDays(-1), Genres = Genres, Tags = StoryTags }] };
+        var bad = Series("First physical copy", 900, bothEligible ? StoryTags : ["preschool", "children's television", "western animation"], "FSK-0", 7);
+        var good = Series("Second physical copy", 900, StoryTags, "FSK-12", 7);
+        bad.Id = new Guid(1, 0, 0, new byte[8]);
+        good.Id = new Guid(2, 0, 0, new byte[8]);
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+        {
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Series)) return new BaseItem[] { watched, bad, good };
+            if (query.IncludeItemTypes.Contains(BaseItemKind.Episode)) return new BaseItem[] { Episode(watched, 0), Episode(bad, 0), Episode(good, 0) };
+            return [];
+        });
+        var result = Assert.IsType<RecommendationResult>(engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken));
+        Assert.Equal(bothEligible ? bad.Id : good.Id, Assert.Single(result.Recommendations).ItemId);
+        Assert.Equal(.8, result.Recommendations[0].Score);
+        Assert.DoesNotContain(result.TrainingContrasts ?? [], item => item.TmdbId == 900);
+        var trace = Assert.IsType<CandidateRankingDiagnostics>(result.RankingDiagnostics);
+        Assert.Equal(2, trace.ScoredCandidateCount);
+        if (!bothEligible) Assert.True(Assert.Single(trace.Entries, row => row.ItemId == bad.Id).ContentFamilyMismatch >= .5);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void MissingOrDamagedOwnerPublicationCannotBecomeSyntheticPlaylistFeedback(bool damaged)
     {
         var missing = Guid.NewGuid();
@@ -44,7 +77,7 @@ public sealed class EngineContentFitTests
         harness.ConfigService.Setup(config => config.GetConfiguration()).Returns(new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SyncRecommendationsToPlaylist = true });
         var unshown = new RecommendationResult { UserId = missing, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .9 }], TrainingContrasts = [new() { ItemId = Guid.NewGuid() }] };
         var generic = new RecommendationResult { UserId = published, Recommendations = [new() { ItemId = Guid.NewGuid(), Score = .95 }] };
-        var sources = Assert.IsType<IReadOnlyList<RecommendationResult>>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var sources = Assert.IsType<IReadOnlyList<RecommendationResult>>(typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod("ResolvePublishedTrainingSources", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, [new[] { unshown, generic }]), exactMatch: false);
         var missingSource = Assert.Single(sources, source => source.UserId == missing);
         Assert.Empty(missingSource.Recommendations);
@@ -597,8 +630,9 @@ public sealed class EngineContentFitTests
         object content;
         if (batch)
         {
+            var provider = harness.Engine.GetType().GetMethod("CaptureProviderLookup", flags)!.Invoke(harness.Engine, null);
             var lookup = (System.Collections.IDictionary)harness.Engine.GetType().GetMethod("BuildCandidateContentAffinityLookup", flags)!
-                .Invoke(harness.Engine, [new List<BaseItem> { candidate }, new Dictionary<Guid, int>()])!;
+                .Invoke(harness.Engine, [new List<BaseItem> { candidate }, new Dictionary<Guid, int>(), provider])!;
             content = lookup[candidate.Id]!;
         }
         else

@@ -389,7 +389,7 @@ public class TemporalFeaturesTests
         var candidate = new Movie { Id = Guid.NewGuid(), Genres = source == "native" ? ["Drama"] : [] };
         var genreIds = source == "provider" ? new[] { 18 } : [];
         var metadata = source == "unavailable" ? null : new TitleMetadataSnapshot { MediaType = "movie", GenreIds = [.. genreIds], FetchedAtUtc = prediction.AddDays(-1) };
-        var effective = (IReadOnlyList<string>)typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine).GetMethod("ResolveEffectiveGenres", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [candidate, metadata])!;
+        var effective = (IReadOnlyList<string>)typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine).GetMethod("ResolveEffectiveGenres", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, [candidate, metadata])!;
         var profile = new UserWatchProfile { WatchedItems = [.. Enumerable.Range(1, 10).Select(i => WI(prediction.AddDays(-7d * (i - 1)), ["Drama"]))] };
         var target = new WatchedItemInfo { ItemId = candidate.Id, LastPlayedDate = prediction };
         Assert.Equal(expected, TemporalFeatures.ComputeDayOfWeekAffinity(effective, profile, prediction, candidate.Id));

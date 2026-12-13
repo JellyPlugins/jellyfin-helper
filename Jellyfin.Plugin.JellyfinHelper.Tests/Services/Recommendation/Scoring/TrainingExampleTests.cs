@@ -8,6 +8,79 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Scoring;
 /// </summary>
 public sealed class TrainingExampleTests
 {
+    [Fact]
+    public void OutcomeDecayDoesNotRewriteOriginalPredictionOrUncertifiedFeatureClock()
+    {
+        var now = DateTime.UtcNow;
+        var prediction = now.AddDays(-180);
+        var original = new TrainingExample
+        {
+            Features = new CandidateFeatures { GenreSimilarity = .7 }, Label = .9,
+            GeneratedAtUtc = prediction, PredictionAtUtc = prediction, OutcomeAtUtc = now.AddDays(-90)
+        };
+        Assert.Equal(.5, original.ComputeTemporalWeight(now), 12);
+        var uncertified = original.WithUncertifiedCompletion();
+        Assert.Equal(prediction, original.GeneratedAtUtc);
+        Assert.Equal(prediction, uncertified.GeneratedAtUtc);
+        Assert.Equal(prediction, uncertified.PredictionAtUtc);
+        Assert.Null(uncertified.OutcomeAtUtc);
+        Assert.True(uncertified.HasUnknownOutcomeAge);
+        Assert.Equal(.25, uncertified.ComputeTemporalWeight(now.AddYears(10)));
+        Assert.Equal(original.Features.ToVector(), uncertified.Features.ToVector());
+        Assert.False(uncertified.HasRecommendationUtilityProof);
+        Assert.Null(uncertified.Choice);
+        Assert.Null(uncertified.FittingOpportunity);
+    }
+
+    [Fact]
+    public void UnknownAgePreferenceKeepsConservativeFittingWeightWithoutInventingOutcomeDate()
+    {
+        var example = new TrainingExample
+        {
+            Features = new CandidateFeatures(), Label = .8, SampleWeight = .7,
+            GeneratedAtUtc = DateTime.UtcNow.AddYears(-10), HasUnknownOutcomeAge = true
+        };
+        Assert.Equal(.175, example.ComputeEffectiveWeight());
+        Assert.Equal(.175, example.Copy().ComputeEffectiveWeight(DateTime.UtcNow.AddYears(10)));
+        Assert.Null(example.OutcomeAtUtc);
+        Assert.Equal(0, example.CompletionProofVersion);
+        Assert.False(example.HasRecommendationUtilityProof);
+        Assert.Null(example.Choice);
+    }
+
+    [Theory]
+    [InlineData(PredictionOrigin.Unknown)]
+    [InlineData(PredictionOrigin.Library)]
+    [InlineData(PredictionOrigin.SeerrPersonal)]
+    [InlineData(PredictionOrigin.TraktPersonal)]
+    [InlineData(PredictionOrigin.TraktTrending)]
+    public void DetachedCopiesAndIdentityBindingsPreserveOriginAndIndependentClocks(PredictionOrigin origin)
+    {
+        var outcome = DateTime.UtcNow.AddDays(-30);
+        var prediction = outcome.AddDays(-1);
+        var original = new TrainingExample { Features = new CandidateFeatures { GenreSimilarity = .7 }, Label = .9,
+            GeneratedAtUtc = outcome, PredictionAtUtc = prediction, OutcomeAtUtc = outcome, PredictionOrigin = origin };
+        var copy = original.Copy();
+        var bound = original.WithObservationBinding(Guid.NewGuid(), [original.ObservationId], false);
+        foreach (var detached in new[] { copy, bound })
+        {
+            Assert.Equal(origin, detached.PredictionOrigin);
+            Assert.Equal(prediction, detached.PredictionAtUtc);
+            Assert.Equal(outcome, detached.OutcomeAtUtc);
+            Assert.Equal(outcome, detached.GeneratedAtUtc);
+            Assert.NotSame(original.Features, detached.Features);
+        }
+
+        copy.PredictionOrigin = PredictionOrigin.Unknown;
+        copy.Features.GenreSimilarity = .1;
+        Assert.Equal(origin, original.PredictionOrigin);
+        Assert.Equal(.7, original.Features.GenreSimilarity);
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<TrainingExample>("{\"Features\":{}}")!;
+        Assert.Equal(PredictionOrigin.Unknown, legacy.PredictionOrigin);
+        Assert.Null(legacy.OutcomeAtUtc);
+        Assert.Null(legacy.PredictionAtUtc);
+    }
+
     [Theory]
     [InlineData(0, false)]
     [InlineData(0, true)]

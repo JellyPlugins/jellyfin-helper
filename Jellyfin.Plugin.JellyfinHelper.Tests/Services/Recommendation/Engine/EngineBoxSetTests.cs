@@ -7,7 +7,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for the BoxSet-related pure-static helpers on Engine: BuildWatchedBoxSetCounts and ComputeCollectionProgressionBoostLive.
+///     Tests for the BoxSet-related pure-static helpers on RecommendationEngine: BuildWatchedBoxSetCounts and ComputeCollectionProgressionBoostLive.
 /// </summary>
 public sealed class EngineBoxSetTests
 {
@@ -224,14 +224,14 @@ public sealed class EngineBoxSetTests
     private static Dictionary<Guid, int> InvokeBuildWatchedBoxSetCounts(
         HashSet<Guid> watchedIds,
         Dictionary<Guid, List<Guid>> candidateBoxSetLookup)
-        => Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine.BuildWatchedBoxSetCounts(
+        => Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine.BuildWatchedBoxSetCounts(
             watchedIds.Select(id => new Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory.WatchedItemInfo { ItemId = id, ItemType = "Movie", Played = true }), candidateBoxSetLookup);
 
     private static double InvokeComputeCollectionProgressionBoostLive(
         List<Guid> candidateBoxSetIds,
         Dictionary<Guid, int> watchedBoxSetCounts)
     {
-        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod(
                 "ComputeCollectionProgressionBoostLive",
                 BindingFlags.Static | BindingFlags.NonPublic);

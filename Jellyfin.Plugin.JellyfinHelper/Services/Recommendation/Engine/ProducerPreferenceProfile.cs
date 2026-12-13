@@ -21,7 +21,7 @@ internal sealed class ProducerPreferenceProfile
         _complete = complete;
     }
 
-    internal static ProducerPreferenceProfile Create(UserWatchProfile profile, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? metadata, DateTime referenceTimeUtc)
+    internal static ProducerPreferenceProfile Create(UserWatchProfile profile, IReadOnlyDictionary<Guid, TitleMetadataSnapshot?>? metadata, DateTime referenceTimeUtc, DateTime? metadataCutoffUtc = null)
     {
         if (!(metadata?.Values.Any(value => value?.ProductionCompanies is { IsDefault: false }) ?? false)
             && !profile.WatchedItems.Any(row => row.TitleMetadata?.ProductionCompanies is { IsDefault: false }))
@@ -32,15 +32,16 @@ internal sealed class ProducerPreferenceProfile
         }
 
         var entries = new List<Entry>();
+        var metadataBoundary = metadataCutoffUtc is { } cutoff && cutoff < referenceTimeUtc ? cutoff : referenceTimeUtc;
         var titles = TitleInterestEvidence.Create(profile, referenceTimeUtc).ToArray();
         var complete = true;
         foreach (var title in titles)
         {
-            var observed = title.Rows.Select(row => ProducerEvidence.ForWatch(row, metadata, referenceTimeUtc)).Where(keys => keys is not null).ToArray();
+            var observed = title.Rows.Select(row => ProducerEvidence.ForWatch(row, metadata, metadataBoundary, freshnessReferenceUtc: metadataCutoffUtc.HasValue ? referenceTimeUtc : null)).Where(keys => keys is not null).ToArray();
             complete &= observed.Length > 0;
             if (observed.Length > 0)
             {
-                var titleMetadata = title.Rows.Select(row => ProducerEvidence.MetadataForWatch(row, metadata, referenceTimeUtc)).OfType<TitleMetadataSnapshot>().MaxBy(value => value.FetchedAtUtc);
+                var titleMetadata = title.Rows.Select(row => ProducerEvidence.MetadataForWatch(row, metadata, metadataBoundary)).OfType<TitleMetadataSnapshot>().MaxBy(value => value.FetchedAtUtc);
                 var genres = ContentDescriptor.GenreEvidence(title.Rows.SelectMany(row => row.Genres), titleMetadata);
                 var descriptor = ContentDescriptor.Create(genres, title.Rows.SelectMany(row => row.Tags), titleMetadata);
                 entries.Add(new Entry(observed.SelectMany(keys => keys!).ToHashSet(StringComparer.Ordinal), genres, title.Weight, descriptor));
@@ -50,9 +51,9 @@ internal sealed class ProducerPreferenceProfile
         return new ProducerPreferenceProfile(entries.ToArray(), titles.Sum(title => title.Weight), complete);
     }
 
-    internal double? Affinity(TitleMetadataSnapshot? candidate, DateTime referenceTimeUtc, IReadOnlyList<string>? genres = null, IEnumerable<string>? tags = null)
+    internal double? Affinity(TitleMetadataSnapshot? candidate, DateTime referenceTimeUtc, IReadOnlyList<string>? genres = null, IEnumerable<string>? tags = null, DateTime? freshnessReferenceUtc = null)
     {
-        if (candidate is null || ProducerEvidence.Keys(candidate, referenceTimeUtc) is not { } companies)
+        if (candidate is null || ProducerEvidence.Keys(candidate, referenceTimeUtc, freshnessReferenceUtc) is not { } companies)
         {
             return null;
         }

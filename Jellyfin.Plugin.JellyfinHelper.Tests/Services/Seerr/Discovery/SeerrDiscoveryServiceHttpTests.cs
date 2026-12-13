@@ -372,7 +372,8 @@ public sealed class SeerrDiscoveryServiceHttpTests : IDisposable
             Assert.Contains((700, "movie"), store.GetPreparedRequestItems(user, scope));
             Assert.Empty(store.GetRequestedItems(user));
             Assert.Empty(store.LoadAll());
-            log.Verify(value => value.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains("bounded dormancy transition", StringComparison.Ordinal)), It.IsAny<Exception?>(), It.IsAny<ILogger?>()), Times.Exactly(2));
+            log.Verify(value => value.LogWarning(It.IsAny<string>(), It.Is<string>(message => message.Contains("retain unresolved request originals", StringComparison.Ordinal) && message.Contains("HResult=", StringComparison.Ordinal)), null, It.IsAny<ILogger?>()), Times.Exactly(2));
+            Assert.DoesNotContain(log.Invocations, call => call.Method.Name == nameof(IPluginLogService.LogWarning) && call.Arguments[1] is string message && message.Contains("unresolved intent transition unavailable", StringComparison.Ordinal));
 
             failArchive = false;
             clock.Now = clock.Now.AddMinutes(5);

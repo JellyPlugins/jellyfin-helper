@@ -17,7 +17,7 @@ internal static class PluginDataManifest
         "jellyfin-helper-growth-timeline.json", "jellyfin-helper-growth-baseline.json",
         "ml_weights.json", "neural_weights.json", "ensemble_state.json", "jellyfin-helper-batch-generation.txt",
         "title-metadata-v1.json", "recommendation-choice-history-v1.json", "training-observation-identities.json", "training-observation-identities.json.required",
-        "jellyfin-helper-discovery-results.json", "jellyfin-helper-discovery-feedback.json"
+        "jellyfin-helper-discovery-results.json", "jellyfin-helper-discovery-feedback.json", "confirmed-completions-v2.json"
     };
 
     internal static IReadOnlyList<string> Directories { get; } =

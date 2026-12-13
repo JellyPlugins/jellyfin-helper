@@ -37,7 +37,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     private readonly Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> _createdPlaylists = new();
     private readonly HashSet<Guid> _populatedPlaylists = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, long> _registrationSignals = new();
-    private readonly string _recoveryDirectory = Path.Join(Path.GetTempPath(), "jfh-playlist-recovery-" + Guid.NewGuid().ToString("N"));
+    private readonly string _recoveryDirectory = Path.Join(Path.GetTempPath(), "opencode", "review86-native-recovery-" + Guid.NewGuid().ToString("N"));
     private long _registrationSequence;
 
     public void Dispose()
@@ -420,7 +420,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         {
             var journal = new PlaylistCreationJournal(_recoveryDirectory);
             var previous = journal.Begin(owner.Id, new HashSet<Guid> { incumbent.Id });
-            Assert.True(journal.Complete(owner.Id, previous.Id));
+            Assert.True(journal.Complete(owner.Id, previous.Id, cancellationToken: TestContext.Current.CancellationToken));
         }
 
         var manual = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = incumbent.Name };
@@ -660,6 +660,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     {
         var owner = new User("viewer", "test", "test");
         var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        incumbent.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.Id.ToString("N");
         var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
         ArrangeOwnedInventory(owner, inventory, hostPopulatesEntries: false);
         var input = CreateResult(owner.Id, owner.Username, 2);
@@ -1180,11 +1181,12 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
         var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
         ArrangeOwnedInventory(owner, inventory, hostPopulatesEntries: false);
-        var series = new Series { Id = Guid.NewGuid(), Path = "/media/show" };
-        var earlier = new Episode { Id = Guid.NewGuid(), SeriesId = series.Id, Path = "/media/show/1.mkv", ParentIndexNumber = 1, IndexNumber = 1 };
-        var later = new Episode { Id = Guid.NewGuid(), SeriesId = series.Id, Path = "/media/show/2.mkv", ParentIndexNumber = 1, IndexNumber = 2 };
-        var lostMovie = new Movie { Id = Guid.NewGuid(), Path = "/media/lost.mkv" };
-        var fallbackMovie = new Movie { Id = Guid.NewGuid(), Path = "/media/fallback.mkv" };
+        // The series must resolve before the journal changes playback state so this exercises retention, not a newly selected origin.
+        var series = new Series { Id = Guid.Parse("00000000-0000-0000-0000-000000000001"), Path = "/media/show" };
+        var earlier = new Episode { Id = Guid.Parse("00000000-0000-0000-0000-000000000003"), SeriesId = series.Id, Path = "/media/show/1.mkv", ParentIndexNumber = 1, IndexNumber = 1 };
+        var later = new Episode { Id = Guid.Parse("00000000-0000-0000-0000-000000000004"), SeriesId = series.Id, Path = "/media/show/2.mkv", ParentIndexNumber = 1, IndexNumber = 2 };
+        var lostMovie = new Movie { Id = Guid.Parse("00000000-0000-0000-0000-000000000008"), Path = "/media/lost.mkv" };
+        var fallbackMovie = new Movie { Id = Guid.Parse("00000000-0000-0000-0000-000000000009"), Path = "/media/fallback.mkv" };
         var physical = new BaseItem[] { series, earlier, later, lostMovie, fallbackMovie }.ToDictionary(item => item.Id);
         var changed = false;
         _libraryManagerMock.Setup(library => library.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => physical.GetValueOrDefault(id) ?? inventory.GetValueOrDefault(id));
@@ -1343,7 +1345,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         journal.RecordExposure(owner, attempt.Id, receipt);
         journal.RecordMarked(owner, attempt.Id);
         Assert.Equal(attempt.ReservedBytes, journal.RecordExposureCommitted(owner, attempt.Id).ReservedBytes);
-        Assert.True(journal.Complete(owner, attempt.Id));
+        Assert.True(journal.Complete(owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
     }
 
     [Theory]
@@ -1384,7 +1386,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         var copy = saved.Selection!;
         copy.Recommendations[0].Name = "caller mutation";
         Assert.NotEqual("caller mutation", saved.Selection!.Recommendations[0].Name);
-        Assert.True(journal.Complete(owner, attempt.Id));
+        Assert.True(journal.Complete(owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
     }
 
     [Theory]
@@ -1867,6 +1869,275 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ColdAbsentPlaylistJournalDefersRestoredReturnedUnmarkedAttempt()
+    {
+        var owner = new Jellyfin.Database.Implementations.Entities.User("viewer", "test", "test");
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var partial = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = "unproven returned identity" };
+        var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent, [partial.Id] = partial };
+        ArrangeOwnedInventory(owner, inventory);
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner.Id, new HashSet<Guid> { incumbent.Id });
+        original.RecordReturned(owner.Id, attempt.Id, partial.Id);
+        var path = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.json"));
+        var contents = await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken);
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        var service = CreateSut();
+        try
+        {
+            typeof(RecommendationPlaylistService).GetMethod("EnsureCreationRecovery", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(service, null);
+        }
+        finally
+        {
+            Directory.Move(parked, _recoveryDirectory);
+        }
+
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        Assert.Equal(contents, await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+        Assert.Equal(attempt.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(owner.Id)!.Id);
+        Assert.Equal(2, inventory.Count);
+        _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+    }
+
+    [Fact]
+    public void ColdAbsentPlaylistJournalCannotOverwriteRestoredAttemptOnBegin()
+    {
+        var owner = Guid.NewGuid();
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner, new HashSet<Guid> { Guid.NewGuid() });
+        original.RecordReturned(owner, attempt.Id, Guid.NewGuid());
+        var path = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.json"));
+        var contents = File.ReadAllText(path);
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        PlaylistCreationJournal cold;
+        try
+        {
+            cold = new PlaylistCreationJournal(_recoveryDirectory);
+        }
+        finally
+        {
+            Directory.Move(parked, _recoveryDirectory);
+        }
+
+        Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
+        Assert.Equal(contents, File.ReadAllText(path));
+        Assert.Equal(attempt.Id, cold.Get(owner)!.Id);
+        var restored = Assert.IsType<PlaylistCreationJournal.Attempt[]>(cold.RefreshInitialAbsence(), exactMatch: false);
+        Assert.Equal(attempt.Id, Assert.Single(restored).Id);
+        cold.AcknowledgeRestoredInventory(restored);
+        Assert.Null(cold.RefreshInitialAbsence());
+        Assert.Equal(contents, File.ReadAllText(path));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedFirstWriteStillReloadsTheRestoredAttemptOnTheSameJournal(bool leavesEmptyDirectory)
+    {
+        var owner = Guid.NewGuid();
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner, new HashSet<Guid> { Guid.NewGuid() });
+        var path = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.json"));
+        var contents = File.ReadAllText(path);
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        var writes = 0;
+        PlaylistCreationJournal? cold = null;
+        cold = new PlaylistCreationJournal(_recoveryDirectory, write: (target, text) =>
+        {
+            if (++writes == 1)
+            {
+                Assert.Throws<IOException>(() => cold!.Begin(Guid.NewGuid(), new HashSet<Guid>()));
+                if (leavesEmptyDirectory) Directory.CreateDirectory(_recoveryDirectory);
+                throw new IOException("first durable write failed");
+            }
+            Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(target, text);
+        });
+        try
+        {
+            Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
+            Assert.Empty(cold.Pending());
+            Assert.Null(cold.RefreshInitialAbsence());
+            Assert.Empty(cold.Pending());
+        }
+        finally
+        {
+            if (leavesEmptyDirectory) Directory.Delete(_recoveryDirectory);
+            Directory.Move(parked, _recoveryDirectory);
+        }
+
+        Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
+        Assert.Equal(1, writes);
+        Assert.Equal(attempt.Id, cold.Get(owner)!.Id);
+        Assert.Equal(contents, File.ReadAllText(path));
+        var other = cold.Begin(Guid.NewGuid(), new HashSet<Guid>());
+        Assert.Equal(other.Id, cold.Get(other.Owner)!.Id);
+    }
+
+    [Fact]
+    public void AnEmptyDirectoryRefreshStillAllowsTheNormalFirstCreation()
+    {
+        var journal = new PlaylistCreationJournal(_recoveryDirectory);
+        Directory.CreateDirectory(_recoveryDirectory);
+        Assert.Null(journal.RefreshInitialAbsence());
+        var owner = Guid.NewGuid();
+        var attempt = journal.Begin(owner, new HashSet<Guid>());
+        Assert.Equal(attempt.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(owner)!.Id);
+        Assert.Null(journal.RefreshInitialAbsence());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestoredGuardAfterPrecreateSnapshotStillProtectsManualPlaylist(bool removeAll)
+    {
+        var owner = new User("viewer", "test", "test");
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var manual = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = incumbent.Name };
+        var items = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent, [manual.Id] = manual };
+        ArrangeOwnedInventory(owner, items);
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            var replacement = new MediaBrowser.Controller.Playlists.Playlist
+            {
+                Id = Guid.NewGuid(), OwnerUserId = request.UserId, Name = request.Name,
+                LinkedChildren = request.ItemIdList.Select(id => LinkedChild.Create(new Movie { Id = id })).ToArray()
+            };
+            items[replacement.Id] = replacement;
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner.Id, new HashSet<Guid> { incumbent.Id });
+        Assert.True(original.Complete(owner.Id, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        var service = CreateSut();
+        var reads = 0;
+        _userManagerMock.Setup(manager => manager.GetUserById(owner.Id)).Returns(() =>
+        {
+            if (++reads == 3) Directory.Move(parked, _recoveryDirectory);
+            return owner;
+        });
+        try
+        {
+            var result = await service.UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken);
+            Assert.Equal(1, result.PlaylistsCreated);
+            Assert.Equal(1, result.OldPlaylistsRemoved);
+            Assert.True(items.ContainsKey(manual.Id));
+            Assert.Empty(manual.ProviderIds);
+            if (removeAll)
+            {
+                Assert.Equal(2, await service.RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken));
+                Assert.Empty(items);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(parked)) Directory.Move(parked, _recoveryDirectory);
+        }
+    }
+
+    [Fact]
+    public void ColdAbsentPlaylistJournalReloadsRestoredOwnerGuardBeforeAdmission()
+    {
+        var owner = Guid.NewGuid();
+        var incumbent = Guid.NewGuid();
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attempt = original.Begin(owner, new HashSet<Guid> { incumbent });
+        Assert.True(original.Complete(owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
+        var guard = Assert.Single(Directory.GetFiles(_recoveryDirectory, "*.guard"));
+        var contents = File.ReadAllText(guard);
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        PlaylistCreationJournal cold;
+        try
+        {
+            cold = new PlaylistCreationJournal(_recoveryDirectory);
+        }
+        finally
+        {
+            Directory.Move(parked, _recoveryDirectory);
+        }
+
+        var foreign = Guid.NewGuid();
+        cold.Begin(owner, new HashSet<Guid> { incumbent, foreign });
+        Assert.True(cold.AllowsLegacyDeletion(owner, incumbent));
+        Assert.False(cold.AllowsLegacyDeletion(owner, foreign));
+        Assert.Equal(contents, File.ReadAllText(guard));
+    }
+
+    [Fact]
+    public void ColdAbsentPlaylistJournalPreservesMalformedReturnedEnvelope()
+    {
+        var owner = Guid.NewGuid();
+        var cold = new PlaylistCreationJournal(_recoveryDirectory);
+        Directory.CreateDirectory(_recoveryDirectory);
+        var path = Path.Join(_recoveryDirectory, owner.ToString("N") + ".json");
+        File.WriteAllText(path, "{");
+        Assert.Throws<IOException>(() => cold.Begin(owner, new HashSet<Guid>()));
+        Assert.Equal("{", File.ReadAllText(path));
+    }
+
+    [Theory]
+    [InlineData("sync", true)]
+    [InlineData("disabled", true)]
+    [InlineData("remove-all", true)]
+    [InlineData("rollback", true)]
+    [InlineData("sync", false)]
+    [InlineData("disabled", false)]
+    [InlineData("remove-all", false)]
+    [InlineData("rollback", false)]
+    public async Task OrdinaryLifecycleCleanupPreservesMixedPlaylistLocations(string phase, bool nativeResolvable)
+    {
+        var owner = new User("viewer", "test", "test");
+        var root = Path.Join(_recoveryDirectory, "native");
+        var folder = nativeResolvable ? Path.Join(root, "owned") : Path.Join(root, "nested", "owned");
+        Directory.CreateDirectory(folder);
+        var sentinel = Path.Join(folder, "foreign-media.mkv");
+        await File.WriteAllTextAsync(sentinel, "original media sentinel", TestContext.Current.CancellationToken);
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username), Path = phase == "rollback" ? string.Empty : folder };
+        incumbent.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.Id.ToString("N");
+        var inventory = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
+        ArrangeOwnedInventory(owner, inventory);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner.Id)).Returns(new Folder { Path = root });
+        MediaBrowser.Controller.Playlists.Playlist? replacement = null;
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Path = phase == "rollback" ? folder : string.Empty };
+            inventory.Add(replacement.Id, replacement);
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        if (phase == "disabled") owner.SetPermission(Jellyfin.Database.Implementations.Enums.PermissionKind.IsDisabled, true);
+        if (phase == "rollback") _libraryManagerMock.Setup(manager => manager.UpdateItemAsync(It.IsAny<BaseItem>(), It.IsAny<BaseItem>(), It.IsAny<ItemUpdateType>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("marker unavailable"));
+        var service = CreateSut();
+        await AssertMixedLocationLifecycleAsync(service, owner, phase, nativeResolvable);
+
+        var target = phase == "rollback" ? Assert.IsType<MediaBrowser.Controller.Playlists.Playlist>(replacement) : incumbent;
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(target, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(target, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), nativeResolvable ? Times.Never : Times.Once);
+        Assert.Equal(nativeResolvable, inventory.ContainsKey(target.Id));
+        Assert.Equal("original media sentinel", await File.ReadAllTextAsync(sentinel, TestContext.Current.CancellationToken));
+        if (phase == "rollback") Assert.True(inventory.ContainsKey(incumbent.Id));
+    }
+
+    private static async Task AssertMixedLocationLifecycleAsync(RecommendationPlaylistService service, User owner, string phase, bool nativeResolvable)
+    {
+        if (phase == "remove-all")
+        {
+            Assert.Equal(nativeResolvable ? 0 : 1, await service.RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken));
+        }
+        else
+        {
+            var sync = await service.UpdatePlaylistsForAllUsersAsync(phase == "disabled" ? [] : [CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken);
+            Assert.Equal(phase == "rollback" ? 1 : 0, sync.PlaylistsFailed);
+            if (phase != "rollback") Assert.Equal(nativeResolvable ? 0 : 1, sync.OldPlaylistsRemoved);
+        }
+    }
+
+    [Fact]
     public void MaximumPlaylistOwnerSnapshotFitsTheEnvelopeAndInvalidAttemptTransitionsCannotReplaceItsProvenance()
     {
         var journal = new PlaylistCreationJournal(_recoveryDirectory);
@@ -1878,11 +2149,164 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Throws<IOException>(() => journal.Begin(owner, new HashSet<Guid>()));
         Assert.Throws<IOException>(() => journal.RecordReturned(owner, attempt.Id, ids.First()));
         Assert.Throws<IOException>(() => journal.RecordMarked(owner, Guid.NewGuid()));
-        Assert.False(journal.Complete(owner, Guid.NewGuid()));
+        Assert.False(journal.Complete(owner, Guid.NewGuid(), cancellationToken: TestContext.Current.CancellationToken));
         Assert.Equal(attempt, journal.Get(owner));
         Assert.Throws<IOException>(() => journal.Begin(Guid.NewGuid(), ids.Append(Guid.NewGuid()).ToHashSet()));
-        Assert.True(journal.Complete(owner, attempt.Id));
-        Assert.False(journal.Complete(owner, attempt.Id));
+        Assert.True(journal.Complete(owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.False(journal.Complete(owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("owner", false)]
+    [InlineData("marker", false)]
+    [InlineData("owner", true)]
+    [InlineData("marker", true)]
+    public void DatabaseOnlyDeletionRejectsEligibilityChangesBeforeDirectAndFallbackCalls(string change, bool fallback)
+    {
+        var owner = Guid.NewGuid();
+        Directory.CreateDirectory(_recoveryDirectory);
+        var path = Path.Join(_recoveryDirectory, "foreign.mkv");
+        File.WriteAllText(path, "retained media");
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner, Path = path };
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        _libraryManagerMock.Setup(manager => manager.GetItemById(playlist.Id)).Returns(playlist);
+        void ChangeEligibility()
+        {
+            if (change == "owner") playlist.OwnerUserId = Guid.NewGuid();
+            else playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = Guid.NewGuid().ToString("N");
+        }
+
+        var checks = 0;
+        Func<bool> canDelete = () =>
+        {
+            if (!fallback && ++checks == 2) ChangeEligibility();
+            return true;
+        };
+        if (fallback)
+        {
+            _libraryManagerMock.Setup(manager => manager.DeleteItem(playlist, It.IsAny<DeleteOptions>())).Callback(() =>
+            {
+                ChangeEligibility();
+                throw new IOException("first DB delete failed after an ownership change");
+            });
+        }
+
+        var method = typeof(RecommendationPlaylistService).GetMethod("TryRemovePlaylistCore", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        Assert.False(Assert.IsType<bool>(method.Invoke(CreateSut(), [playlist, owner, canDelete, true])));
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.IsAny<DeleteOptions>()), fallback ? Times.Once : Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+        Assert.Equal("retained media", File.ReadAllText(path));
+    }
+
+    [Theory]
+    [InlineData("native-child", true)]
+    [InlineData("tagged-external", true)]
+    [InlineData("xml-external", true)]
+    [InlineData("nested-media-only", false)]
+    [InlineData("native-root-changed", true)]
+    public async Task NormalRemovalMatchesPinnedNativeDirectoryResolverWithoutMutatingUnprovedFiles(string location, bool retained)
+    {
+        var owner = new User("viewer", "test", "test");
+        var root = Path.Join(_recoveryDirectory, "native");
+        var path = location switch
+        {
+            "tagged-external" => Path.Join(_recoveryDirectory, "external", "manual [PLAYLIST]"),
+            "xml-external" => Path.Join(_recoveryDirectory, "external", "manual"),
+            "nested-media-only" => Path.Join(root, "nested", "manual"),
+            _ => Path.Join(root, "manual")
+        };
+        Directory.CreateDirectory(path);
+        await File.WriteAllTextAsync(Path.Join(path, "foreign.mkv"), "retained media", TestContext.Current.CancellationToken);
+        if (location == "xml-external") await File.WriteAllTextAsync(Path.Join(path, "backup-playlist.XML"), "retained definition", TestContext.Current.CancellationToken);
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Path = path, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.Id.ToString("N");
+        var items = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [playlist.Id] = playlist };
+        ArrangeOwnedInventory(owner, items);
+        var rootReads = 0;
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner.Id)).Returns(() => new Folder
+        {
+            Path = location == "native-root-changed" && ++rootReads > 1 ? Path.Join(_recoveryDirectory, "new-native") : root
+        });
+        var sync = await CreateSut().UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 0)], TestContext.Current.CancellationToken);
+        Assert.Equal(retained ? 0 : 1, sync.OldPlaylistsRemoved);
+        Assert.Equal(retained, items.ContainsKey(playlist.Id));
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), retained ? Times.Never : Times.Once);
+        Assert.Equal("retained media", await File.ReadAllTextAsync(Path.Join(path, "foreign.mkv"), TestContext.Current.CancellationToken));
+        if (location == "xml-external") Assert.Equal("retained definition", await File.ReadAllTextAsync(Path.Join(path, "backup-playlist.XML"), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task LegacyNameOnlyDatabaseCleanupAllowsAnUnprovedManagedMarkerWhenTheJournalAllowsIt()
+    {
+        var owner = new User("legacy", "test", "test");
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = Guid.NewGuid().ToString("N");
+        var items = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [playlist.Id] = playlist };
+        ArrangeOwnedInventory(owner, items);
+        Assert.True(new PlaylistCreationJournal(_recoveryDirectory).AllowsLegacyDeletion(owner.Id, playlist.Id));
+        var sync = await CreateSut().UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 0)], TestContext.Current.CancellationToken);
+        Assert.Equal(1, sync.OldPlaylistsRemoved);
+        Assert.Empty(items);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(null, ".m3u", true)]
+    [InlineData(CollectionType.music, ".M3U", true)]
+    [InlineData(CollectionType.movies, ".m3u", false)]
+    [InlineData(null, ".mkv", false)]
+    public async Task FilePlaylistRetentionUsesPinnedSupportedExtensionsAndCollectionTypes(CollectionType? collectionType, string extension, bool retained)
+    {
+        var owner = new User("viewer", "test", "test");
+        Directory.CreateDirectory(_recoveryDirectory);
+        var path = Path.Join(_recoveryDirectory, "manual" + extension);
+        await File.WriteAllTextAsync(path, "retained file", TestContext.Current.CancellationToken);
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Path = path, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.Id.ToString("N");
+        var items = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [playlist.Id] = playlist };
+        ArrangeOwnedInventory(owner, items);
+        _libraryManagerMock.Setup(manager => manager.GetCollectionFolders(playlist)).Returns([new CollectionFolder { CollectionType = collectionType }]);
+        var sync = await CreateSut().UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 0)], TestContext.Current.CancellationToken);
+        Assert.Equal(retained ? 0 : 1, sync.OldPlaylistsRemoved);
+        Assert.Equal(retained, items.ContainsKey(playlist.Id));
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), retained ? Times.Never : Times.Once);
+        Assert.Equal("retained file", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("current", 1)]
+    [InlineData("owner", 0)]
+    [InlineData("marker", 0)]
+    [InlineData("type", 0)]
+    public async Task InactiveOwnerSweepResolvesTheCurrentNativePlaylistUnderItsOwnerLease(string change, int expectedRemoved)
+    {
+        var owner = Guid.NewGuid();
+        var root = Path.Join(_recoveryDirectory, "native");
+        var path = Path.Join(root, "owned");
+        Directory.CreateDirectory(path);
+        var snapshot = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner, Path = "stale detached path" };
+        snapshot.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
+        var playlist = new MediaBrowser.Controller.Playlists.Playlist { Id = snapshot.Id, OwnerUserId = change == "owner" ? Guid.NewGuid() : owner, Path = path };
+        playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = change == "marker" ? Guid.NewGuid().ToString("N") : owner.ToString("N");
+        BaseItem current = change == "type" ? new Folder { Id = snapshot.Id, Path = path } : playlist;
+        _userManagerMock.Setup(manager => manager.GetUsers()).Returns(Array.Empty<User>());
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([snapshot]);
+        _libraryManagerMock.Setup(manager => manager.GetItemById(snapshot.Id)).Returns(() => current);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner)).Returns(new Folder { Path = root });
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(It.Is<BaseItem>(item => ReferenceEquals(item, playlist)), It.IsAny<DeleteOptions>())).Callback<BaseItem, DeleteOptions>((item, options) =>
+        {
+            Assert.Same(playlist, item);
+            Assert.True(options.DeleteFileLocation);
+            Directory.Delete(path);
+            current = null!;
+        });
+        var sync = await CreateSut().UpdatePlaylistsForAllUsersAsync([], TestContext.Current.CancellationToken);
+        Assert.Equal(expectedRemoved, sync.OldPlaylistsRemoved);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.Is<BaseItem>(item => ReferenceEquals(item, playlist)), It.Is<DeleteOptions>(options => options.DeleteFileLocation)), expectedRemoved == 1 ? Times.Once : Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.Is<BaseItem>(item => ReferenceEquals(item, snapshot)), It.IsAny<DeleteOptions>()), Times.Never);
+        Assert.Equal(expectedRemoved == 0, Directory.Exists(path));
     }
 
     [Fact]
@@ -2020,7 +2444,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-            Assert.Throws<IOException>(() => journal.Complete(attempt.Owner, attempt.Id));
+            Assert.Throws<IOException>(() => journal.Complete(attempt.Owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
             Assert.Throws<IOException>(() => journal.RecordMarked(attempt.Owner, attempt.Id));
             Assert.False(journal.Get(attempt.Owner)!.Marked);
         }
@@ -2031,7 +2455,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         }
 
         Assert.True(journal.Get(attempt.Owner)!.Marked);
-        Assert.True(journal.Complete(attempt.Owner, attempt.Id));
+        Assert.True(journal.Complete(attempt.Owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
         Assert.Empty(journal.Pending());
     }
 
@@ -2271,6 +2695,293 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task DetachedMarkedInventoryCannotRecreateAnotherOwnersCompletedRecoveryGate()
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        var items = new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeIndependentOwners([ownerA, ownerB], items);
+        var failCompletion = true;
+        var replaySnapshot = false;
+        PlaylistCreationJournal.Attempt[]? detached = null;
+        var service = CreateSut(delete: path =>
+        {
+            if (failCompletion) throw new IOException("completion temporarily unavailable");
+            File.Delete(path);
+        }, read: inventory => Volatile.Read(ref replaySnapshot) ? detached! : inventory);
+        var inputB = CreateResult(ownerB.Id, ownerB.Username, 1);
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        var journal = Assert.IsType<PlaylistCreationJournal>(typeof(RecommendationPlaylistService).GetField("_creationJournal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(service));
+        detached = journal.Pending();
+        var stale = Assert.Single(detached, attempt => attempt.Owner == ownerB.Id);
+        Assert.True(stale.Marked);
+        failCompletion = false;
+        Assert.True(await service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken));
+        Assert.Null(journal.Get(ownerB.Id));
+        var parked = _recoveryDirectory + "-parked";
+        Directory.Move(_recoveryDirectory, parked);
+        var replayCalls = 0;
+        var restoredService = CreateSut(read: inventory =>
+        {
+            if (!replaySnapshot) return inventory;
+            replayCalls++;
+            Assert.Empty(inventory);
+            Assert.Equal(stale.Id, Assert.Single(detached).Id);
+            return detached;
+        });
+        try
+        {
+            typeof(RecommendationPlaylistService).GetMethod("EnsureCreationRecovery", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(restoredService, null);
+            Directory.Move(parked, _recoveryDirectory);
+            replaySnapshot = true;
+            Assert.Equal(1, (await restoredService.UpdatePlaylistsForAllUsersAsync([CreateResult(ownerA.Id, ownerA.Username, 1)], TestContext.Current.CancellationToken)).PlaylistsCreated);
+            Assert.Equal(1, replayCalls);
+            Assert.False(await restoredService.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken));
+            replaySnapshot = false;
+            var next = await restoredService.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken);
+            Assert.Equal(1, next.PlaylistsCreated);
+            Assert.Equal(0, next.PlaylistsFailed);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerA.Id)), Times.Once);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerB.Id)), Times.Exactly(2));
+            Assert.False(await restoredService.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken));
+            Assert.Empty(new PlaylistCreationJournal(_recoveryDirectory).Pending());
+        }
+        finally
+        {
+            if (Directory.Exists(parked)) Directory.Move(parked, _recoveryDirectory);
+        }
+    }
+
+    private void ArrangeIndependentOwners(User[] owners, System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> items)
+    {
+        _userManagerMock.Setup(manager => manager.GetUsers()).Returns(owners);
+        foreach (var owner in owners) _userManagerMock.Setup(manager => manager.GetUserById(owner.Id)).Returns(owner);
+        _libraryManagerMock.Setup(manager => manager.GetItemById(It.IsAny<Guid>())).Returns((Guid id) => items.GetValueOrDefault(id));
+        _libraryManagerMock.Setup(manager => manager.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) =>
+            items.Values.Where(item => query.User is null || item.OwnerUserId == query.User.Id).Cast<BaseItem>().ToArray());
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>())).Callback<BaseItem, DeleteOptions>((item, options) => items.TryRemove(item.Id, out _));
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            var playlist = new MediaBrowser.Controller.Playlists.Playlist
+            {
+                Id = Guid.NewGuid(), OwnerUserId = request.UserId, Name = request.Name,
+                LinkedChildren = request.ItemIdList.Select(id => LinkedChild.Create(new Movie { Id = id })).ToArray()
+            };
+            items[playlist.Id] = playlist;
+            return Task.FromResult(new PlaylistCreationResult(playlist.Id.ToString()));
+        });
+    }
+
+    [Fact]
+    public async Task CreationCompletionSerializesImportsWithoutCrossOwnerLeaseDeadlock()
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        var items = new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeIndependentOwners([ownerA, ownerB], items);
+        var failCompletion = true;
+        var pauseCompletion = false;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var service = CreateSut(delete: path =>
+        {
+            if (failCompletion) throw new IOException("completion temporarily unavailable");
+            if (pauseCompletion && Path.GetFileName(path) == ownerB.Id.ToString("N") + ".json")
+            {
+                entered.TrySetResult();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            }
+
+            File.Delete(path);
+        });
+        var inputB = CreateResult(ownerB.Id, ownerB.Username, 1);
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        failCompletion = false;
+        pauseCompletion = true;
+        var recovery = Task.Run(() => service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        Task<PlaylistSyncResult>? syncA = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            var gate = Assert.IsType<System.Threading.Lock>(typeof(RecommendationPlaylistService).GetField("_recoveryInitializationGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(service), exactMatch: false);
+            var acquired = gate.TryEnter();
+            if (acquired) gate.Exit();
+            Assert.False(acquired);
+            var contended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            service.RecoveryGateContended = () => contended.TrySetResult();
+            syncA = Task.Run(async () =>
+            {
+                return await service.UpdatePlaylistsForAllUsersAsync([CreateResult(ownerA.Id, ownerA.Username, 1)], TestContext.Current.CancellationToken);
+            }, TestContext.Current.CancellationToken);
+            await contended.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.False(syncA.IsCompleted);
+            release.Set();
+            Assert.True(await recovery.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.Equal(1, (await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).PlaylistsCreated);
+            pauseCompletion = false;
+            Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)).PlaylistsCreated);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerA.Id)), Times.Once);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerB.Id)), Times.Exactly(2));
+            Assert.False(await service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            release.Set();
+            await recovery.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (syncA is not null) await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData("sync")]
+    [InlineData("recovery")]
+    [InlineData("remove-all")]
+    public async Task PublicRecoveryGateWaitCancelsBeforeAnotherOwnersDurableCompletionIsReleased(string operation)
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        var items = new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeIndependentOwners([ownerA, ownerB], items);
+        var journal = new PlaylistCreationJournal(_recoveryDirectory);
+        var attemptA = journal.Begin(ownerA.Id, new HashSet<Guid>());
+        journal.Begin(ownerB.Id, new HashSet<Guid>());
+        var pathA = Path.Join(_recoveryDirectory, ownerA.Id.ToString("N") + ".json");
+        var original = await File.ReadAllTextAsync(pathA, TestContext.Current.CancellationToken);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var contended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var service = CreateSut(delete: path =>
+        {
+            if (Path.GetFileName(path) == ownerB.Id.ToString("N") + ".json")
+            {
+                entered.TrySetResult();
+                Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            }
+
+            File.Delete(path);
+        });
+        var completingB = Task.Run(() => service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            service.RecoveryGateContended = () => contended.TrySetResult();
+            Task waitingA = operation switch
+            {
+                "sync" => service.UpdatePlaylistsForAllUsersAsync([CreateResult(ownerA.Id, ownerA.Username, 1)], cancellation.Token),
+                "recovery" => service.ResolveDeferredCreationAsync(ownerA.Id, cancellation.Token),
+                _ => service.RemoveAllRecommendationPlaylistsAsync(cancellation.Token)
+            };
+            await contended.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitingA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.False(completingB.IsCompleted);
+            Assert.Equal(original, await File.ReadAllTextAsync(pathA, TestContext.Current.CancellationToken));
+            Assert.False(File.Exists(Path.Join(_recoveryDirectory, ownerA.Id.ToString("N") + ".guard")));
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Never);
+            _libraryManagerMock.Verify(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>()), Times.Never);
+            release.Set();
+            Assert.True(await completingB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.Equal(attemptA.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(ownerA.Id)!.Id);
+            Assert.True(await service.ResolveDeferredCreationAsync(ownerA.Id, TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            release.Set();
+            await completingB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("cancel")]
+    [InlineData("first-write-fails")]
+    public async Task APublicSyncWaitsForAnotherOwnersFirstWriteWithoutImportingItsReservation(string outcome)
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        var items = new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>();
+        ArrangeIndependentOwners([ownerA, ownerB], items);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var writes = 0;
+        var service = CreateSut(write: (path, text) => WriteGatedFirstCreation(path, text, ownerA.Id, outcome, writing, release, ref writes));
+        service.RecoveryGateContended = () => waiting.TrySetResult();
+        var inputA = CreateResult(ownerA.Id, ownerA.Username, 1);
+        var inputB = CreateResult(ownerB.Id, ownerB.Username, 1);
+        var syncA = Task.Run(() => service.UpdatePlaylistsForAllUsersAsync([inputA], TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        Task<PlaylistSyncResult>? syncB = null;
+        try
+        {
+            await writing.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            syncB = service.UpdatePlaylistsForAllUsersAsync([inputB], cancellation.Token);
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.False(syncA.IsCompleted);
+            Assert.False(syncB.IsCompleted);
+            Assert.False(File.Exists(Path.Join(_recoveryDirectory, ownerB.Id.ToString("N") + ".json")));
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Never);
+            if (outcome == "cancel")
+            {
+                await cancellation.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => syncB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                Assert.False(syncA.IsCompleted);
+                _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>()), Times.Never);
+            }
+
+            release.Set();
+            var resultA = await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.Equal(outcome == "first-write-fails" ? 1 : 0, resultA.PlaylistsFailed);
+            Assert.Equal(outcome == "first-write-fails" ? 0 : 1, resultA.PlaylistsCreated);
+            var resultB = outcome == "cancel"
+                ? await service.UpdatePlaylistsForAllUsersAsync([inputB], TestContext.Current.CancellationToken)
+                : await syncB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.Equal(1, resultB.PlaylistsCreated);
+            Assert.Equal(0, resultB.PlaylistsFailed);
+            if (outcome == "first-write-fails")
+            {
+                Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([inputA], TestContext.Current.CancellationToken)).PlaylistsCreated);
+            }
+
+            Assert.Equal(2, items.Count);
+            var restored = new PlaylistCreationJournal(_recoveryDirectory);
+            Assert.Empty(restored.Pending());
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var live = Assert.IsType<PlaylistCreationJournal>(typeof(RecommendationPlaylistService).GetField("_creationJournal", flags)!.GetValue(service));
+            var bytes = typeof(PlaylistCreationJournal).GetField("_bytes", flags)!;
+            Assert.Equal(bytes.GetValue(restored), bytes.GetValue(live));
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerA.Id)), Times.Once);
+            _playlistManagerMock.Verify(manager => manager.CreatePlaylist(It.Is<PlaylistCreationRequest>(request => request.UserId == ownerB.Id)), Times.Once);
+        }
+        finally
+        {
+            release.Set();
+            await syncA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            if (syncB is not null && outcome != "cancel") await syncB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    private void WriteGatedFirstCreation(string path, string text, Guid owner, string outcome, TaskCompletionSource writing, ManualResetEventSlim release, ref int writes)
+    {
+        if (Path.GetFileName(path) == owner.ToString("N") + ".json" && Interlocked.Increment(ref writes) == 1)
+        {
+            if (outcome == "first-write-fails") Directory.CreateDirectory(_recoveryDirectory);
+            else Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+            writing.TrySetResult();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            if (outcome == "first-write-fails")
+            {
+                throw new IOException("first durable write failed after creating its directory");
+            }
+
+            return;
+        }
+
+        Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text);
+    }
+
+    [Fact]
     public async Task FailedDurableCreationAdmissionNeverCallsTheHostOrRemovesTheIncumbent()
     {
         var owner = new Jellyfin.Database.Implementations.Entities.User("viewer", "test", "test");
@@ -2285,6 +2996,82 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task CancelledOwnerCompletionCannotMutateAfterAnotherOwnerReleasesTheRecoveryGate()
+    {
+        var ownerA = new User("owner A", "test", "test");
+        var ownerB = new User("owner B", "test", "test");
+        ArrangeIndependentOwners([ownerA, ownerB], new System.Collections.Concurrent.ConcurrentDictionary<Guid, MediaBrowser.Controller.Playlists.Playlist>());
+        var original = new PlaylistCreationJournal(_recoveryDirectory);
+        var attemptA = original.Begin(ownerA.Id, new HashSet<Guid>());
+        original.Begin(ownerB.Id, new HashSet<Guid>());
+        var pathA = Path.Join(_recoveryDirectory, ownerA.Id.ToString("N") + ".json");
+        var contentsA = await File.ReadAllTextAsync(pathA, TestContext.Current.CancellationToken);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var releaseA = new ManualResetEventSlim();
+        using var releaseB = new ManualResetEventSlim();
+        var inspectedA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var contendedA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = CreateSut(libraryServices: new PlaylistLibraryServices(null, null)
+        {
+            OwnedPlaylists = owner =>
+            {
+                if (owner == ownerA.Id)
+                {
+                    inspectedA.TrySetResult();
+                    Assert.True(releaseA.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                }
+
+                return [];
+            }
+        }, delete: path =>
+        {
+            if (Path.GetFileName(path) == ownerB.Id.ToString("N") + ".json")
+            {
+                heldB.TrySetResult();
+                Assert.True(releaseB.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            }
+
+            File.Delete(path);
+        });
+        var recoveryA = Task.Run(() => service.ResolveDeferredCreationAsync(ownerA.Id, cancellation.Token), TestContext.Current.CancellationToken);
+        Task<bool>? recoveryB = null;
+        try
+        {
+            await inspectedA.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            recoveryB = Task.Run(() => service.ResolveDeferredCreationAsync(ownerB.Id, TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+            await heldB.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            service.RecoveryGateContended = () => contendedA.TrySetResult();
+            releaseA.Set();
+            await contendedA.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recoveryA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.False(recoveryB.IsCompleted);
+            releaseB.Set();
+            Assert.True(await recoveryB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.Equal(contentsA, await File.ReadAllTextAsync(pathA, TestContext.Current.CancellationToken));
+            Assert.False(File.Exists(Path.Join(_recoveryDirectory, ownerA.Id.ToString("N") + ".guard")));
+            var gates = Assert.IsType<System.Collections.Concurrent.ConcurrentDictionary<Guid, HashSet<Guid>>>(typeof(RecommendationPlaylistService).GetField("_uncertainCreations", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(service));
+            Assert.True(gates.ContainsKey(ownerA.Id));
+            Assert.False(gates.ContainsKey(ownerB.Id));
+            Assert.Equal(attemptA.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(ownerA.Id)!.Id);
+            Assert.True(await service.ResolveDeferredCreationAsync(ownerA.Id, TestContext.Current.CancellationToken));
+            Assert.Empty(gates);
+        }
+        finally
+        {
+            releaseA.Set();
+            releaseB.Set();
+            try { await recoveryA.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken); }
+            catch (OperationCanceledException exception) when (cancellation.IsCancellationRequested && exception.CancellationToken == cancellation.Token)
+            {
+                Assert.True(recoveryA.IsCanceled);
+            }
+            if (recoveryB is not null) await recoveryB.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
     public void PreCreateInventoryLeavesRoomForOneReplacementAndCompletionPersistsTheLegacyDeletionGuard()
     {
         var directory = Path.Join(_recoveryDirectory, "inventory-headroom");
@@ -2296,7 +3083,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(4096, baseline.Append(returned).Count());
         journal.RecordReturned(owner, attempt.Id, returned);
         journal.RecordMarked(owner, attempt.Id);
-        Assert.True(journal.Complete(owner, attempt.Id));
+        Assert.True(journal.Complete(owner, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
         var restored = new PlaylistCreationJournal(directory);
         Assert.Empty(restored.Pending());
         Assert.False(restored.AllowsLegacyDeletion(owner, Guid.NewGuid()));
@@ -2334,7 +3121,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         if (managed) reused.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.Id.ToString("N");
         var journal = new PlaylistCreationJournal(_recoveryDirectory);
         var attempt = journal.Begin(owner.Id, new HashSet<Guid> { reused.Id });
-        Assert.True(journal.Complete(owner.Id, attempt.Id));
+        Assert.True(journal.Complete(owner.Id, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
         Assert.True(journal.AllowsLegacyDeletion(owner.Id, reused.Id));
         ArrangeOwnedInventory(owner, new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [reused.Id] = reused });
         var service = CreateSut();
@@ -2400,7 +3187,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(attempt.ReservedBytes, returned.ReservedBytes);
         Assert.Equal(attempt.ReservedBytes, marked.ReservedBytes);
         Assert.Throws<IOException>(() => journal.Begin(Guid.NewGuid(), new HashSet<Guid>()));
-        Assert.True(journal.Complete(owner.Id, attempt.Id));
+        Assert.True(journal.Complete(owner.Id, attempt.Id, cancellationToken: TestContext.Current.CancellationToken));
         Assert.NotNull(journal.Begin(Guid.NewGuid(), new HashSet<Guid>()));
     }
 
@@ -3700,6 +4487,142 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(retryReplacement.Id, Assert.Single(store.Values).Id);
     }
 
+    [Theory]
+    [InlineData("artifacts", true)]
+    [InlineData("mixed", false)]
+    [InlineData("changed", false)]
+    [InlineData("changed-before-return", false)]
+    public async Task FailedMarkerRollbackUsesVerifiedReceiptWithoutDeletingMixedOrChangedLocations(string location, bool deleteFiles)
+    {
+        var owner = new User("viewer", "test", "test");
+        var root = Path.Join(_recoveryDirectory, "native-playlists");
+        var path = Path.Join(root, "replacement");
+        Directory.CreateDirectory(path);
+        await File.WriteAllTextAsync(Path.Join(path, "playlist.xml"), "playlist artifact", TestContext.Current.CancellationToken);
+        if (location == "mixed") await File.WriteAllTextAsync(Path.Join(path, "movie.mkv"), "retained media", TestContext.Current.CancellationToken);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner.Id)).Returns(new Folder { Path = root });
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Path = path };
+        var items = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
+        ArrangeOwnedInventory(owner, items);
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>())).Callback<BaseItem, DeleteOptions>((item, options) =>
+        {
+            if (options.DeleteFileLocation) Directory.Delete(item.Path, recursive: true);
+            items.Remove(item.Id);
+        });
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            replacement.LinkedChildren = request.ItemIdList.Select(id => LinkedChild.Create(new Movie { Id = id })).ToArray();
+            items[replacement.Id] = replacement;
+            SignalHostedRegistration(replacement, request);
+            if (location == "changed-before-return")
+            {
+                replacement.Path = Path.Join(root, "changed");
+                Directory.CreateDirectory(replacement.Path);
+                File.WriteAllText(Path.Join(replacement.Path, "playlist.xml"), "unrelated artifact");
+            }
+
+            return Task.FromResult(new PlaylistCreationResult(replacement.Id.ToString()));
+        });
+        _libraryManagerMock.Setup(manager => manager.UpdateItemAsync(replacement, It.IsAny<BaseItem>(), It.IsAny<ItemUpdateType>(), It.IsAny<CancellationToken>())).Returns(() =>
+        {
+            if (location == "changed")
+            {
+                replacement.Path = Path.Join(root, "changed");
+                Directory.CreateDirectory(replacement.Path);
+                File.WriteAllText(Path.Join(replacement.Path, "playlist.xml"), "unrelated artifact");
+            }
+
+            return Task.FromException(new IOException("marker persistence failed"));
+        });
+        var service = CreateSut();
+        var result = await service.UpdatePlaylistsForAllUsersAsync([CreateResult(owner.Id, owner.Username, 1)], TestContext.Current.CancellationToken);
+        Assert.Equal(1, result.PlaylistsFailed);
+        Assert.True(items.ContainsKey(incumbent.Id));
+        Assert.Equal(!deleteFiles, items.ContainsKey(replacement.Id));
+        Assert.Equal(deleteFiles ? 1 : 2, items.Count);
+        Assert.Empty(replacement.ProviderIds);
+        if (deleteFiles)
+        {
+            _libraryManagerMock.Verify(manager => manager.DeleteItem(replacement, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Once);
+        }
+        else
+        {
+            _libraryManagerMock.Verify(manager => manager.DeleteItem(replacement, It.IsAny<DeleteOptions>()), Times.Never);
+            var receipts = Assert.IsType<System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid>>(typeof(RecommendationPlaylistService).GetField("_unmarkedReplacements", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(service));
+            Assert.Equal(owner.Id, receipts[replacement.Id]);
+            Assert.Equal(replacement.Id, new PlaylistCreationJournal(_recoveryDirectory).Get(owner.Id)!.ReturnedId);
+        }
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(incumbent, It.IsAny<DeleteOptions>()), Times.Never);
+        Assert.Equal(!deleteFiles, File.Exists(Path.Join(path, "playlist.xml")));
+        if (location == "mixed") Assert.True(File.Exists(Path.Join(path, "movie.mkv")));
+        if (location is "changed" or "changed-before-return") Assert.True(File.Exists(Path.Join(replacement.Path, "playlist.xml")));
+    }
+
+    [Fact]
+    public async Task UnmarkedRollbackKeepsItsReceiptAfterDatabaseFallbackUntilTheCapturedNativeDefinitionIsGone()
+    {
+        var owner = new User("viewer", "test", "test");
+        var root = Path.Join(_recoveryDirectory, "native");
+        var path = Path.Join(root, "replacement");
+        Directory.CreateDirectory(path);
+        await File.WriteAllTextAsync(Path.Join(path, "playlist.xml"), "original definition", TestContext.Current.CancellationToken);
+        _playlistManagerMock.Setup(manager => manager.GetPlaylistsFolder(owner.Id)).Returns(new Folder { Path = root });
+        var incumbent = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Name = RecommendationPlaylistService.BuildPlaylistName(owner.Username) };
+        var replacement = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id, Path = path };
+        var retry = new MediaBrowser.Controller.Playlists.Playlist { Id = Guid.NewGuid(), OwnerUserId = owner.Id };
+        var items = new Dictionary<Guid, MediaBrowser.Controller.Playlists.Playlist> { [incumbent.Id] = incumbent };
+        ArrangeOwnedInventory(owner, items);
+        var creates = 0;
+        _playlistManagerMock.Setup(manager => manager.CreatePlaylist(It.IsAny<PlaylistCreationRequest>())).Returns((PlaylistCreationRequest request) =>
+        {
+            var item = ++creates == 1 ? replacement : retry;
+            item.LinkedChildren = request.ItemIdList.Select(id => LinkedChild.Create(new Movie { Id = id })).ToArray();
+            items[item.Id] = item;
+            return Task.FromResult(new PlaylistCreationResult(item.Id.ToString()));
+        });
+        _libraryManagerMock.Setup(manager => manager.UpdateItemAsync(replacement, It.IsAny<BaseItem>(), It.IsAny<ItemUpdateType>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("mark failed"));
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>())).Callback<BaseItem, DeleteOptions>((item, options) =>
+        {
+            if (item.Id == replacement.Id && options.DeleteFileLocation)
+            {
+                File.WriteAllText(Path.Join(path, "foreign.mkv"), "retained media");
+                throw new IOException("native delete failed before DB fallback");
+            }
+
+            items.Remove(item.Id);
+        });
+        var service = CreateSut();
+        var input = CreateResult(owner.Id, owner.Username, 1);
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([input], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        Assert.False(items.ContainsKey(replacement.Id));
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var receipts = Assert.IsType<System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid>>(typeof(RecommendationPlaylistService).GetField("_unmarkedReplacements", flags)!.GetValue(service));
+        var proofs = Assert.IsType<System.Collections.IDictionary>(typeof(RecommendationPlaylistService).GetField("_creationProofs", flags)!.GetValue(service), exactMatch: false);
+        Assert.Equal(owner.Id, receipts[replacement.Id]);
+        Assert.True(proofs.Contains(replacement.Id));
+        var original = await File.ReadAllTextAsync(Path.Join(_recoveryDirectory, owner.Id.ToString("N") + ".json"), TestContext.Current.CancellationToken);
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([input], TestContext.Current.CancellationToken)).PlaylistsFailed);
+        Assert.False(await service.ResolveDeferredCreationAsync(owner.Id, TestContext.Current.CancellationToken));
+        Assert.Equal(1, creates);
+        Assert.Equal(owner.Id, receipts[replacement.Id]);
+        Assert.True(proofs.Contains(replacement.Id));
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Join(_recoveryDirectory, owner.Id.ToString("N") + ".json"), TestContext.Current.CancellationToken));
+        Assert.Equal(incumbent.Id, Assert.Single(items).Key);
+        Assert.Equal("retained media", await File.ReadAllTextAsync(Path.Join(path, "foreign.mkv"), TestContext.Current.CancellationToken));
+        File.Delete(Path.Join(path, "foreign.mkv"));
+        File.Delete(Path.Join(path, "playlist.xml"));
+        Directory.Delete(path);
+        Assert.Equal(1, (await service.UpdatePlaylistsForAllUsersAsync([input], TestContext.Current.CancellationToken)).PlaylistsCreated);
+        Assert.Equal(2, creates);
+        Assert.False(receipts.ContainsKey(replacement.Id));
+        Assert.False(proofs.Contains(replacement.Id));
+        Assert.Equal(retry.Id, Assert.Single(items).Key);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(replacement, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Once);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(replacement, It.Is<DeleteOptions>(options => !options.DeleteFileLocation)), Times.Once);
+        Assert.Empty(new PlaylistCreationJournal(_recoveryDirectory).Pending());
+    }
+
     [Fact]
     public async Task CancellationDuringMarkingRollsBackOnlyTheReturnedReplacementAndPreservesTheIncumbent()
     {
@@ -4107,7 +5030,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
         Assert.Equal(4, result.Recommendations.Count);
     }
 
-    private RecommendationPlaylistService CreateSut(IUserDataManager? data = null, PlaylistLibraryServices? libraryServices = null, Action<string, string>? write = null, Action<string>? delete = null, long journalBudget = PlaylistCreationJournal.MaximumJournalBytes, bool emulateRegistration = true) =>
+    private RecommendationPlaylistService CreateSut(IUserDataManager? data = null, PlaylistLibraryServices? libraryServices = null, Action<string, string>? write = null, Action<string>? delete = null, long journalBudget = PlaylistCreationJournal.MaximumJournalBytes, bool emulateRegistration = true, Func<PlaylistCreationJournal.Attempt[], PlaylistCreationJournal.Attempt[]>? read = null) =>
         new(
             emulateRegistration ? RegistrationAwarePlaylistManager() : _playlistManagerMock.Object,
             _userManagerMock.Object,
@@ -4120,6 +5043,7 @@ public sealed class RecommendationPlaylistServiceTests : IDisposable
             RecoveryDirectory = _recoveryDirectory,
             WriteCreationState = write ?? ((path, contents) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, contents)),
             DeleteCreationState = delete ?? File.Delete,
+            ReadCreationInventory = read ?? (static inventory => inventory),
             CreationJournalByteBudget = journalBudget
         };
 

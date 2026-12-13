@@ -34,6 +34,11 @@ internal static class ChoiceRankingAdmissionEvaluator
             selected = noNeural;
         }
 
+        if (!EnsembleAdmissionEvaluator.EvaluateDomainSafety(SourceViews(calibration, referenceTime), models, selected, referenceTime))
+        {
+            return AdmissionDecision.Unknown("CalibrationDomainRegression", cal.Length, acceptance.Count) with { Candidate = selected };
+        }
+
         // As in ordinary admission, acceptance can assess/withhold only this fixed
         // calibration candidate. Its support and predictions cannot change selection.
         var users = cal.Select(row => row.UserId).ToHashSet();
@@ -43,19 +48,35 @@ internal static class ChoiceRankingAdmissionEvaluator
             return AdmissionDecision.Unknown("InsufficientIndependentRankingEvidence", cal.Length, test.Length) with { Candidate = selected };
         }
 
-        test = Score(test, models);
-        if (!ValidScores(test))
-        {
-            return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected };
-        }
-
-        var failure = reserve?.Invoke(test.Select(row => row.ObservationId).ToArray());
+        var sourceViews = SourceViews(acceptance, referenceTime);
+        var examined = test.Select(row => row.ObservationId)
+            .Concat(EnsembleAdmissionEvaluator.SelectDomainSafetyObservationIds(sourceViews, referenceTime)).Distinct().ToArray();
+        var failure = reserve?.Invoke(examined);
         if (failure is not null)
         {
             return AdmissionDecision.Unknown(failure, cal.Length, test.Length) with { Candidate = selected };
         }
 
-        return Assess(cal, test, selected, noNeural, models.Incumbent is not null);
+        test = Score(test, models);
+        if (!ValidScores(test))
+        {
+            return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected, ExaminedObservationIds = test.Select(row => row.ObservationId).Distinct().ToArray() };
+        }
+
+        var sourceSafety = EnsembleAdmissionEvaluator.MeasureDomainSafety(sourceViews, models, selected, referenceTime, models.Incumbent is not null);
+        examined = test.Select(row => row.ObservationId).Concat(sourceSafety.ExaminedObservationIds).Distinct().ToArray();
+        if (!sourceSafety.ValidPredictions)
+        {
+            return AdmissionDecision.Unknown("InvalidChoicePrediction", cal.Length, test.Length) with { Candidate = selected, ExaminedObservationIds = examined };
+        }
+
+        var decision = Assess(cal, test, selected, noNeural, models.Incumbent is not null);
+        return decision with
+        {
+            Accepted = decision.Accepted && sourceSafety.Safe,
+            Reason = sourceSafety.Safe ? decision.Reason : "RejectedChoiceDomainRegression",
+            ExaminedObservationIds = examined
+        };
     }
 
     private static AdmissionDecision Assess(ChoiceRow[] calibration, ChoiceRow[] test, AdmissionMixture selected, AdmissionMixture noNeural, bool incumbent)
@@ -101,6 +122,7 @@ internal static class ChoiceRankingAdmissionEvaluator
             .GroupBy(example => (example.UserId, example.ObservationId))
             .Select(group => EnsembleAdmissionEvaluator.SelectObservationView(group, referenceTime))
             .Where(example => example.Label > 0.5
+                && HasCertifiedChoice(example, referenceTime)
                 && example.ComputeEffectiveWeight(referenceTime) >= LearnedScoringStrategy.MinSampleWeight
                 && example.Features is { } features && example.Choice is { } choice && choice.IsValid(example.ObservationId, referenceTime)
                 && choice.HasCompatibleDerivation(features.FeatureDerivationVersion))
@@ -112,6 +134,30 @@ internal static class ChoiceRankingAdmissionEvaluator
                 example.Label,
                 default,
                 []) { Evidence = example.Choice.Copy() }).ToArray();
+
+    private static TrainingExample[] SourceViews(IReadOnlyList<TrainingExample> examples, DateTime referenceTime)
+        => examples.GroupBy(example => (example.UserId, example.ObservationId))
+            .Select(group => EnsembleAdmissionEvaluator.SelectObservationView(group, referenceTime)).Select(example =>
+            {
+                var copy = example.Copy();
+                if (copy.Label > .5 && HasCertifiedChoice(copy, referenceTime) && copy.Choice is { } choice && choice.IsValid(copy.ObservationId, referenceTime)
+                    && choice.HasCompatibleDerivation(copy.Features.FeatureDerivationVersion))
+                {
+                    // A revealed choice uses its actual captured prediction inputs. Alternatives
+                    // have no observed absolute label and never enter source loss safety.
+                    copy.Features = choice.ChosenFeatures.Copy();
+                }
+
+                return copy;
+            }).ToArray();
+
+    private static bool HasCertifiedChoice(TrainingExample example, DateTime referenceTime)
+        => example.HasRecommendationUtilityProof && example.ChoiceProofVersion == 1
+            && example.CompletionProofVersion == 1 && !example.HasUnknownOutcomeAge
+            && !example.IsInferredRecommendationOutcome && !example.IsInferredPlaylistContrast
+            && example.Choice is { } choice
+            && (example.PredictionAtUtc ?? example.GeneratedAtUtc) == choice.RecommendedAtUtc
+            && example.OutcomeAtUtc >= choice.ChosenAtUtc && example.OutcomeAtUtc <= referenceTime;
 
     private static bool Supported(ChoiceRow[] rows)
         => rows.Length >= EnsembleAdmissionEvaluator.MinimumEffectiveTitles

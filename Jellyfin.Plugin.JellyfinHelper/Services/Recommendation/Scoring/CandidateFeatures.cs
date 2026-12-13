@@ -60,7 +60,7 @@ public enum FeatureIndex
     /// <summary>Legacy name for SeriesAffinity.</summary>
     SeriesProgressionBoost = SeriesAffinity,
 
-    /// <summary>Popularity score (0-1). Based on how many users have watched this item globally. Helps cold-start users.</summary>
+    /// <summary>Raw local popularity proxy or external public popularity. Model-input policy 1 uses only the local proxy.</summary>
     PopularityScore = 16,
 
     /// <summary>Day-of-week affinity (0-1). How well this content type matches the user's typical viewing pattern for the current day.</summary>
@@ -471,7 +471,7 @@ public sealed class CandidateFeatures
         set => SeriesAffinity = value;
     }
 
-    /// <summary>Gets or sets the popularity score (0-1). Based on global watch count, helps cold-start users. Values are clamped to [0, 1].</summary>
+    /// <summary>Gets or sets the captured local popularity proxy or normalized external public popularity; model projection never rewrites this raw evidence.</summary>
     public double PopularityScore
     {
         get => _popularityScore;
@@ -564,7 +564,7 @@ public sealed class CandidateFeatures
     ///     Gets or sets the collection/BoxSet progression boost (0-1). Rewards items belonging to a collection where the user has watched other entries.
     /// </summary>
     /// <remarks>
-    ///     Live scoring (Engine.ScoreCandidate) pre-computes BoxSet membership counts for all watched items once per user, then performs an O(1) lookup per candidate via the candidate's resolved BoxSet IDs.
+    ///     Live scoring (RecommendationEngine.ScoreCandidate) pre-computes BoxSet membership counts for all watched items once per user, then performs an O(1) lookup per candidate via the candidate's resolved BoxSet IDs.
     /// </remarks>
     public double CollectionProgressionBoost
     {
@@ -846,7 +846,19 @@ public sealed class CandidateFeatures
     /// <param name="buffer">The vector destination.</param>
     /// <param name="means">The model's last fitting imputation means, or null for initial priors.</param>
     internal void WriteForModel(double[] buffer, IReadOnlyList<double>? means)
+        => WriteForModel(buffer, means, 0);
+
+    /// <summary>Projects unchanged raw coordinates into the predictor's explicit preprocessing contract.</summary>
+    /// <param name="buffer">The model-owned vector destination.</param>
+    /// <param name="means">The predictor's fixed fitting means.</param>
+    /// <param name="modelInputPolicyVersion">The predictor's persisted preprocessing policy; zero preserves the exact legacy writer.</param>
+    internal void WriteForModel(double[] buffer, IReadOnlyList<double>? means, int modelInputPolicyVersion)
     {
+        if (!ModelInputFeatures.IsSupportedPolicy(modelInputPolicyVersion))
+        {
+            throw new ArgumentException("Unsupported model-input preprocessing policy.", nameof(modelInputPolicyVersion));
+        }
+
         WriteToVector(buffer);
         ModelInputFeatures.WriteNumeric(this, buffer, means);
         CreditFeatureImputation.Write(this, buffer, means);
@@ -861,6 +873,12 @@ public sealed class CandidateFeatures
         }
 
         ModelInputFeatures.WriteContext(this, buffer, means);
+        if (modelInputPolicyVersion == 1 && (IsExternalCandidate || HasPopularityMetadata != true))
+        {
+            var index = (int)FeatureIndex.PopularityScore;
+            buffer[index] = means?.Count == FeatureCount ? Clamp01(means[index]) : 0;
+        }
+
         if (!IsExternalCandidate)
         {
             return;
@@ -902,9 +920,16 @@ public sealed class CandidateFeatures
     /// <param name="means">The model's fixed imputation means.</param>
     /// <returns>The unstandardized vector.</returns>
     internal double[] ToModelVector(IReadOnlyList<double>? means)
+        => ToModelVector(means, 0);
+
+    /// <summary>Returns a detached vector for an explicitly validated predictor derivation.</summary>
+    /// <param name="means">The predictor's fixed fitting means.</param>
+    /// <param name="modelInputPolicyVersion">The predictor's captured preprocessing policy.</param>
+    /// <returns>The unstandardized model-owned vector.</returns>
+    internal double[] ToModelVector(IReadOnlyList<double>? means, int modelInputPolicyVersion)
     {
         var vector = new double[FeatureCount];
-        WriteForModel(vector, means);
+        WriteForModel(vector, means, modelInputPolicyVersion);
         return vector;
     }
 

@@ -260,7 +260,7 @@ public class PreferenceBuilderTests
         Assert.Equal(1.0, result["Actor B"]);
     }
 
-    // The progression multiplier was originally threaded into BuildGenrePreferenceVector / BuildPeoplePreferenceWeights only on the inference path (Engine.cs) and NOT on the training path (TrainingDataBuilder), so the model trained on unweighted vectors but was served.
+    // The progression multiplier was originally threaded into BuildGenrePreferenceVector / BuildPeoplePreferenceWeights only on the inference path (RecommendationEngine.cs) and NOT on the training path (TrainingDataBuilder), so the model trained on unweighted vectors but was served.
 
     [Fact]
     public void BuildGenrePreferenceVector_ProgressionMap_ReshapesVectorVsNeutralPath()

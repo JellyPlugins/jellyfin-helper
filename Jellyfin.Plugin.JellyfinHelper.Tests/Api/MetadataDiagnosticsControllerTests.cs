@@ -211,4 +211,63 @@ public sealed class MetadataDiagnosticsControllerTests : IDisposable
         ((int[])library.Raw)[0] = 12345;
         Assert.NotEqual(12345, coverage.Capture().Single(frame => frame.Stage == "library-selection").Raw[0]);
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void CoverageMatchesActualExternalPolicyWriterAndPreservesExplicitLegacyPolicy(int policy)
+    {
+        var profile = new UserWatchProfile();
+        var preferences = new Dictionary<string, double> { ["Drama"] = 1 };
+        var features = ExternalCandidateFeatureBuilder.Build(new TmdbDiscoverItem { Id = 123, Popularity = 90 }, preferences, [], 2000, PreferenceBuilder.BuildGenreExposureAnalysis(preferences, profile), profile);
+        var coverage = new MetadataCoverage();
+        coverage.RecordDiscovery([features], policy);
+        var lower = new double[41];
+        var upper = new double[41];
+        features.WriteForModel(lower, Enumerable.Repeat(.25, 41).ToArray(), policy);
+        features.WriteForModel(upper, Enumerable.Repeat(.75, 41).ToArray(), policy);
+        var imputed = BitConverter.DoubleToInt64Bits(lower[(int)FeatureIndex.PopularityScore]) != BitConverter.DoubleToInt64Bits(upper[(int)FeatureIndex.PopularityScore]);
+        var frame = Assert.Single(coverage.Capture());
+        Assert.Equal(policy == 1, imputed);
+        Assert.Equal(imputed ? 1 : 0, frame.Imputed[(int)FeatureIndex.PopularityScore]);
+        Assert.Equal(imputed ? 0 : 1, frame.Raw[(int)FeatureIndex.PopularityScore]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void CoverageUsesActualPinnedScorerPolicyAndDoesNotPretendCurrentUnservedInputsUseALegacyModel(int policy)
+    {
+        var weights = new double[CandidateFeatures.FeatureCount];
+        weights[(int)FeatureIndex.PopularityScore] = 1;
+        var parameters = new LearnedScoringStrategy.WeightsData
+        {
+            Version = LearnedScoringStrategy.CurrentWeightsVersion, TrainingGeneration = 1,
+            Weights = weights, Bias = 0, ImputationMeans = Enumerable.Repeat(.25, CandidateFeatures.FeatureCount).ToArray(), ModelInputPolicyVersion = policy
+        };
+        var learned = Assert.IsType<LearnedScoringStrategy>(LearnedScoringStrategy.FromParameters(parameters));
+        using var ensemble = new EnsembleScoringStrategy(learned, new HeuristicScoringStrategy(genrePenaltyFloor: 1));
+        var snapshot = ensemble.CaptureServingSnapshot();
+        var legacy = JsonSerializer.Deserialize<CandidateFeatures>("{\"isExternalCandidate\":true,\"genreSimilarity\":0.5,\"hasGenreEvidence\":true,\"popularityScore\":0.8}", Jellyfin.Plugin.JellyfinHelper.Services.JsonDefaults.Options)!;
+        var profile = new UserWatchProfile { WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        var genres = PreferenceBuilder.BuildGenrePreferenceVector(profile);
+        var current = ExternalCandidateFeatureBuilder.Build(new TmdbDiscoverItem { Id = 123, GenreIds = [18], Popularity = 90 }, genres, [], 2000, PreferenceBuilder.BuildGenreExposureAnalysis(genres, profile), profile);
+        Assert.Equal(0, legacy.FeatureDerivationVersion);
+        Assert.Equal(CandidateFeatures.CurrentFeatureDerivationVersion, current.FeatureDerivationVersion);
+        Assert.True(snapshot.LearnedParticipatesIn(legacy.FeatureDerivationVersion, (int)FeatureIndex.PopularityScore));
+        Assert.False(snapshot.LearnedParticipatesIn(current.FeatureDerivationVersion, (int)FeatureIndex.PopularityScore));
+        Assert.Equal(policy == 0 ? .8 : .25, learned.Score(legacy), 12);
+        Assert.Equal(ensemble.Score(legacy), snapshot.Strategy.Score(legacy), 12);
+        Assert.Equal(ensemble.Score(current), snapshot.Strategy.Score(current), 12);
+        var coverage = new MetadataCoverage();
+        coverage.RecordDiscoverySelection([legacy, current], snapshot.Strategy);
+        var frames = coverage.Capture();
+        var model = Assert.Single(frames, frame => frame.Stage.Contains("learned-policy", StringComparison.Ordinal));
+        var heuristic = Assert.Single(frames, frame => frame.Stage.EndsWith(":heuristic", StringComparison.Ordinal));
+        Assert.Equal(1, model.Vectors);
+        Assert.Equal(policy == 1 ? 1 : 0, model.Imputed[(int)FeatureIndex.PopularityScore]);
+        Assert.Equal(policy == 0 ? 1 : 0, model.Raw[(int)FeatureIndex.PopularityScore]);
+        Assert.Equal(1, heuristic.Raw[(int)FeatureIndex.PopularityScore]);
+        Assert.Equal(0, heuristic.Imputed[(int)FeatureIndex.PopularityScore]);
+    }
 }

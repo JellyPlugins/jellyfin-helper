@@ -14,6 +14,32 @@ public sealed class DiscoveryFeedbackExampleBuilderLabelTests
 {
     private const string ActionGenre = "Action";
 
+    [Fact]
+    public void LegacyReconciliationClockCannotCertifyFreshPostRequestPlayback()
+    {
+        var requested = DateTime.UtcNow.AddDays(-365);
+        var entry = ShownEntry(requested.AddDays(-1));
+        entry.RequestedAtUtc = requested;
+        entry.WasWatched = true;
+        entry.WatchedAtUtc = DateTime.UtcNow;
+        var example = Assert.Single(BuildFor(entry));
+        Assert.Equal(EngineConstants.DiscoveryRequestedLabel, example.Label);
+        Assert.Equal(requested, example.GeneratedAtUtc);
+        Assert.True(entry.WasWatched);
+        Assert.NotNull(entry.WatchedAtUtc);
+    }
+
+    [Fact]
+    public void LegacyProviderMetadataCannotInventPersonalAcquisitionOrigin()
+    {
+        var entry = ShownEntry();
+        entry.RequestedAtUtc = DateTime.UtcNow.AddDays(-1);
+        entry.TitleMetadata = new TitleMetadataSnapshot { Source = "trakt", FetchedAtUtc = entry.ShownAtUtc };
+        Assert.Equal(PredictionOrigin.Unknown, Assert.Single(BuildFor(entry)).PredictionOrigin);
+        entry.PredictionOrigin = PredictionOrigin.TraktTrending;
+        Assert.Equal(PredictionOrigin.TraktTrending, Assert.Single(BuildFor(entry)).PredictionOrigin);
+    }
+
     [Theory]
     [InlineData("dismissed")]
     [InlineData("requested")]
@@ -178,8 +204,15 @@ public sealed class DiscoveryFeedbackExampleBuilderLabelTests
         // Request + watch is the strongest positive signal and must map to the top label,
         // outranking a bare request.
         var entry = ShownEntry();
-        entry.RequestedAtUtc = DateTime.UtcNow;
+        entry.RequestedAtUtc = DateTime.UtcNow.AddDays(-2);
         entry.WasWatched = true;
+        entry.WatchedAtUtc = DateTime.UtcNow.AddDays(-1);
+        entry.ConfirmedPlaybackAtUtc = entry.WatchedAtUtc;
+        entry.WatchedConfirmedAtUtc = DateTime.UtcNow;
+        entry.CompletionEpoch = Guid.NewGuid();
+        entry.CompletionSequence = 1;
+        entry.RequestCompletionBaseline = (entry.CompletionEpoch.Value, 0L);
+        entry.CompletionSourceCurrent = true;
 
         var examples = BuildFor(entry);
 
@@ -252,6 +285,12 @@ public sealed class DiscoveryFeedbackExampleBuilderLabelTests
         entry.RequestedAtUtc = requestedAt;
         entry.WasWatched = true;
         entry.WatchedAtUtc = watchedAt;
+        entry.ConfirmedPlaybackAtUtc = watchedAt;
+        entry.WatchedConfirmedAtUtc = watchedAt.AddDays(1);
+        entry.CompletionEpoch = Guid.NewGuid();
+        entry.CompletionSequence = 1;
+        entry.RequestCompletionBaseline = (entry.CompletionEpoch.Value, 0L);
+        entry.CompletionSourceCurrent = true;
 
         var examples = BuildFor(entry);
 

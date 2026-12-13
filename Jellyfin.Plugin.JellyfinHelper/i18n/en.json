@@ -1,4 +1,10 @@
 {
+  "recsCalibrationPrevious": "Previous model",
+  "recsCalibrationJoint": "New parameters and mixture",
+  "recsCalibrationFixed": "New parameters, previous mixture",
+  "recsCalibrationSelected": "Selected model",
+  "recsCalibrationHeading": "Calibration MSE — lower is better; not independent ranking evidence",
+  "recsCalibrationDecision": "Training decision",
   "recsEnsembleModelPersonal": "Personal model",
   "recsEnsembleModelGlobal": "Global model",
   "recsEnsembleModelPrior": "Global priors, personal mixture",

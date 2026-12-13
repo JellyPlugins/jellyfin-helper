@@ -91,9 +91,15 @@ public sealed class TrainingPipelineIntegrityTests
             Assert.Equal(firstVector, first.Features.ToVector());
             Assert.Equal(Prediction, first.GeneratedAtUtc);
             var chosen = Assert.Single(built.Examples, example => example.IsObserved);
-            Assert.NotNull(chosen.Choice);
-            Assert.Equal(listed[4].ItemId, chosen.Choice.ChosenItemId);
-            Assert.Contains(chosen.Choice.Alternatives, alternative => alternative.ObservationId == firstId);
+            Assert.Null(chosen.Choice);
+            Assert.False(chosen.HasRecommendationUtilityProof);
+            Assert.True(chosen.HasUnknownOutcomeAge);
+            Assert.Null(chosen.OutcomeAtUtc);
+            Assert.Equal(0, chosen.CompletionProofVersion);
+            Assert.NotNull(chosen.FittingOpportunity);
+            Assert.Equal(listed[4].ItemId, chosen.FittingOpportunity.ChosenItemId);
+            Assert.Contains(chosen.FittingOpportunity.Alternatives, alternative => alternative.ObservationId == firstId);
+            Assert.True(first.IsInferredPlaylistContrast);
             Assert.InRange(built.Examples.Where(example => example.IsContrastSample).Sum(example => example.SampleWeight), .24, .26);
 
             profile.WatchedItems.Add(new WatchedItemInfo { ItemId = listed[0].ItemId, ItemType = "Movie", Played = true, LastPlayedDate = Prediction.AddDays(2), DateCreated = Prediction.AddDays(-1) });
@@ -557,7 +563,14 @@ public sealed class TrainingPipelineIntegrityTests
         Assert.Equal(first.GeneratedAtUtc, repeated.GeneratedAtUtc);
         Assert.Equal(first.Features.IsWeekend, repeated.Features.IsWeekend);
         Assert.Null(undated.LastPlayedDate);
-        Assert.Empty(TrainingMath.FilterEffectiveExamples([first], Prediction, LearnedScoringStrategy.MinSampleWeight));
+        Assert.True(first.IsObserved);
+        Assert.True(first.HasUnknownOutcomeAge);
+        Assert.Null(first.OutcomeAtUtc);
+        Assert.Equal(0, first.CompletionProofVersion);
+        Assert.False(first.HasRecommendationUtilityProof);
+        Assert.Null(first.Choice);
+        Assert.Null(first.FittingOpportunity);
+        Assert.Single(TrainingMath.FilterEffectiveExamples([first], Prediction, LearnedScoringStrategy.MinSampleWeight));
     }
 
     private static List<TrainingExample> Balanced(int count) => Enumerable.Range(0, count).Select(i => new TrainingExample

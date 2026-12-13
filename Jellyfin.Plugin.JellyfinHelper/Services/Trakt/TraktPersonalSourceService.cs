@@ -62,6 +62,21 @@ public sealed class TraktPersonalSourceService : ITraktPersonalSourceService
     }
 
     /// <inheritdoc />
+    public bool IsConfirmedUnlinked(Guid userId, PluginConfiguration config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return !_officialPlugin.IsPresent() || (_officialPlugin.TryReadToken(userId, _now(), out var token) && token is null);
+    }
+
+    /// <inheritdoc />
+    public bool IsCurrentSource(Guid userId, PluginConfiguration config, TraktPersonalSource expected)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var token = _officialPlugin.IsPresent() ? _officialPlugin.TryGetToken(userId, _now()) : null;
+        return token is not null && expected == new TraktPersonalSource(External.OfficialTraktPluginReader.OfficialTraktClientId, token.AccessToken);
+    }
+
+    /// <inheritdoc />
     public IReadOnlyCollection<Guid> GetLinkedUserIds()
     {
         if (!_officialPlugin.IsPresent())

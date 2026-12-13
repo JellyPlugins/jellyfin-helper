@@ -72,13 +72,18 @@ public sealed class TrainingDataBuilderOrganicTests
     }
 
     [Theory]
-    [InlineData(-1, true)]
-    [InlineData(0, true)]
-    [InlineData(1, false)]
-    public void OrganicMovieMetadataMustHaveExistedAtThePredictionTime(int acquiredDays, bool available)
+    [InlineData(-1, true, true)]
+    [InlineData(0, true, true)]
+    [InlineData(1, false, true)]
+    [InlineData(-1, true, false)]
+    public void OrganicMovieMetadataMustHaveExistedAtThePredictionTime(int acquiredDays, bool available, bool historicalKeywordsAvailable)
     {
         var user = Guid.NewGuid();
-        var prior = new WatchedItemInfo { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = Anchor.AddDays(-5), Genres = ["Adventure"], Tags = ["pirate", "friendship"] };
+        var prior = new WatchedItemInfo
+        {
+            ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = Anchor.AddDays(-5), Genres = ["Adventure"], Tags = ["pirate", "friendship"],
+            TitleMetadata = new TitleMetadataSnapshot { Keywords = ["pirate", "friendship"], FetchedAtUtc = Anchor.AddDays(historicalKeywordsAvailable ? -6 : 1) }
+        };
         var target = new WatchedItemInfo
         {
             ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, LastPlayedDate = Anchor, Genres = ["Adventure"],
@@ -88,12 +93,13 @@ public sealed class TrainingDataBuilderOrganicTests
         var examples = TrainingDataBuilder.BuildExamples([], [profile], TestContext.Current.CancellationToken).Examples;
         var id = TrainingExample.CreateTitleObservationId(user, target.ItemId, 0, false);
         var example = Assert.Single(examples, row => row.ObservationId == id);
-        if (available) Assert.Equal(Math.Pow(.5, 5.0 / EngineConstants.GenreDecayHalfLifeDays), example.Features.ContentFitSupport!.Value, 12);
+        if (available && historicalKeywordsAvailable) Assert.Equal(Math.Pow(.5, 5.0 / EngineConstants.GenreDecayHalfLifeDays), example.Features.ContentFitSupport!.Value, 12);
         else Assert.Null(example.Features.ContentFitSupport);
-        Assert.Equal(available, example.Features.ContentTasteKey.HasValue);
+        Assert.Equal(available && historicalKeywordsAvailable, example.Features.ContentTasteKey.HasValue);
         Assert.Equal(Anchor, example.GeneratedAtUtc);
         Assert.Equal(41, example.Features.ToVector().Length);
         Assert.Equal(Anchor.AddDays(acquiredDays), target.TitleMetadata.FetchedAtUtc);
+        Assert.Equal(Anchor.AddDays(historicalKeywordsAvailable ? -6 : 1), prior.TitleMetadata.FetchedAtUtc);
     }
 
     [Fact]
@@ -184,10 +190,13 @@ public sealed class TrainingDataBuilderOrganicTests
         Assert.Equal(0.7, example.SampleWeight, 9);
     }
 
-    [Fact]
-    public void BuildExamples_OrganicStandaloneMovie_ComputesStudioTagAndBoxSetFeatures()
+    [Theory]
+    [InlineData(-2, true, true)]
+    [InlineData(1, true, false)]
+    [InlineData(-2, false, false)]
+    public void BuildExamples_OrganicStandaloneMovie_ComputesStudioTagAndBoxSetFeatures(int tagCaptureDays, bool ownCapture, bool expectedTagMatch)
     {
-        // User B organically watches a standalone movie whose metadata (studios/tags/BoxSet) is only known because the SAME item was recommended to user A.
+        // Shared title facts may cross users, but historical tag preferences require the owner's dated capture.
         var userA = Guid.NewGuid();
         var userB = Guid.NewGuid();
         var movieId = Guid.NewGuid();
@@ -220,6 +229,8 @@ public sealed class TrainingDataBuilderOrganicTests
                         ItemType = "Movie",
                         Played = true,
                         Genres = ["Action"],
+                        Tags = ["heist"],
+                        OwnTags = ["heist"],
                         LastPlayedDate = Anchor
                     },
                     // A standalone Series row (no SeriesId, no episode rows) exercises the
@@ -268,6 +279,19 @@ public sealed class TrainingDataBuilderOrganicTests
                 }
             }
         };
+        results.Add(new RecommendationResult
+        {
+            UserId = ownCapture ? userB : userA,
+            GeneratedAt = Anchor.AddDays(tagCaptureDays),
+            Recommendations = [new RecommendedItem { ItemId = earlierItem, ItemType = "Movie", Tags = ["heist"], Genres = ["Action"] }]
+        });
+        var probe = Guid.NewGuid();
+        results.Add(new RecommendationResult
+        {
+            UserId = userB,
+            GeneratedAt = Anchor,
+            Recommendations = [new RecommendedItem { ItemId = probe, ItemType = "Movie", Tags = ["heist"], Genres = ["Action"] }]
+        });
 
         var (examples, _, _, _) = TrainingDataBuilder.BuildExamples(results, profiles, null, null, null, (metadata, null), CancellationToken.None);
 
@@ -275,8 +299,14 @@ public sealed class TrainingDataBuilderOrganicTests
         var movieExample = Assert.Single(examples, e => e.ObservationId == TrainingExample.CreateObservationId(userB, "library:" + movieId.ToString("N")));
         Assert.Equal(0.7, movieExample.SampleWeight);
         Assert.True(movieExample.Features.StudioMatch);
-        Assert.True(movieExample.Features.TagSimilarity > 0.0);
+        // A watch date cannot certify the organic candidate's current native tags.
+        Assert.Equal(0, movieExample.Features.TagSimilarity);
+        var recordedProbe = Assert.Single(examples, row => row.UserId == userB && row.ObservationId == TrainingExample.CreateLibraryObservationId(userB, probe));
+        if (expectedTagMatch) Assert.True(recordedProbe.Features.TagSimilarity > 0.0);
+        else Assert.Equal(0, recordedProbe.Features.TagSimilarity);
         Assert.True(movieExample.Features.CollectionProgressionBoost > 0.0);
+        Assert.Equal("heist", Assert.Single(metadata.Tags[earlierItem]));
+        Assert.Equal(Anchor.AddDays(tagCaptureDays), results[^2].GeneratedAt);
     }
 
     [Fact]

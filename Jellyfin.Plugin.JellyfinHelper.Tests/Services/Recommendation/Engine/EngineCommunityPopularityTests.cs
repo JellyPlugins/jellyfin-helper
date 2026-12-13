@@ -16,7 +16,7 @@ using Xunit;
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 
 /// <summary>
-///     Tests for Engine.BuildCommunityPopularityMap - the shared cold-start community-popularity computation used by both the batch path and the live cold-start path.
+///     Tests for RecommendationEngine.BuildCommunityPopularityMap - the shared cold-start community-popularity computation used by both the batch path and the live cold-start path.
 /// </summary>
 public sealed class EngineCommunityPopularityTests
 {
@@ -338,7 +338,7 @@ public sealed class EngineCommunityPopularityTests
 
     private static Dictionary<Guid, int>? Invoke(IReadOnlyDictionary<Guid, HashSet<Guid>> userSets)
     {
-        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.Engine)
+        var method = typeof(Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.RecommendationEngine)
             .GetMethod(
                 "BuildCommunityPopularityMap",
                 BindingFlags.Static | BindingFlags.NonPublic);

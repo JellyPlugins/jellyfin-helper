@@ -259,6 +259,25 @@ public sealed class CreditRootContractsTests
     }
 
     [Fact]
+    public void WriterReasonWeightsNameOnlyTheQualifiedMatchedIdentityNotAnotherHomonym()
+    {
+        var historical = Snapshot(Guid.NewGuid()) with
+        {
+            Crew = new() { Complete = true, AcquiredAtUtc = Clock.AddDays(-10), People = [Person("Alex", "10") with { Kind = PersonKind.Writer }, Person("Sam", "20") with { Kind = PersonKind.Writer }] }
+        };
+        var candidate = Snapshot(Guid.NewGuid()) with
+        {
+            Crew = new() { Complete = true, AcquiredAtUtc = Clock, People = [Person("Alex", "11") with { Kind = PersonKind.Writer }, Person("Sam", "20") with { Kind = PersonKind.Writer }] }
+        };
+        var profile = new UserWatchProfile { WatchedItems = [new() { ItemId = historical.SourceItemId, ItemType = "Movie", Played = true, Credits = historical, Genres = ["Drama"] }] };
+        var preferences = CreditPreferenceProfile.Create(profile, new Dictionary<Guid, CreditMetadataSnapshot> { [candidate.SourceItemId] = candidate }, Clock);
+        Assert.True(preferences.WriterAffinity(candidate).Score > 0);
+        var matched = preferences.MatchedDisplayWeights(candidate, writers: true);
+        Assert.Equal("Sam", Assert.Single(matched).Key);
+        Assert.DoesNotContain("Alex", matched.Keys);
+    }
+
+    [Fact]
     public void CaptureRetainsRoleIdentityUnknownOrderAndNullMemberAvailability()
     {
         var dto = JsonSerializer.Deserialize<SeerrCredits>("{\"cast\":[null,{\"id\":1,\"name\":\"A\"}],\"crew\":[{\"id\":2,\"name\":\"W\",\"job\":\"Screenplay\"},{\"id\":3,\"name\":\"D\",\"job\":\"Director\"},{\"id\":4,\"name\":\"P\",\"job\":\"Producer\"}]}")!;
