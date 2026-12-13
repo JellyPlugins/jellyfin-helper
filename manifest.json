@@ -13,8 +13,8 @@
         "changelog": "v3.1.1.4 - Bug fixes and recommendation adjustments\n\n- Fixed recommendation, model-compatibility and feedback bugs\n- Updated training diagnostics; fixed Discovery and poster handling\n- Playlist recovery, cleanup and log-privacy fixes\n- Requires Jellyfin 12.4; no media, history or settings reset",
         "targetAbi": "12.4.0.0",
         "sourceUrl": "https://github.com/JellyPlugins/jellyfin-helper/releases/download/3.1.1.4/JellyfinHelper_3.1.1.4.zip",
-        "checksum": "0f15a6a28d8be7dc9102b20bc17cdb8f",
-        "timestamp": "2026-12-11T12:23:14Z"
+        "checksum": "3d4492d1c0cae69725392217ec3c7772",
+        "timestamp": "2026-12-13T10:42:45Z"
       },
       {
         "version": "3.1.1.3",
