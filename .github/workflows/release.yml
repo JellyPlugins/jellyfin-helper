@@ -278,10 +278,10 @@ jobs:
       if: env.TAG_EXISTS == 'false'
       env:
         # renovate: datasource=github-releases depName=mikefarah/yq
-        YQ_VERSION: v4.54.3
+        YQ_VERSION: v4.55.1
         # NOTE: Renovate cannot compute this hash. Bumping YQ_VERSION ALWAYS means
         # updating YQ_SHA256 by hand - the checksum gate below fails loudly otherwise.
-        YQ_SHA256: "129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973"
+        YQ_SHA256: "6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9"
       run: |
         sudo apt-get update && sudo apt-get install -y jq
         TMP_DIR=$(mktemp -d)
@@ -340,7 +340,7 @@ jobs:
 
     - name: Create GitHub Release
       if: env.TAG_EXISTS == 'false'
-      uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
       with:
         tag_name: ${{ env.VERSION }}
         name: v${{ env.VERSION }}
