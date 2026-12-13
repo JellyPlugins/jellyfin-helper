@@ -92,10 +92,16 @@ internal static class DiversityReranker
     /// <summary>Provides a stable typed-title tie key, with unknown titles isolated by their physical key.</summary>
     /// <param name="item">The candidate physical title.</param>
     /// <param name="verifiedTmdbId">Optional independently verified alias identity from the captured generation.</param>
+    /// <param name="useNativeFallback">Whether an unknown supplied identity may fall back to current native provider metadata.</param>
     /// <returns>A process-independent title ordering key.</returns>
-    internal static string StableTitleKey(BaseItem item, int verifiedTmdbId = 0)
+    internal static string StableTitleKey(BaseItem item, int verifiedTmdbId = 0, bool useNativeFallback = true)
     {
-        var tmdb = verifiedTmdbId > 0 ? verifiedTmdbId : DirectTmdbId(item);
+        var tmdb = verifiedTmdbId;
+        if (tmdb <= 0 && useNativeFallback)
+        {
+            tmdb = DirectTmdbId(item);
+        }
+
         if (tmdb <= 0)
         {
             return "physical:" + item.Id.ToString("N");

@@ -12,9 +12,9 @@ owner: "JellyPlugins"
 artifacts:
   - "Jellyfin.Plugin.JellyfinHelper.dll"
 changelog: |-
-  v3.1.1.4 - Recommendations and Discovery fixes
+  v3.1.1.4 - Bug fixes and recommendation adjustments
 
-  - More reliable recommendations, Discovery actions and posters
-  - Trakt Trending without a personal link when enabled by the administrator
-  - Safer playlist recovery and cleanup; media, history and settings are preserved
-  - Requires Jellyfin 12.4
+  - Fixed recommendation, model-compatibility and feedback bugs
+  - Updated training diagnostics; fixed Discovery and poster handling
+  - Playlist recovery, cleanup and log-privacy fixes
+  - Requires Jellyfin 12.4; no media, history or settings reset

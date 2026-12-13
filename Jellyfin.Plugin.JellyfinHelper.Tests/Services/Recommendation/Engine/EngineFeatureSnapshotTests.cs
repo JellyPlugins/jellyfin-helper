@@ -25,6 +25,57 @@ public sealed class EngineFeatureSnapshotTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
+    public void UnknownNativeTitleIdentityCannotBorrowAProviderIdAddedDuringScoring(bool batch, bool duringSelectedCapture)
+    {
+        var movie = new Movie { Id = Guid.NewGuid(), Path = "/media/unknown-identity.mkv", Genres = ["Drama"] };
+        double[]? scoringInput = null;
+        var strategy = new Mock<IScoringStrategy>();
+        strategy.SetupGet(value => value.Name).Returns("unknown identity");
+        strategy.SetupGet(value => value.NameKey).Returns("unknown identity");
+        strategy.Setup(value => value.Score(It.IsAny<CandidateFeatures>())).Returns(() =>
+        {
+            if (!duringSelectedCapture) movie.ProviderIds["Tmdb"] = "999";
+            return .8;
+        });
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns((CandidateFeatures features) =>
+        {
+            scoringInput = features.ToVector();
+            if (duringSelectedCapture) movie.ProviderIds["Tmdb"] = "999";
+            return new ScoreExplanation { FinalScore = .8 };
+        });
+        var harness = EngineTestFactory.Create(strategy.Object);
+        using var lifetime = harness.Engine;
+        var profile = new UserWatchProfile { UserId = Guid.NewGuid(), AccessibleItemIds = new HashSet<Guid> { movie.Id }, WatchedItems = [new() { ItemId = Guid.NewGuid(), ItemType = "Movie", Played = true, Genres = ["Drama"] }] };
+        harness.WatchHistory.Setup(history => history.GetUserWatchProfile(profile.UserId)).Returns(profile);
+        harness.WatchHistory.Setup(history => history.GetAllUserWatchProfiles()).Returns([profile]);
+        harness.WatchHistory.Setup(history => history.GetUserParentalPolicy(profile.UserId)).Returns((true, null));
+        harness.WatchHistory.Setup(history => history.GetCurrentAccessibleItemIds(profile.UserId)).Returns(profile.AccessibleItemIds);
+        harness.LibraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [movie] : []);
+
+        var result = batch
+            ? Assert.Single(harness.Engine.GetAllRecommendations(1, TestContext.Current.CancellationToken))
+            : Assert.IsType<RecommendationResult>(harness.Engine.GetRecommendations(profile.UserId, 1, TestContext.Current.CancellationToken));
+        var item = Assert.Single(result.Recommendations);
+        Assert.Equal("999", movie.ProviderIds["Tmdb"]);
+        Assert.Equal(0, item.TmdbId);
+        Assert.Null(item.TitleMetadata);
+        var numeric = Assert.IsType<TitleScoringMetadataSnapshot>(item.ScoringMetadata);
+        Assert.Equal(0, numeric.TmdbId);
+        Assert.Null(numeric.SupplementalEvidence);
+        Assert.Equal(movie.Id, numeric.SourceItemId);
+        var features = Assert.IsType<CandidateFeatures>(item.ScoringFeatures);
+        Assert.Equal(scoringInput, features.ToVector());
+        Assert.Equal(41, features.ToVector().Length);
+        Assert.Equal(4, features.FeatureDerivationVersion);
+        Assert.Equal(.8, item.Score);
+        Assert.Equal(0, Assert.Single(result.RankingDiagnostics!.Entries).TmdbId);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
     public void ProductionMetadataCapturePreservesCertificatePartitionsAndInvalidatesChangedSources(bool initialSkip, bool batch)
     {
         var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://certificate-partition.example.test", SeerrApiKey = "synthetic", SeerrSkipCertificateValidation = initialSkip };

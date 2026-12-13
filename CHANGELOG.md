@@ -7,14 +7,25 @@ and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin
 
 ## [3.1.1.4] - 2026-12-11
 
+Requires Jellyfin 12.4. No reset of media, watch history or settings is required.
+
+### Changed
+
+- Adjusted recommendation selection, model-training checks and compatibility with older supported models.
+- Clarified training diagnostics and recommendation explanations.
+
 ### Fixed
 
-- More reliable personal recommendations, learning and explanations.
-- Discovery requests, dismissals and buttons stay consistent across navigation and user changes.
-- Trakt Trending remains available without a personal Trakt link when enabled by the administrator.
-- More reliable posters, safer private playlist recovery and cleanup, and clearer handling of unavailable services.
-- Media, watch history and settings are preserved; no reset is required.
-- Requires Jellyfin 12.4.
+- Corrected feedback dates, duplicate title identities and metadata in recommendation results.
+- Fixed Discovery requests, dismissals and button state across navigation and user changes.
+- Fixed private playlist creation, recovery and cleanup, including cancellation and ownership changes.
+- Fixed Trakt source transitions, poster recovery and certificate-policy handling.
+- Affected model and Discovery failure logs omit personal file paths; incomplete Seerr scans defer request cleanup.
+
+### Tests
+
+- Regression tests cover model compatibility, feedback recovery, metadata identity and the private playlist lifecycle.
+- UI and E2E checks cover Discovery navigation, source changes and playlist creation and purge.
 
 ## [3.1.1.3] - 2026-12-08
 

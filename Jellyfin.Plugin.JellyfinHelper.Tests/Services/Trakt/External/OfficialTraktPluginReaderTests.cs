@@ -103,6 +103,9 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
         { OneUser(InventoryOwner, "   ", "unused", Iso(Now.AddHours(1))), true },
         { OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(-1))), true },
         { OneUser(InventoryOwner, "synthetic", "unused", string.Empty), true },
+        { OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(1))).Replace("AccessTokenExpiration", "ExpiresAt", StringComparison.Ordinal), false },
+        { OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(1))).Replace($"<AccessTokenExpiration>{Iso(Now.AddHours(1))}</AccessTokenExpiration>", string.Empty, StringComparison.Ordinal), false },
+        { OneUser(InventoryOwner, string.Empty, "unused", Iso(Now.AddHours(1))).Replace("AccessTokenExpiration", "ExpiresAt", StringComparison.Ordinal), true },
         { OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(1))).Replace(InventoryOwner.ToString(), string.Empty, StringComparison.Ordinal), true },
     };
 

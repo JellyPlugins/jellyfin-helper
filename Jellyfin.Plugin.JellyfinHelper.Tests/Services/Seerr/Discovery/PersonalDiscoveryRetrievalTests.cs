@@ -47,7 +47,7 @@ public sealed class PersonalDiscoveryRetrievalTests
         candidate.PlayCount = 1;
         var support = Watch(91, "Movie", Now.AddDays(-1));
         var seeds = PersonalDiscoveryRetrieval.Seeds(new() { WatchedItems = [candidate, support] }, Now);
-        Assert.Equal(authorized, seeds.ContainsKey("movie") && seeds["movie"] == 90);
+        Assert.Equal(authorized, seeds.TryGetValue("movie", out var seed) && seed == 90);
         Assert.DoesNotContain("movie:anime", seeds.Keys);
     }
 

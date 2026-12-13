@@ -315,7 +315,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     {
         var user = Guid.NewGuid();
         var directory = System.IO.Path.Join(System.IO.Path.GetTempPath(), "opencode", "review89-trakt-" + Guid.NewGuid().ToString("N"));
-        System.IO.FileStream? locked = null;
+        using var locked = new ExclusiveInventoryLock();
         System.IO.Directory.CreateDirectory(directory);
         try
         {
@@ -328,7 +328,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             {
                 var token = reader.TryGetToken(owner, now);
                 observedTokens.Add(token);
-                if (Interlocked.Increment(ref reads) == 1) locked = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
+                if (Interlocked.Increment(ref reads) == 1) locked.Open(path);
                 return token;
             });
             Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? unused = null;
@@ -339,17 +339,104 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             Assert.Equal(2, observedTokens.Count);
             Assert.Equal("synthetic", Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken>(observedTokens[0]).AccessToken);
             Assert.Null(observedTokens[1]);
-            Assert.NotNull(locked);
+            Assert.True(locked.IsOpen);
             Assert.True(_cache.IsPersonalBackoffActive(user));
             _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
         }
         finally
         {
-            if (locked is not null)
+            locked.Dispose();
+            System.IO.Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private sealed class ExclusiveInventoryLock : IDisposable
+    {
+        private System.IO.FileStream? _stream;
+
+        internal bool IsOpen => _stream is not null;
+
+        internal void Open(string path)
+            => _stream = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
+
+        public void Dispose()
+        {
+            _stream?.Dispose();
+            _stream = null;
+        }
+    }
+
+    [Theory]
+    [InlineData("unlinked")]
+    [InlineData("inconclusive")]
+    [InlineData("linked")]
+    [InlineData("changed")]
+    public async Task WarmPersonalFinalBoundaryRechecksTheActualOfficialCredential(string transition)
+    {
+        var user = Guid.NewGuid();
+        var directory = System.IO.Path.Join(System.IO.Path.GetTempPath(), "opencode", "review136-trakt-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(directory);
+        try
+        {
+            var path = System.IO.Path.Join(directory, "Trakt.xml");
+            var linkedXml = $"<PluginConfiguration><TraktUsers><TraktUser><AccessToken>synthetic</AccessToken><LinkedMbUserId>{user}</LinkedMbUserId><AccessTokenExpiration>2099-01-01T00:00:00Z</AccessTokenExpiration></TraktUser></TraktUsers></PluginConfiguration>";
+            await System.IO.File.WriteAllTextAsync(path, linkedXml, TestContext.Current.CancellationToken);
+            var reader = new Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader(() => true, path, _pluginLog, NullLogger<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktPluginReader>.Instance);
+            var filters = 0;
+            var transitioned = false;
+            _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns((Guid owner, DateTimeOffset now) =>
             {
-                await locked.DisposeAsync();
+                var token = reader.TryGetToken(owner, now);
+                if (filters == 2 && !transitioned)
+                {
+                    transitioned = true;
+                    var xml = transition switch
+                    {
+                        "unlinked" => "<PluginConfiguration><TraktUsers/></PluginConfiguration>",
+                        "inconclusive" => linkedXml.Replace("AccessTokenExpiration", "ExpiresAt", StringComparison.Ordinal),
+                        "changed" => linkedXml.Replace("synthetic", "replacement", StringComparison.Ordinal),
+                        _ => linkedXml,
+                    };
+                    System.IO.File.WriteAllText(path, xml);
+                }
+
+                return token;
+            });
+            Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? unused = null;
+            _officialPlugin.Setup(value => value.TryReadToken(user, It.IsAny<DateTimeOffset>(), out unused))
+                .Returns((Guid owner, DateTimeOffset now, out Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? token) => reader.TryReadToken(owner, now, out token));
+            var prediction = Scored(user, (11, "movie", "Prediction"));
+            prediction.Recommendations[0].PosterPath = "/strict.jpg";
+            prediction.ActualPosterSkipCertificateValidation = false;
+            var before = _cache.SetPersonalWithLease(user, prediction, SourceIdentity("synthetic"), false);
+            _cache.MarkPersonalFailed(user, TimeSpan.FromMinutes(5), SourceIdentity("synthetic"));
+            _cacheNow = _cacheNow.AddMinutes(2);
+            _discovery.Setup(value => value.FilterConsumedItems(user, It.IsAny<DiscoveryResult>())).Returns((Guid _, DiscoveryResult result) =>
+            {
+                filters++;
+                return result;
+            });
+            var response = await CreateService().GetPersonalAsync(user, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.True(transitioned);
+            Assert.Equal(transition == "linked", response is not null);
+            if (transition == "unlinked")
+            {
+                Assert.Null(_cache.GetPersonal(user, TimeSpan.FromHours(12)));
+                Assert.False(_cache.IsPersonalBackoffActive(user));
+            }
+            else
+            {
+                Assert.Equal(before.EntryId, _cache.GetPredictionLease(user, true, TimeSpan.FromHours(12))!.EntryId);
+                _cacheNow = _cacheNow.AddMinutes(3).AddTicks(-1);
+                Assert.True(_cache.IsPersonalBackoffActive(user));
+                _cacheNow = _cacheNow.AddTicks(1);
+                Assert.False(_cache.IsPersonalBackoffActive(user));
             }
 
+            _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+        }
+        finally
+        {
             System.IO.Directory.Delete(directory, recursive: true);
         }
     }
@@ -3093,6 +3180,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
             await DrainStartedTasksAsync(failure, fetch, unlink);
         }
 
+        Assert.Null(await fetch!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
         Assert.Null(_cache.GetPersonal(userId, TimeSpan.FromHours(12)));
         Assert.False(_cache.IsPersonalBackoffActive(userId));
     }

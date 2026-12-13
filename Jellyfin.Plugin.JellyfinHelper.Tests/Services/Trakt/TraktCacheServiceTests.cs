@@ -17,6 +17,78 @@ public sealed class TraktCacheServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task QueuedStrictPosterWorkerCannotBorrowAReboundInsecureSnapshot(bool personal)
+    {
+        var cache = Create();
+        var user = Guid.NewGuid();
+        var prediction = Result(user);
+        prediction.Recommendations.Add(new DiscoveryRecommendation { TmdbId = 77, MediaType = "movie" });
+        if (personal) cache.SetPersonalWithLease(user, prediction, "producer", false);
+        else cache.SetTrending(user, prediction, false);
+        var strict = cache.GetPredictionLease(user, personal, _ttl)!;
+        var queued = new QueuedPosterContext();
+        var previous = SynchronizationContext.Current;
+        Task<DiscoveryResult> older;
+        DiscoveryResult? borrowed = null;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(queued);
+            older = cache.HydratePostersAsync(user, personal, strict, (copy, _) =>
+            {
+                borrowed = copy;
+                return Task.FromResult(copy);
+            }, TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+
+        try
+        {
+            var insecure = cache.BindPosterPolicy(user, personal, strict, true)!;
+            var newer = await cache.HydratePostersAsync(user, personal, insecure, (copy, _) =>
+            {
+                copy.Recommendations[0].PosterPath = "/insecure.jpg";
+                copy.ActualPosterSkipCertificateValidation = true;
+                return Task.FromResult(copy);
+            }, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal("/insecure.jpg", newer.Recommendations[0].PosterPath);
+            Assert.False(older.IsCompleted);
+        }
+        finally
+        {
+            queued.Resume();
+        }
+
+        var response = await older.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Null(response.Recommendations[0].PosterPath);
+        Assert.NotNull(borrowed);
+        Assert.Null(borrowed.Recommendations[0].PosterPath);
+        Assert.False(borrowed.ActualPosterSkipCertificateValidation);
+        var stored = cache.GetPredictionLease(user, personal, _ttl)!;
+        Assert.Equal(strict.EntryId, stored.EntryId);
+        Assert.True(stored.PosterPolicy);
+        Assert.Equal("/insecure.jpg", stored.Result.Recommendations[0].PosterPath);
+    }
+
+    private sealed class QueuedPosterContext : SynchronizationContext
+    {
+        private SendOrPostCallback? _callback;
+        private object? _state;
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            _callback = d;
+            _state = state;
+        }
+
+        internal void Resume() => _callback!(_state);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task PosterPolicyMismatchUnderTheSameEntryIdNeverReturnsNewPolicyImagesToAnOlderLease(bool personal)
     {
         var cache = Create();

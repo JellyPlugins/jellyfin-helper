@@ -1136,17 +1136,19 @@ public sealed class EnsembleAdmissionEvaluatorTests
     [InlineData(1, .7)]
     public void EvaluationBlockKeepsDatedChoiceLabelAgainstNewerUnknownAgeOpinion(double originalLabel, double currentLabel)
     {
+        var predictionAt = ReferenceTime.AddDays(-3);
+        var outcomeAt = ReferenceTime.AddDays(-2);
         var original = new TrainingExample
         {
             Features = new CandidateFeatures { GenreSimilarity = .2 }, UserId = Guid.NewGuid(), ObservationId = Guid.NewGuid(),
             HasStableObservationId = true, Label = originalLabel, GeneratedAtUtc = ReferenceTime.AddDays(-3),
-            PredictionAtUtc = ReferenceTime.AddDays(-3), OutcomeAtUtc = ReferenceTime.AddDays(-2),
+            PredictionAtUtc = predictionAt, OutcomeAtUtc = outcomeAt,
             CompletionProofVersion = 1, ChoiceProofVersion = 1, HasRecommendationUtilityProof = true
         };
         original.Choice = new RecommendationChoiceEvidence
         {
             ChosenObservationId = original.ObservationId, ChosenFeatures = original.Features.Copy(),
-            RecommendedAtUtc = original.PredictionAtUtc.Value, AvailableAtUtc = ReferenceTime.AddDays(-10), ChosenAtUtc = original.OutcomeAtUtc.Value,
+            RecommendedAtUtc = predictionAt, AvailableAtUtc = ReferenceTime.AddDays(-10), ChosenAtUtc = outcomeAt,
             Alternatives = [new(Guid.NewGuid(), new CandidateFeatures { GenreSimilarity = .9 })]
         };
         var current = new TrainingExample
@@ -1176,15 +1178,16 @@ public sealed class EnsembleAdmissionEvaluatorTests
     [InlineData(.1, false)]
     public void UnknownAgeOpinionCannotHideSeparatelyEstablishedOutcomeSupersession(double datedLabel, bool retainsChoice)
     {
+        var outcomeAt = ReferenceTime.AddDays(-2);
         var original = new TrainingExample
         {
             Features = new CandidateFeatures(), UserId = Guid.NewGuid(), ObservationId = Guid.NewGuid(),
-            HasStableObservationId = true, Label = .85, GeneratedAtUtc = ReferenceTime.AddDays(-3), OutcomeAtUtc = ReferenceTime.AddDays(-2)
+            HasStableObservationId = true, Label = .85, GeneratedAtUtc = ReferenceTime.AddDays(-3), OutcomeAtUtc = outcomeAt
         };
         original.Choice = new RecommendationChoiceEvidence
         {
             ChosenObservationId = original.ObservationId, ChosenFeatures = original.Features.Copy(),
-            RecommendedAtUtc = original.GeneratedAtUtc, AvailableAtUtc = ReferenceTime.AddDays(-10), ChosenAtUtc = original.OutcomeAtUtc.Value,
+            RecommendedAtUtc = original.GeneratedAtUtc, AvailableAtUtc = ReferenceTime.AddDays(-10), ChosenAtUtc = outcomeAt,
             Alternatives = [new(Guid.NewGuid(), new CandidateFeatures())]
         };
         var dated = new TrainingExample

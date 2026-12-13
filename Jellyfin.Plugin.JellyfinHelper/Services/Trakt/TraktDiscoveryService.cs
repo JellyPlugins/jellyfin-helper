@@ -188,9 +188,10 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
-        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false))
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken, finalPersonalCheck: true).ConfigureAwait(false))
         {
             _cache.InvalidatePrediction(userId, personal: true, result.Lease);
+            InvalidateRejectedSource(userId, personal: true, result.Lease, config, cancellationToken);
             return null;
         }
 
@@ -628,9 +629,11 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
 
     private async Task<DiscoveryResult?> ServeCachedPostersAsync(Guid userId, TraktCacheService.PredictionLease lease, PluginConfiguration config, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
     {
-        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false))
+        cancellationToken.ThrowIfCancellationRequested();
+        // Personal credentials were just bound synchronously; re-read them after an asynchronous boundary only.
+        if (!IsLiveSourceConfiguration(config))
         {
-            _cache.InvalidatePrediction(userId, personal, lease);
+            InvalidateRejectedSource(userId, personal, lease, config, cancellationToken);
             return null;
         }
 
@@ -670,9 +673,9 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         var response = _discoveryService.FilterConsumedItems(userId, cached);
-        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken).ConfigureAwait(false))
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal, cancellationToken, finalPersonalCheck: true).ConfigureAwait(false))
         {
-            _cache.InvalidatePrediction(userId, personal, lease);
+            InvalidateRejectedSource(userId, personal, lease, config, cancellationToken);
             return null;
         }
 
@@ -684,6 +687,18 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         return response;
+    }
+
+    private void InvalidateRejectedSource(Guid userId, bool personal, TraktCacheService.PredictionLease lease, PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        if (personal)
+        {
+            InvalidateConfirmedUnlink(userId, config, cancellationToken);
+        }
+        else
+        {
+            _cache.InvalidatePrediction(userId, personal, lease);
+        }
     }
 
     private DiscoveryResult BindResponsePosterPolicy(Guid userId, bool personal, TraktCacheService.PredictionLease lease, DiscoveryResult response)
@@ -727,7 +742,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         return detached;
     }
 
-    private async Task<bool> IsCurrentSourceAsync(Guid userId, PluginConfiguration originalConfig, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken)
+    private async Task<bool> IsCurrentSourceAsync(Guid userId, PluginConfiguration originalConfig, TraktPersonalSource? expectedSource, bool personal, CancellationToken cancellationToken, bool finalPersonalCheck = false)
     {
         if (!IsLiveSourceConfiguration(originalConfig))
         {
@@ -739,7 +754,9 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return false;
         }
 
-        return IsLiveSourceConfiguration(originalConfig);
+        cancellationToken.ThrowIfCancellationRequested();
+        return IsLiveSourceConfiguration(originalConfig)
+            && (!personal || !finalPersonalCheck || _personalSources.IsCurrentSource(userId, originalConfig, expectedSource!));
     }
 
     private bool IsLiveSourceConfiguration(PluginConfiguration expected)

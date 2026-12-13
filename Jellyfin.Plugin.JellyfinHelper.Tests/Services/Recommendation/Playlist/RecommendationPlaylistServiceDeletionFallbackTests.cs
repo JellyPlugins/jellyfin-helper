@@ -417,11 +417,12 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
         var sentinel = Path.Join(folder, location == "mixed" ? "movie.mkv" : "playlist.xml");
         await File.WriteAllTextAsync(sentinel, "preserve original", TestContext.Current.CancellationToken);
         var playlist = BuildManagedPlaylist("Alice", folder);
+        var playlistId = playlist.Id;
         playlist.OwnerUserId = owner;
         playlist.ProviderIds[RecommendationPlaylistService.ManagedOwnerProviderKey] = owner.ToString("N");
         playlist.ProviderIds[RecommendationPlaylistService.CreationAttemptProviderKey] = Guid.NewGuid().ToString("N");
         SetupPlaylistLookup([playlist]);
-        _libraryManagerMock.Setup(manager => manager.GetItemById(playlist.Id)).Returns(() =>
+        _libraryManagerMock.Setup(manager => manager.GetItemById(playlistId)).Returns(() =>
         {
             if (_deletedItems.Contains(playlist.Id)) return null;
             return location == "identity"
@@ -435,11 +436,11 @@ public sealed class RecommendationPlaylistServiceDeletionFallbackTests : IDispos
             if (location == "owner") playlist.OwnerUserId = Guid.NewGuid();
             return new Folder { Path = _playlistsRoot };
         });
-        _libraryManagerMock.Setup(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation))).Throws(new IOException("native unavailable"));
+        _libraryManagerMock.Setup(manager => manager.DeleteItem(It.Is<BaseItem>(item => item.Id == playlistId), It.Is<DeleteOptions>(options => options.DeleteFileLocation))).Throws(new IOException("native unavailable"));
 
         await CreateSut().RemoveAllRecommendationPlaylistsAsync(TestContext.Current.CancellationToken);
 
-        _libraryManagerMock.Verify(manager => manager.DeleteItem(playlist, It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
+        _libraryManagerMock.Verify(manager => manager.DeleteItem(It.IsAny<BaseItem>(), It.Is<DeleteOptions>(options => options.DeleteFileLocation)), Times.Never);
         Assert.Equal("preserve original", await File.ReadAllTextAsync(sentinel, TestContext.Current.CancellationToken));
     }
 

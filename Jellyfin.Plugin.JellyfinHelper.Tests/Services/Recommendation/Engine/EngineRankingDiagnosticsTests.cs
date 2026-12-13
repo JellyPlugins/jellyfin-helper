@@ -44,6 +44,7 @@ public sealed class EngineRankingDiagnosticsTests
         ConfigureIdentityProbeMetadata(configuration, metadata, verifiedMetadata);
 
         var mutated = false;
+        var explanationInputs = new List<double[]>();
         void Mutate() => MutateProbeIdentity(candidates, collapseIds, ref mutated);
 
         var strategy = new Mock<IScoringStrategy>();
@@ -54,8 +55,9 @@ public sealed class EngineRankingDiagnosticsTests
             if (!duringSelectedCapture) Mutate();
             return .8;
         });
-        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns(() =>
+        strategy.Setup(value => value.ScoreWithExplanation(It.IsAny<CandidateFeatures>())).Returns((CandidateFeatures features) =>
         {
+            explanationInputs.Add(features.ToVector());
             if (duringSelectedCapture) Mutate();
             return new ScoreExplanation { FinalScore = .8 };
         });
@@ -82,12 +84,23 @@ public sealed class EngineRankingDiagnosticsTests
         Assert.True(mutated);
         Assert.Equal(2, result.Recommendations.Count);
         Assert.Equal(candidates.Select(item => item.Id), result.Recommendations.Select(item => item.ItemId));
+        Assert.Equal(new[] { 1, 2 }, result.Recommendations.Select(item => item.TmdbId));
+        Assert.Equal(new[] { 1, 2 }, result.Recommendations.Select(item => Assert.IsType<TitleScoringMetadataSnapshot>(item.ScoringMetadata).TmdbId));
+        Assert.Equal(explanationInputs, result.Recommendations.Select(item => Assert.IsType<CandidateFeatures>(item.ScoringFeatures).ToVector()).ToList());
+        Assert.All(result.Recommendations, item =>
+        {
+            Assert.Equal(41, item.ScoringFeatures!.ToVector().Length);
+            Assert.Equal(4, item.ScoringFeatures.FeatureDerivationVersion);
+            Assert.Equal(.8, item.Score);
+            Assert.Equal(item.TmdbId, item.TitleMetadata?.TmdbId ?? item.ScoringMetadata!.TmdbId);
+        });
         Assert.All(result.Recommendations, item => Assert.Equal(verifiedMetadata, item.TitleMetadata is not null));
         var trace = Assert.IsType<CandidateRankingDiagnostics>(result.RankingDiagnostics);
         Assert.True(trace.IsComplete);
         Assert.Equal(2, trace.ScoredCandidateCount);
         Assert.Equal(candidates.Select(item => item.Id), trace.Entries.Select(item => item.ItemId));
         Assert.Equal(new[] { 1, 2 }, trace.Entries.Select(item => item.InitialRank));
+        Assert.Equal(new[] { 1, 2 }, trace.Entries.Select(item => item.TmdbId));
         Assert.All(trace.Entries, item => { Assert.Equal("Selected", item.SelectionStage); Assert.Equal(.8, item.InitialScore); });
         Assert.Equal("2", candidates[0].ProviderIds["Tmdb"]);
         Assert.Equal(collapseIds ? "2" : "1", candidates[1].ProviderIds["Tmdb"]);

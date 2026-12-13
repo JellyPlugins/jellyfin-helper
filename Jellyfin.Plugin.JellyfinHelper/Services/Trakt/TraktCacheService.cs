@@ -579,7 +579,8 @@ public sealed class TraktCacheService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 entry.PosterCancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(SeerrDiscoveryService.MetadataEnrichmentTimeoutMs));
-                flight = HydrateEntryAsync(cache, userId, entry, hydrate, entry.PosterCancellation);
+                var snapshot = (entry.PosterResult ?? entry.Result).Clone();
+                flight = HydrateEntryAsync(cache, userId, entry, snapshot, entry.PosterPolicy, hydrate, entry.PosterCancellation);
                 entry.PosterFlight = flight;
             }
         }
@@ -587,11 +588,10 @@ public sealed class TraktCacheService
         return (await flight.WaitAsync(cancellationToken).ConfigureAwait(false)).Clone();
     }
 
-    private async Task<DiscoveryResult> HydrateEntryAsync(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, CacheEntry<DiscoveryResult> entry, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationTokenSource timeout)
+    private async Task<DiscoveryResult> HydrateEntryAsync(ConcurrentDictionary<Guid, CacheEntry<DiscoveryResult>> cache, Guid userId, CacheEntry<DiscoveryResult> entry, DiscoveryResult original, bool? posterPolicy, Func<DiscoveryResult, CancellationToken, Task<DiscoveryResult>> hydrate, CancellationTokenSource timeout)
     {
         await Task.Yield();
-        var original = (entry.PosterResult ?? entry.Result).Clone();
-        if (entry.PosterPolicy.HasValue && original.ActualPosterSkipCertificateValidation != entry.PosterPolicy)
+        if (posterPolicy.HasValue && original.ActualPosterSkipCertificateValidation != posterPolicy)
         {
             original = WithoutPosters(original);
         }
@@ -617,10 +617,10 @@ public sealed class TraktCacheService
             timeout.Dispose();
             if (!ownsFlight || !cache.TryGetValue(userId, out var current) || !ReferenceEquals(current, entry))
             {
-                return original;
+                return WithoutPosters(original);
             }
 
-            if (hydrated?.UserId == userId && (!entry.PosterPolicy.HasValue || hydrated.ActualPosterSkipCertificateValidation == entry.PosterPolicy))
+            if (hydrated?.UserId == userId && (!posterPolicy.HasValue || hydrated.ActualPosterSkipCertificateValidation == posterPolicy))
             {
                 var originalHasImages = original.Recommendations.Any(item => !string.IsNullOrEmpty(item.PosterPath));
                 var originalPolicy = original.ActualPosterSkipCertificateValidation;

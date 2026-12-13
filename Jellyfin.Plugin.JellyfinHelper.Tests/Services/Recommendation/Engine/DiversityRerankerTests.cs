@@ -11,6 +11,17 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Recommendation.Engine;
 /// </summary>
 public class DiversityRerankerTests
 {
+    [Fact]
+    public void CapturedUnknownTitleKeyDoesNotBorrowLiveNativeIdentityWhileDefaultFallbackAndVerifiedIdentityRemainUnchanged()
+    {
+        var item = new Series { Id = Guid.NewGuid(), ProviderIds = new() { ["Tmdb"] = "999" } };
+        Assert.Equal("physical:" + item.Id.ToString("N"), DiversityReranker.StableTitleKey(item, 0, useNativeFallback: false));
+        Assert.Equal("tv:0000000999", DiversityReranker.StableTitleKey(item, 0));
+        Assert.Equal("tv:0000000001", DiversityReranker.StableTitleKey(item, 1, useNativeFallback: false));
+        Assert.Equal("tv:0000000001", DiversityReranker.StableTitleKey(item, 1));
+        Assert.Equal("999", item.ProviderIds["Tmdb"]);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

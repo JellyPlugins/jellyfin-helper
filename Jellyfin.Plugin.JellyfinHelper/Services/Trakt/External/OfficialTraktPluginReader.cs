@@ -216,6 +216,7 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
         private string? _accessToken;
         private string? _linkedUserId;
         private string? _expiration;
+        private bool _hasExpiration;
         private string? _configurationNamespace;
         private bool _insideUser;
         private bool _recognizedInventory;
@@ -334,6 +335,7 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
                     break;
                 case "AccessTokenExpiration":
                     _expiration = ReadCredentialField(reader);
+                    _hasExpiration = true;
                     break;
                 default:
                     reader.Read();
@@ -386,6 +388,12 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
         {
             if (_insideUser)
             {
+                // A renamed expiry cannot establish unlinking; explicitly blank credentials still can.
+                if (!_hasExpiration && !string.IsNullOrWhiteSpace(_accessToken) && Guid.TryParse(_linkedUserId, out var owner) && owner != Guid.Empty)
+                {
+                    throw new XmlException("Official Trakt credential expiration field is not recognized.");
+                }
+
                 var built = TryBuildEntry(_accessToken, _linkedUserId, _expiration);
                 if (built is not null)
                 {
@@ -396,6 +404,7 @@ public sealed class OfficialTraktPluginReader : IOfficialTraktPluginReader
             _accessToken = null;
             _linkedUserId = null;
             _expiration = null;
+            _hasExpiration = false;
         }
     }
 }

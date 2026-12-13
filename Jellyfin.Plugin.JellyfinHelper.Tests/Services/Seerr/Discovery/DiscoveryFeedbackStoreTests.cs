@@ -21,6 +21,129 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     private readonly List<DiscoveryFeedbackStore> _ownedStores = [];
 
     [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task EarlierDurableRequestReplacesTheRejectedTimeAndNullableBaselineAsOneObservation(bool newerBaselineKnown, bool originalBaselineKnown)
+    {
+        var user = Guid.NewGuid();
+        var epoch = Guid.NewGuid();
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-3) };
+        var acquired = clock.Now.AddMinutes(-1);
+        var generated = acquired.AddMinutes(-1);
+        var item = new DiscoveryRecommendation { TmdbId = 700, MediaType = "movie", Title = "earlier original", KnownPeople = ["original person"], ScoringFeatures = new CandidateFeatures { GenreSimilarity = .7 } };
+        object? watermark = originalBaselineKnown ? new { Epoch = epoch, Sequence = 0L } : null;
+        var payload = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { Item = item, GeneratedAt = generated, KnownPeople = item.KnownPeople, Baseline = watermark }, CompactJsonOptions);
+        var unavailable = true;
+        var failNextRead = false;
+        var journal = new DiscoveryFeedbackRecoveryJournal(Path.Join(_tempDir, "jellyfin-helper-feedback-recovery"), (path, text) => Jellyfin.Plugin.JellyfinHelper.Services.Common.AtomicFile.WriteAllText(path, text))
+        {
+            OpenEnvelopeRead = path =>
+            {
+                if (unavailable || failNextRead)
+                {
+                    failNextRead = false;
+                    throw new IOException("Earlier original temporarily unreadable.");
+                }
+
+                return File.OpenRead(path);
+            }
+        };
+        var history = new Mock<IWatchHistoryService>();
+        history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns(newerBaselineKnown ? (epoch, 0L) : null);
+        history.Setup(source => source.GetCompletionSourceEpoch()).Returns(epoch);
+        var retry = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider();
+        using var store = new DiscoveryFeedbackStore(Mock.Of<IPluginLogService>(), Mock.Of<ILogger<DiscoveryFeedbackStore>>(), _tempDir)
+        {
+            ReceiptTimeProvider = clock, RetryTimeProvider = retry, WaitTimeProvider = new Jellyfin.Plugin.JellyfinHelper.Tests.TestFixtures.ControlledWaitTimeProvider(), CompletionHistory = history.Object
+        };
+        typeof(DiscoveryFeedbackStore).GetField("_recoveryJournal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(store, journal);
+        await RejectRequestBehindFullQueue(store, user);
+        Assert.DoesNotContain(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+        var ticket = journal.Admit(JournalTicket(payload) with { User = user, Tmdb = 700, Type = "movie", Kind = "Request", Acquired = acquired }, payload);
+        history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns((epoch, 1L));
+        Assert.Throws<IOException>(() => store.LoadAll());
+        Assert.False(await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<IOException>(() => store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+        await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+        Assert.Equal(ticket, Assert.Single(journal.Pending()));
+        Assert.Contains((700, "movie"), store.GetPendingRequestedItems(user));
+
+        unavailable = false;
+        failNextRead = true;
+        Assert.True(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+        await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        var identity = Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+        Assert.Equal(acquired, identity.RequestedAtUtc);
+        Assert.Equal(originalBaselineKnown ? (epoch, 0L) : ((Guid Epoch, long Sequence)?)null, identity.RequestCompletionBaseline);
+        Assert.False(identity.HasConfirmedPrediction);
+        Assert.Null(identity.ScoringFeatures);
+        Assert.Equal(ticket, Assert.Single(journal.Pending()));
+        retry.ExpireDeadlines();
+        Assert.True(await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        var hydrated = Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+        Assert.True(hydrated.HasConfirmedPrediction);
+        Assert.Equal("earlier original", hydrated.Title);
+        Assert.Equal(.7, hydrated.ScoringFeatures!.GenreSimilarity);
+        Assert.Equal(new[] { "original person" }, hydrated.KnownPeople);
+        Assert.Equal(generated, hydrated.ShownAtUtc);
+        Assert.Equal(acquired, hydrated.RequestedAtUtc);
+        Assert.Equal(identity.RequestCompletionBaseline, hydrated.RequestCompletionBaseline);
+        Assert.Empty(journal.Pending());
+        clock.Now = clock.Now.AddMinutes(1);
+        Assert.True(await store.MarkWatchedAsync(user, new Dictionary<(int, string), CompletionEvidence> { [(700, "movie")] = (clock.Now, epoch, 1L) }, TestContext.Current.CancellationToken));
+        var watched = Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+        Assert.Equal(originalBaselineKnown, watched.HasCertifiedPostRequestPlayback);
+        Assert.Equal(originalBaselineKnown, watched.WasWatched);
+        Assert.Equal(acquired, watched.RequestedAtUtc);
+        Assert.Equal(identity.RequestCompletionBaseline, watched.RequestCompletionBaseline);
+        Assert.InRange(RetainedReplayBytes(store), 0, store.ReplayPayloadBudget);
+        history.Verify(source => source.CaptureCompletionBaseline(It.IsAny<Guid>()), Times.Never);
+        history.Verify(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>()), Times.Exactly(65));
+    }
+
+    private static async Task RejectRequestBehindFullQueue(DiscoveryFeedbackStore store, Guid user)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        Func<bool> checkpoint = () =>
+        {
+            started.TrySetResult();
+            release.Wait(TestContext.Current.CancellationToken);
+            return true;
+        };
+        // Park the actual managed worker outside both store locks; admission must remain runnable.
+        var flags = System.Reflection.BindingFlags.NonPublic;
+        var receipts = Array.CreateInstance(typeof(DiscoveryFeedbackStore).GetNestedType("Receipt", flags)!, 0);
+        var run = typeof(DiscoveryFeedbackStore).GetMethod("RunWriteAsync", flags | System.Reflection.BindingFlags.Instance)!;
+        var blocker = Assert.IsType<Task<bool>>(run.Invoke(store, [checkpoint, receipts, false, TestContext.Current.CancellationToken, null]), exactMatch: false);
+        var queued = new List<Task<bool>>();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            foreach (var id in Enumerable.Range(1000, 64))
+            {
+                queued.Add(store.RecordRequestedAsync(user, id, "movie", TestContext.Current.CancellationToken));
+            }
+
+            Assert.False(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+            Assert.Equal(64, queued.Count);
+            Assert.All(queued, task => Assert.False(task.IsCompleted));
+            release.Set();
+            Assert.True(await blocker.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.All(await Task.WhenAll(queued).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.True(saved));
+        }
+        finally
+        {
+            release.Set();
+            await Task.WhenAll(queued.Append(blocker)).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await CurrentWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RecoveryIdentityRetryResolvesTheOriginalPayloadBaselineBeforeCardHydration(bool baselineKnown)
@@ -198,9 +321,11 @@ public class DiscoveryFeedbackStoreTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ARejectedIdentityRetainsItsOriginalNullableBaselineAcrossSameTickRetry(bool initiallyKnown)
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 60)]
+    [InlineData(true, 60)]
+    public async Task ARejectedIdentityRetainsItsOriginalNullableBaselineAcrossSameTickRetry(bool initiallyKnown, int retryDelaySeconds)
     {
         var history = new Mock<IWatchHistoryService>();
         var epoch = Guid.NewGuid();
@@ -208,7 +333,9 @@ public class DiscoveryFeedbackStoreTests : IDisposable
         var sequence = 0L;
         history.Setup(source => source.GetPublishedCompletionBaseline(It.IsAny<Guid>(), It.IsAny<DateTime>())).Returns(() => known ? (epoch, sequence) : null);
         history.Setup(source => source.GetCompletionSourceEpoch()).Returns(epoch);
-        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-2) };
+        // The later retry and both real completion instants must still precede wall-clock qualification.
+        var clock = new ReceiptClock { Now = DateTime.UtcNow.AddMinutes(-5) };
+        var acquired = clock.Now;
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var writes = 0;
@@ -237,22 +364,27 @@ public class DiscoveryFeedbackStoreTests : IDisposable
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
             queued = Task.WhenAll(Enumerable.Range(1000, 64).Select(id => store.RecordRequestedAsync(user, id, "movie", TestContext.Current.CancellationToken)));
             Assert.False(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
+            known = true;
+            sequence = 1;
+            clock.Now = acquired.AddSeconds(retryDelaySeconds);
+            Assert.False(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
             release.Set();
             Assert.True(await blocker.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
             Assert.All(await queued.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), saved => Assert.True(saved));
-            known = true;
-            sequence = 1;
             Assert.True(await store.RecordRequestedAsync(user, 700, "movie", TestContext.Current.CancellationToken));
             var original = Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
             Assert.Equal(initiallyKnown ? (epoch, 0L) : ((Guid Epoch, long Sequence)?)null, original.RequestCompletionBaseline);
-            Assert.Equal(clock.Now, original.RequestedAtUtc);
+            Assert.Equal(acquired, original.RequestedAtUtc);
             history.Verify(source => source.GetPublishedCompletionBaseline(user, It.IsAny<DateTime>()), Times.Exactly(65));
             clock.Now = clock.Now.AddMinutes(1);
             Assert.True(await store.MarkWatchedAsync(user, new Dictionary<(int, string), (DateTime, Guid, long)> { [(700, "movie")] = (clock.Now, epoch, 0L) }, TestContext.Current.CancellationToken));
             Assert.False(Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700).HasProvenPostRequestPlayback);
             clock.Now = clock.Now.AddMinutes(1);
+            Assert.True(clock.Now <= DateTime.UtcNow);
             Assert.True(await store.MarkWatchedAsync(user, new Dictionary<(int, string), (DateTime, Guid, long)> { [(700, "movie")] = (clock.Now, epoch, 1L) }, TestContext.Current.CancellationToken));
             var reconciled = Assert.Single(store.LoadForUser(user)!.Entries, entry => entry.TmdbId == 700);
+            Assert.Equal(acquired, reconciled.RequestedAtUtc);
+            Assert.Equal(original.RequestCompletionBaseline, reconciled.RequestCompletionBaseline);
             Assert.Equal(initiallyKnown, reconciled.WasWatched);
             Assert.Equal(initiallyKnown, reconciled.HasProvenPostRequestPlayback);
             Assert.Equal(initiallyKnown ? clock.Now : (DateTime?)null, reconciled.ConfirmedPlaybackAtUtc);

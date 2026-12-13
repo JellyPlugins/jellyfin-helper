@@ -853,11 +853,7 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
                 continue;
             }
 
-            RejectedReceipt original = default;
-            var retainOriginal = receipt.Key.Kind == ReceiptKind.Request && _rejectedReceipts.TryGetValue(receipt.Key, out original);
-            var baseline = retainOriginal ? original.Baseline : receipt.Baseline;
-            var baselineSource = retainOriginal ? original.BaselineSource : receipt.BaselineSource;
-            _rejectedReceipts[receipt.Key] = new RejectedReceipt(RetainedReceiptTime(receipt), baseline, baselineSource);
+            _rejectedReceipts[receipt.Key] = RetainRejectedObservation(receipt);
             if (receipt.Key.Kind == ReceiptKind.ConfirmedWatch)
             {
                 // Later snapshots cannot reconstruct this exact event; the bounded ledger owns its retry inputs.
@@ -871,6 +867,17 @@ public sealed class DiscoveryFeedbackStore : IDiscoveryFeedbackStore, IDisposabl
 
             RetainRejectedPrediction(receipt);
         }
+    }
+
+    private RejectedReceipt RetainRejectedObservation(Receipt receipt)
+    {
+        // Request time and its proof are one observation; an earlier durable original replaces both.
+        if (receipt.Key.Kind == ReceiptKind.Request && _rejectedReceipts.TryGetValue(receipt.Key, out var original) && original.Acquired <= receipt.Acquired)
+        {
+            return original;
+        }
+
+        return new RejectedReceipt(RetainedReceiptTime(receipt), receipt.Baseline, receipt.BaselineSource);
     }
 
     private void RetainRejectedWatchTime(Receipt receipt)

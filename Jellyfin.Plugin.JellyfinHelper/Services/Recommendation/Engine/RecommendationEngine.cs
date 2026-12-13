@@ -1078,6 +1078,10 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         // Score each unwatched candidate through the shared per-pass ranking state.
         var ranking = new CandidateRankingState();
         var servingStrategy = strategy is EnsembleScoringStrategy ensembleStrategy ? ensembleStrategy.CaptureServingSnapshot(alphaOffset).Strategy : strategy;
+        // Capture native identity once, including unknown, before scoring can refresh provider IDs.
+        var nativeTitleIdentities = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, ResolveTitleTmdbId);
+        var titleIdentities = BuildCapturedTitleIdentities(allCandidates, contentAffinityLookup, nativeTitleIdentities);
+        var titleKeys = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => DiversityReranker.StableTitleKey(item, titleIdentities[item.Id], useNativeFallback: false));
         var scoringContext = new UserScoringContext
         {
             Profile = userProfile,
@@ -1105,6 +1109,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             WatchedBoxSetCounts = watchedBoxSetCounts,
             CandidateBoxSetLookup = candidateBoxSetLookup,
             ContentAffinityLookup = contentAffinityLookup,
+            NativeTitleIdentities = nativeTitleIdentities,
             PreferredFranchises = preferredFranchises,
             PreferredCountries = preferredCountries,
             PreferredInheritedTags = preferredInheritedTags,
@@ -1125,12 +1130,9 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             // BaseItem metadata can refresh during ranking. Score the selected snapshot itself,
             // so retained evidence always matches the final displayed score rather than a later reconstruction.
             var scoredItem = explain ? ScoreCandidate(candidate, snapshot, scoringContext) : RankCandidate(candidate, snapshot, scoringContext);
-            return BuildRecommendedItem(scoredItem, peopleLookup, candidateBoxSetLookup, snapshot);
+            return BuildRecommendedItem(scoredItem, peopleLookup, candidateBoxSetLookup, snapshot, titleIdentities[candidate.Id]);
         }
 
-        // Pin native fallbacks before a scorer or selected capture can refresh live provider IDs.
-        var titleIdentities = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => contentAffinityLookup.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId ?? ResolveTitleTmdbId(item));
-        var titleKeys = allCandidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => DiversityReranker.StableTitleKey(item, titleIdentities[item.Id]));
         string CapturedTitleKey(BaseItem item) => titleKeys[item.Id];
 
         ScoreCandidatesAgainstContext(
@@ -1156,7 +1158,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         var selected = DiversityReranker.ApplyDiversityWithMetadata(selectionPool, maxResults, new DiversityReranker.SelectionMetadata(selectionContext.Seed, contentSupported, tasteLanes, targetSeriesShare, retainedInterests, item => GetCapturedOrLiveContent(item, contentAffinityLookup).TitleMetadata, TitleKey: CapturedTitleKey));
         selected = MovieSequencePolicy.Apply(selected, selectionPool, userProfile, maxResults, sequenceIdentity, ct);
         var selectedIds = selected.Select(item => item.Item.Id).ToHashSet();
-        ReserveSelectedRankingTrace(rankingTrace, selected, selectedIds);
+        ReserveSelectedRankingTrace(rankingTrace, selected, selectedIds, titleIdentities);
         var topItems = selected
             .Select(s => CaptureSelected(s.Item, explain: true))
             .OrderByDescending(item => item.Score)
@@ -1207,6 +1209,12 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         selectionContext.ObserveSelection?.Invoke(admitted, servingStrategy);
         return admitted;
     }
+
+    private static Dictionary<Guid, int> BuildCapturedTitleIdentities(
+        List<BaseItem> candidates,
+        Dictionary<Guid, CandidateContentAffinity> content,
+        Dictionary<Guid, int> nativeTitleIdentities)
+        => candidates.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => content.GetValueOrDefault(item.Id)?.TitleMetadata?.TmdbId is > 0 and var titleId ? titleId : nativeTitleIdentities[item.Id]);
 
     private RecommendationResult AdmitDelivery(RecommendationResult result, IEnumerable<BaseItem> candidates)
     {
@@ -1303,7 +1311,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             ranking.Scored.Add(ranked);
             CaptureContentSelectionEvidence(candidate.Id, snapshot.Features, ranking.ContentEligible, ranking.ContentSupported, ranking.TasteLanes);
             CaptureRetainedInterest(candidate.Id, snapshot.Features, ranking.RetainedInterests);
-            CaptureRankingTrace(ranking.RankingTrace, candidate, snapshot.Features, ranked.Score, scoringContext.Strategy);
+            CaptureRankingTrace(ranking.RankingTrace, candidate, snapshot, ranked.Score, scoringContext.Strategy);
         }
     }
 
@@ -1330,18 +1338,19 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         }
     }
 
-    private static void CaptureRankingTrace(Dictionary<Guid, CandidateRankingEntry> trace, BaseItem candidate, CandidateFeatures features, double score, IScoringStrategy strategy)
+    private static void CaptureRankingTrace(Dictionary<Guid, CandidateRankingEntry> trace, BaseItem candidate, CandidateFeatureSnapshot snapshot, double score, IScoringStrategy strategy)
     {
         if (trace.Count >= EngineConstants.MaximumRankingTraceCandidates)
         {
             return;
         }
 
+        var features = snapshot.Features;
         trace[candidate.Id] = new CandidateRankingEntry
         {
             ItemId = candidate.Id,
             Name = candidate.Name ?? string.Empty,
-            TmdbId = ResolveTitleTmdbId(candidate),
+            TmdbId = snapshot.Content.TitleMetadata?.TmdbId is > 0 and var titleId ? titleId : snapshot.ScoringMetadata.TmdbId,
             ItemType = candidate.GetType().Name,
             InitialScore = double.IsFinite(score) ? score : null,
             PreContentScore = strategy is EnsembleScoringStrategy or EnsembleScoringStrategy.ServingScorer or HeuristicScoringStrategy
@@ -1398,7 +1407,8 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
     private static void ReserveSelectedRankingTrace(
         Dictionary<Guid, CandidateRankingEntry> trace,
         List<(BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem)> selected,
-        HashSet<Guid> selectedIds)
+        HashSet<Guid> selectedIds,
+        Dictionary<Guid, int> titleIdentities)
     {
         foreach (var item in selected)
         {
@@ -1418,7 +1428,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
             {
                 ItemId = item.Item.Id,
                 Name = item.Item.Name ?? string.Empty,
-                TmdbId = ResolveTitleTmdbId(item.Item),
+                TmdbId = titleIdentities[item.Item.Id],
                 ItemType = item.Item.GetType().Name,
                 InitialScore = double.IsFinite(item.Score) ? item.Score : null
             };
@@ -1479,19 +1489,21 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
     /// <param name="peopleLookup">Item id -> person name set lookup.</param>
     /// <param name="candidateBoxSetLookup">Item id -> containing BoxSet ids lookup.</param>
     /// <param name="snapshot">Signals reconstructed only for this selected item from the pinned prediction context.</param>
+    /// <param name="titleId">The same captured title identity used by selection and ordering.</param>
     /// <returns>The populated recommendation DTO.</returns>
     private static RecommendedItem BuildRecommendedItem(
         (BaseItem Item, double Score, string Reason, string ReasonKey, string? RelatedItem) s,
         Dictionary<Guid, HashSet<string>> peopleLookup,
         Dictionary<Guid, List<Guid>> candidateBoxSetLookup,
-        CandidateFeatureSnapshot snapshot)
+        CandidateFeatureSnapshot snapshot,
+        int titleId)
     {
         // Resolve the candidate's content-affinity source data ONCE from the per-snapshot precompute (fallback to a live resolve only for a just-added candidate), then reuse it for all seven cached DTO fields below - no per-field GetPeople/GetInheritedTags.
         var content = snapshot.Content;
         return new RecommendedItem
         {
             ItemId = s.Item.Id,
-            TmdbId = content.TitleMetadata?.TmdbId is > 0 and var titleId ? titleId : ResolveTitleTmdbId(s.Item),
+            TmdbId = titleId,
             Name = s.Item.Name ?? string.Empty,
             ItemType = s.Item.GetType().Name,
             Score = Math.Round(s.Score, 4),
@@ -1667,7 +1679,8 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         CancellationToken cancellationToken = default)
     {
         var content = GetCapturedOrLiveContent(candidate, context.ContentAffinityLookup);
-        var numeric = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow, context.ScoringAt).WithSupplement(content.TitleMetadata);
+        var native = TitleScoringMetadataSnapshot.Capture(candidate, DateTime.UtcNow, context.ScoringAt);
+        var numeric = (native with { TmdbId = context.NativeTitleIdentities.GetValueOrDefault(candidate.Id, native.TmdbId) }).WithSupplement(content.TitleMetadata);
         var observedRating = numeric.ObservedCommunityRating(numeric.AcquiredAtUtc);
         var observedYear = numeric.ObservedYear(numeric.AcquiredAtUtc);
         var observedPremiere = numeric.ObservedPremiere(numeric.AcquiredAtUtc);
@@ -3504,6 +3517,9 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
 
         /// <summary>Gets the candidate snapshot's prepared content metadata.</summary>
         public required Dictionary<Guid, CandidateContentAffinity> ContentAffinityLookup { get; init; }
+
+        /// <summary>Gets native title IDs captured before ranking, retaining actual unknown identities.</summary>
+        public IReadOnlyDictionary<Guid, int> NativeTitleIdentities { get; init; } = new Dictionary<Guid, int>();
 
         /// <summary>Gets the user's franchise preferences.</summary>
         public required IReadOnlyDictionary<string, double> PreferredFranchises { get; init; }
