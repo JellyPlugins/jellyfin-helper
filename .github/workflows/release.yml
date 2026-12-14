@@ -387,7 +387,7 @@ jobs:
 
     - name: Create metadata update PR
       if: env.TAG_EXISTS == 'false'
-      uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+      uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
       with:
         commit-message: "chore: update release metadata for ${{ env.VERSION }} [skip release]"
         title: "chore: update release metadata for ${{ env.VERSION }}"
