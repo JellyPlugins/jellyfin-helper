@@ -642,14 +642,15 @@
             // fire twice, but an account switch always needs a fresh probe even while
             // the previous user's request is away (its finally self-discards).
             var sameUserProbeRunning = _traktProbeInFlight && _traktProbeUserId === probeUserId;
+            // A personal-link recheck does not revoke this account's known global Trending access.
+            var sameUserLinkRecheck = _traktEnabled === true && _traktProbeUserId === probeUserId;
             _traktProbeUserId = probeUserId;
-            _traktEnabled = null;
+            if (!sameUserLinkRecheck) _traktEnabled = null;
             _traktProbeResult = null;
             // Clear the per-user link flag on an account switch too: leaving a prior user's _traktLinked=true
             // would let the next (possibly unlinked) account briefly see the personal tab until its probe returns.
             _traktLinked = false;
-            // Render the single own-grid immediately so the tab never stays blank
-            // while the probe is in flight; the probe upgrades to the tab bar below.
+            // Cold/account probes render the own grid immediately; a link recheck keeps the selected global tab.
             renderShell(container, forceRefresh);
             scheduleTraktPending(container, probeUserId);
             if (sameUserProbeRunning) {
@@ -674,6 +675,7 @@
                 _traktEnabled = false;
                 _traktProbeUserId = null;
                 hideTraktPending(container);
+                if (sameUserLinkRecheck && probeUserId === currentDiscoveryUserId() && document.contains(container)) renderShell(container, false);
             }, TRAKT_PROBE_TIMEOUT_MS);
             ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt'), dataType: 'json' })
                 .then(function (resp) {
@@ -721,12 +723,11 @@
                     // drop it if the account switched or the panel detached meanwhile.
                     if (probeUserId !== currentDiscoveryUserId()) { _traktEnabled = null; return; }
                     if (!document.contains(container)) { return; }
-                    // Re-render only when the shape changes (tabs now known). The own-grid
-                    // rendered above stays live when Trakt is off, avoiding a duplicate fetch.
+                    // Cold probes only upgrade the shell; a rejected link recheck must also retire the old tabs.
                     // Either way the pending slot is done: the tab bar replaces it, or the
                     // off path removes it without a trace.
                     hideTraktPending(container);
-                    if (_traktEnabled) {
+                    if (_traktEnabled || sameUserLinkRecheck) {
                         renderShell(container, forceRefresh);
                     }
                 });
@@ -1158,6 +1159,7 @@
             container._jfhActiveRefill = null;
             container._jfhPendingRefill = null;
             container._jfhSuspendedRefills = null;
+            container._jfhRefreshDeferred = false;
             for (var card of container.querySelectorAll('.jfh-discovery-card')) {
                 if (card._jfhConsumeTimer) clearTimeout(card._jfhConsumeTimer);
                 card._jfhConsumeTimer = null;
@@ -1418,6 +1420,8 @@
     }
 
     function updateDiscoveryRefreshNotice(container, deferred) {
+        // Keep the latest source status for empty-state reconciliation after protected cards are removed.
+        container._jfhRefreshDeferred = deferred === true;
         var notice = container.querySelector('.jfh-discovery-refresh-deferred');
         if (!deferred) {
             notice?.remove();
@@ -1435,9 +1439,13 @@
     }
 
     function renderEmptySidebarCards(container, deferred) {
+        container._jfhRefreshDeferred = deferred === true;
         if (Array.from(container.querySelectorAll('.jfh-discovery-card')).some(function (card) {
             return card._jfhConsuming || window.JellyfinHelperUi.ownsDialogTrigger(card);
-        })) return;
+        })) {
+            updateDiscoveryRefreshNotice(container, deferred);
+            return;
+        }
         stopDiscoveryImpressions(container);
         var ownedFocus = container.contains(document.activeElement);
         var messageText = deferred
@@ -2265,7 +2273,11 @@
             var host = grid.closest('.jfh-discovery-container');
             if (host) {
                 var ownedFocus = host.contains(document.activeElement);
-                host.innerHTML = '<div class="jfh-discovery-msg"><p>' + esc(t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.')) + '</p></div>';
+                var deferred = grid.closest('.jfh-ui-surface')?._jfhRefreshDeferred === true;
+                var messageText = deferred
+                    ? t('discoveryRefreshDeferred', 'Recommendation refresh is temporarily deferred. Please try again shortly.')
+                    : t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.');
+                host.innerHTML = '<div class="jfh-discovery-msg' + (deferred ? ' jfh-discovery-refresh-deferred' : '') + '" role="status"><p>' + esc(messageText) + '</p></div>';
                 if (ownedFocus) {
                     var message = host.querySelector('.jfh-discovery-msg');
                     message.tabIndex = -1;
