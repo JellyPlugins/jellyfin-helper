@@ -328,6 +328,37 @@ describe('Discovery delivery-bound impressions', () => {
     switchTab('trending');
     await flush();
     expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+    linked = true;
+    ui.renderDiscovery(host, false);
+    await flush();
+    expect(host.querySelector('[data-tab="trakt"]')).not.toBeNull();
+    switchTab('trakt');
+    await flush();
+    expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="2"]')).not.toBeNull();
+  });
+
+  test('a negative same-user link probe expires so a later mount detects relinking', async () => {
+    await mountTabs(true);
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let linked = false;
+    let probes = 0;
+    client.ajax = (options: any) => {
+      if (options.url !== '/JellyfinHelper/Discovery/My/Trakt') return ajax(options);
+      probes++;
+      return Promise.resolve({ Linked: linked, Result: linked ? freshDelivery() : null });
+    };
+    ui.renderTraktNotLinked(host.querySelector('.jfh-discovery-tab-host'));
+    ui.renderDiscovery(host, false);
+    await flush();
+    expect(host.querySelector('[data-tab="trakt"]')).toBeNull();
+    expect(probes).toBe(1);
+    linked = true;
+    await vi.advanceTimersByTimeAsync(15001);
+    ui.renderDiscovery(host, false);
+    await flush();
+    expect(probes).toBe(2);
+    expect(host.querySelector('[data-tab="trakt"]')).not.toBeNull();
   });
 
   test.each(['success', 'failure'])('a permission %s after an unrelated mutation restores the pending button without submitting', async outcome => {

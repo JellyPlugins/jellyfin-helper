@@ -864,15 +864,20 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     private async Task<DiscoveryResult?> ScoreAndCacheTrendingAsync(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool)
     {
         using var timeout = new CancellationTokenSource(PersonalFetchTimeout);
-        var revision = _cache.CaptureTrendingRevision();
+        var revision = _cache.BeginTrendingScoring(userId, pool, CacheTtl);
         var config = GetConfig();
-        if (config is null)
+        if (revision is null)
         {
             return null;
         }
 
         try
         {
+            if (config is null || !IsLiveSourceConfiguration(config))
+            {
+                return null;
+            }
+
             var scored = await _discoveryService.ScoreExternalCandidatesAsync(userId, pool, timeout.Token).ConfigureAwait(false);
             if (scored is null)
             {
@@ -888,19 +893,23 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             // The scored ranking is cached per user and never served across users.
             var posterPolicy = config.SeerrSkipCertificateValidation;
             scored = BindAcquiredPosters(scored, posterPolicy);
-            return _cache.TrySetTrending(userId, scored, pool, CacheTtl, posterPolicy) ? scored : null;
+            return _cache.TrySetTrending(userId, scored, pool, CacheTtl, posterPolicy, revision.Value) ? scored : null;
         }
         catch (ProviderDeferredException exception)
         {
-            _cache.TryMarkTrendingBackoff(revision, exception.RetryAfter, empty: false, () => IsLiveSourceConfiguration(config), deferred: true);
+            _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, exception.RetryAfter, () => config is not null && IsLiveSourceConfiguration(config), deferred: true);
             _pluginLog.LogDebug(LogSource, $"Trending scoring deferred for {DescribeUser(userId)}.", _logger);
             return null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
             _pluginLog.LogWarning(LogSource, $"Trending scoring failed for {DescribeUser(userId)}.", ex, _logger);
-            _cache.TryMarkTrendingBackoff(revision, retryAfter: null, empty: false, () => IsLiveSourceConfiguration(config));
+            _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, retryAfter: null, () => config is not null && IsLiveSourceConfiguration(config));
             return null;
+        }
+        finally
+        {
+            _cache.EndTrendingScoring(userId, pool, revision.Value);
         }
     }
 
@@ -1154,7 +1163,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
         else
         {
-            _cache.RejectTrendingRefresh(revision, () => config is not null && IsLiveSourceConfiguration(config));
+            _cache.RejectTrendingRefresh(revision, () => config is not null && IsLiveSourceConfiguration(config), retryAfter);
         }
     }
 

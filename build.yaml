@@ -17,4 +17,8 @@ changelog: |-
   - Retain valid Trakt results during temporary refresh delays
   - Memory checks consider real headroom and container limits
   - Show refresh status instead of a misleading empty list
+  - Fix relinking, per-user scoring cooldowns and retry delays
   - Requires Jellyfin 12.4; no data or settings reset
+
+  Tests
+  - Regression checks for Trakt refresh, relinking, retry delays and memory limits

@@ -99,6 +99,237 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task TrendingRecipientScoringFailureDoesNotSuppressAnotherRecipientAndReplacementClearsIt(bool certificationDeferred)
+    {
+        var restricted = Guid.NewGuid();
+        var unrestricted = Guid.NewGuid();
+        var pool = new[] { new ExternalDiscoveryCandidate { TmdbId = 11, MediaType = "movie" } };
+        _cache.SetTrendingPool(pool);
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(restricted, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(certificationDeferred
+                ? new ProviderDeferredException(TimeSpan.FromSeconds(90), HttpStatusCode.ServiceUnavailable, "Required restricted-user certification unavailable.")
+                : new InvalidOperationException("Recipient scoring failure"));
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(unrestricted, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Scored(unrestricted, (11, "movie", "Unrestricted result")));
+        var service = CreateService();
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var result = await service.GetTrendingAsync(restricted, TestContext.Current.CancellationToken);
+            if (certificationDeferred)
+            {
+                Assert.True(Assert.IsType<DiscoveryResult>(result).RefreshDeferred);
+                Assert.Empty(result!.Recommendations);
+            }
+            else
+            {
+                Assert.Null(result);
+            }
+        }
+        Assert.False(_cache.IsTrendingBackoffActive());
+        Assert.NotNull(await service.GetTrendingAsync(unrestricted, TestContext.Current.CancellationToken));
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(restricted, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Once);
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(unrestricted, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Once);
+        _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+        _cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 22, MediaType = "movie" }]);
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(restricted, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Scored(restricted, (22, "movie", "Recovered")));
+        Assert.Equal(22, Assert.Single((await service.GetTrendingAsync(restricted, TestContext.Current.CancellationToken))!.Recommendations).TmdbId);
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(restricted, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TrendingScoringBackoffRetainsTheRecipientsActualOldSnapshotWithoutGlobalBackoff(bool deferred)
+    {
+        var user = Guid.NewGuid();
+        var pool = new[] { new ExternalDiscoveryCandidate { TmdbId = 11, MediaType = "movie" } };
+        _cache.SetTrendingPool(pool);
+        var current = _cacheNow;
+        // Independently age the scored entry while keeping its raw owner fresh.
+        _cacheNow = _cacheNow.AddHours(-24);
+        var original = Scored(user, (11, "movie", "Original successful prediction"));
+        original.GeneratedAt = _cacheNow;
+        original.Recommendations[0].ScoringFeatures = new CandidateFeatures { GenreSimilarity = 0.73 };
+        _cache.SetTrending(user, original, false);
+        _cacheNow = current;
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(deferred ? new ProviderDeferredException(TimeSpan.FromSeconds(90), HttpStatusCode.ServiceUnavailable, "Recipient deferred") : new InvalidOperationException("Recipient failure"));
+        var service = CreateService();
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var retained = Assert.IsType<DiscoveryResult>(await service.GetTrendingAsync(user, TestContext.Current.CancellationToken));
+            Assert.Equal(original.GeneratedAt, retained.GeneratedAt);
+            Assert.Equal(11, Assert.Single(retained.Recommendations).TmdbId);
+            Assert.Equal(0.73, retained.Recommendations[0].ScoringFeatures!.GenreSimilarity);
+            Assert.True(retained.RefreshDeferred);
+        }
+
+        Assert.False(original.RefreshDeferred);
+        Assert.False(_cache.IsTrendingBackoffActive());
+        Assert.Null(_cache.GetRetainedPredictionLease(Guid.NewGuid(), personal: false));
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(user, It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Once);
+        _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LateOldPoolScoringFailureCannotBackoffEitherNewPoolRecipient(bool deferred)
+    {
+        var user = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var oldPool = new[] { new ExternalDiscoveryCandidate { TmdbId = 11, MediaType = "movie" } };
+        var newPool = new[] { new ExternalDiscoveryCandidate { TmdbId = 22, MediaType = "movie" } };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<DiscoveryResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _cache.SetTrendingPool(oldPool);
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .Returns((Guid recipient, IReadOnlyList<ExternalDiscoveryCandidate> candidates, CancellationToken _) =>
+            {
+                if (ReferenceEquals(candidates, oldPool))
+                {
+                    entered.TrySetResult();
+                    return release.Task;
+                }
+
+                Assert.Same(newPool, candidates);
+                return Task.FromResult<DiscoveryResult?>(Scored(recipient, (22, "movie", "New owner")));
+            });
+        var service = CreateService();
+        var pending = service.GetTrendingAsync(user, TestContext.Current.CancellationToken);
+        Exception? failure = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            _cache.SetTrendingPool(newPool);
+            release.TrySetException(deferred ? new ProviderDeferredException(TimeSpan.FromSeconds(90), HttpStatusCode.ServiceUnavailable, "Old owner deferred") : new InvalidOperationException("Old owner failed"));
+            Assert.Null(await pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.False(_cache.IsTrendingBackoffActive());
+            Assert.False(_cache.IsTransientRefreshUnavailable(user, personal: false, producerIdentity: null));
+            Assert.Equal(22, Assert.Single((await service.GetTrendingAsync(user, TestContext.Current.CancellationToken))!.Recommendations).TmdbId);
+            Assert.Equal(22, Assert.Single((await service.GetTrendingAsync(other, TestContext.Current.CancellationToken))!.Recommendations).TmdbId);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+            throw;
+        }
+        finally
+        {
+            release.TrySetResult(null);
+            await DrainStartedTasksAsync(failure, pending);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "positive")]
+    [InlineData(true, "positive")]
+    [InlineData(false, "date")]
+    [InlineData(true, "date")]
+    [InlineData(false, "absent")]
+    [InlineData(true, "absent")]
+    [InlineData(false, "zero")]
+    [InlineData(true, "zero")]
+    [InlineData(false, "negative")]
+    [InlineData(true, "negative")]
+    [InlineData(false, "expired-date")]
+    [InlineData(true, "expired-date")]
+    public async Task TrendingMovieAndShowAuthDenialUsesRetryAfterOr15SecondFallbackWithoutRetainingOldSnapshot(bool denyShows, string retryPolicy)
+    {
+        var user = Guid.NewGuid();
+        _cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 11, MediaType = "movie" }]);
+        _cache.SetTrending(user, Scored(user, (11, "movie", "Old prediction")));
+        _cache.RequestTrendingRefresh();
+        var calls = 0;
+        var deniedCall = denyShows ? 2 : 1;
+        var delay = TrendingAuthDenialRetryDelay(retryPolicy);
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup("Dispose", ItExpr.IsAny<bool>());
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync((HttpRequestMessage request, CancellationToken _) =>
+            {
+                calls++;
+                return CreateTrendingAuthDenialResponse(request, calls == deniedCall, retryPolicy, _cacheNow);
+            });
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(value => value.CreateClient("Trakt")).Returns(() => new HttpClient(handler.Object));
+        _discovery.Setup(value => value.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Guid recipient, IReadOnlyList<ExternalDiscoveryCandidate> _, CancellationToken _) => Scored(recipient, (33, "movie", "New result")));
+        var service = CreateServiceWithFactory(factory.Object, () => new DateTimeOffset(_cacheNow));
+        Assert.Null(await service.GetTrendingAsync(user, TestContext.Current.CancellationToken));
+        Assert.Null(_cache.GetRetainedPredictionLease(user, personal: false));
+        Assert.Null(_cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        _cacheNow = _cacheNow.Add(delay).AddTicks(-1);
+        Assert.Null(await service.GetTrendingAsync(user, TestContext.Current.CancellationToken));
+        Assert.Null(await service.GetTrendingAsync(Guid.NewGuid(), TestContext.Current.CancellationToken));
+        Assert.Equal(deniedCall, calls);
+        _cacheNow = _cacheNow.AddTicks(1);
+        Assert.NotNull(await service.GetTrendingAsync(user, TestContext.Current.CancellationToken));
+        Assert.Equal(deniedCall + 2, calls);
+    }
+
+    private static TimeSpan TrendingAuthDenialRetryDelay(string retryPolicy)
+        => TimeSpan.FromSeconds(retryPolicy is "positive" or "date" ? 90 : 15);
+
+    private static HttpResponseMessage CreateTrendingAuthDenialResponse(HttpRequestMessage request, bool denied, string retryPolicy, DateTime now)
+    {
+        var response = new HttpResponseMessage(denied ? HttpStatusCode.Forbidden : HttpStatusCode.OK)
+        {
+            Content = new StringContent(request.RequestUri!.AbsolutePath.Contains("movies", StringComparison.Ordinal) ? TrendingMoviesJson : TrendingShowsJson),
+        };
+        if (!denied)
+        {
+            return response;
+        }
+
+        if (retryPolicy is "date" or "expired-date")
+        {
+            var headerDate = new DateTimeOffset(now).AddSeconds(retryPolicy == "date" ? 90 : -1);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(headerDate);
+        }
+        else if (retryPolicy != "absent")
+        {
+            var headerValue = retryPolicy switch
+            {
+                "positive" => "90",
+                "zero" => "0",
+                _ => "-1",
+            };
+            response.Headers.TryAddWithoutValidation("Retry-After", headerValue);
+        }
+
+        return response;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TrendingRawProviderBackoffStillSuppressesAllRecipients(bool deferred)
+    {
+        var calls = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup("Dispose", ItExpr.IsAny<bool>());
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() =>
+            {
+                calls++;
+                if (deferred) throw new ProviderDeferredException(TimeSpan.FromSeconds(90), HttpStatusCode.ServiceUnavailable, "Shared raw provider deferred");
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("unavailable") };
+            });
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(value => value.CreateClient("Trakt")).Returns(() => new HttpClient(handler.Object));
+        var service = CreateServiceWithFactory(factory.Object);
+        await service.GetTrendingAsync(Guid.NewGuid(), TestContext.Current.CancellationToken);
+        await service.GetTrendingAsync(Guid.NewGuid(), TestContext.Current.CancellationToken);
+        Assert.True(_cache.IsTrendingBackoffActive());
+        Assert.Equal(1, calls);
+        _discovery.Verify(value => value.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task TwentyFourHourOldSuccessfulPredictionSurvivesTypedRefreshDeferralWithoutNewScoringOrDates(bool personal)
     {
         var user = Guid.NewGuid();
@@ -2262,7 +2493,7 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         Assert.NotNull(second);
         Assert.Equal(
             first!.Recommendations.Select(r => r.TmdbId),
-            second!.Recommendations.Select(r => r.TmdbId));
+            second.Recommendations.Select(r => r.TmdbId));
         _discovery.Verify(
             d => d.ScoreExternalCandidatesAsync(It.IsAny<Guid>(), It.IsAny<IReadOnlyList<ExternalDiscoveryCandidate>>(), It.IsAny<CancellationToken>()),
             Times.Once);

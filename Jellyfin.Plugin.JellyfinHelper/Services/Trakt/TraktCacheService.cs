@@ -36,6 +36,7 @@ public sealed class TraktCacheService
 
     private readonly Func<DateTime> _utcNow;
     private readonly Lock _trendingGate = new();
+    private readonly Dictionary<Guid, TrendingScoringBackoff> _trendingScoringBackoff = new();
     private bool _trendingRefreshRequired;
     private DateTime _trendingBackoffUntil;
     private bool _trendingRetainedAllowed;
@@ -126,7 +127,8 @@ public sealed class TraktCacheService
 
         lock (_trendingGate)
         {
-            return _trendingDeferred && _utcNow() < _trendingBackoffUntil;
+            return (_trendingDeferred && _utcNow() < _trendingBackoffUntil)
+                || (_trendingScoringBackoff.TryGetValue(userId, out var backoff) && backoff.Deferred && _utcNow() < backoff.UntilUtc);
         }
     }
 
@@ -209,7 +211,7 @@ public sealed class TraktCacheService
         {
             var defaultDelay = deferred ? TimeSpan.Zero : DefaultFailureBackoff;
             var delay = retryAfter is { } wait && wait > TimeSpan.Zero ? wait : defaultDelay;
-            _trendingBackoffUntil = _utcNow() + delay;
+            _trendingBackoffUntil = TrendingDeadline(delay);
             _trendingRetainedAllowed = true;
             _trendingDeferred = deferred;
         }
@@ -219,7 +221,7 @@ public sealed class TraktCacheService
     {
         lock (_trendingGate)
         {
-            _trendingBackoffUntil = _utcNow() + EmptyBackoff;
+            _trendingBackoffUntil = TrendingDeadline(EmptyBackoff);
             _trendingRetainedAllowed = false;
             _trendingDeferred = false;
         }
@@ -253,6 +255,7 @@ public sealed class TraktCacheService
         {
             _trendingRefreshRequired = true;
             _trendingRevision++;
+            _trendingScoringBackoff.Clear();
         }
     }
 
@@ -271,6 +274,7 @@ public sealed class TraktCacheService
             _trendingBackoffUntil = default;
             _trendingRetainedAllowed = false;
             _trendingDeferred = false;
+            _trendingScoringBackoff.Clear();
             lock (_resultGate)
             {
                 var replaced = _trendingScored.Values.ToArray();
@@ -332,7 +336,9 @@ public sealed class TraktCacheService
         {
             lock (_resultGate)
             {
-                if (_trendingRetainedAllowed && _utcNow() < _trendingBackoffUntil && _trending is not null
+                var scoringRetained = _trendingScoringBackoff.TryGetValue(userId, out var backoff) && !backoff.Active
+                    && backoff.Revision == _trendingRevision && _utcNow() < backoff.UntilUtc;
+                if (((_trendingRetainedAllowed && _utcNow() < _trendingBackoffUntil) || scoringRetained) && _trending is not null
                     && _trendingScored.TryGetValue(userId, out var entry))
                 {
                     return new PredictionLease(entry.PosterResult ?? entry.Result, entry.Id, entry.ProducerIdentity, entry.PosterPolicy, Retained: true, _trending.Result, _trendingRevision);
@@ -343,7 +349,7 @@ public sealed class TraktCacheService
         }
     }
 
-    internal void RejectTrendingRefresh(long revision, Func<bool> isCurrentSource)
+    internal void RejectTrendingRefresh(long revision, Func<bool> isCurrentSource, TimeSpan? retryAfter = null)
     {
         lock (_trendingGate)
         {
@@ -351,6 +357,10 @@ public sealed class TraktCacheService
             {
                 InvalidateTrendingPool();
                 MarkTrendingEmpty();
+                if (retryAfter is { } wait && wait > TimeSpan.Zero)
+                {
+                    _trendingBackoffUntil = TrendingDeadline(wait);
+                }
             }
         }
     }
@@ -383,18 +393,85 @@ public sealed class TraktCacheService
         StoreResult(_trendingScored, userId, result, posterPolicy: posterPolicy);
     }
 
-    internal bool TrySetTrending(Guid userId, DiscoveryResult result, IReadOnlyList<ExternalDiscoveryCandidate> pool, TimeSpan ttl, bool? posterPolicy = null)
+    internal bool TrySetTrending(Guid userId, DiscoveryResult result, IReadOnlyList<ExternalDiscoveryCandidate> pool, TimeSpan ttl, bool? posterPolicy = null, long? revision = null)
     {
         lock (_trendingGate)
         {
-            if (!ReferenceEquals(_trending?.Result, pool) || GetLastGoodTrendingPool(ttl) is null)
+            if (!ReferenceEquals(_trending?.Result, pool) || GetLastGoodTrendingPool(ttl) is null || (revision.HasValue && revision != _trendingRevision))
             {
                 return false;
             }
 
             StoreResult(_trendingScored, userId, result, posterPolicy: posterPolicy);
+            _trendingScoringBackoff.Remove(userId);
             return true;
         }
+    }
+
+    internal long? BeginTrendingScoring(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool, TimeSpan ttl)
+    {
+        lock (_trendingGate)
+        {
+            // Capture ownership and reserve bounded recipient state before any scoring work can run.
+            if (!ReferenceEquals(_trending?.Result, pool) || GetLastGoodTrendingPool(ttl) is null)
+            {
+                return null;
+            }
+
+            foreach (var expired in _trendingScoringBackoff.Where(pair => !pair.Value.Active && pair.Value.UntilUtc <= _utcNow()).ToArray())
+            {
+                _trendingScoringBackoff.Remove(expired.Key);
+            }
+
+            if (_trendingScoringBackoff.TryGetValue(userId, out var existing) && existing.Revision == _trendingRevision)
+            {
+                return null;
+            }
+
+            if (_trendingScoringBackoff.Count >= MaximumUserEntries)
+            {
+                Interlocked.Increment(ref _capacityDeferrals);
+                return null;
+            }
+
+            _trendingScoringBackoff[userId] = new(default, _trendingRevision, Active: true, Deferred: false);
+            return _trendingRevision;
+        }
+    }
+
+    internal bool TryMarkTrendingScoringBackoff(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool, long revision, TimeSpan? retryAfter, Func<bool> isCurrentSource, bool deferred = false)
+    {
+        lock (_trendingGate)
+        {
+            if (_trendingRevision != revision || !ReferenceEquals(_trending?.Result, pool) || !isCurrentSource()
+                || !_trendingScoringBackoff.TryGetValue(userId, out var owner) || owner.Revision != revision || !owner.Active)
+            {
+                return false;
+            }
+
+            var defaultDelay = deferred ? TimeSpan.Zero : DefaultFailureBackoff;
+            var delay = retryAfter is { } wait && wait > TimeSpan.Zero ? wait : defaultDelay;
+            _trendingScoringBackoff[userId] = new(TrendingDeadline(delay), revision, Active: false, Deferred: deferred);
+            return true;
+        }
+    }
+
+    internal void EndTrendingScoring(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool, long revision)
+    {
+        lock (_trendingGate)
+        {
+            if (_trendingRevision == revision && ReferenceEquals(_trending?.Result, pool)
+                && _trendingScoringBackoff.TryGetValue(userId, out var owner) && owner.Revision == revision && owner.Active)
+            {
+                _trendingScoringBackoff.Remove(userId);
+            }
+        }
+    }
+
+    private DateTime TrendingDeadline(TimeSpan delay)
+    {
+        var now = _utcNow();
+        return delay >= DateTime.MaxValue - now ? DateTime.MaxValue : now + delay;
     }
 
     internal long CaptureTrendingRevision()
@@ -448,6 +525,7 @@ public sealed class TraktCacheService
         {
             _trending = null;
             _trendingRevision++;
+            _trendingScoringBackoff.Clear();
             lock (_resultGate)
             {
                 var invalidated = _trendingScored.Values.ToArray();
@@ -796,6 +874,8 @@ public sealed class TraktCacheService
     internal sealed record PredictionLease(DiscoveryResult Result, Guid EntryId, string? ProducerIdentity = null, bool? PosterPolicy = null, bool Retained = false, IReadOnlyList<ExternalDiscoveryCandidate>? Pool = null, long PoolRevision = 0);
 
     private sealed record PersonalBackoff(DateTime UntilUtc, string? ProducerIdentity, bool RetainedAllowed, bool Deferred);
+
+    private sealed record TrendingScoringBackoff(DateTime UntilUtc, long Revision, bool Active, bool Deferred);
 
     private sealed record CacheEntry<T>(T Result, DateTime StoredAtUtc)
     {

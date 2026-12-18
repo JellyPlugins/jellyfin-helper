@@ -175,16 +175,28 @@ internal sealed partial class RuntimeResourceSampler
         var memberships = read("/proc/self/cgroup");
         var mounts = read("/proc/self/mountinfo");
         var groups = (memberships ?? string.Empty).Split('\n').Select(MemoryMembership).OfType<CgroupMembership>().ToArray();
-        var knownHierarchy = groups.Length > 0 && groups.All(group => (mounts ?? string.Empty).Split('\n').Any(mount => ResolveCgroupMount(group, mount).HasValue));
+        var knownHierarchy = groups.Length > 0 && groups.All(group => group.Path.Length > 0
+            && (mounts ?? string.Empty).Split('\n').Any(mount => ResolveCgroupMount(group, mount) is { HierarchyRoot: true }));
         var directories = CgroupDirectories(memberships, mounts);
         foreach (var directory in directories.Distinct())
         {
             var limit = read(directory.Path + (directory.Unified ? "/memory.max" : "/memory.limit_in_bytes"));
             var usage = read(directory.Path + (directory.Unified ? "/memory.current" : "/memory.usage_in_bytes"));
+            // A present memory.max disproves a real v2 root even when mountinfo calls its root '/'.
+            if (directory.RealRootCandidate)
+            {
+                if (limit is null)
+                {
+                    continue;
+                }
+
+                knownHierarchy = false;
+            }
+
             current = ApplyContainerMemory(current, host.Value.TotalBytes, limit, usage, read(directory.Path + "/memory.stat"), directory.Unified);
         }
 
-        // Standard-root fallback cannot prove that a process-specific ancestor was observed.
+        // Process '/' and limited or namespaced mount roots cannot rule out hidden ancestors.
         return knownHierarchy ? current : current with { HeadroomBytes = null };
     }
 
@@ -264,7 +276,7 @@ internal sealed partial class RuntimeResourceSampler
         return total;
     }
 
-    private static IEnumerable<(string Path, bool Unified)> CgroupDirectories(string? memberships, string? mounts)
+    private static IEnumerable<(string Path, bool Unified, bool RealRootCandidate)> CgroupDirectories(string? memberships, string? mounts)
     {
         var found = false;
         foreach (var group in (memberships ?? string.Empty).Split('\n').Select(MemoryMembership).OfType<CgroupMembership>())
@@ -280,7 +292,7 @@ internal sealed partial class RuntimeResourceSampler
                 var path = resolved.Leaf;
                 while (path.Length >= resolved.Root.Length)
                 {
-                    yield return (path, group.Unified);
+                    yield return (path, group.Unified, resolved.RealRootCandidate && path == resolved.Root);
                     if (path == resolved.Root)
                     {
                         break;
@@ -293,8 +305,8 @@ internal sealed partial class RuntimeResourceSampler
 
         if (!found)
         {
-            yield return ("/sys/fs/cgroup", true);
-            yield return ("/sys/fs/cgroup/memory", false);
+            yield return ("/sys/fs/cgroup", true, false);
+            yield return ("/sys/fs/cgroup/memory", false, false);
         }
     }
 
@@ -310,7 +322,7 @@ internal sealed partial class RuntimeResourceSampler
         return unified || parts[1].Split(',').Contains("memory", StringComparer.Ordinal) ? new(parts[2].TrimEnd('/'), unified) : null;
     }
 
-    private static (string Leaf, string Root)? ResolveCgroupMount(CgroupMembership group, string line)
+    private static (string Leaf, string Root, bool RealRootCandidate, bool HierarchyRoot)? ResolveCgroupMount(CgroupMembership group, string line)
     {
         var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var separator = Array.IndexOf(fields, "-");
@@ -322,7 +334,8 @@ internal sealed partial class RuntimeResourceSampler
 
         var mountRoot = MountPath(fields[3]);
         var mountPoint = MountPath(fields[4]);
-        if (!mountPoint.StartsWith('/') || mountPoint.Split('/').Any(part => part is "." or ".."))
+        if (!mountRoot.StartsWith('/') || mountRoot.Split('/').Any(part => part is "." or "..")
+            || !mountPoint.StartsWith('/') || mountPoint.Split('/').Any(part => part is "." or ".."))
         {
             return null;
         }
@@ -334,7 +347,7 @@ internal sealed partial class RuntimeResourceSampler
         }
 
         var leaf = relative.Length == 0 ? mountPoint : mountPoint.TrimEnd('/') + "/" + relative.TrimStart('/');
-        return (leaf, mountPoint);
+        return (leaf, mountPoint, group.Unified && group.Path.Length > 0 && mountRoot == "/", mountRoot == "/");
     }
 
     private static string? RelativeCgroupPath(string path, string root)

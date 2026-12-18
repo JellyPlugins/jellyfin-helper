@@ -15,6 +15,142 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt;
 public sealed class TraktCacheServiceTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OldTrendingScoringCannotCaptureOrCommitAgainstAReplacementPool(bool capturedBeforeReplacement)
+    {
+        var cache = new TraktCacheService();
+        var user = Guid.NewGuid();
+        var oldPool = new[] { new ExternalDiscoveryCandidate { TmdbId = 11 } };
+        var newPool = new[] { new ExternalDiscoveryCandidate { TmdbId = 22 } };
+        var ttl = TimeSpan.FromHours(12);
+        cache.SetTrendingPool(oldPool);
+        var revision = capturedBeforeReplacement ? cache.BeginTrendingScoring(user, oldPool, ttl) : null;
+        cache.SetTrendingPool(newPool);
+        if (!capturedBeforeReplacement)
+        {
+            Assert.Null(cache.BeginTrendingScoring(user, oldPool, ttl));
+            revision = cache.CaptureTrendingRevision();
+        }
+
+        var currentRevision = cache.BeginTrendingScoring(user, newPool, ttl)!.Value;
+        Assert.False(cache.TryMarkTrendingScoringBackoff(user, oldPool, revision!.Value, TimeSpan.FromMinutes(5), () => true, deferred: true));
+        Assert.False(cache.TrySetTrending(user, Result(user), oldPool, ttl, revision: revision));
+        cache.EndTrendingScoring(user, oldPool, revision.Value);
+        Assert.False(cache.IsTrendingBackoffActive());
+        Assert.False(cache.IsTransientRefreshUnavailable(user, personal: false, producerIdentity: null));
+        Assert.True(cache.TrySetTrending(user, Result(user), newPool, ttl, revision: currentRevision));
+        Assert.NotNull(cache.BeginTrendingScoring(Guid.NewGuid(), newPool, ttl));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TrendingScoringCooldownRetainsOnlyItsRecipientAndExpiresWithoutReusingTheDeadline(bool deferred)
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var cache = new TraktCacheService(() => now);
+        var user = Guid.NewGuid();
+        var pool = new[] { new ExternalDiscoveryCandidate { TmdbId = 11 } };
+        cache.SetTrendingPool(pool);
+        cache.SetTrending(user, Result(user));
+        var revision = cache.BeginTrendingScoring(user, pool, TimeSpan.FromHours(12))!.Value;
+        Assert.True(cache.TryMarkTrendingScoringBackoff(user, pool, revision, TimeSpan.FromSeconds(30), () => true, deferred));
+        Assert.NotNull(cache.GetRetainedPredictionLease(user, personal: false));
+        Assert.Null(cache.GetRetainedPredictionLease(Guid.NewGuid(), personal: false));
+        Assert.Equal(deferred, cache.IsTransientRefreshUnavailable(user, personal: false, producerIdentity: null));
+        Assert.Null(cache.BeginTrendingScoring(user, pool, TimeSpan.FromHours(12)));
+        Assert.False(cache.IsTrendingBackoffActive());
+        now = now.AddSeconds(30);
+        Assert.Null(cache.GetRetainedPredictionLease(user, personal: false));
+        Assert.NotNull(cache.BeginTrendingScoring(user, pool, TimeSpan.FromHours(12)));
+    }
+
+    [Fact]
+    public void TrendingScoringAdmissionPreservesAll512CooldownsAndReleasesExpiredCapacity()
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var cache = new TraktCacheService(() => now);
+        var pool = new[] { new ExternalDiscoveryCandidate { TmdbId = 11 } };
+        var ttl = TimeSpan.FromHours(12);
+        cache.SetTrendingPool(pool);
+        var users = new List<Guid>();
+        for (var index = 0; index < 512; index++)
+        {
+            var user = Guid.NewGuid();
+            users.Add(user);
+            var revision = cache.BeginTrendingScoring(user, pool, ttl)!.Value;
+            Assert.True(cache.TryMarkTrendingScoringBackoff(user, pool, revision, TimeSpan.FromSeconds(30), () => true));
+        }
+
+        var unknown = Guid.NewGuid();
+        Assert.Null(cache.BeginTrendingScoring(unknown, pool, ttl));
+        foreach (var user in users) Assert.Null(cache.BeginTrendingScoring(user, pool, ttl));
+        Assert.Equal(512, cache.MaximumUserEntries);
+        now = now.AddSeconds(30);
+        var newRevision = cache.BeginTrendingScoring(unknown, pool, ttl)!.Value;
+        cache.EndTrendingScoring(unknown, pool, newRevision);
+        Assert.NotNull(cache.BeginTrendingScoring(users[0], pool, ttl));
+    }
+
+    [Fact]
+    public void TrendingScoringBackoffRequiresTheCurrentSourceAndRefreshRevokesItsGeneration()
+    {
+        var cache = new TraktCacheService();
+        var user = Guid.NewGuid();
+        var pool = new[] { new ExternalDiscoveryCandidate { TmdbId = 11 } };
+        var ttl = TimeSpan.FromHours(12);
+        cache.SetTrendingPool(pool);
+        var revision = cache.BeginTrendingScoring(user, pool, ttl)!.Value;
+        Assert.False(cache.TryMarkTrendingScoringBackoff(user, pool, revision, TimeSpan.FromSeconds(90), () => false, deferred: true));
+        Assert.False(cache.IsTransientRefreshUnavailable(user, personal: false, producerIdentity: null));
+        cache.EndTrendingScoring(user, pool, revision);
+        Assert.NotNull(cache.BeginTrendingScoring(user, pool, ttl));
+        cache.RequestTrendingRefresh();
+        Assert.False(cache.TryMarkTrendingScoringBackoff(user, pool, revision, TimeSpan.FromSeconds(90), () => true, deferred: true));
+        Assert.False(cache.TrySetTrending(user, Result(user), pool, ttl, revision: revision));
+        Assert.False(cache.IsTransientRefreshUnavailable(user, personal: false, producerIdentity: null));
+    }
+
+    [Theory]
+    [InlineData(-2)]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(90)]
+    public void TrendingRejectionPreservesPositiveRetryAfterAndNeverRetainsOldSnapshots(int seconds)
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var cache = new TraktCacheService(() => now);
+        var user = Guid.NewGuid();
+        cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 11 }]);
+        cache.SetTrending(user, Result(user));
+        var revision = cache.CaptureTrendingRevision();
+        var retryAfter = seconds == -2 ? (TimeSpan?)null : TimeSpan.FromSeconds(seconds);
+        cache.RejectTrendingRefresh(revision, () => false, retryAfter);
+        Assert.NotNull(cache.GetTrending(user, TimeSpan.FromHours(12)));
+        cache.RejectTrendingRefresh(revision - 1, () => true, retryAfter);
+        Assert.NotNull(cache.GetTrending(user, TimeSpan.FromHours(12)));
+        cache.RejectTrendingRefresh(revision, () => true, retryAfter);
+        Assert.Null(cache.GetRetainedPredictionLease(user, personal: false));
+        Assert.Null(cache.GetTrendingPool(TimeSpan.FromHours(12)));
+        now = now.AddSeconds(seconds > 0 ? seconds : 15).AddTicks(-1);
+        Assert.True(cache.IsTrendingBackoffActive());
+        now = now.AddTicks(1);
+        Assert.False(cache.IsTrendingBackoffActive());
+    }
+
+    [Fact]
+    public void TrendingPositiveRetryAfterClampsSafelyAtDateTimeMaxValue()
+    {
+        var now = DateTime.MaxValue.AddSeconds(-1);
+        var cache = new TraktCacheService(() => now);
+        cache.RejectTrendingRefresh(cache.CaptureTrendingRevision(), () => true, TimeSpan.MaxValue);
+        Assert.True(cache.IsTrendingBackoffActive());
+        now = DateTime.MaxValue;
+        Assert.False(cache.IsTrendingBackoffActive());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void RetainedLeaseIsExplicitAndRevokedByEntryReplacementOrInvalidation(bool personal)

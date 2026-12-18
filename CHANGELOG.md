@@ -14,10 +14,11 @@ Requires Jellyfin 12.4. No reset of media, watch history or settings is required
 - Trakt keeps the last valid results when refreshing is temporarily deferred, with current access and exclusion checks still enforced.
 - Memory-pressure checks account for measured reclaimable ZFS/ARC and host/container headroom, instead of treating high host RAM usage alone as exhaustion.
 - Discovery distinguishes a delayed refresh from an empty recommendation list and marks retained results explicitly.
+- Trakt link status updates after relinking; one user's scoring failure cannot delay other users, and rejected refreshes honor retry delays.
 
 ### Tests
 
-- Regression checks cover 24-hour cache expiry, deferred refresh and recovery, source changes, consumed titles, and known/unknown host and container memory limits.
+- Regression checks cover cache expiry, deferred refresh and recovery, relinking, source changes, per-user scoring cooldowns, retry delays, consumed titles, and known/unknown host and container memory limits.
 
 ## [3.1.1.4] - 2026-12-11
 

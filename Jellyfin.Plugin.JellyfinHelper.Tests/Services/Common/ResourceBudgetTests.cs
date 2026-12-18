@@ -23,7 +23,6 @@ public sealed class ResourceBudgetTests
             ["/proc/self/cgroup"] = "0::/helper\n",
             ["/proc/self/mountinfo"] = "24 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
             ["/sys/fs/cgroup/helper/memory.max"] = "1073741824",
-            ["/sys/fs/cgroup/memory.max"] = "max",
             ["/proc/spl/kstat/zfs/arcstats"] = "name type data\nsize 4 2147483648\nc_min 4 1073741824\nmru_evictable_data 4 1073741824\nmru_evictable_metadata 4 0\nmfu_evictable_data 4 0\nmfu_evictable_metadata 4 0\n"
         };
         var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1073741824, 4),
