@@ -78,6 +78,7 @@
     }
 
     function beginDiscoverySourceRequest(source) {
+        _sourceRequests[source]?.projectionObserver?.disconnect();
         var request = captureDiscoveryRequest();
         request.source = source;
         _sourceRequests[source] = request;
@@ -415,7 +416,7 @@
     }
 
     function setCachedDiscoveryResult(data) {
-        var previous = getCachedDiscoveryResult();
+        var previous = _discoveryResultCache && isSameDiscoverySession(_discoveryResultCache.session) ? _discoveryResultCache.data : null;
         if (_discoveryResultCache?.data === data && isSameDiscoverySession(_discoveryResultCache.session)) return;
         _discoveryResultCache = { data: data, userId: currentDiscoveryUserId(), session: captureDiscoveryRequest(), storedAt: Date.now() };
         if (_activeTab !== TAB_TRAKT && _activeTab !== TAB_TRENDING) return;
@@ -459,6 +460,7 @@
         // Any GET already in flight predates this invalidation and must not
         // commit its (now stale) result.
         _discoveryGeneration++;
+        for (var request of Object.values(_sourceRequests)) request.projectionObserver?.disconnect();
         _sourceRequests = {};
         _foregroundTraktRequests = {};
     }
@@ -523,7 +525,7 @@
                 if (changed && target?.isConnected && !target.querySelector('.jfh-discovery-tabs')
                     && (target._jfhDiscoverySource || _activeTab) === TAB_OWN && view.source === TAB_OWN
                     && _activeTab === TAB_OWN && isCurrentDiscoveryVisit(view)) {
-                    renderCards(target, data);
+                    renderCards(target, data, request);
                 }
             })
             .catch(function (err) {
@@ -635,9 +637,33 @@
         _traktPersonalCache = null;
         _traktTrendingCache = null;
         _traktProbeInFlight = false;
+        _traktProbeSeq++;
         _trendingPreloadInFlight = false;
         _trendingPreloadUserId = null;
         _personalPreloadRequest = null;
+        for (var source of [TAB_TRAKT, TAB_TRENDING]) {
+            _sourceRequests[source]?.projectionObserver?.disconnect();
+            delete _sourceRequests[source];
+            delete _foregroundTraktRequests[source];
+            var state = _deferredDiscoveryRechecks[source];
+            if (state) cancelDeferredDiscoveryRecheck(state);
+            delete _deferredDiscoveryRechecks[source];
+        }
+    }
+
+    function denyTraktAccess(container) {
+        resetTraktState();
+        var panel = _tabPanel?.isConnected ? _tabPanel : container?.querySelector('.jfh-discovery-tabs') ? container : null;
+        if (!panel?.isConnected || !isOnHomePage()) return;
+        var host = panel.querySelector('.jfh-discovery-tab-host');
+        var retainOwn = host?._jfhDiscoverySource === TAB_OWN;
+        cancelDeferredDiscoveryRechecks();
+        selectDiscoverySource(TAB_OWN);
+        if (retainOwn) {
+            panel.querySelector('.jfh-discovery-tabs')?.remove();
+            host.removeAttribute('aria-labelledby');
+            if (host._jfhDeferredDiscoveryEmpty) scheduleDeferredDiscoveryRecheck(host);
+        } else renderShell(panel, false);
     }
 
     function renderDiscovery(container, forceRefresh) {
@@ -707,7 +733,7 @@
                 .catch(function (err) {
                     if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
                     if (err?.status === 401 || err?.status === 403) {
-                        resetTraktState();
+                        denyTraktAccess(container);
                     } else if (sameUserLinkRecheck) {
                         // Retry unknown status on the next mount without borrowing another
                         // account's access or discarding this session's selected global tab.
@@ -776,8 +802,16 @@
     // With Trakt off there is no tab bar and the host fills with the own-grid directly.
     function renderShell(container, forceRefresh) {
         container.classList.add('jfh-ui-surface');
+        var host = container.querySelector('.jfh-discovery-tab-host');
         if (!_traktEnabled) {
             selectDiscoverySource(TAB_OWN);
+            if (host) {
+                container.querySelector('.jfh-discovery-tabs')?.remove();
+                setDiscoverySource(host);
+                host.removeAttribute('aria-labelledby');
+                renderRetainedOwnHost(host, forceRefresh);
+                return;
+            }
             if (container.querySelector('.jfh-discovery-tabs')) {
                 var ownedFocus = container.contains(document.activeElement);
                 container.innerHTML = '';
@@ -808,14 +842,23 @@
         var list = container.querySelector('.jfh-discovery-tabs');
         var shape = _traktLinked ? 'linked' : 'unlinked';
         if (list?.dataset.shape !== shape) {
-            container.innerHTML = tabs;
-            list = container.querySelector('.jfh-discovery-tabs');
+            if (host) {
+                var template = document.createElement('template');
+                template.innerHTML = tabs;
+                var replacement = template.content.querySelector('.jfh-discovery-tabs');
+                if (list) list.replaceWith(replacement);
+                else host.before(replacement);
+                list = replacement;
+            } else {
+                container.innerHTML = tabs;
+                list = container.querySelector('.jfh-discovery-tabs');
+            }
             list.dataset.shape = shape;
         }
 
         bindDiscoveryTabHandlers(container);
 
-        var host = container.querySelector('.jfh-discovery-tab-host');
+        host = container.querySelector('.jfh-discovery-tab-host');
         setDiscoverySource(host);
         host.id = 'jfh-discovery-subtab-panel';
         window.JellyfinHelperUi.syncTabs(list, '.jfh-discovery-tab', list.querySelector('.jfh-discovery-tab-active'), function () { return host; });
@@ -828,8 +871,16 @@
         } else if (_activeTab === TAB_TRENDING) {
             renderTraktTrending(host, forceRefresh);
         } else {
-            renderOwnTab(host, forceRefresh);
+            renderRetainedOwnHost(host, forceRefresh);
         }
+    }
+
+    function renderRetainedOwnHost(host, forceRefresh) {
+        // Shell-only changes must preserve owned actions and observers, even after cache expiry.
+        var cached = getCachedDiscoveryResult();
+        if (!forceRefresh && host.querySelector('.jfh-discovery-card') && (!cached || host._jfhLatestProjection?.data === cached)) {
+            maybeRefreshInBackground(host);
+        } else renderOwnTab(host, forceRefresh);
     }
 
     function bindDiscoveryTabHandlers(container) {
@@ -864,10 +915,10 @@
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
                 }
-                cacheTraktResult(TAB_TRENDING, data, userId);
+                cacheTraktResult(TAB_TRENDING, data, userId, request);
             })
             .catch(function (err) {
-                if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) resetTraktState();
+                if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) denyTraktAccess();
                 // Transient failures stay silent; a later interaction can retry without a polling loop.
             })
             .finally(function () {
@@ -891,9 +942,9 @@
                 _traktProbeCheckedAt = 0;
                 return;
             }
-            cacheTraktResult(TAB_TRAKT, resp.Result, request.userId);
+            cacheTraktResult(TAB_TRAKT, normalizePersonalTraktResult(resp), request.userId, request);
         }).catch(function (err) {
-            if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) resetTraktState();
+            if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) denyTraktAccess();
         }).finally(function () {
             if (_personalPreloadRequest === request) _personalPreloadRequest = null;
         });
@@ -946,7 +997,7 @@
                     return;
                 }
                 if (!isCurrentDiscoveryView(container, view)) return;
-                renderCards(container, data);
+                renderCards(container, data, sharedRequest);
                 // An own render replaces the container content and may have wiped a
                 // shown pending slot; re-schedule it (no-op unless a probe is still out).
                 scheduleTraktPending(container, startedUserId);
@@ -987,7 +1038,7 @@
                     return;
                 }
                 if (!isCurrentDiscoveryView(container, view)) return;
-                renderCards(container, data);
+                renderCards(container, data, request);
                 // Same pending-slot re-schedule as the shared-fetch path above.
                 scheduleTraktPending(container, startedUserId);
             })
@@ -1077,10 +1128,15 @@
         return { data: data, userId: userId, storedAt: Date.now(), session: captureDiscoveryRequest() };
     }
 
-    function cacheTraktResult(source, data, userId) {
+    function normalizePersonalTraktResult(response) {
+        return response.Result == null ? { Recommendations: [] } : response.Result;
+    }
+
+    function cacheTraktResult(source, data, userId, request) {
         var previous = source === TAB_TRAKT ? _traktPersonalCache : _traktTrendingCache;
-        if (previous?.data === data && previous?.userId === userId && isSameDiscoverySession(previous.session)) return data;
+        if (request && previous?.request === request && isSameDiscoverySession(previous.session)) return previous.data;
         var entry = makeTraktCacheEntry(data, userId);
+        entry.request = request;
         if (source === TAB_TRAKT) _traktPersonalCache = entry;
         else _traktTrendingCache = entry;
         return data;
@@ -1107,13 +1163,15 @@
                     if (isCurrentDiscoveryView(host, view)) renderTraktNotLinked(host);
                     return;
                 }
-                var data = cacheTraktResult(TAB_TRAKT, resp.Result, startedUserId);
-                if (isCurrentDiscoveryView(host, view)) renderCards(host, data);
+                var data = cacheTraktResult(TAB_TRAKT, normalizePersonalTraktResult(resp), startedUserId, request);
+                if (isCurrentDiscoveryView(host, view)) renderCards(host, data, request);
             })
             .catch(function (err) {
                 // Same stale-response guard as the success path: a 403 from the
                 // previous account must not reset the new user's Trakt state.
-                if (!isCurrentDiscoverySourceRequest(request) || !isCurrentDiscoveryView(host, view)) {
+                if (!isCurrentDiscoverySourceRequest(request)) return;
+                if (err?.status === 401 || err?.status === 403) { denyTraktAccess(host); return; }
+                if (!isCurrentDiscoveryView(host, view)) {
                     return;
                 }
                 renderTraktError(host, err);
@@ -1138,12 +1196,14 @@
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
                 }
-                data = cacheTraktResult(TAB_TRENDING, data, startedUserId);
-                if (isCurrentDiscoveryView(host, view)) renderCards(host, data);
+                data = cacheTraktResult(TAB_TRENDING, data, startedUserId, request);
+                if (isCurrentDiscoveryView(host, view)) renderCards(host, data, request);
             })
             .catch(function (err) {
                 // Same stale-response guard as the success path (see personal tab).
-                if (!isCurrentDiscoverySourceRequest(request) || !isCurrentDiscoveryView(host, view)) {
+                if (!isCurrentDiscoverySourceRequest(request)) return;
+                if (err?.status === 401 || err?.status === 403) { denyTraktAccess(host); return; }
+                if (!isCurrentDiscoveryView(host, view)) {
                     return;
                 }
                 renderTraktError(host, err);
@@ -1189,6 +1249,8 @@
             container._jfhPendingRefill = null;
             container._jfhSuspendedRefills = null;
             container._jfhRefreshDeferred = false;
+            container._jfhPendingProjection = null;
+            container._jfhLatestProjection = null;
             for (var card of container.querySelectorAll('.jfh-discovery-card')) {
                 if (card._jfhConsumeTimer) clearTimeout(card._jfhConsumeTimer);
                 card._jfhConsumeTimer = null;
@@ -1206,24 +1268,72 @@
         container._jfhImpressionTimer = null;
     }
 
-    function renderCards(container, userDiscovery) {
-        setDiscoverySource(container);
-        settleStaleDiscoveryConsumption(container);
-        container.classList.add('jfh-ui-surface');
-        container._jfhDeferredDiscoveryEmpty = userDiscovery?.RefreshDeferred === true
-            && Array.isArray(userDiscovery.Recommendations) && userDiscovery.Recommendations.length === 0;
-        var recheck = _deferredDiscoveryRechecks[container._jfhDiscoverySource];
-        if (userDiscovery?.Recommendations?.length) {
-            if (recheck?.timer) clearTimeout(recheck.timer);
-            delete _deferredDiscoveryRechecks[container._jfhDiscoverySource];
+    function queueDiscoveryProjection(container, data, request, view) {
+        container._jfhPendingProjection?.request.projectionObserver?.disconnect();
+        var projection = { data: data, request: request || captureDiscoveryRequest(), view: view || captureDiscoveryView(container) };
+        container._jfhLatestProjection = projection;
+        container._jfhPendingProjection = projection;
+        return projection;
+    }
+
+    function resumeDiscoveryProjection(container) {
+        var pending = container._jfhPendingProjection;
+        if (!pending) return;
+        if (pending !== container._jfhLatestProjection || !isCurrentDiscoveryRequest(pending.request)
+            || (pending.request.source && !isCurrentDiscoverySourceRequest(pending.request))
+            || !isCurrentDiscoveryView(container, pending.view) || !discoveryDeliveryFresh(pending.data)) {
+            pending.request.projectionObserver?.disconnect();
+            container._jfhPendingProjection = null;
+            return;
         }
-        // Cached and in-flight Trakt responses can predate the current own pool. Never mutate either cache.
+        if (!isVisibleDeferredDiscoveryView(container, pending.view) || hasProtectedDiscoveryCards(container)) return;
+        pending.request.projectionObserver?.disconnect();
+        container._jfhPendingProjection = null;
+        renderCards(container, pending.data, pending.request);
+    }
+
+    function observePendingDiscoveryProjection(container, request) {
+        if (typeof window.IntersectionObserver !== 'function') return;
+        request.projectionObserver?.disconnect();
+        request.projectionObserver = new window.IntersectionObserver(function () { resumeDiscoveryProjection(container); });
+        request.projectionObserver.observe(container);
+    }
+
+    function hasProtectedDiscoveryCards(container) {
+        return Array.from(container.querySelectorAll('.jfh-discovery-card')).some(function (card) {
+            return card._jfhConsuming || window.JellyfinHelperUi.ownsDialogTrigger(card);
+        });
+    }
+
+    function updateDiscoveryRecheckEpisode(container, data) {
+        container._jfhDeferredDiscoveryEmpty = data?.RefreshDeferred === true
+            && Array.isArray(data.Recommendations) && data.Recommendations.length === 0;
+        if (data?.Recommendations?.length || (Array.isArray(data?.Recommendations) && data.RefreshDeferred !== true)) {
+            var source = container._jfhDiscoverySource;
+            var state = _deferredDiscoveryRechecks[source];
+            if (state) cancelDeferredDiscoveryRecheck(state);
+            delete _deferredDiscoveryRechecks[source];
+        }
+    }
+
+    function projectedDiscoveryRecommendations(data) {
+        // Exclusion membership outlives cache freshness; cached Trakt payloads remain unmodified.
         var ownPool = _discoveryResultCache && isSameDiscoverySession(_discoveryResultCache.session) ? _discoveryResultCache.data : null;
         var ownKeys = _activeTab === TAB_TRAKT || _activeTab === TAB_TRENDING ? ownDiscoveryItemKeys(ownPool) : null;
-        var recommendations = (Array.isArray(userDiscovery?.Recommendations) ? userDiscovery.Recommendations : []).filter(function (item) {
+        return (Array.isArray(data?.Recommendations) ? data.Recommendations : []).filter(function (item) {
             return !_consumedDiscoveryItems.has(discoveryCardKey(item.TmdbId, item.MediaType))
                 && !ownKeys?.has(discoveryCardKey(item.TmdbId, String(item.MediaType || '').trim() || 'movie'));
         });
+    }
+
+    function renderCards(container, userDiscovery, request) {
+        setDiscoverySource(container);
+        settleStaleDiscoveryConsumption(container);
+        container.classList.add('jfh-ui-surface');
+        queueDiscoveryProjection(container, userDiscovery, request);
+        if (!hasProtectedDiscoveryCards(container)) container._jfhPendingProjection = null;
+        updateDiscoveryRecheckEpisode(container, userDiscovery);
+        var recommendations = projectedDiscoveryRecommendations(userDiscovery);
         if (recommendations.length === 0) {
             renderEmptySidebarCards(container, userDiscovery?.RefreshDeferred === true);
             scheduleDeferredDiscoveryRecheck(container);
@@ -1262,6 +1372,7 @@
     }
 
     function observeVisibleDiscoveryCards(container) {
+        resumeDiscoveryProjection(container);
         settleStaleDiscoveryConsumption(container);
         stopDiscoveryImpressions(container);
         if (typeof window.IntersectionObserver !== 'function') return;
@@ -1535,6 +1646,7 @@
     }
 
     function cancelDeferredDiscoveryRechecks() {
+        for (var request of Object.values(_sourceRequests)) request.projectionObserver?.disconnect();
         for (var state of Object.values(_deferredDiscoveryRechecks)) {
             cancelDeferredDiscoveryRecheck(state);
         }
@@ -1543,6 +1655,8 @@
     function cancelDeferredDiscoveryRecheck(state) {
         if (state.timer) clearTimeout(state.timer);
         state.timer = null;
+        state.observer?.disconnect();
+        state.observer = null;
         updateDeferredDiscoveryMessage(state);
     }
 
@@ -1575,6 +1689,7 @@
     function fireDeferredDiscoveryRecheck(state, container, view) {
         state.timer = null;
         if (_deferredDiscoveryRechecks[view.source] !== state || !canRecheckDeferredDiscovery(container, view, state.request)) {
+            if (!isCurrentDiscoveryRequest(state.request) || !isCurrentDiscoveryView(container, view)) cancelDeferredDiscoveryRecheck(state);
             updateDeferredDiscoveryMessage(state);
             return;
         }
@@ -1584,6 +1699,8 @@
             return;
         }
         state.used = true;
+        state.observer?.disconnect();
+        state.observer = null;
         state.inFlight = true;
         function settled() { settleDeferredDiscoveryRecheck(state, view.source); }
         request.promise.then(settled, settled);
@@ -1600,12 +1717,24 @@
             state = { request: captureDiscoveryRequest(), used: false, timer: null, inFlight: false, dueAt: deferredDiscoveryDeadline(view.source) };
             _deferredDiscoveryRechecks[view.source] = state;
         }
-        if (!canRecheckDeferredDiscovery(container, view, state.request)) return;
+        if (state.container !== container || !isCurrentDiscoveryView(container, state.view || view)) cancelDeferredDiscoveryRecheck(state);
         state.container = container;
         state.view = view;
+        observeDeferredDiscoveryViewport(state);
+        if (!canRecheckDeferredDiscovery(container, view, state.request)) return;
         if (state.used || state.timer) return;
         state.timer = setTimeout(function () { fireDeferredDiscoveryRecheck(state, container, view); }, Math.max(0, state.dueAt - Date.now()));
         updateDeferredDiscoveryMessage(state);
+    }
+
+    function observeDeferredDiscoveryViewport(state) {
+        if (state.used || state.observer || typeof window.IntersectionObserver !== 'function') return;
+        state.observer = new window.IntersectionObserver(function () {
+            if (_deferredDiscoveryRechecks[state.view.source] !== state || !isCurrentDiscoveryRequest(state.request)
+                || !isCurrentDiscoveryView(state.container, state.view)) { cancelDeferredDiscoveryRecheck(state); return; }
+            scheduleDeferredDiscoveryRecheck(state.container);
+        });
+        state.observer.observe(state.container);
     }
 
     function createSidebarCard(markup, key) {
@@ -1674,8 +1803,8 @@
         if (isCurrentDiscoveryView(container, view) && ownsVisibleView) renderTraktNotLinked(container);
     }
 
-    function cacheRefreshedDiscoveryResult(source, data, userId) {
-        if (source === TAB_TRAKT || source === TAB_TRENDING) return cacheTraktResult(source, data, userId);
+    function cacheRefreshedDiscoveryResult(source, data, userId, request) {
+        if (source === TAB_TRAKT || source === TAB_TRENDING) return cacheTraktResult(source, data, userId, request);
         setCachedDiscoveryResult(data);
         return data;
     }
@@ -1707,18 +1836,24 @@
                 handleUnlinkedDiscoveryRefresh(container, view, visibleOnly);
                 return;
             }
-            var data = source === TAB_TRAKT ? response.Result : response;
+            var data = source === TAB_TRAKT ? normalizePersonalTraktResult(response) : response;
             if (!data || !Array.isArray(data.Recommendations)) {
                 if (refill && isCurrentDiscoveryView(container, view) && !container.querySelector('.jfh-discovery-card')) renderEmptySidebarCards(container);
                 return;
             }
-            data = cacheRefreshedDiscoveryResult(source, data, request.userId);
-            if (!isCurrentDiscoveryView(container, view) || (visibleOnly && !isVisibleDeferredDiscoveryView(container, view))) return;
-            renderCards(container, data);
+            data = cacheRefreshedDiscoveryResult(source, data, request.userId, request);
+            if (!isCurrentDiscoveryView(container, view)) return;
+            updateDiscoveryRecheckEpisode(container, data);
+            if (visibleOnly && !isVisibleDeferredDiscoveryView(container, view)) {
+                queueDiscoveryProjection(container, data, request, view);
+                observePendingDiscoveryProjection(container, request);
+                return;
+            }
+            renderCards(container, data, request);
         }).catch(function (error) {
             if (!isCurrentDiscoverySourceRequest(request)) return;
-            if (visibleOnly && (error?.status === 401 || error?.status === 403)) {
-                if (source === TAB_TRAKT || source === TAB_TRENDING) resetTraktState();
+            if ((error?.status === 401 || error?.status === 403) && (visibleOnly || source === TAB_TRAKT || source === TAB_TRENDING)) {
+                if (source === TAB_TRAKT || source === TAB_TRENDING) denyTraktAccess(container);
                 else disableDiscoveryUi();
                 return;
             }
@@ -2283,6 +2418,7 @@
         var focusTarget = triggerBtn?.disabled ? triggerBtn.closest('.jfh-discovery-card')?.querySelector('[data-jfh-action="poster"]') : triggerBtn;
         focusTarget?.focus();
         settleDeferredDiscoveryConsumption();
+        for (var container of document.querySelectorAll('.jfh-ui-surface')) resumeDiscoveryProjection(container);
         resumeAcceptedDiscoveryRefills();
         resumeDiscoveryImpressions();
     }
@@ -2948,9 +3084,12 @@
         // The drawer can mount or change its links without changing the session or route.
         if (_bootstrapped) injectNavigation();
         for (var state of Object.values(_deferredDiscoveryRechecks)) {
-            if (state.timer && !canRecheckDeferredDiscovery(state.container, state.view, state.request)) cancelDeferredDiscoveryRecheck(state);
+            if (!isCurrentDiscoveryRequest(state.request) || !state.container?.isConnected
+                || !isCurrentDiscoveryView(state.container, state.view)
+                || (state.timer && !canRecheckDeferredDiscovery(state.container, state.view, state.request))) cancelDeferredDiscoveryRecheck(state);
         }
         for (var container of document.querySelectorAll('.jfh-ui-surface')) {
+            resumeDiscoveryProjection(container);
             if (container._jfhDeferredDiscoveryEmpty) scheduleDeferredDiscoveryRecheck(container);
         }
     }
