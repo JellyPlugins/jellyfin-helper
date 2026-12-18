@@ -653,7 +653,9 @@
 
     function denyTraktAccess(container) {
         resetTraktState();
-        var panel = _tabPanel?.isConnected ? _tabPanel : container?.querySelector('.jfh-discovery-tabs') ? container : null;
+        var panel = null;
+        if (_tabPanel?.isConnected) panel = _tabPanel;
+        else if (container?.querySelector('.jfh-discovery-tabs')) panel = container;
         if (!panel?.isConnected || !isOnHomePage()) return;
         var host = panel.querySelector('.jfh-discovery-tab-host');
         var retainOwn = host?._jfhDiscoverySource === TAB_OWN;
@@ -804,23 +806,7 @@
         container.classList.add('jfh-ui-surface');
         var host = container.querySelector('.jfh-discovery-tab-host');
         if (!_traktEnabled) {
-            selectDiscoverySource(TAB_OWN);
-            if (host) {
-                container.querySelector('.jfh-discovery-tabs')?.remove();
-                setDiscoverySource(host);
-                host.removeAttribute('aria-labelledby');
-                renderRetainedOwnHost(host, forceRefresh);
-                return;
-            }
-            if (container.querySelector('.jfh-discovery-tabs')) {
-                var ownedFocus = container.contains(document.activeElement);
-                container.innerHTML = '';
-                if (ownedFocus) {
-                    container.tabIndex = -1;
-                    container.focus({ preventScroll: true });
-                }
-            }
-            renderOwnTab(container, forceRefresh);
+            renderUnavailableTraktShell(container, host, forceRefresh);
             return;
         }
 
@@ -839,22 +825,8 @@
             personalButton +
             tabButton(TAB_TRENDING, t('discoveryTabTraktTrending', 'Trakt trending')) +
             '</div><div class="jfh-discovery-tab-host"></div></div>';
-        var list = container.querySelector('.jfh-discovery-tabs');
         var shape = _traktLinked ? 'linked' : 'unlinked';
-        if (list?.dataset.shape !== shape) {
-            if (host) {
-                var template = document.createElement('template');
-                template.innerHTML = tabs;
-                var replacement = template.content.querySelector('.jfh-discovery-tabs');
-                if (list) list.replaceWith(replacement);
-                else host.before(replacement);
-                list = replacement;
-            } else {
-                container.innerHTML = tabs;
-                list = container.querySelector('.jfh-discovery-tabs');
-            }
-            list.dataset.shape = shape;
-        }
+        var list = ensureDiscoveryTabLayout(container, host, tabs, shape);
 
         bindDiscoveryTabHandlers(container);
 
@@ -873,6 +845,45 @@
         } else {
             renderRetainedOwnHost(host, forceRefresh);
         }
+    }
+
+    function renderUnavailableTraktShell(container, host, forceRefresh) {
+        selectDiscoverySource(TAB_OWN);
+        if (host) {
+            container.querySelector('.jfh-discovery-tabs')?.remove();
+            setDiscoverySource(host);
+            host.removeAttribute('aria-labelledby');
+            renderRetainedOwnHost(host, forceRefresh);
+            return;
+        }
+        if (container.querySelector('.jfh-discovery-tabs')) {
+            var ownedFocus = container.contains(document.activeElement);
+            container.innerHTML = '';
+            if (ownedFocus) {
+                container.tabIndex = -1;
+                container.focus({ preventScroll: true });
+            }
+        }
+        renderOwnTab(container, forceRefresh);
+    }
+
+    function ensureDiscoveryTabLayout(container, host, tabs, shape) {
+        var list = container.querySelector('.jfh-discovery-tabs');
+        if (list?.dataset.shape !== shape) {
+            if (host) {
+                var template = document.createElement('template');
+                template.innerHTML = tabs;
+                var replacement = template.content.querySelector('.jfh-discovery-tabs');
+                if (list) list.replaceWith(replacement);
+                else host.before(replacement);
+                list = replacement;
+            } else {
+                container.innerHTML = tabs;
+                list = container.querySelector('.jfh-discovery-tabs');
+            }
+            list.dataset.shape = shape;
+        }
+        return list;
     }
 
     function renderRetainedOwnHost(host, forceRefresh) {

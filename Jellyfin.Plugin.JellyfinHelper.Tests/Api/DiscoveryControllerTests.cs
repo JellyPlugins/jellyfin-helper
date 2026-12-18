@@ -98,7 +98,7 @@ public class DiscoveryControllerTests : IDisposable
             });
 
         var action = await CreateController().GetDiscoveryResults(cancellationToken: TestContext.Current.CancellationToken);
-        var results = Assert.IsAssignableFrom<IReadOnlyList<DiscoveryResult>>(Assert.IsType<OkObjectResult>(action.Result).Value);
+        var results = Assert.IsType<IReadOnlyList<DiscoveryResult>>(Assert.IsType<OkObjectResult>(action.Result).Value, exactMatch: false);
         var view = Assert.Single(results);
         Assert.Equal(deferred, view.RefreshDeferred);
         Assert.Equal(generation, view.GeneratedAt);

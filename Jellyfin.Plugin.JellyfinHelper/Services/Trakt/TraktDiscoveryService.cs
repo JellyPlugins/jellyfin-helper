@@ -644,44 +644,10 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return await ServeCachedPostersAsync(userId, cached, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
         }
 
-        var pool = _cache.GetTrendingPool(CacheTtl);
-        if (_cache.IsTrendingBackoffActive())
-        {
-            var retained = await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
-            if (retained is not null)
-            {
-                return retained;
-            }
-
-            pool = _cache.GetTrendingFailureFallback(CacheTtl);
-            if (pool is null)
-            {
-                return null;
-            }
-        }
-
+        var (pool, retainedResult) = await ResolveTrendingPoolAsync(userId, config, cancellationToken).ConfigureAwait(false);
         if (pool is null)
         {
-            var candidates = await FetchTrendingPoolSingleFlightAsync(cancellationToken).ConfigureAwait(false);
-            if (candidates.Count == 0)
-            {
-                _pluginLog.LogDebug(LogSource, "Trending fetch returned no candidates.", _logger);
-                var retained = await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
-                if (retained is not null)
-                {
-                    return retained;
-                }
-
-                pool = _cache.GetTrendingFailureFallback(CacheTtl);
-                if (pool is null)
-                {
-                    return null;
-                }
-            }
-            else
-            {
-                pool = candidates;
-            }
+            return retainedResult;
         }
 
         // The raw pool is shared; the per-user scoring replays the full Seerr enrichment (~seconds), so a preload
@@ -706,6 +672,40 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         return await ServeScoredTrendingAsync(userId, pool, scored, config, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<(IReadOnlyList<ExternalDiscoveryCandidate>? Pool, DiscoveryResult? Retained)> ResolveTrendingPoolAsync(Guid userId, PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        var pool = _cache.GetTrendingPool(CacheTtl);
+        if (_cache.IsTrendingBackoffActive())
+        {
+            return await ResolveTrendingFailureFallbackAsync(userId, config, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (pool is not null)
+        {
+            return (pool, null);
+        }
+
+        var candidates = await FetchTrendingPoolSingleFlightAsync(cancellationToken).ConfigureAwait(false);
+        if (candidates.Count == 0)
+        {
+            _pluginLog.LogDebug(LogSource, "Trending fetch returned no candidates.", _logger);
+            return await ResolveTrendingFailureFallbackAsync(userId, config, cancellationToken).ConfigureAwait(false);
+        }
+
+        return (candidates, null);
+    }
+
+    private async Task<(IReadOnlyList<ExternalDiscoveryCandidate>? Pool, DiscoveryResult? Retained)> ResolveTrendingFailureFallbackAsync(Guid userId, PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        var retained = await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
+        if (retained is not null)
+        {
+            return (null, retained);
+        }
+
+        return (_cache.GetTrendingFailureFallback(CacheTtl), null);
     }
 
     private async Task<DiscoveryResult?> ServeScoredTrendingAsync(Guid userId, IReadOnlyList<ExternalDiscoveryCandidate> pool, DiscoveryResult scored, PluginConfiguration config, CancellationToken cancellationToken)
@@ -962,14 +962,14 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         using var timeout = new CancellationTokenSource(PersonalFetchTimeout);
         var revision = _cache.BeginTrendingScoring(userId, pool, CacheTtl);
         var config = GetConfig();
-        if (revision is null)
+        if (revision is null || config is null)
         {
             return null;
         }
 
         try
         {
-            if (config is null || !IsLiveSourceConfiguration(config))
+            if (!IsLiveSourceConfiguration(config))
             {
                 return null;
             }
@@ -993,16 +993,16 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
         catch (ProviderDeferredException exception)
         {
-            _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, exception.RetryAfter, () => config is not null && IsLiveSourceConfiguration(config), deferred: true);
+            _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, exception.RetryAfter, () => IsLiveSourceConfiguration(config), deferred: true);
             _pluginLog.LogDebug(LogSource, $"Trending scoring deferred for {DescribeUser(userId)}.", _logger);
-            return config is not null && IsLiveSourceConfiguration(config) && _cache.IsCurrentTrendingPool(pool, revision.Value, CacheTtl)
+            return IsLiveSourceConfiguration(config) && _cache.IsCurrentTrendingPool(pool, revision.Value, CacheTtl)
                 ? TrendingDeferred(userId)
                 : null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
             _pluginLog.LogWarning(LogSource, $"Trending scoring failed for {DescribeUser(userId)}.", ex, _logger);
-            _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, retryAfter: null, () => config is not null && IsLiveSourceConfiguration(config));
+            _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, retryAfter: null, () => IsLiveSourceConfiguration(config));
             return null;
         }
     }
