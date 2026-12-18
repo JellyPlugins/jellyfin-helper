@@ -28,7 +28,10 @@ function ajaxRouter(
         if (String(o.url).includes(frag)) return Promise.reject(err);
       }
       for (const [frag, value] of Object.entries(routes)) {
-        if (String(o.url).includes(frag)) return Promise.resolve(value);
+        if (String(o.url).includes(frag)) {
+          const status = String(o.url).endsWith('/Trakt?statusOnly=true');
+          return Promise.resolve(status ? { Linked: (value as any)?.Linked === true, Result: null } : value);
+        }
       }
       return Promise.resolve({});
     },
@@ -1834,6 +1837,38 @@ describe('renderDiscovery probe + shell flows', () => {
     'Discovery/My': { Recommendations: [rec({ Title: 'own', TmdbId: 7 })] },
   };
 
+  test('cold linked status exposes tabs before personal scoring and never caches its null result', async () => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter({ userId: 'u1' });
+    const el = makeMarker();
+    const personal = '/JellyfinHelper/Discovery/My/Trakt';
+    const status = personal + '?statusOnly=true';
+    ui.renderDiscovery(el, false);
+    expect(pending.filter(p => p.url === status)).toHaveLength(1);
+    expect(pending.filter(p => p.url === personal)).toHaveLength(0);
+    pending.find(p => p.url === '/JellyfinHelper/Discovery/My')!.resolve({ Recommendations: [rec({ TmdbId: 7, Title: 'own' })] });
+    pending.find(p => p.url === status)!.resolve({ Linked: true, Result: null });
+    await flush();
+    expect(el.querySelectorAll('.jfh-discovery-tab')).toHaveLength(3);
+    expect(el.querySelector('[data-tab="own"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(pending.filter(p => p.url === personal)).toHaveLength(0);
+    expect(pending.filter(p => /RequestPermissions|\/Request$/.test(p.url))).toHaveLength(0);
+    (el.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    expect(pending.filter(p => p.url === personal)).toHaveLength(1);
+    expect(el.querySelector('.jfh-discovery-tab-host .jfh-discovery-spinner')).not.toBeNull();
+    expect(el.textContent).not.toContain('No suggestions available');
+    (el.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    expect(pending.filter(p => p.url === personal)).toHaveLength(1);
+    pending.find(p => p.url === personal)!.resolve({ Linked: true, Result: { Recommendations: [rec({ Title: 'personal delivery' })] } });
+    await flush();
+    expect(el.querySelector('.jfh-discovery-card-title')?.getAttribute('title')).toBe('personal delivery');
+    (el.querySelector('[data-tab="own"]') as HTMLElement).click();
+    (el.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    await flush();
+    expect(pending.filter(p => p.url === personal)).toHaveLength(1);
+    expect(el.querySelector('.jfh-discovery-card-title')?.getAttribute('title')).toBe('personal delivery');
+  });
+
   test('renders the own grid immediately, then upgrades to the tab bar', async () => {
     const ui = freshDiscoveryHelpers();
     ajaxRouter(TRAKT_ROUTES, { userId: 'u1' });
@@ -1855,7 +1890,7 @@ describe('renderDiscovery probe + shell flows', () => {
     expect(el.querySelector('.jfh-trakt-pending')).toBeNull();
     await vi.advanceTimersByTimeAsync(300);
     expect(el.querySelector('.jfh-trakt-pending')).not.toBeNull();
-    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')!.resolve({ Linked: true, Result: { Recommendations: [rec()] } });
+    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')!.resolve({ Linked: true, Result: null });
     pending.find((p) => p.url === '/JellyfinHelper/Discovery/My')!.resolve({ Recommendations: [rec()] });
     await flush();
     expect(el.querySelector('.jfh-trakt-pending')).toBeNull();
@@ -1873,7 +1908,7 @@ describe('renderDiscovery probe + shell flows', () => {
     expect(el.querySelector('.jfh-trakt-pending')).toBeNull();
     expect(el.querySelector('.jfh-discovery-tabs')).toBeNull();
     ui.renderDiscovery(el, true);
-    expect(pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')).toHaveLength(2);
+    expect(pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')).toHaveLength(2);
   });
 
   test('a 403 probe resets trakt state and the next mount re-probes', async () => {
@@ -1885,7 +1920,7 @@ describe('renderDiscovery probe + shell flows', () => {
     expect(el.querySelector('.jfh-discovery-tabs')).toBeNull();
     ui.renderDiscovery(el, true);
     await flush();
-    expect(calls.filter((c) => c.url === '/JellyfinHelper/Discovery/My/Trakt')).toHaveLength(2);
+    expect(calls.filter((c) => c.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')).toHaveLength(2);
   });
 
   test('a transient probe failure keeps the single grid and re-probes later', async () => {
@@ -1898,7 +1933,7 @@ describe('renderDiscovery probe + shell flows', () => {
     expect(el.querySelector('.jfh-discovery-card-title')!.getAttribute('title')).toBe('own');
     ui.renderDiscovery(el, true);
     await flush();
-    expect(calls.filter((c) => c.url === '/JellyfinHelper/Discovery/My/Trakt')).toHaveLength(2);
+    expect(calls.filter((c) => c.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')).toHaveLength(2);
   });
 
   test('a stale probe from a previous account never upgrades the shell', async () => {
@@ -1907,7 +1942,7 @@ describe('renderDiscovery probe + shell flows', () => {
     const el = makeMarker();
     ui.renderDiscovery(el, true);
     (globalThis as any).ApiClient.getCurrentUserId = () => 'u2';
-    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')!.resolve({ Linked: true, Result: { Recommendations: [rec()] } });
+    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')!.resolve({ Linked: true, Result: null });
     await flush();
     expect(el.querySelector('.jfh-discovery-tabs')).toBeNull();
   });
@@ -1929,8 +1964,8 @@ describe('renderDiscovery probe + shell flows', () => {
     const el = makeMarker();
     ui.renderDiscovery(el, true);
     ui.renderDiscovery(el, true);
-    expect(pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')).toHaveLength(1);
-    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')!.resolve({ Linked: true, Result: { Recommendations: [rec()] } });
+    expect(pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')).toHaveLength(1);
+    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')!.resolve({ Linked: true, Result: null });
     pending.find((p) => p.url === '/JellyfinHelper/Discovery/My')!.resolve({ Recommendations: [rec()] });
     await flush();
     expect(el.querySelector('.jfh-discovery-tabs')).not.toBeNull();
@@ -2596,7 +2631,7 @@ describe('probe + own-fetch residual branches', () => {
     expect(el.textContent).not.toContain('Could not load');
   });
 
-  test('a linked:false probe payload renders the not-linked safety net when consumed directly', async () => {
+  test('a linked:false status never substitutes for a direct personal fetch', async () => {
     const ui = freshDiscoveryHelpers();
     const calls = ajaxRouter({ 'Discovery/My/Trakt': { Linked: false }, 'Discovery/My': { Recommendations: [rec()] } }, { userId: 'u1' });
     const el = makeMarker();
@@ -2608,7 +2643,7 @@ describe('probe + own-fetch residual branches', () => {
     ui.renderTraktPersonal(host, false);
     await flush();
     expect(host.textContent).toContain('not linked');
-    expect(calls.filter((c) => c.url === '/JellyfinHelper/Discovery/My/Trakt')).toHaveLength(before);
+    expect(calls.filter((c) => c.url === '/JellyfinHelper/Discovery/My/Trakt')).toHaveLength(before + 1);
   });
 
   test('a stale personal-tab success is dropped', async () => {
@@ -2642,12 +2677,12 @@ describe('probe + own-fetch residual branches', () => {
     ui.renderDiscovery(el, true);
     (globalThis as any).ApiClient.getCurrentUserId = () => 'u2';
     ui.renderDiscovery(el, true);
-    const traktReqs = pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt');
+    const traktReqs = pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true');
     expect(traktReqs).toHaveLength(2);
-    traktReqs[0].resolve({ Linked: true, Result: { Recommendations: [rec({ Title: 'old' })] } });
+    traktReqs[0].resolve({ Linked: true, Result: null });
     await flush();
     expect(el.querySelector('.jfh-discovery-tabs')).toBeNull();
-    traktReqs[1].resolve({ Linked: true, Result: { Recommendations: [rec({ Title: 'new' })] } });
+    traktReqs[1].resolve({ Linked: true, Result: null });
     pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My').forEach((p) => p.resolve({ Recommendations: [rec()] }));
     await flush();
     expect(el.querySelector('.jfh-discovery-tabs')).not.toBeNull();
@@ -2659,7 +2694,7 @@ describe('probe + own-fetch residual branches', () => {
     const el = makeMarker();
     ui.renderDiscovery(el, true);
     await vi.advanceTimersByTimeAsync(12000);
-    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')!.resolve({ Linked: true, Result: { Recommendations: [rec()] } });
+    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')!.resolve({ Linked: true, Result: null });
     await flush();
     expect(el.querySelector('.jfh-discovery-tabs')).toBeNull();
   });
@@ -2704,7 +2739,7 @@ describe('probe + own-fetch residual branches', () => {
     const pending = deferredAjaxRouter({ userId: 'u1' });
     const el = makeMarker();
     ui.renderDiscovery(el, true);
-    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')!.resolve({ Linked: true, Result: { Recommendations: [rec()] } });
+    pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')!.resolve({ Linked: true, Result: null });
     pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My').forEach((p) => p.resolve({ Recommendations: [rec()] }));
     await flush();
     const trendingCount = () => pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt/Trending').length;
@@ -2757,11 +2792,11 @@ describe('probe + fetch top-ups', () => {
     ui.renderDiscovery(el, true);
     (globalThis as any).ApiClient.getCurrentUserId = () => 'u2';
     ui.renderDiscovery(el, true);
-    const traktReqs = pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt');
+    const traktReqs = pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true');
     traktReqs[0].reject({ status: 500 });
     await flush();
     expect(el.querySelector('.jfh-discovery-tabs')).toBeNull();
-    traktReqs[1].resolve({ Linked: true, Result: { Recommendations: [rec()] } });
+    traktReqs[1].resolve({ Linked: true, Result: null });
     pending.filter((p) => p.url === '/JellyfinHelper/Discovery/My').forEach((p) => p.resolve({ Recommendations: [rec()] }));
     await flush();
     expect(el.querySelector('.jfh-discovery-tabs')).not.toBeNull();
@@ -2772,9 +2807,9 @@ describe('probe + fetch top-ups', () => {
     const pending = deferredAjaxRouter({ userId: 'u1' });
     const el = makeMarker();
     ui.renderDiscovery(el, true);
-    const traktReq = pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt')!;
+    const traktReq = pending.find((p) => p.url === '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true')!;
     el.remove();
-    traktReq.resolve({ Linked: true, Result: { Recommendations: [rec()] } });
+    traktReq.resolve({ Linked: true, Result: null });
     await flush();
     expect(document.querySelector('.jfh-discovery-tabs')).toBeNull();
   });

@@ -3537,6 +3537,60 @@ public sealed class TraktDiscoveryServiceTests : IDisposable
         Assert.True(await sut.IsLinkedForAsync(userId, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData("linked", true)]
+    [InlineData("confirmed-unlinked", false)]
+    [InlineData("expired", false)]
+    [InlineData("unknown", null)]
+    [InlineData("disabled", false)]
+    [InlineData("absent", false)]
+    public async Task GetLinkStatus_PreservesAuthoritativeAndInconclusiveStatesWithoutWork(string state, bool? expected)
+    {
+        var user = Guid.NewGuid();
+        if (state == "disabled") Plugin.Instance!.Configuration.TraktSourcingEnabled = false;
+        if (state == "absent") _officialPlugin.Setup(value => value.IsPresent()).Returns(false);
+        if (state is "confirmed-unlinked" or "expired" or "unknown")
+        {
+            _officialPlugin.Setup(value => value.TryGetToken(user, It.IsAny<DateTimeOffset>())).Returns((Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken?)null);
+            Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? token = null;
+            _officialPlugin.Setup(value => value.TryReadToken(user, It.IsAny<DateTimeOffset>(), out token)).Returns(state != "unknown");
+        }
+
+        var prediction = Scored(user, (11, "movie", "Existing prediction"));
+        _cache.SetPersonalWithLease(user, prediction, SourceIdentity());
+        _cache.MarkPersonalFailed(user, TimeSpan.FromMinutes(5), SourceIdentity());
+
+        var result = await CreateService().GetLinkStatusAsync(user, TestContext.Current.CancellationToken);
+
+        Assert.Equal(expected, result);
+        Assert.Same(prediction, _cache.GetPersonal(user, TimeSpan.FromHours(12)));
+        Assert.True(_cache.IsPersonalBackoffActive(user));
+        _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+        _discovery.VerifyNoOtherCalls();
+        _userManager.VerifyNoOtherCalls();
+        if (state == "disabled") _officialPlugin.VerifyNoOtherCalls();
+        if (state == "linked")
+        {
+            Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.OfficialTraktToken? token = null;
+            _officialPlugin.Verify(value => value.TryReadToken(It.IsAny<Guid>(), It.IsAny<DateTimeOffset>(), out token), Times.Never);
+        }
+    }
+
+    [Fact]
+    public async Task GetLinkStatus_PreCancelledCallDoesNotReadInventoryOrStartWork()
+    {
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+        var service = CreateService();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.GetLinkStatusAsync(Guid.NewGuid(), cancellation.Token));
+
+        _officialPlugin.VerifyNoOtherCalls();
+        _factory.Verify(value => value.CreateClient(It.IsAny<string>()), Times.Never);
+        _discovery.VerifyNoOtherCalls();
+        _userManager.VerifyNoOtherCalls();
+    }
+
     [Fact]
     public async Task IsLinkedFor_NeitherSource_ReturnsFalse()
     {

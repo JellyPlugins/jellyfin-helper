@@ -549,6 +549,24 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     }
 
     /// <inheritdoc />
+    public Task<bool?> GetLinkStatusAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var config = GetConfig();
+        if (config is null || !config.TraktSourcingEnabled)
+        {
+            return Task.FromResult<bool?>(false);
+        }
+
+        if (_personalSources.IsLinked(userId, config))
+        {
+            return Task.FromResult<bool?>(true);
+        }
+
+        return Task.FromResult<bool?>(_personalSources.IsConfirmedUnlinked(userId, config) ? false : null);
+    }
+
+    /// <inheritdoc />
     public void InvalidatePersonal(Guid userId)
     {
         // Cancel the in-flight fetch BEFORE dropping the cache. Cancelling first means a surviving fetch either

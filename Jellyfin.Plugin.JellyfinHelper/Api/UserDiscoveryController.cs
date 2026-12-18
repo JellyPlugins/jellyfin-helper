@@ -995,11 +995,13 @@ public sealed class UserDiscoveryController : ControllerBase
     ///     message; otherwise it is a DiscoveryResult. 403 when Trakt is disabled by the admin.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="statusOnly">Whether to read link status without fetching or delivering recommendations.</param>
     /// <returns>A link-status envelope or a scored discovery result.</returns>
     [HttpGet("Trakt")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    public async Task<ActionResult<TraktDiscoveryResponse>> GetMyTrakt(CancellationToken cancellationToken)
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<ActionResult<TraktDiscoveryResponse>> GetMyTrakt(CancellationToken cancellationToken, [FromQuery] bool statusOnly = false)
     {
         var accessError = CheckTraktAccess();
         if (accessError is not null)
@@ -1011,6 +1013,21 @@ public sealed class UserDiscoveryController : ControllerBase
         if (userId == null)
         {
             return Unauthorized();
+        }
+
+        if (statusOnly)
+        {
+            var linkStatus = await _traktDiscovery.GetLinkStatusAsync(userId.Value, cancellationToken).ConfigureAwait(false);
+            if (linkStatus is null)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new RequestResult
+                {
+                    Success = false,
+                    Message = "Trakt link status is temporarily unavailable. Please retry.",
+                });
+            }
+
+            return Ok(new TraktDiscoveryResponse { Linked = linkStatus.Value, Result = null });
         }
 
         // Link state is resolved by the discovery service from the official Trakt plugin's token, so a
