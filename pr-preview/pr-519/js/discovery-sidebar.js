@@ -439,7 +439,6 @@
         _discoveryResultCache = null;
         _traktPersonalCache = null;
         _traktTrendingCache = null;
-        _traktProbeResult = null;
         _trendingPreloadInFlight = false;
         _ownFetchPromise = null;
         _backgroundRefreshInFlight = null;
@@ -585,9 +584,6 @@
     var _activeTab = 'own';
     var _traktPersonalCache = null;
     var _traktTrendingCache = null;
-    // Probe response kept so the personal tab can render without refetching the
-    // same endpoint. Consumed once, cleared on any mutation or account switch.
-    var _traktProbeResult = null;
     // Guards a second probe while one is in flight for the same user (re-mounts
     // and late resolvers otherwise fan out duplicate Trakt probes).
     var _traktProbeInFlight = false;
@@ -625,7 +621,6 @@
         _traktProbeCheckedAt = 0;
         _traktPersonalCache = null;
         _traktTrendingCache = null;
-        _traktProbeResult = null;
         _traktProbeInFlight = false;
         _trendingPreloadInFlight = false;
         _trendingPreloadUserId = null;
@@ -646,10 +641,9 @@
             var sameUserLinkRecheck = _traktEnabled === true && _traktProbeUserId === probeUserId;
             _traktProbeUserId = probeUserId;
             if (!sameUserLinkRecheck) _traktEnabled = null;
-            _traktProbeResult = null;
             // Clear the per-user link flag on an account switch too: leaving a prior user's _traktLinked=true
             // would let the next (possibly unlinked) account briefly see the personal tab until its probe returns.
-            _traktLinked = false;
+            if (!sameUserLinkRecheck) _traktLinked = false;
             // Cold/account probes render the own grid immediately; a link recheck keeps the selected global tab.
             renderShell(container, forceRefresh);
             scheduleTraktPending(container, probeUserId);
@@ -658,54 +652,46 @@
             }
             _traktProbeInFlight = true;
             var probeSeq = ++_traktProbeSeq;
-            // Fire-time generation: a mutation (request/dismiss) bumping the generation
-            // while the probe is away must not let the pre-mutation payload pass as fresh.
-            // Only the payload is gated by it; the enabled flag stays live so the tabs
-            // do not flicker away after every mutation (a full probe kill would re-hide
-            // them for the whole probe latency on each request/dismiss).
-            var firedGeneration = _discoveryGeneration;
             var probeRequest = beginDiscoverySourceRequest(TAB_TRAKT);
             var probeSettled = false;
             var probeTimer = setTimeout(function () {
-                // Stalled probe: fail closed like a transient error so the pending slot
-                // vanishes instead of spinning forever; the next mount re-probes.
-                if (probeSettled || probeSeq !== _traktProbeSeq) { return; }
+                // Unknown status must not revoke this session's known global access.
+                if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
                 probeSettled = true;
                 _traktProbeInFlight = false;
-                _traktEnabled = false;
-                _traktProbeUserId = null;
+                if (sameUserLinkRecheck) {
+                    _traktProbeCheckedAt = 0;
+                } else {
+                    _traktEnabled = false;
+                    _traktProbeUserId = null;
+                }
                 hideTraktPending(container);
                 if (sameUserLinkRecheck && probeUserId === currentDiscoveryUserId() && document.contains(container)) renderShell(container, false);
             }, TRAKT_PROBE_TIMEOUT_MS);
-            ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt'), dataType: 'json' })
+            ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt?statusOnly=true'), dataType: 'json' })
                 .then(function (resp) {
-                    // Superseded probes never own shared state; the newest probe's
-                    // callbacks alone decide _traktEnabled and the probe result.
+                    // Superseded probes never own shared state; only the newest
+                    // status response can decide this session's tab availability.
                     if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
                     _traktEnabled = true;
                     // Record link state so renderShell can hide the personal tab for an unlinked user while
                     // still offering Trending (which needs no link).
                     _traktLinked = resp?.Linked === true;
                     _traktProbeCheckedAt = Date.now();
-                    // Keep the probe payload: it is exactly what the personal tab
-                    // would refetch, so the first visit renders without a second GET.
-                    // Stamped with the fire-time generation so a payload that raced a
-                    // mutation is rejected by the consumer's freshness check.
-                    if (isCurrentDiscoverySourceRequest(probeRequest)) {
-                        _traktProbeResult = { resp: resp, userId: probeUserId, generation: firedGeneration };
-                    }
                 })
                 .catch(function (err) {
                     if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
-                    if (err?.status === 403) {
+                    if (err?.status === 401 || err?.status === 403) {
                         resetTraktState();
                     } else {
-                        // Fail closed on a transient/non-403 error: show the single ensemble grid rather
-                        // than a sticky Trakt tab bar whose tabs would each fail. Clearing the probe-user
-                        // marker lets the next mount re-probe, so a brief network blip self-heals instead
-                        // of latching the broken tabs for the rest of the session.
-                        _traktEnabled = false;
-                        _traktProbeUserId = null;
+                        // Retry unknown status on the next mount without borrowing another
+                        // account's access or discarding this session's selected global tab.
+                        if (sameUserLinkRecheck) {
+                            _traktProbeCheckedAt = 0;
+                        } else {
+                            _traktEnabled = false;
+                            _traktProbeUserId = null;
+                        }
                     }
                 })
                 .finally(function () {
@@ -719,11 +705,10 @@
                         // Superseded: the replacement probe owns state and UI from here.
                         return;
                     }
-                    // The probe result belongs to probeUserId and to this mounted panel:
-                    // drop it if the account switched or the panel detached meanwhile.
+                    // Only the current account's mounted panel can upgrade its shell.
                     if (probeUserId !== currentDiscoveryUserId()) { _traktEnabled = null; return; }
                     if (!document.contains(container)) { return; }
-                    // Cold probes only upgrade the shell; a rejected link recheck must also retire the old tabs.
+                    // Cold probes only upgrade the shell; an explicit denial also retires old tabs.
                     // Either way the pending slot is done: the tab bar replaces it, or the
                     // off path removes it without a trace.
                     hideTraktPending(container);
@@ -1042,24 +1027,6 @@
             renderCards(host, _traktPersonalCache.data);
             return;
         }
-        // The shell probe already fetched this exact endpoint. Render from it
-        // instead of firing a duplicate GET on the first visit.
-        if (!forceRefresh && _traktProbeResult && _traktProbeResult.userId === currentDiscoveryUserId()
-            && _traktProbeResult.generation === _discoveryGeneration) {
-            var probed = _traktProbeResult;
-            _traktProbeResult = null;
-            // Defensive: renderShell hides the personal tab for an unlinked user, so this path is normally
-            // reached only while linked. The not-linked branch stays as a safety net for the brief window where
-            // a stale _traktLinked let the tab render before the server confirmed Linked:false.
-            if (probed.resp?.Linked !== true) {
-                renderTraktNotLinked(host);
-                return;
-            }
-            _traktPersonalCache = makeTraktCacheEntry(probed.resp.Result, probed.userId);
-            renderCards(host, probed.resp.Result);
-            return;
-        }
-
         stopDiscoveryImpressions(host);
         host.innerHTML = spinnerHtml();
         var startedUserId = currentDiscoveryUserId();
@@ -1139,7 +1106,6 @@
     // user is told to link in that plugin, after which recommendations appear here automatically.
     function renderTraktNotLinked(host) {
         _traktPersonalCache = null;
-        _traktProbeResult = null;
         _traktLinked = false;
         _traktProbeCheckedAt = 0;
         stopDiscoveryImpressions(host);
@@ -1511,7 +1477,6 @@
         for (var entry of [_discoveryResultCache, _traktPersonalCache, _traktTrendingCache]) {
             if (entry) entry.data = expired(entry.data);
         }
-        if (_traktProbeResult?.resp) _traktProbeResult.resp = { ..._traktProbeResult.resp, Result: expired(_traktProbeResult.resp.Result) };
         for (var card of document.querySelectorAll('.jfh-discovery-card')) {
             if (card._jfhDeliveryId === deliveryId) card._jfhInvalidDeliveryId = deliveryId;
         }
@@ -1590,21 +1555,14 @@
         var own = _discoveryResultCache;
         var personal = _traktPersonalCache;
         var trending = _traktTrendingCache;
-        var probe = _traktProbeResult;
         invalidateDiscoveryResult();
         if (own) _discoveryResultCache = { ...own, data: filtered(own.data) };
         if (personal) _traktPersonalCache = { ...personal, data: filtered(personal.data) };
         if (trending) _traktTrendingCache = { ...trending, data: filtered(trending.data) };
-        if (probe) _traktProbeResult = {
-            ...probe,
-            generation: _discoveryGeneration,
-            resp: { ...probe.resp, Result: filtered(probe.resp.Result) }
-        };
         if (personal?.data?.Recommendations?.length && !_traktPersonalCache.data?.Recommendations?.length) _traktPersonalCache = null;
         if (trending?.data?.Recommendations?.length && !_traktTrendingCache.data?.Recommendations?.length) _traktTrendingCache = null;
         if (_traktPersonalCache && (personal?.data?.Recommendations?.length || 0) > (_traktPersonalCache.data?.Recommendations?.length || 0)) _traktPersonalCache.needsRefill = true;
         if (_traktTrendingCache && (trending?.data?.Recommendations?.length || 0) > (_traktTrendingCache.data?.Recommendations?.length || 0)) _traktTrendingCache.needsRefill = true;
-        if (probe?.resp?.Result?.Recommendations?.length > (_traktProbeResult?.resp?.Result?.Recommendations?.length || 0)) _traktProbeResult = null;
         // Mutations invalidate the captured generation. Fresh observers receive an initial
         // visibility check from the browser for remaining cards without weakening session guards.
         resumeDiscoveryImpressions();
