@@ -25,6 +25,33 @@ public sealed class TraktPersonalSourceServiceTests
         => new(_officialPlugin.Object, () => FarFuture);
 
     [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, null)]
+    public void LinkStatusUsesOneAuthoritativeInventoryRead(bool complete, bool linked, bool? expected)
+    {
+        var user = Guid.NewGuid();
+        _officialPlugin.Setup(value => value.IsPresent()).Returns(true);
+        OfficialTraktToken? token = linked ? new OfficialTraktToken("synthetic", FarFuture) : null;
+        _officialPlugin.Setup(value => value.TryReadToken(user, FarFuture, out token)).Returns(complete);
+        Assert.Equal(expected, CreateService().GetLinkStatus(user, new PluginConfiguration { TraktSourcingEnabled = true }));
+        _officialPlugin.Verify(value => value.TryReadToken(user, FarFuture, out token), Times.Once);
+        _officialPlugin.Verify(value => value.TryGetToken(It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void LinkStatusDisabledOrAbsentDoesNotReadInventory(bool enabled, bool present)
+    {
+        _officialPlugin.Setup(value => value.IsPresent()).Returns(present);
+        Assert.False(CreateService().GetLinkStatus(Guid.NewGuid(), new PluginConfiguration { TraktSourcingEnabled = enabled }));
+        OfficialTraktToken? token = null;
+        _officialPlugin.Verify(value => value.TryReadToken(It.IsAny<Guid>(), It.IsAny<DateTimeOffset>(), out token), Times.Never);
+        Assert.Throws<ArgumentNullException>(() => CreateService().GetLinkStatus(Guid.NewGuid(), null!));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void OnlyACompleteInventoryCanConfirmAnUnlink(bool complete)

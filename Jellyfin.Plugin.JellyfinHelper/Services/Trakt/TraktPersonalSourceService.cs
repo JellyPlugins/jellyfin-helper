@@ -69,6 +69,18 @@ public sealed class TraktPersonalSourceService : ITraktPersonalSourceService
     }
 
     /// <inheritdoc />
+    public bool? GetLinkStatus(Guid userId, PluginConfiguration config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (!config.TraktSourcingEnabled || !_officialPlugin.IsPresent())
+        {
+            return false;
+        }
+
+        return _officialPlugin.TryReadToken(userId, _now(), out var token) ? token is not null : null;
+    }
+
+    /// <inheritdoc />
     public bool IsCurrentSource(Guid userId, PluginConfiguration config, TraktPersonalSource expected)
     {
         ArgumentNullException.ThrowIfNull(config);

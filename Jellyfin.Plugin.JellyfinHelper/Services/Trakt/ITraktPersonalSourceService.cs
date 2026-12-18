@@ -40,6 +40,12 @@ public interface ITraktPersonalSourceService
     /// <returns><see langword="true"/> when a personal source is usable for the user.</returns>
     bool IsLinked(Guid userId, PluginConfiguration config);
 
+    /// <summary>Reads one authoritative token inventory without conflating unreadability with unlinking.</summary>
+    /// <param name="userId">The Jellyfin user id.</param>
+    /// <param name="config">The current configuration.</param>
+    /// <returns>True when linked, false when unavailable, or null when the read is inconclusive.</returns>
+    bool? GetLinkStatus(Guid userId, PluginConfiguration config) => null;
+
     /// <summary>Confirms an unusable link without mistaking an inconclusive inventory read for unlinking.</summary>
     /// <param name="userId">The Jellyfin user id.</param>
     /// <param name="config">The current configuration.</param>

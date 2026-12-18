@@ -601,12 +601,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return Task.FromResult<bool?>(false);
         }
 
-        if (_personalSources.IsLinked(userId, config))
-        {
-            return Task.FromResult<bool?>(true);
-        }
-
-        return Task.FromResult<bool?>(_personalSources.IsConfirmedUnlinked(userId, config) ? false : null);
+        return Task.FromResult(_personalSources.GetLinkStatus(userId, config));
     }
 
     /// <inheritdoc />
@@ -649,19 +644,39 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return await ServeCachedPostersAsync(userId, cached, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
         }
 
+        var pool = _cache.GetTrendingPool(CacheTtl);
         if (_cache.IsTrendingBackoffActive())
         {
-            return await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
+            var retained = await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
+            if (retained is not null)
+            {
+                return retained;
+            }
+
+            pool = _cache.GetTrendingFailureFallback(CacheTtl);
+            if (pool is null)
+            {
+                return null;
+            }
         }
 
-        var pool = _cache.GetTrendingPool(CacheTtl);
         if (pool is null)
         {
             var candidates = await FetchTrendingPoolSingleFlightAsync(cancellationToken).ConfigureAwait(false);
             if (candidates.Count == 0)
             {
                 _pluginLog.LogDebug(LogSource, "Trending fetch returned no candidates.", _logger);
-                return await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
+                var retained = await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
+                if (retained is not null)
+                {
+                    return retained;
+                }
+
+                pool = _cache.GetTrendingFailureFallback(CacheTtl);
+                if (pool is null)
+                {
+                    return null;
+                }
             }
             else
             {
@@ -673,6 +688,18 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         // and a near-simultaneous click would run it twice. Single-flight the scoring step per user so they share
         // one scoring pass. The shared pass runs on its own time-boxed token and never faults a waiter.
         var scored = await ScoreTrendingSingleFlightAsync(userId, pool, cancellationToken).ConfigureAwait(false);
+        if (scored?.RefreshDeferred == true)
+        {
+            var retained = await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
+            if (retained is not null)
+            {
+                return retained;
+            }
+
+            var sourceCurrent = await IsCurrentSourceAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
+            return sourceCurrent && ReferenceEquals(_cache.GetLastGoodTrendingPool(CacheTtl), pool) ? scored : null;
+        }
+
         if (scored is null)
         {
             return await ServeRetainedAsync(userId, config, expectedSource: null, personal: false, cancellationToken).ConfigureAwait(false);
@@ -886,7 +913,15 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             if (!_inflightTrending.TryGetValue(key, out var existing) || existing.IsCompleted)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                scoring = StartTrendingScoring(userId, pool);
+                foreach (var completed in _inflightTrending.Where(pair => pair.Value.IsCompleted).ToArray())
+                {
+                    _inflightTrending.TryRemove(completed.Key, out _);
+                }
+
+                // Keep at most 512 active flights plus 512 advisory cooldowns, without evicting live work.
+                scoring = _inflightTrending.Count >= _cache.MaximumUserEntries
+                    ? Task.FromResult<DiscoveryResult?>(TrendingDeferred(userId))
+                    : StartTrendingScoring(userId, pool);
             }
             else
             {
@@ -960,7 +995,9 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         {
             _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, exception.RetryAfter, () => config is not null && IsLiveSourceConfiguration(config), deferred: true);
             _pluginLog.LogDebug(LogSource, $"Trending scoring deferred for {DescribeUser(userId)}.", _logger);
-            return null;
+            return config is not null && IsLiveSourceConfiguration(config) && _cache.IsCurrentTrendingPool(pool, revision.Value, CacheTtl)
+                ? TrendingDeferred(userId)
+                : null;
         }
         catch (Exception ex) when (!ex.IsFatal())
         {
@@ -968,11 +1005,10 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             _cache.TryMarkTrendingScoringBackoff(userId, pool, revision.Value, retryAfter: null, () => config is not null && IsLiveSourceConfiguration(config));
             return null;
         }
-        finally
-        {
-            _cache.EndTrendingScoring(userId, pool, revision.Value);
-        }
     }
+
+    private static DiscoveryResult TrendingDeferred(Guid userId)
+        => new() { UserId = userId, GeneratedAt = DateTime.UnixEpoch, RefreshDeferred = true };
 
     /// <inheritdoc />
     public async Task RefreshAllAsync(CancellationToken cancellationToken)

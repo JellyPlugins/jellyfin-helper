@@ -537,14 +537,17 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
 
   test('linked status exposes tabs while background personal recommendations are still loading', async ({ page }) => {
     let personalRequests = 0;
+    let trendingRequests = 0;
     let releasePersonal = () => {};
     const personalReady = new Promise<void>(resolve => { releasePersonal = resolve; });
     await page.route('**/JellyfinHelper/Discovery/My', route => route.fulfill({ json: { Recommendations: [] } }));
+    await page.route(/\/JellyfinHelper\/Discovery\/My\/Trakt\/Trending(?:\?.*)?$/, async route => {
+      trendingRequests++;
+      await route.fulfill({ json: { Recommendations: [] } });
+    });
     await page.route('**/JellyfinHelper/Discovery/My/Trakt*', async route => {
       const url = new URL(route.request().url());
-      if (url.pathname.endsWith('/Trending')) {
-        await route.fulfill({ json: { Recommendations: [] } });
-      } else if (url.searchParams.get('statusOnly') === 'true') {
+      if (url.searchParams.get('statusOnly') === 'true') {
         await route.fulfill({ json: { Linked: true, Result: null } });
       } else {
         personalRequests++;
@@ -562,6 +565,7 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
       await expect(tabs).toBeVisible();
       await expect(tabs.locator('.jfh-discovery-tab')).toHaveCount(3);
       await expect.poll(() => personalRequests).toBe(1);
+      await expect.poll(() => trendingRequests).toBe(1);
       const personal = tabs.locator('[data-tab="trakt"]');
       await personal.click();
       await expect.poll(() => personalRequests).toBe(1);
@@ -573,6 +577,7 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
       await expect(resultCard).toHaveCount(1);
       await expect(resultCard).toBeVisible();
       expect(personalRequests).toBe(1);
+      expect(trendingRequests).toBe(1);
     } finally {
       releasePersonal();
     }
