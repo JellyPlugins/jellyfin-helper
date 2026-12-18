@@ -157,23 +157,31 @@ internal sealed partial class RuntimeResourceSampler
 
         if (OperatingSystem.IsLinux())
         {
-            return CaptureLinuxMemory(ReadOptional);
+            return CaptureLinuxMemory(path => ReadEvidence(path));
         }
 
         return null;
     }
 
+    // Dictionary-backed fixtures use null for confirmed absence, not read failures.
     internal static SystemSample? CaptureLinuxMemory(Func<string, string?> read)
+        => CaptureLinuxMemory(path =>
+        {
+            var content = read(path);
+            return (content, content is null);
+        });
+
+    internal static SystemSample? CaptureLinuxMemory(Func<string, (string? Content, bool ConfirmedAbsent)> read)
     {
-        var host = ParseLinuxMemory(read("/proc/meminfo"), "max", null);
+        var host = ParseLinuxMemory(read("/proc/meminfo").Content, "max", null);
         if (host is null)
         {
             return null;
         }
 
-        var current = ApplyZfsMemory(host.Value, read("/proc/spl/kstat/zfs/arcstats"));
-        var memberships = read("/proc/self/cgroup");
-        var mounts = read("/proc/self/mountinfo");
+        var current = ApplyZfsMemory(host.Value, read("/proc/spl/kstat/zfs/arcstats").Content);
+        var memberships = read("/proc/self/cgroup").Content;
+        var mounts = read("/proc/self/mountinfo").Content;
         var groups = (memberships ?? string.Empty).Split('\n').Select(MemoryMembership).OfType<CgroupMembership>().ToArray();
         var knownHierarchy = groups.Length > 0 && groups.All(group => group.Path.Length > 0
             && (mounts ?? string.Empty).Split('\n').Any(mount => ResolveCgroupMount(group, mount) is { HierarchyRoot: true }));
@@ -181,11 +189,11 @@ internal sealed partial class RuntimeResourceSampler
         foreach (var directory in directories.Distinct())
         {
             var limit = read(directory.Path + (directory.Unified ? "/memory.max" : "/memory.limit_in_bytes"));
-            var usage = read(directory.Path + (directory.Unified ? "/memory.current" : "/memory.usage_in_bytes"));
-            // A present memory.max disproves a real v2 root even when mountinfo calls its root '/'.
+            var usage = read(directory.Path + (directory.Unified ? "/memory.current" : "/memory.usage_in_bytes")).Content;
+            // Only confirmed absence identifies a real v2 root; unreadable limits cannot rule out hidden ancestors.
             if (directory.RealRootCandidate)
             {
-                if (limit is null)
+                if (limit.ConfirmedAbsent && limit.Content is null)
                 {
                     continue;
                 }
@@ -193,7 +201,7 @@ internal sealed partial class RuntimeResourceSampler
                 knownHierarchy = false;
             }
 
-            current = ApplyContainerMemory(current, host.Value.TotalBytes, limit, usage, read(directory.Path + "/memory.stat"), directory.Unified);
+            current = ApplyContainerMemory(current, host.Value.TotalBytes, limit.Content, usage, read(directory.Path + "/memory.stat").Content, directory.Unified);
         }
 
         // Process '/' and limited or namespaced mount roots cannot rule out hidden ancestors.
@@ -505,14 +513,21 @@ internal sealed partial class RuntimeResourceSampler
     }
 
     internal static string? ReadOptional(string path)
+        => ReadEvidence(path).Content;
+
+    internal static (string? Content, bool ConfirmedAbsent) ReadEvidence(string path, Func<string, string>? read = null)
     {
         try
         {
-            return File.ReadAllText(path);
+            return (read is null ? File.ReadAllText(path) : read(path), false);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return (null, true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return null;
+            return (null, false);
         }
     }
 

@@ -31,6 +31,81 @@ public sealed class RuntimeResourceSamplerTests
     }
 
     [Theory]
+    [InlineData("/sys/fs/cgroup", false, false)]
+    [InlineData("/sys/fs/own-memory", false, false)]
+    [InlineData("/sys/fs/cgroup", true, false)]
+    [InlineData("/sys/fs/own-memory", true, false)]
+    [InlineData("/sys/fs/cgroup", false, true)]
+    [InlineData("/sys/fs/own-memory", false, true)]
+    [InlineData("/sys/fs/cgroup", true, true)]
+    [InlineData("/sys/fs/own-memory", true, true)]
+    public void UnreadableRealV2RootLimitCannotAdmitDespiteHealthyLeafAndReadableRootUsage(string mountPoint, bool arc, bool denied)
+    {
+        var files = arc ? ArcHeadroomFiles() : HeadroomFiles();
+        files["/proc/self/mountinfo"] = $"24 1 0:22 / {mountPoint} rw - cgroup2 cgroup rw\n";
+        files[mountPoint + "/helper/memory.max"] = "6442450944";
+        files[mountPoint + "/helper/memory.current"] = "304942616";
+        files[mountPoint + "/memory.current"] = "304942616";
+        var reads = new List<string>();
+        string Read(string path)
+        {
+            reads.Add(path);
+            if (path == mountPoint + "/memory.max")
+            {
+                if (denied) throw new UnauthorizedAccessException("Root limit is unreadable.");
+                throw new IOException("Root limit read failed.");
+            }
+
+            return files.TryGetValue(path, out var content) ? content : throw new FileNotFoundException("No memory interface.");
+        }
+
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => RuntimeResourceSampler.ReadEvidence(path, Read)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.Equal(arc ? 67122192384L : 61513957376L, sample.MemoryLoadBytes);
+        Assert.Equal(67189301248, sample.MemoryThresholdBytes);
+        Assert.Equal("os-current", sample.MemoryEvidence);
+        Assert.True(sample.IsPressured);
+        Assert.Equal(arc ? 1073741824L : (long?)null, sample.ZfsReclaimableBytes);
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.max"));
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.current"));
+        Assert.All(reads.GroupBy(path => path), group => Assert.Single(group));
+    }
+
+    [Theory]
+    [InlineData("/sys/fs/cgroup", false, false)]
+    [InlineData("/sys/fs/own-memory", false, true)]
+    [InlineData("/sys/fs/cgroup", true, true)]
+    [InlineData("/sys/fs/own-memory", true, false)]
+    public void ConfirmedAbsentRealV2RootLimitPreservesHeadroomThroughEvidenceReader(string mountPoint, bool arc, bool missingDirectory)
+    {
+        var files = arc ? ArcHeadroomFiles() : HeadroomFiles();
+        files["/proc/self/mountinfo"] = $"24 1 0:22 / {mountPoint} rw - cgroup2 cgroup rw\n";
+        files[mountPoint + "/helper/memory.max"] = "6442450944";
+        files[mountPoint + "/helper/memory.current"] = "304942616";
+        var reads = new List<string>();
+        string Read(string path)
+        {
+            reads.Add(path);
+            if (files.TryGetValue(path, out var content)) return content;
+            if (missingDirectory) throw new DirectoryNotFoundException("No memory interface directory.");
+            throw new FileNotFoundException("No memory interface.");
+        }
+
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => RuntimeResourceSampler.ReadEvidence(path, Read)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal(arc ? 1073741824L : 5675343872L, sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.False(sample.IsPressured);
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.max"));
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.current"));
+        Assert.All(reads.GroupBy(path => path), group => Assert.Single(group));
+    }
+
+    [Theory]
     [InlineData("/", false)]
     [InlineData("/", true)]
     [InlineData("/docker/xyz", false)]
