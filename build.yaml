@@ -20,6 +20,7 @@ changelog: |-
   - Show Trakt tabs without waiting for personal recommendations
   - Preload Discovery results and keep completed loads across tab switches
   - Report pending Trakt refreshes while background work continues
+  - Recheck deferred lists once automatically; clarify empty Trakt messages
   - Respect Trakt retry delays and account for reclaimable ZFS cache
   - Preserve container and heap memory safeguards
   - Requires Jellyfin 12.4; no data or settings reset
