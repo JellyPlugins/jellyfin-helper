@@ -42,6 +42,7 @@
     var _consumedDiscoveryItems = new Set();
     var _acceptedDiscoveryRefills = new Map();
     var _discoveryContainers = new WeakSet();
+    var _deferredDiscoveryRechecks = {};
 
     function currentDiscoveryUserId() {
         return (typeof ApiClient !== 'undefined' && ApiClient.getCurrentUserId?.()) || '';
@@ -122,7 +123,10 @@
     }
 
     function selectDiscoverySource(source) {
-        if (_activeTab !== source) _discoverySourceVisit++;
+        if (_activeTab !== source) {
+            cancelDeferredDiscoveryRechecks();
+            _discoverySourceVisit++;
+        }
         _activeTab = source;
     }
 
@@ -421,7 +425,8 @@
         if (before.size === after.size && Array.from(before).every(function (key) { return after.has(key); })) return;
         var host = _tabPanel?.querySelector('.jfh-discovery-tab-host');
         var cached = _activeTab === TAB_TRAKT ? _traktPersonalCache : _traktTrendingCache;
-        if (host?._jfhDiscoverySource === _activeTab && cached?.userId === currentDiscoveryUserId()) {
+        if (host?.isConnected && host._jfhDiscoverySource === _activeTab && cached?.userId === currentDiscoveryUserId()
+            && isSameDiscoverySession(cached.session) && discoveryDeliveryFresh(cached.data)) {
             renderCards(host, cached.data);
         }
     }
@@ -437,6 +442,8 @@
     }
 
     function invalidateDiscoveryResult() {
+        cancelDeferredDiscoveryRechecks();
+        _deferredDiscoveryRechecks = {};
         // A request/dismiss mutates the shared candidate pool, so every tab's
         // cache is stale - not just the own-tab one. Nulling the Trakt caches
         // keeps a pre-mutation card from reappearing if the user switches tabs
@@ -1203,6 +1210,13 @@
         setDiscoverySource(container);
         settleStaleDiscoveryConsumption(container);
         container.classList.add('jfh-ui-surface');
+        container._jfhDeferredDiscoveryEmpty = userDiscovery?.RefreshDeferred === true
+            && Array.isArray(userDiscovery.Recommendations) && userDiscovery.Recommendations.length === 0;
+        var recheck = _deferredDiscoveryRechecks[container._jfhDiscoverySource];
+        if (userDiscovery?.Recommendations?.length) {
+            if (recheck?.timer) clearTimeout(recheck.timer);
+            delete _deferredDiscoveryRechecks[container._jfhDiscoverySource];
+        }
         // Cached and in-flight Trakt responses can predate the current own pool. Never mutate either cache.
         var ownPool = _discoveryResultCache && isSameDiscoverySession(_discoveryResultCache.session) ? _discoveryResultCache.data : null;
         var ownKeys = _activeTab === TAB_TRAKT || _activeTab === TAB_TRENDING ? ownDiscoveryItemKeys(ownPool) : null;
@@ -1212,6 +1226,7 @@
         });
         if (recommendations.length === 0) {
             renderEmptySidebarCards(container, userDiscovery?.RefreshDeferred === true);
+            scheduleDeferredDiscoveryRecheck(container);
             return;
         }
         var grid = container.querySelector('.jfh-discovery-grid');
@@ -1471,15 +1486,126 @@
         }
         stopDiscoveryImpressions(container);
         var ownedFocus = container.contains(document.activeElement);
-        var messageText = deferred
-            ? t('discoveryRefreshDeferred', 'Recommendation refresh is temporarily deferred. Please try again shortly.')
-            : t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.');
+        var messageText = discoveryEmptyMessage(container, deferred);
         container.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg' + (deferred ? ' jfh-discovery-refresh-deferred' : '') + '" role="status"><p>' + esc(messageText) + '</p></div></div>';
         if (ownedFocus) {
             const messageElement = container.querySelector('.jfh-discovery-msg');
             messageElement.tabIndex = -1;
             messageElement.focus({ preventScroll: true });
         }
+    }
+
+    function discoveryEmptyMessage(container, deferred) {
+        var source = container._jfhDiscoverySource || _activeTab;
+        var state = _deferredDiscoveryRechecks[source];
+        if (deferred) {
+            if (container._jfhDeferredDiscoveryEmpty && state && (state.timer || state.inFlight)
+                && state.container === container && isCurrentDiscoveryRequest(state.request)
+                && !document.getElementById('jfhDiscoveryPopup') && isVisibleDeferredDiscoveryView(container, state.view)) {
+                return t('discoveryRefreshRetryPending', 'Recommendation refresh is temporarily deferred. We will check again automatically shortly.');
+            }
+            return t('discoveryRefreshDeferred', 'Recommendation refresh is temporarily deferred. Please try again shortly.');
+        }
+        return source === TAB_TRAKT || source === TAB_TRENDING
+            ? t('discoveryTraktNoResults', 'No Trakt recommendations are currently available. Try again later.')
+            : t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.');
+    }
+
+    function updateDeferredDiscoveryMessage(state) {
+        if (!state.container?._jfhDeferredDiscoveryEmpty || state.container.querySelector('.jfh-discovery-card') || !isCurrentDiscoveryRequest(state.request)
+            || !isCurrentDiscoveryView(state.container, state.view)) return;
+        var notice = state.container.querySelector('.jfh-discovery-refresh-deferred');
+        if (notice) (notice.querySelector('p') || notice).textContent = discoveryEmptyMessage(state.container, true);
+    }
+
+    function isVisibleDeferredDiscoveryView(container, view) {
+        if (_discoveryDisabled || !isOnHomePage() || document.visibilityState !== 'visible'
+            || _activeTab !== view.source || !isCurrentDiscoveryView(container, view)) return false;
+        if ((view.source === TAB_TRAKT && (_traktEnabled !== true || !_traktLinked))
+            || (view.source === TAB_TRENDING && _traktEnabled !== true)) return false;
+        for (var node = container; node; node = node.parentElement) {
+            var style = window.getComputedStyle(node);
+            if (node.hidden || node.classList.contains('hide') || node.getAttribute('aria-hidden') === 'true'
+                || (node.classList.contains('tabContent') && !node.classList.contains('is-active'))
+                || style.display === 'none' || style.visibility === 'hidden') return false;
+        }
+        var rect = container.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight
+            && rect.right > 0 && rect.left < window.innerWidth;
+    }
+
+    function cancelDeferredDiscoveryRechecks() {
+        for (var state of Object.values(_deferredDiscoveryRechecks)) {
+            cancelDeferredDiscoveryRecheck(state);
+        }
+    }
+
+    function cancelDeferredDiscoveryRecheck(state) {
+        if (state.timer) clearTimeout(state.timer);
+        state.timer = null;
+        updateDeferredDiscoveryMessage(state);
+    }
+
+    function deferredDiscoveryDeadline(source) {
+        var entry = _discoveryResultCache;
+        if (source === TAB_TRAKT) entry = _traktPersonalCache;
+        else if (source === TAB_TRENDING) entry = _traktTrendingCache;
+        var knownAt = Date.now();
+        if (entry && isSameDiscoverySession(entry.session) && entry.data?.RefreshDeferred === true
+            && Array.isArray(entry.data.Recommendations) && entry.data.Recommendations.length === 0) knownAt = entry.storedAt;
+        return knownAt + TRAKT_EMPTY_CACHE_MS;
+    }
+
+    function canRecheckDeferredDiscovery(container, view, request) {
+        return container._jfhDeferredDiscoveryEmpty && !container.querySelector('.jfh-discovery-card')
+            && !!currentDiscoveryUserId() && !document.getElementById('jfhDiscoveryPopup')
+            && isCurrentDiscoveryRequest(request) && isVisibleDeferredDiscoveryView(container, view);
+    }
+
+    function shouldCancelDeferredDiscoveryRecheck(state, container) {
+        return !!state?.timer && (!container._jfhDeferredDiscoveryEmpty || container.querySelector('.jfh-discovery-card')
+            || !canRecheckDeferredDiscovery(state.container, state.view, state.request));
+    }
+
+    function settleDeferredDiscoveryRecheck(state, source) {
+        state.inFlight = false;
+        if (_deferredDiscoveryRechecks[source] === state) updateDeferredDiscoveryMessage(state);
+    }
+
+    function fireDeferredDiscoveryRecheck(state, container, view) {
+        state.timer = null;
+        if (_deferredDiscoveryRechecks[view.source] !== state || !canRecheckDeferredDiscovery(container, view, state.request)) {
+            updateDeferredDiscoveryMessage(state);
+            return;
+        }
+        var request = refreshDiscoveryDelivery(container, state.request, false, true);
+        if (!request || !isCurrentDiscoverySourceRequest(request)) {
+            updateDeferredDiscoveryMessage(state);
+            return;
+        }
+        state.used = true;
+        state.inFlight = true;
+        function settled() { settleDeferredDiscoveryRecheck(state, view.source); }
+        request.promise.then(settled, settled);
+        updateDeferredDiscoveryMessage(state);
+    }
+
+    function scheduleDeferredDiscoveryRecheck(container) {
+        var view = captureDiscoveryView(container);
+        if (![TAB_OWN, TAB_TRAKT, TAB_TRENDING].includes(view.source)) return;
+        var state = _deferredDiscoveryRechecks[view.source];
+        if (shouldCancelDeferredDiscoveryRecheck(state, container)) cancelDeferredDiscoveryRecheck(state);
+        if (!container._jfhDeferredDiscoveryEmpty || !currentDiscoveryUserId()) return;
+        if (!state || !isCurrentDiscoveryRequest(state.request)) {
+            state = { request: captureDiscoveryRequest(), used: false, timer: null, inFlight: false, dueAt: deferredDiscoveryDeadline(view.source) };
+            _deferredDiscoveryRechecks[view.source] = state;
+        }
+        if (!canRecheckDeferredDiscovery(container, view, state.request)) return;
+        state.container = container;
+        state.view = view;
+        if (state.used || state.timer) return;
+        state.timer = setTimeout(function () { fireDeferredDiscoveryRecheck(state, container, view); }, Math.max(0, state.dueAt - Date.now()));
+        updateDeferredDiscoveryMessage(state);
     }
 
     function createSidebarCard(markup, key) {
@@ -1540,13 +1666,27 @@
         }
     }
 
+    function handleUnlinkedDiscoveryRefresh(container, view, visibleOnly) {
+        var ownsVisibleView = !visibleOnly || isVisibleDeferredDiscoveryView(container, view);
+        _traktPersonalCache = null;
+        _traktLinked = false;
+        _traktProbeCheckedAt = 0;
+        if (isCurrentDiscoveryView(container, view) && ownsVisibleView) renderTraktNotLinked(container);
+    }
+
+    function cacheRefreshedDiscoveryResult(source, data, userId) {
+        if (source === TAB_TRAKT || source === TAB_TRENDING) return cacheTraktResult(source, data, userId);
+        setCachedDiscoveryResult(data);
+        return data;
+    }
+
     // Refresh the visible server response, never re-sign stale client features under a new delivery id.
-    function refreshDiscoveryDelivery(container, request, refill) {
+    function refreshDiscoveryDelivery(container, request, refill, visibleOnly) {
         if (!container.isConnected || !isCurrentDiscoveryRequest(request) || _discoveryDisabled
             || (!refill && document.getElementById('jfhDiscoveryPopup'))) return;
         if (container._jfhDeliveryRefreshInFlight) {
             if (refill) container._jfhPendingRefill = { request: request, view: captureDiscoveryView(container) };
-            return;
+            return container._jfhDeliveryRefreshInFlight;
         }
         var source = container._jfhDiscoverySource;
         var view = captureDiscoveryView(container);
@@ -1562,19 +1702,27 @@
         container._jfhActiveRefill = refill ? { request: request, view: view } : null;
         var responsePromise = request.promise;
         responsePromise.then(function (response) {
-            if (!isCurrentDiscoverySourceRequest(request) || !isCurrentDiscoveryView(container, view) || _discoveryDisabled) return;
-            if (source === TAB_TRAKT && response?.Linked !== true) { renderTraktNotLinked(container); return; }
-            var data = source === TAB_TRAKT ? response.Result : response;
-            if (!data || !Array.isArray(data.Recommendations)) {
-                if (refill && !container.querySelector('.jfh-discovery-card')) renderEmptySidebarCards(container);
+            if (!isCurrentDiscoverySourceRequest(request) || _discoveryDisabled) return;
+            if (source === TAB_TRAKT && response?.Linked !== true) {
+                handleUnlinkedDiscoveryRefresh(container, view, visibleOnly);
                 return;
             }
-            if (source === TAB_TRAKT) _traktPersonalCache = makeTraktCacheEntry(data, request.userId);
-            else if (source === TAB_TRENDING) _traktTrendingCache = makeTraktCacheEntry(data, request.userId);
-            else setCachedDiscoveryResult(data);
+            var data = source === TAB_TRAKT ? response.Result : response;
+            if (!data || !Array.isArray(data.Recommendations)) {
+                if (refill && isCurrentDiscoveryView(container, view) && !container.querySelector('.jfh-discovery-card')) renderEmptySidebarCards(container);
+                return;
+            }
+            data = cacheRefreshedDiscoveryResult(source, data, request.userId);
+            if (!isCurrentDiscoveryView(container, view) || (visibleOnly && !isVisibleDeferredDiscoveryView(container, view))) return;
             renderCards(container, data);
         }).catch(function (error) {
-            if (!isCurrentDiscoverySourceRequest(request) || !isCurrentDiscoveryView(container, view)) return;
+            if (!isCurrentDiscoverySourceRequest(request)) return;
+            if (visibleOnly && (error?.status === 401 || error?.status === 403)) {
+                if (source === TAB_TRAKT || source === TAB_TRENDING) resetTraktState();
+                else disableDiscoveryUi();
+                return;
+            }
+            if (!isCurrentDiscoveryView(container, view)) return;
             if (error?.status === 403 && source !== TAB_TRAKT && source !== TAB_TRENDING) disableDiscoveryUi();
             else if (refill) checkEmptyDiscoveryState(container.querySelector('.jfh-discovery-container'));
         }).finally(function () {
@@ -1587,6 +1735,7 @@
                 refreshDiscoveryDelivery(container, captureDiscoveryRequest(), true);
             }
         });
+        return request;
     }
 
     function placeSidebarCard(grid, card, reference, preserveOrder) {
@@ -2288,10 +2437,9 @@
             var host = grid.closest('.jfh-discovery-container');
             if (host) {
                 var ownedFocus = host.contains(document.activeElement);
-                var deferred = grid.closest('.jfh-ui-surface')?._jfhRefreshDeferred === true;
-                var messageText = deferred
-                    ? t('discoveryRefreshDeferred', 'Recommendation refresh is temporarily deferred. Please try again shortly.')
-                    : t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.');
+                var owner = grid.closest('.jfh-ui-surface');
+                var deferred = owner?._jfhRefreshDeferred === true;
+                var messageText = discoveryEmptyMessage(owner || host, deferred);
                 host.innerHTML = '<div class="jfh-discovery-msg' + (deferred ? ' jfh-discovery-refresh-deferred' : '') + '" role="status"><p>' + esc(messageText) + '</p></div>';
                 if (ownedFocus) {
                     var message = host.querySelector('.jfh-discovery-msg');
@@ -2764,6 +2912,7 @@
         var routeChanged = _lifecycleState?.hash !== hash;
         var unfinishedRefills = [];
         if (routeChanged) {
+            cancelDeferredDiscoveryRechecks();
             _discoveryViewGeneration++;
             document.querySelectorAll('.jfh-ui-surface').forEach(function (container) {
                 var refill = container._jfhPendingRefill || container._jfhActiveRefill;
@@ -2798,6 +2947,12 @@
         resumeAcceptedDiscoveryRefills();
         // The drawer can mount or change its links without changing the session or route.
         if (_bootstrapped) injectNavigation();
+        for (var state of Object.values(_deferredDiscoveryRechecks)) {
+            if (state.timer && !canRecheckDeferredDiscovery(state.container, state.view, state.request)) cancelDeferredDiscoveryRecheck(state);
+        }
+        for (var container of document.querySelectorAll('.jfh-ui-surface')) {
+            if (container._jfhDeferredDiscoveryEmpty) scheduleDeferredDiscoveryRecheck(container);
+        }
     }
 
     function beforeHostSessionChange() {

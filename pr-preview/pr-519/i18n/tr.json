@@ -397,6 +397,8 @@
   "discoveryConfigureSeerr": "Kişiselleştirilmiş indirme önerileri görmek için Ayarlar sekmesinde Seerr'ı yapılandırın.",
   "discoveryDisabled": "Discovery etkin değil. Lütfen sunucu yöneticinizden Jellyfin Helper ayarlarında bu özelliği etkinleştirmesini isteyin.",
   "discoveryNoResults": "Henüz öneri mevcut değil. Sonuçlar bir sonraki zamanlanmış görev çalıştırıldıktan sonra görünecektir.",
+  "discoveryTraktNoResults": "Şu anda Trakt önerisi bulunmuyor. Lütfen daha sonra tekrar deneyin.",
+  "discoveryRefreshRetryPending": "Önerilerin yenilenmesi geçici olarak ertelendi. Biraz sonra otomatik olarak yeniden kontrol edeceğiz.",
   "discoveryRefreshDeferred": "Önerilerin yenilenmesi geçici olarak ertelendi. Lütfen biraz sonra tekrar deneyin.",
   "discoveryRefreshDeferredWithResults": "Yenileme geçici olarak ertelendi. Son kullanılabilir öneriler gösteriliyor.",
   "discoveryTabForYou": "Senin için",

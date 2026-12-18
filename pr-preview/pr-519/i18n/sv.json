@@ -397,6 +397,8 @@
   "discoveryConfigureSeerr": "Konfigurera Seerr i fliken Inställningar för att se personliga nedladdningsförslag.",
   "discoveryDisabled": "Discovery är inte aktiverat. Be din serveradministratör att aktivera denna funktion i Jellyfin Helper-inställningarna.",
   "discoveryNoResults": "Inga förslag tillgängliga ännu. Resultat visas efter nästa schemalagda körning.",
+  "discoveryTraktNoResults": "Inga Trakt-rekommendationer är tillgängliga just nu. Försök igen senare.",
+  "discoveryRefreshRetryPending": "Uppdateringen av rekommendationerna är tillfälligt uppskjuten. Vi kontrollerar igen automatiskt om en stund.",
   "discoveryRefreshDeferred": "Uppdateringen av rekommendationerna är tillfälligt uppskjuten. Försök igen om en stund.",
   "discoveryRefreshDeferredWithResults": "Uppdateringen är tillfälligt uppskjuten. Visar de senast tillgängliga rekommendationerna.",
   "discoveryTabForYou": "För dig",

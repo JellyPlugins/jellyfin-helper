@@ -397,6 +397,8 @@
   "discoveryConfigureSeerr": "Konfiguriere Seerr im Einstellungen-Tab, um personalisierte Download-Vorschläge zu sehen.",
   "discoveryDisabled": "Discovery ist nicht aktiviert. Bitte wende dich an deinen Server-Administrator, um diese Funktion in den Jellyfin-Helper-Einstellungen aktivieren zu lassen.",
   "discoveryNoResults": "Noch keine Vorschläge verfügbar. Ergebnisse erscheinen nach dem nächsten geplanten Task-Lauf.",
+  "discoveryTraktNoResults": "Aktuell sind keine Trakt-Empfehlungen verfügbar. Bitte versuche es später erneut.",
+  "discoveryRefreshRetryPending": "Die Aktualisierung der Empfehlungen ist vorübergehend zurückgestellt. Wir prüfen in Kürze automatisch erneut.",
   "discoveryRefreshDeferred": "Die Aktualisierung der Empfehlungen ist vorübergehend zurückgestellt. Bitte versuche es in Kürze erneut.",
   "discoveryRefreshDeferredWithResults": "Die Aktualisierung ist vorübergehend zurückgestellt. Angezeigt werden die zuletzt verfügbaren Empfehlungen.",
   "discoveryTabForYou": "Für dich",
