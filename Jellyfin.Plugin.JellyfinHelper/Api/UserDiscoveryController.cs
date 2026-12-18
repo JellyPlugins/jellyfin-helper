@@ -228,7 +228,7 @@ public sealed class UserDiscoveryController : ControllerBase
 
     private DiscoveryResult? RememberDelivered(Guid userId, DiscoveryResult? result)
     {
-        if (result is null || result.UserId != userId)
+        if (result is null || result.UserId != userId || (result.RefreshDeferred && result.Recommendations.Count == 0))
         {
             return result;
         }
@@ -1075,6 +1075,7 @@ public sealed class UserDiscoveryController : ControllerBase
             return null;
         }
 
+        var refreshDeferred = result.RefreshDeferred;
         var ownKeys = new HashSet<(int TmdbId, string MediaType)>();
         if (GetCurrentUserId() is Guid userId)
         {
@@ -1093,6 +1094,7 @@ public sealed class UserDiscoveryController : ControllerBase
             UserName = result.UserName,
             Recommendations = result.Recommendations.Where(item => !ownKeys.Contains(DiscoveryItemKey(item))).Take(_discovery.MaxVisiblePerUser).ToList(),
             GeneratedAt = result.GeneratedAt,
+            RefreshDeferred = refreshDeferred || result.RefreshDeferred,
         };
     }
 

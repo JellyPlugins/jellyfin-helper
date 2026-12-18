@@ -90,6 +90,63 @@ public sealed class UserDiscoveryControllerTraktTests : IDisposable
 
     private static int Status(ActionResult result) => Assert.IsType<ObjectResult>(result, exactMatch: false).StatusCode ?? 0;
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task DeferredTraktResponsesPreserveAvailabilityWithoutInventingEmptyDeliveries(bool personal, bool hasResults)
+    {
+        var user = Guid.NewGuid();
+        var original = ResultWith(user, hasResults ? 1 : 0);
+        original.GeneratedAt = DateTime.UtcNow.AddDays(-1);
+        original.RefreshDeferred = true;
+        original.DeliveryId = Guid.NewGuid();
+        original.DeliveryExpiresAtUtc = DateTime.UtcNow.AddMinutes(-1);
+        if (hasResults) original.Recommendations[0].ScoringFeatures = new CandidateFeatures { GenreSimilarity = .3 };
+        _traktDiscovery.Setup(service => service.IsLinkedForAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _traktDiscovery.Setup(service => service.GetPersonalAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(original);
+        _traktDiscovery.Setup(service => service.GetTrendingAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(original);
+        // Current filtering produces its own projection, so source availability must survive that handoff.
+        _discoveryMock.Setup(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>()))
+            .Returns((Guid _, DiscoveryResult result) => new DiscoveryResult
+            {
+                UserId = user, GeneratedAt = result.GeneratedAt, Recommendations = result.Recommendations.ToList()
+            });
+        var controller = CreateController(user);
+        DiscoveryResult response;
+        if (personal)
+        {
+            var result = await controller.GetMyTrakt(TestContext.Current.CancellationToken);
+            response = Assert.IsType<TraktDiscoveryResponse>(Assert.IsType<OkObjectResult>(result.Result).Value).Result!;
+        }
+        else
+        {
+            var result = await controller.GetMyTraktTrending(TestContext.Current.CancellationToken);
+            response = Assert.IsType<DiscoveryResult>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        }
+
+        Assert.True(response.RefreshDeferred);
+        Assert.Equal(original.GeneratedAt, response.GeneratedAt);
+        Assert.Equal(hasResults ? 1 : 0, response.Recommendations.Count);
+        if (hasResults)
+        {
+            Assert.NotNull(response.DeliveryId);
+            Assert.NotEqual(original.DeliveryId, response.DeliveryId);
+            Assert.True(response.DeliveryExpiresAtUtc > DateTime.UtcNow);
+            Assert.Null(response.Recommendations[0].ScoringFeatures);
+            Assert.NotNull(original.Recommendations[0].ScoringFeatures);
+        }
+        else
+        {
+            Assert.Null(response.DeliveryId);
+            Assert.Null(response.DeliveryExpiresAtUtc);
+            Assert.Equal(0, _memoryCache.Count);
+        }
+        Assert.NotNull(original.DeliveryId);
+        Assert.True(original.DeliveryExpiresAtUtc < DateTime.UtcNow);
+    }
+
     [Fact]
     public async Task UnlinkedAuthenticatedRecipientGetsTrendingWithoutAPersonalGateAndKeepsOwnPoolFiltering()
     {

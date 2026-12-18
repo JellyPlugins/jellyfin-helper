@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin plugin ecosystem.
 
+## [3.1.1.5] - 2026-12-18
+
+Requires Jellyfin 12.4. No reset of media, watch history or settings is required.
+
+### Fixed
+
+- Trakt keeps the last valid results when refreshing is temporarily deferred, with current access and exclusion checks still enforced.
+- Memory-pressure checks account for measured reclaimable ZFS/ARC and host/container headroom, instead of treating high host RAM usage alone as exhaustion.
+- Discovery distinguishes a delayed refresh from an empty recommendation list and marks retained results explicitly.
+
+### Tests
+
+- Regression checks cover 24-hour cache expiry, deferred refresh and recovery, source changes, consumed titles, and known/unknown host and container memory limits.
+
 ## [3.1.1.4] - 2026-12-11
 
 Requires Jellyfin 12.4. No reset of media, watch history or settings is required.

@@ -15,6 +15,91 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Trakt;
 public sealed class TraktCacheServiceTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RetainedLeaseIsExplicitAndRevokedByEntryReplacementOrInvalidation(bool personal)
+    {
+        var now = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var cache = new TraktCacheService(() => now);
+        var user = Guid.NewGuid();
+        var prediction = new DiscoveryResult { UserId = user, GeneratedAt = now };
+        if (personal)
+        {
+            cache.SetPersonalWithLease(user, prediction, "source-a", false);
+        }
+        else
+        {
+            cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 11 }]);
+            cache.SetTrending(user, prediction, false);
+        }
+
+        var fresh = cache.GetPredictionLease(user, personal, TimeSpan.FromHours(12))!;
+        now = now.AddHours(24);
+        Assert.Null(cache.GetPredictionLease(user, personal, TimeSpan.FromHours(12)));
+        Assert.False(cache.IsCurrentPrediction(user, personal, fresh, TimeSpan.FromHours(12)));
+        Assert.Null(cache.GetRetainedPredictionLease(user, personal, "source-a"));
+        if (personal)
+        {
+            cache.DeferPersonal(user, TimeSpan.FromSeconds(30), "source-a");
+        }
+        else
+        {
+            cache.MarkTrendingFailed(TimeSpan.FromSeconds(30));
+        }
+        var retained = cache.GetRetainedPredictionLease(user, personal, "source-a")!;
+        Assert.True(retained.Retained);
+        Assert.True(cache.IsCurrentPrediction(user, personal, retained, TimeSpan.FromHours(12)));
+        var bound = cache.BindPosterPolicy(user, personal, retained, true)!;
+        Assert.True(bound.Retained);
+        Assert.Equal(retained.PoolRevision, bound.PoolRevision);
+        Assert.True(cache.IsCurrentPrediction(user, personal, bound, TimeSpan.FromHours(12)));
+        if (personal)
+        {
+            cache.InvalidatePersonal(user);
+        }
+        else
+        {
+            cache.InvalidateTrendingPool();
+        }
+        Assert.False(cache.IsCurrentPrediction(user, personal, bound, TimeSpan.FromHours(12)));
+        Assert.Null(cache.GetRetainedPredictionLease(user, personal, "source-a"));
+    }
+
+    [Fact]
+    public void RetainedPersonalLeaseRequiresExactCredentialBindingAndDoesNotCrossUsers()
+    {
+        var now = DateTime.UtcNow;
+        var cache = new TraktCacheService(() => now);
+        var user = Guid.NewGuid();
+        cache.SetPersonalWithLease(user, new DiscoveryResult { UserId = user }, "source-a");
+        now = now.AddHours(24);
+        cache.DeferPersonal(user, TimeSpan.FromSeconds(30), "source-a");
+        Assert.NotNull(cache.GetRetainedPredictionLease(user, personal: true, "source-a"));
+        Assert.Null(cache.GetRetainedPredictionLease(user, personal: true, "source-b"));
+        Assert.Null(cache.GetRetainedPredictionLease(Guid.NewGuid(), personal: true, "source-a"));
+        cache.InvalidateMismatchedPersonalSource(user, "source-b");
+        cache.DeferPersonal(user, TimeSpan.FromSeconds(30), "source-b");
+        Assert.Null(cache.GetRetainedPredictionLease(user, personal: true, "source-b"));
+    }
+
+    [Fact]
+    public void RetainedTrendingLeaseCannotSurviveRawPoolReplacement()
+    {
+        var now = DateTime.UtcNow;
+        var cache = new TraktCacheService(() => now);
+        var user = Guid.NewGuid();
+        cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 11 }]);
+        cache.SetTrending(user, new DiscoveryResult { UserId = user });
+        now = now.AddHours(24);
+        cache.MarkTrendingFailed(TimeSpan.FromSeconds(30));
+        var retained = cache.GetRetainedPredictionLease(user, personal: false)!;
+        cache.SetTrendingPool([new ExternalDiscoveryCandidate { TmdbId = 22 }]);
+        cache.MarkTrendingFailed(TimeSpan.FromSeconds(30));
+        Assert.False(cache.IsCurrentPrediction(user, personal: false, retained, TimeSpan.FromHours(12)));
+        Assert.Null(cache.GetRetainedPredictionLease(user, personal: false));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task QueuedStrictPosterWorkerCannotBorrowAReboundInsecureSnapshot(bool personal)

@@ -1133,6 +1133,9 @@
     // Trakt is sourced only through the official Trakt plugin, so there is no in-app connect flow; a not-linked
     // user is told to link in that plugin, after which recommendations appear here automatically.
     function renderTraktNotLinked(host) {
+        _traktPersonalCache = null;
+        _traktProbeResult = null;
+        _traktLinked = false;
         stopDiscoveryImpressions(host);
         var msg = t('discoveryTraktNotLinkedOfficial', 'Trakt is not linked for your account. Connect your Trakt account in the official Trakt plugin; recommendations will appear here automatically.');
         host.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg"><p>' + esc(msg) + '</p></div></div>';
@@ -1177,7 +1180,7 @@
                 && !ownKeys?.has(discoveryCardKey(item.TmdbId, String(item.MediaType || '').trim() || 'movie'));
         });
         if (recommendations.length === 0) {
-            renderEmptySidebarCards(container);
+            renderEmptySidebarCards(container, userDiscovery?.RefreshDeferred === true);
             return;
         }
         var grid = container.querySelector('.jfh-discovery-grid');
@@ -1206,6 +1209,7 @@
         for (var old of existing.values()) {
             if (!wanted.has(old.dataset.cardKey) && !old._jfhConsuming && !window.JellyfinHelperUi.ownsDialogTrigger(old)) window.JellyfinHelperUi.removeCard(old);
         }
+        updateDiscoveryRefreshNotice(container, userDiscovery?.RefreshDeferred === true);
         bindSidebarCardHandlers(container);
         observeVisibleDiscoveryCards(container);
         resumeAcceptedDiscoveryRefills();
@@ -1407,13 +1411,33 @@
         return { TmdbId: id, MediaType: type };
     }
 
-    function renderEmptySidebarCards(container) {
+    function updateDiscoveryRefreshNotice(container, deferred) {
+        var notice = container.querySelector('.jfh-discovery-refresh-deferred');
+        if (!deferred) {
+            notice?.remove();
+            return;
+        }
+        var host = container.querySelector('.jfh-discovery-container');
+        if (!host) return;
+        if (!notice) {
+            notice = document.createElement('div');
+            notice.className = 'jfh-discovery-msg jfh-discovery-refresh-deferred';
+            notice.setAttribute('role', 'status');
+            host.insertBefore(notice, host.firstChild);
+        }
+        notice.textContent = t('discoveryRefreshDeferredWithResults', 'Refresh temporarily deferred. Showing the last available recommendations.');
+    }
+
+    function renderEmptySidebarCards(container, deferred) {
         if (Array.from(container.querySelectorAll('.jfh-discovery-card')).some(function (card) {
             return card._jfhConsuming || window.JellyfinHelperUi.ownsDialogTrigger(card);
         })) return;
         stopDiscoveryImpressions(container);
         var ownedFocus = container.contains(document.activeElement);
-        container.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg"><p>' + esc(t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.')) + '</p></div></div>';
+        var message = deferred
+            ? t('discoveryRefreshDeferred', 'Recommendation refresh is temporarily deferred. Please try again shortly.')
+            : t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.');
+        container.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg' + (deferred ? ' jfh-discovery-refresh-deferred' : '') + '" role="status"><p>' + esc(message) + '</p></div></div>';
         if (ownedFocus) {
             var message = container.querySelector('.jfh-discovery-msg');
             message.tabIndex = -1;

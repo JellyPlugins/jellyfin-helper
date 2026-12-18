@@ -249,6 +249,87 @@ describe('Discovery delivery-bound impressions', () => {
     return pending;
   }
 
+  test.each(['trakt', 'trending'])('a deferred %s refresh keeps delivered cards and marks their old result explicitly', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    const originalCard = gridHost.querySelector('.jfh-discovery-card');
+    const generated = '2026-12-17T07:00:00Z';
+    const id = source === 'trakt' ? 2 : 3;
+    const data = { ...freshDelivery(), GeneratedAt: generated, RefreshDeferred: true,
+      Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: id, Title: source === 'trakt' ? 'Personal' : 'Trending' }] };
+    ui.renderCards(gridHost, data);
+    expect(gridHost.querySelector('.jfh-discovery-card')).toBe(originalCard);
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')?.textContent).toMatch(/last available/i);
+    expect(gridHost.textContent).not.toContain('No suggestions available');
+    expect(data.GeneratedAt).toBe(generated);
+    ui.renderCards(gridHost, { ...data, RefreshDeferred: false,
+      Recommendations: [...data.Recommendations, { ...freshDelivery().Recommendations[0], TmdbId: 9 }] });
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+    expect(gridHost.querySelectorAll('.jfh-discovery-card')).toHaveLength(2);
+  });
+
+  test.each(['trakt', 'trending'])('a deferred %s response without safe old cards is not presented as an empty Trakt list', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    ui.renderCards(gridHost, { RefreshDeferred: true, Recommendations: [] });
+    expect(gridHost.querySelectorAll('.jfh-discovery-card')).toHaveLength(0);
+    expect(gridHost.textContent).toMatch(/temporarily deferred/i);
+    expect(gridHost.textContent).not.toContain('No suggestions available');
+    expect(gridHost.textContent).not.toContain('next scheduled task');
+    expect(calls.filter(call => call.method === 'POST' && call.url.endsWith('/Request'))).toHaveLength(0);
+  });
+
+  test.each(['trakt', 'trending'])('a deferred %s result cannot restore an already consumed card', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    const id = source === 'trakt' ? 2 : 3;
+    ui.consumeDiscoveryItem(id, 'movie');
+    ui.renderCards(gridHost, { ...freshDelivery(), RefreshDeferred: true,
+      Recommendations: [id, 9].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(gridHost.querySelector(`[data-tmdb="${id}"]`)).toBeNull();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+  });
+
+  test.each([false, true])('confirmed unlink cannot restore a cached personal result while global Trending remains available, deferred=%s', async deferred => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab('trakt');
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt';
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let linked = true;
+    client.ajax = (options: any) => options.url === endpoint
+      ? Promise.resolve({ Linked: linked, Result: linked ? { ...freshDelivery(), RefreshDeferred: deferred,
+        Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 2 }] } : null })
+      : ajax(options);
+    ui.renderTraktPersonal(gridHost, true);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="2"]')).not.toBeNull();
+    linked = false;
+    ui.renderTraktPersonal(gridHost, true);
+    await flush();
+    ui.renderTraktPersonal(gridHost, false);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="2"]')).toBeNull();
+    expect(gridHost.textContent).toContain('not linked');
+    switchTab('trending');
+    await flush();
+    expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+  });
+
   test.each(['success', 'failure'])('a permission %s after an unrelated mutation restores the pending button without submitting', async outcome => {
     render(FIRST, [1, 2]);
     const pending = deferGets();
