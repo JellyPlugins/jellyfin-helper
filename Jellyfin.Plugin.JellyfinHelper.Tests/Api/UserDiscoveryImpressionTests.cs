@@ -53,6 +53,180 @@ public sealed class UserDiscoveryImpressionTests : IDisposable
         ControllerTestFactory.ResetPluginConfiguration();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeferredOwnFilteringKeepsTheCompletePoolWithoutAReceiptAndRecoveryDeliversTheOriginalGeneration(bool nullFilter)
+    {
+        var user = Guid.NewGuid();
+        var generation = DateTime.UtcNow.AddDays(-1);
+        var pool = new DiscoveryResult
+        {
+            UserId = user, GeneratedAt = generation,
+            Recommendations = Enumerable.Range(1, 20).Select(id => new DiscoveryRecommendation
+            {
+                TmdbId = id, MediaType = "movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .3 }
+            }).ToList()
+        };
+        Assert.True(await _cache.SaveAsync([pool], TestContext.Current.CancellationToken));
+        var withheld = true;
+        var filterCalls = 0;
+        _discovery.Setup(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>())).Returns((Guid _, DiscoveryResult result) =>
+        {
+            Assert.Equal(20, result.Recommendations.Count);
+            Assert.Equal(generation, result.GeneratedAt);
+            filterCalls++;
+            if (!withheld)
+            {
+                return result;
+            }
+
+            return nullFilter && filterCalls > 1 ? null! : new DiscoveryResult { UserId = user, GeneratedAt = result.GeneratedAt, RefreshDeferred = true };
+        });
+        var controller = Controller(user);
+        var first = await controller.GetMyDiscoveryResults(CancellationToken.None);
+        var deferred = Assert.IsType<DiscoveryResult>(Assert.IsType<OkObjectResult>(first.Result).Value);
+        Assert.Empty(deferred.Recommendations);
+        Assert.True(deferred.RefreshDeferred);
+        Assert.Null(deferred.DeliveryId);
+        Assert.Null(deferred.DeliveryExpiresAtUtc);
+        Assert.Equal(generation, deferred.GeneratedAt);
+        var keys = Enumerable.Range(1, 20).Select(id => $"movie-{id}").ToArray();
+        Assert.Equal(keys, deferred.OwnPoolItemKeys);
+        Assert.Equal(2, filterCalls);
+        Assert.IsType<BadRequestObjectResult>(controller.RecordImpressions(Payload(1, deferred.DeliveryId)));
+        withheld = false;
+        var recovered = await Deliver(controller);
+        Assert.False(recovered.RefreshDeferred);
+        Assert.Equal(generation, recovered.GeneratedAt);
+        Assert.Equal(keys, recovered.OwnPoolItemKeys);
+        Assert.Equal(10, recovered.Recommendations.Count);
+        Assert.True(recovered.DeliveryExpiresAtUtc > DateTime.UtcNow);
+        Assert.IsType<NoContentResult>(controller.RecordImpressions(Payload(1, recovered.DeliveryId)));
+        _feedback.Verify(store => store.RecordImpressions(user, It.Is<IReadOnlyList<DiscoveryRecommendation>>(items => items.Count == 1 && items[0].ScoringFeatures != null), generation), Times.Once);
+        var cached = Assert.Single(await _cache.LoadAsync(CancellationToken.None));
+        Assert.Equal(generation, cached.GeneratedAt);
+        Assert.Equal(20, cached.Recommendations.Count);
+        Assert.All(cached.Recommendations, item => Assert.NotNull(item.ScoringFeatures));
+        Assert.False(cached.RefreshDeferred);
+        Assert.Null(cached.DeliveryId);
+        Assert.Null(cached.DeliveryExpiresAtUtc);
+        Assert.Null(cached.OwnPoolItemKeys);
+        Assert.Equal(20, pool.Recommendations.Count);
+        Assert.False(pool.RefreshDeferred);
+        Assert.Equal(3, filterCalls);
+    }
+
+    [Fact]
+    public async Task GenuineOwnEmptyFilteringDoesNotInventDeferralOrChangePoolMembership()
+    {
+        var user = Guid.NewGuid();
+        var generation = DateTime.UtcNow.AddDays(-1);
+        var pool = new DiscoveryResult { UserId = user, GeneratedAt = generation, Recommendations = [new() { TmdbId = 1, MediaType = "movie", AlreadyRequested = true }] };
+        Assert.True(await _cache.SaveAsync([pool], TestContext.Current.CancellationToken));
+        var response = await Deliver(Controller(user));
+        Assert.Empty(response.Recommendations);
+        Assert.False(response.RefreshDeferred);
+        Assert.Equal(generation, response.GeneratedAt);
+        Assert.Equal(new[] { "movie-1" }, response.OwnPoolItemKeys);
+        Assert.True(response.DeliveryExpiresAtUtc > DateTime.UtcNow);
+        Assert.IsType<BadRequestObjectResult>(Controller(user).RecordImpressions(Payload(1, response.DeliveryId)));
+        var cached = Assert.Single(await _cache.LoadAsync(CancellationToken.None));
+        Assert.Single(cached.Recommendations);
+        Assert.Equal(generation, cached.GeneratedAt);
+        Assert.False(cached.RefreshDeferred);
+        Assert.Null(cached.DeliveryId);
+        _discovery.Verify(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OwnCoherenceRetryRevalidatesTheOriginalPoolAndHonorsTheCurrentRestriction(bool restrictionExcludesAll)
+    {
+        var user = Guid.NewGuid();
+        var generation = DateTime.UtcNow.AddDays(-1);
+        var pool = new DiscoveryResult
+        {
+            UserId = user, GeneratedAt = generation,
+            Recommendations = Enumerable.Range(1, 20).Select(id => new DiscoveryRecommendation
+            {
+                TmdbId = id, MediaType = "movie", ScoringFeatures = new CandidateFeatures { GenreSimilarity = .3 }
+            }).ToList()
+        };
+        Assert.True(await _cache.SaveAsync([pool], TestContext.Current.CancellationToken));
+        DiscoveryResult? original = null;
+        var calls = 0;
+        _discovery.Setup(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>())).Returns((Guid _, DiscoveryResult result) =>
+        {
+            if (++calls == 1)
+            {
+                original = result;
+                return new DiscoveryResult { UserId = user, GeneratedAt = result.GeneratedAt, RefreshDeferred = true };
+            }
+            Assert.Same(original, result);
+            Assert.Equal(20, result.Recommendations.Count);
+            Assert.False(result.RefreshDeferred);
+            return new DiscoveryResult { UserId = user, GeneratedAt = result.GeneratedAt,
+                Recommendations = restrictionExcludesAll ? [] : result.Recommendations.ToList() };
+        });
+        var controller = Controller(user);
+        var delivered = await Deliver(controller);
+        Assert.Equal(2, calls);
+        Assert.False(delivered.RefreshDeferred);
+        Assert.Equal(generation, delivered.GeneratedAt);
+        Assert.Equal(Enumerable.Range(1, 20).Select(id => $"movie-{id}"), delivered.OwnPoolItemKeys);
+        Assert.Equal(restrictionExcludesAll ? 0 : 10, delivered.Recommendations.Count);
+        Assert.True(delivered.DeliveryExpiresAtUtc > DateTime.UtcNow);
+        if (restrictionExcludesAll) Assert.IsType<BadRequestObjectResult>(controller.RecordImpressions(Payload(1, delivered.DeliveryId)));
+        else Assert.IsType<NoContentResult>(controller.RecordImpressions(Payload(1, delivered.DeliveryId)));
+        var cached = Assert.Single(await _cache.LoadAsync(CancellationToken.None));
+        Assert.Equal(20, cached.Recommendations.Count);
+        Assert.Equal(generation, cached.GeneratedAt);
+        Assert.False(cached.RefreshDeferred);
+        Assert.Null(cached.DeliveryId);
+        Assert.Null(cached.OwnPoolItemKeys);
+        _discovery.Verify(service => service.ReconcileRequestedItemsAsync(user, It.IsAny<CancellationToken>()), Times.Once);
+        _discovery.Verify(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>()), Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData("already-deferred")]
+    [InlineData("genuine-empty")]
+    [InlineData("null")]
+    [InlineData("empty-pool")]
+    public async Task OwnCoherenceRetryDoesNotRepeatWithoutANewExplicitHoldOfANonemptyOriginalPool(string boundary)
+    {
+        var user = Guid.NewGuid();
+        var generation = DateTime.UtcNow.AddDays(-1);
+        var pool = new DiscoveryResult { UserId = user, GeneratedAt = generation, RefreshDeferred = boundary == "already-deferred",
+            Recommendations = boundary == "empty-pool" ? [] : Enumerable.Range(1, 20).Select(id => new DiscoveryRecommendation { TmdbId = id, MediaType = "movie" }).ToList() };
+        Assert.True(await _cache.SaveAsync([pool], TestContext.Current.CancellationToken));
+        _discovery.Setup(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>())).Returns((Guid _, DiscoveryResult result) =>
+            boundary == "null" ? null! : new DiscoveryResult { UserId = user, GeneratedAt = result.GeneratedAt, RefreshDeferred = boundary != "genuine-empty" });
+        var action = await Controller(user).GetMyDiscoveryResults(CancellationToken.None);
+        var delivered = Assert.IsType<DiscoveryResult>(Assert.IsType<OkObjectResult>(action.Result).Value);
+        Assert.Empty(delivered.Recommendations);
+        Assert.Equal(boundary != "genuine-empty", delivered.RefreshDeferred);
+        Assert.Equal(generation, delivered.GeneratedAt);
+        Assert.Equal(pool.Recommendations.Select(item => $"movie-{item.TmdbId}"), delivered.OwnPoolItemKeys);
+        if (delivered.RefreshDeferred)
+        {
+            Assert.Null(delivered.DeliveryId);
+            Assert.Null(delivered.DeliveryExpiresAtUtc);
+        }
+        else
+        {
+            Assert.NotNull(delivered.DeliveryId);
+        }
+
+        _discovery.Verify(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>()), Times.Once);
+        var cached = Assert.Single(await _cache.LoadAsync(CancellationToken.None));
+        Assert.Equal(pool.Recommendations.Count, cached.Recommendations.Count);
+        Assert.Equal(pool.RefreshDeferred, cached.RefreshDeferred);
+        Assert.Equal(generation, cached.GeneratedAt);
+    }
+
     [Fact]
     public async Task Impressions_UseServerFeaturesAndAuthenticatedUserAfterDelivery()
     {

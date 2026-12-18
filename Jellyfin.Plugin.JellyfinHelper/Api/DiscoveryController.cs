@@ -82,7 +82,8 @@ public sealed class DiscoveryController : ControllerBase
                 UserId = userResult.UserId,
                 UserName = userResult.UserName,
                 Recommendations = visible,
-                GeneratedAt = userResult.GeneratedAt
+                GeneratedAt = userResult.GeneratedAt,
+                RefreshDeferred = allowed.RefreshDeferred
             });
         }
 

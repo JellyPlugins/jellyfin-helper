@@ -90,6 +90,165 @@ public sealed class UserDiscoveryControllerTraktTests : IDisposable
 
     private static int Status(ActionResult result) => Assert.IsType<ObjectResult>(result, exactMatch: false).StatusCode ?? 0;
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GetMyTrakt_StatusOnlyReturnsLinkWithoutFetchingFilteringOrDelivery(bool linked)
+    {
+        var user = Guid.NewGuid();
+        var originalCache = await File.ReadAllTextAsync(_cacheFile, TestContext.Current.CancellationToken);
+        _traktDiscovery.Setup(value => value.GetLinkStatusAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync((bool?)linked);
+
+        var result = await CreateController(user).GetMyTrakt(TestContext.Current.CancellationToken, statusOnly: true);
+
+        var envelope = Assert.IsType<TraktDiscoveryResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Equal(linked, envelope.Linked);
+        Assert.Null(envelope.Result);
+        Assert.Equal(0, _memoryCache.Count);
+        Assert.Equal(originalCache, await File.ReadAllTextAsync(_cacheFile, TestContext.Current.CancellationToken));
+        _traktDiscovery.Verify(value => value.GetLinkStatusAsync(user, TestContext.Current.CancellationToken), Times.Once);
+        _traktDiscovery.VerifyNoOtherCalls();
+        _discoveryMock.VerifyNoOtherCalls();
+        _feedbackStoreMock.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task GetMyTrakt_StatusOnlyUnknownReturnsRetryable503WithoutInventingLinkState()
+    {
+        var user = Guid.NewGuid();
+        _traktDiscovery.Setup(value => value.GetLinkStatusAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync((bool?)null);
+
+        var result = await CreateController(user).GetMyTrakt(TestContext.Current.CancellationToken, statusOnly: true);
+
+        var unavailable = Assert.IsType<ObjectResult>(result.Result);
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, unavailable.StatusCode);
+        var error = Assert.IsType<RequestResult>(unavailable.Value);
+        Assert.False(error.Success);
+        Assert.Contains("retry", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, _memoryCache.Count);
+        _traktDiscovery.Verify(value => value.GetLinkStatusAsync(user, TestContext.Current.CancellationToken), Times.Once);
+        _traktDiscovery.VerifyNoOtherCalls();
+        _discoveryMock.VerifyNoOtherCalls();
+        _feedbackStoreMock.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData("global-disabled")]
+    [InlineData("official-unavailable")]
+    [InlineData("discovery-access-disabled")]
+    public async Task GetMyTrakt_StatusOnlyHonorsEveryAccessGate(string gate)
+    {
+        if (gate == "global-disabled") _config.TraktSourcingEnabled = false;
+        if (gate == "official-unavailable") _officialPlugin.Setup(value => value.IsPresent()).Returns(false);
+        if (gate == "discovery-access-disabled") _config.DiscoveryUserAccessEnabled = false;
+
+        var result = await CreateController(Guid.NewGuid()).GetMyTrakt(TestContext.Current.CancellationToken, statusOnly: true);
+
+        Assert.Equal(403, Status(result.Result!));
+        _traktDiscovery.VerifyNoOtherCalls();
+        _discoveryMock.VerifyNoOtherCalls();
+        _feedbackStoreMock.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("invalid-user-id")]
+    public async Task GetMyTrakt_StatusOnlyRequiresAValidCurrentUser(string? userId)
+    {
+        var controller = CreateController();
+        if (userId is not null)
+        {
+            controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("Jellyfin-UserId", userId) }, "Test"));
+        }
+
+        var result = await controller.GetMyTrakt(TestContext.Current.CancellationToken, statusOnly: true);
+
+        Assert.IsType<UnauthorizedResult>(result.Result);
+        _traktDiscovery.VerifyNoOtherCalls();
+        _discoveryMock.VerifyNoOtherCalls();
+        _feedbackStoreMock.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GetMyTrakt_NormalRouteStillFetchesAndDeliversWithoutStatusProbe(bool omitStatusOnly)
+    {
+        var user = Guid.NewGuid();
+        var scored = ResultWith(user, 1);
+        _traktDiscovery.Setup(value => value.IsLinkedForAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _traktDiscovery.Setup(value => value.GetPersonalAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(scored);
+        var controller = CreateController(user);
+
+        var result = omitStatusOnly
+            ? await controller.GetMyTrakt(TestContext.Current.CancellationToken)
+            : await controller.GetMyTrakt(TestContext.Current.CancellationToken, statusOnly: false);
+
+        var envelope = Assert.IsType<TraktDiscoveryResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.True(envelope.Linked);
+        AssertDetachedDelivery(scored, envelope.Result);
+        _traktDiscovery.Verify(value => value.IsLinkedForAsync(user, TestContext.Current.CancellationToken), Times.Once);
+        _traktDiscovery.Verify(value => value.GetPersonalAsync(user, TestContext.Current.CancellationToken), Times.Once);
+        _traktDiscovery.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task DeferredTraktResponsesPreserveAvailabilityWithoutInventingEmptyDeliveries(bool personal, bool hasResults)
+    {
+        var user = Guid.NewGuid();
+        var original = ResultWith(user, hasResults ? 1 : 0);
+        original.GeneratedAt = DateTime.UtcNow.AddDays(-1);
+        original.RefreshDeferred = true;
+        original.DeliveryId = Guid.NewGuid();
+        original.DeliveryExpiresAtUtc = DateTime.UtcNow.AddMinutes(-1);
+        if (hasResults) original.Recommendations[0].ScoringFeatures = new CandidateFeatures { GenreSimilarity = .3 };
+        _traktDiscovery.Setup(service => service.IsLinkedForAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _traktDiscovery.Setup(service => service.GetPersonalAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(original);
+        _traktDiscovery.Setup(service => service.GetTrendingAsync(user, It.IsAny<CancellationToken>())).ReturnsAsync(original);
+        // Current filtering produces its own projection, so source availability must survive that handoff.
+        _discoveryMock.Setup(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>()))
+            .Returns((Guid _, DiscoveryResult result) => new DiscoveryResult
+            {
+                UserId = user, GeneratedAt = result.GeneratedAt, Recommendations = result.Recommendations.ToList()
+            });
+        var controller = CreateController(user);
+        DiscoveryResult response;
+        if (personal)
+        {
+            var result = await controller.GetMyTrakt(TestContext.Current.CancellationToken);
+            response = Assert.IsType<TraktDiscoveryResponse>(Assert.IsType<OkObjectResult>(result.Result).Value).Result!;
+        }
+        else
+        {
+            var result = await controller.GetMyTraktTrending(TestContext.Current.CancellationToken);
+            response = Assert.IsType<DiscoveryResult>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        }
+
+        Assert.True(response.RefreshDeferred);
+        Assert.Equal(original.GeneratedAt, response.GeneratedAt);
+        Assert.Equal(hasResults ? 1 : 0, response.Recommendations.Count);
+        if (hasResults)
+        {
+            Assert.NotNull(response.DeliveryId);
+            Assert.NotEqual(original.DeliveryId, response.DeliveryId);
+            Assert.True(response.DeliveryExpiresAtUtc > DateTime.UtcNow);
+            Assert.Null(response.Recommendations[0].ScoringFeatures);
+            Assert.NotNull(original.Recommendations[0].ScoringFeatures);
+        }
+        else
+        {
+            Assert.Null(response.DeliveryId);
+            Assert.Null(response.DeliveryExpiresAtUtc);
+            Assert.Equal(0, _memoryCache.Count);
+        }
+        Assert.NotNull(original.DeliveryId);
+        Assert.True(original.DeliveryExpiresAtUtc < DateTime.UtcNow);
+    }
+
     [Fact]
     public async Task UnlinkedAuthenticatedRecipientGetsTrendingWithoutAPersonalGateAndKeepsOwnPoolFiltering()
     {

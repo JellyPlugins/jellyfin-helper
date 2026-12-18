@@ -1,7 +1,7 @@
 ---
 name: "Jellyfin Helper"
 guid: "0c737645-5cbb-4bd8-80c7-d377b560aaa4"
-version: "3.1.1.4"
+version: "3.1.1.5"
 targetAbi: ""
 framework: "net10.0"
 overview: "Automated cleanup (trickplay, empty folders, subtitles, link repair for .strm & symlinks), Seerr request cleanup, media statistics with codec/health/dynamic-range analysis and Library Explorer search, ML-powered smart recommendations per user, user activity insights, library insights, backup/restore, trends, trash bin, plugin log viewer, multi-instance Arr integration with collapsible UI, unsaved settings alert, and multi-language 8-tab dashboard."
@@ -12,9 +12,18 @@ owner: "JellyPlugins"
 artifacts:
   - "Jellyfin.Plugin.JellyfinHelper.dll"
 changelog: |-
-  v3.1.1.4 - Bug fixes and recommendation adjustments
+  v3.1.1.5 - Trakt cache and memory-pressure fixes
 
-  - Fixed recommendation, model-compatibility and feedback bugs
-  - Updated training diagnostics; fixed Discovery and poster handling
-  - Playlist recovery, cleanup and log-privacy fixes
-  - Requires Jellyfin 12.4; no media, history or settings reset
+  - Keep eligible Trakt recommendations during temporary refresh delays
+  - Explain delayed refreshes instead of showing a misleading empty list
+  - Restore recommendations after relinking; isolate user refresh failures
+  - Show Trakt tabs without waiting for personal recommendations
+  - Preload Discovery results and keep completed loads across tab switches
+  - Report pending Trakt refreshes while background work continues
+  - Recheck deferred lists once automatically; clarify empty Trakt messages
+  - Respect Trakt retry delays and account for reclaimable ZFS cache
+  - Preserve container and heap memory safeguards
+  - Requires Jellyfin 12.4; no data or settings reset
+
+  Tests
+  - Regression and UI checks cover refresh delays, relinking, user isolation and memory limits

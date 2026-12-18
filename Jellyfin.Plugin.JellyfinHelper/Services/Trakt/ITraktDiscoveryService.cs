@@ -31,6 +31,12 @@ public interface ITraktDiscoveryService
     /// <returns><see langword="true"/> when a personal source is usable for the user; otherwise <see langword="false"/>.</returns>
     Task<bool> IsLinkedForAsync(Guid userId, CancellationToken cancellationToken);
 
+    /// <summary>Reads link status without fetching recommendations, preserving inconclusive inventory reads.</summary>
+    /// <param name="userId">The Jellyfin user id.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>True when linked, false when confirmed unavailable, or null when the inventory read is inconclusive.</returns>
+    Task<bool?> GetLinkStatusAsync(Guid userId, CancellationToken cancellationToken);
+
     /// <summary>
     ///     Drops the user's cached personal recommendations so stale recommendations are not served (up to the
     ///     12h TTL) after the link is gone, and so the next request re-resolves cleanly rather than serving a

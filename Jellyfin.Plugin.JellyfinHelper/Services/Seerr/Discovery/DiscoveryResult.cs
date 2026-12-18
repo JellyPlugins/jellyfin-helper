@@ -39,6 +39,10 @@ public sealed class DiscoveryResult
     /// </summary>
     public DateTime GeneratedAt { get; set; } = DateTime.UtcNow;
 
+    /// <summary>Gets or sets a value indicating whether a transient deferral postponed refreshing this delivery.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RefreshDeferred { get; set; }
+
     /// <summary>Gets or sets the captured personal media-mix target; null preserves legacy or external source ranking.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? TargetSeriesShare
@@ -71,6 +75,7 @@ public sealed class DiscoveryResult
             UserName = UserName,
             ActualPosterSkipCertificateValidation = ActualPosterSkipCertificateValidation,
             GeneratedAt = GeneratedAt,
+            RefreshDeferred = RefreshDeferred,
             TargetSeriesShare = TargetSeriesShare,
             DeliveryId = DeliveryId,
             DeliveryExpiresAtUtc = DeliveryExpiresAtUtc,

@@ -2726,7 +2726,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var certificationCountry = CurrentCertificationCountry();
         if (!policy.Available)
         {
-            return new DiscoveryResult { UserId = jellyfinUserId, GeneratedAt = result.GeneratedAt };
+            return new DiscoveryResult { UserId = jellyfinUserId, GeneratedAt = result.GeneratedAt, RefreshDeferred = true };
         }
 
         var excluded = ConsumedItemKeys(jellyfinUserId, out var feedbackAvailable) ?? [];
@@ -2734,7 +2734,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             // Keep the persisted pool intact, but unknown durable exclusions cannot
             // authorize an unfiltered delivery while the initial read is unavailable.
-            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt, RefreshDeferred = true };
         }
 
         var libraryEpoch = (_watchHistoryService as WatchHistoryService)?.LibraryEpoch;
@@ -2747,7 +2747,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         var currentFeedback = ConsumedItemKeys(jellyfinUserId, out feedbackAvailable);
         if (!feedbackAvailable)
         {
-            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt, RefreshDeferred = true };
         }
 
         excluded.UnionWith(currentFeedback ?? []);
@@ -2755,7 +2755,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         policy = CurrentParentalPolicy(jellyfinUserId);
         if (!policy.Available)
         {
-            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt, RefreshDeferred = true };
         }
 
         if (feedbackRevision != (_feedbackStore as DiscoveryFeedbackStore)?.ServingRevision
@@ -2765,7 +2765,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         {
             // These cheap versions close the last cross-lookup handoff. A changed
             // view defers delivery instead of alternating unbounded rereads.
-            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt };
+            return new DiscoveryResult { UserId = jellyfinUserId, UserName = result.UserName, GeneratedAt = result.GeneratedAt, RefreshDeferred = true };
         }
 
         var filtered = new DiscoveryResult
@@ -2776,12 +2776,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             Recommendations = result.Recommendations.Where(recommendation =>
                 IsCertifiedForPolicy(recommendation, policy.MaximumRating, certificationCountry) && !IsConsumed(recommendation, excluded)).ToList(),
             TargetSeriesShare = targetSeriesShare,
-            GeneratedAt = result.GeneratedAt
+            GeneratedAt = result.GeneratedAt,
+            RefreshDeferred = result.RefreshDeferred
         };
         if (policy.MaximumRating.HasValue && policy.MaximumRating.Value < ParentalRatingHelper.UnrestrictedThreshold
             && certificationCountry != CurrentCertificationCountry())
         {
             filtered.Recommendations = [];
+            filtered.RefreshDeferred = true;
         }
 
         if (filtered.TargetSeriesShare.HasValue)

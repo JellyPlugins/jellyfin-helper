@@ -34,12 +34,18 @@ public sealed class HttpResponseReaderTests
         var managedProbes = 0;
         var systemProbes = 0;
         var fileReads = 0;
+        var fileReadCounts = new Dictionary<string, int>();
         var sampler = new RuntimeResourceSampler(
             () => { managedProbes++; return new(4, 0, 0, 1024, 8589934592, 4); },
             () =>
             {
                 systemProbes++;
-                return RuntimeResourceSampler.CaptureLinuxMemory(path => { fileReads++; return files.GetValueOrDefault(path); });
+                return RuntimeResourceSampler.CaptureLinuxMemory(path =>
+                {
+                    fileReads++;
+                    fileReadCounts[path] = fileReadCounts.GetValueOrDefault(path) + 1;
+                    return files.GetValueOrDefault(path);
+                });
             }, new FixedCatalogClock());
         var bytes = Encoding.GetEncoding(charset).GetBytes("[   {\"value\":\"" + new string('x', 32 * 1024) + "\"}]");
         using var stream = new CountedCatalogStream(bytes, maximumChunk: 1024);
@@ -52,7 +58,13 @@ public sealed class HttpResponseReaderTests
         Assert.True(stream.ReadCalls > 20);
         Assert.Equal(stream.ReadCalls + 2, systemProbes); // Admission/root plus every post-read, including EOF.
         Assert.Equal((2 * stream.ReadCalls) + 2, managedProbes);
-        Assert.Equal(6 * systemProbes, fileReads);
+        Assert.Equal((files.Count + 1) * systemProbes, fileReads);
+        Assert.Equal(files.Count + 1, fileReadCounts.Count);
+        foreach (var path in files.Keys.Append("/proc/spl/kstat/zfs/arcstats"))
+        {
+            Assert.Equal(systemProbes, fileReadCounts[path]);
+        }
+
         Assert.Equal(0, resources.Deferrals);
     }
 

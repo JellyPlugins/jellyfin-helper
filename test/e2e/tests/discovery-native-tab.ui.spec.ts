@@ -504,8 +504,8 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
       // Trakt sourcing on + Seerr configured so the tab bar renders and the probe is not access-gated.
       await ensureDiscoveryConfigured(admin);
       await expect
-        .poll(async () => (await admin.get(p('Discovery/My/Trakt'))).status(), { timeout: 15_000 })
-        .not.toBe(403);
+        .poll(async () => (await admin.get(p('Discovery/My/Trakt?statusOnly=true'))).status(), { timeout: 15_000 })
+        .toBe(200);
     } finally {
       await admin.dispose();
     }
@@ -533,6 +533,54 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
 
     // Exactly two tabs, so the layout is the clean 2-segment bar, never a gap where the personal tab would sit.
     await expect(tabs.locator('.jfh-discovery-tab')).toHaveCount(2);
+  });
+
+  test('linked status exposes tabs while background personal recommendations are still loading', async ({ page }) => {
+    let personalRequests = 0;
+    let trendingRequests = 0;
+    let releasePersonal = () => {};
+    const personalReady = new Promise<void>(resolve => { releasePersonal = resolve; });
+    await page.route('**/JellyfinHelper/Discovery/My', route => route.fulfill({ json: { Recommendations: [] } }));
+    await page.route(/\/JellyfinHelper\/Discovery\/My\/Trakt\/Trending(?:\?.*)?$/, async route => {
+      trendingRequests++;
+      await route.fulfill({ json: { Recommendations: [] } });
+    });
+    await page.route('**/JellyfinHelper/Discovery/My/Trakt*', async route => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('statusOnly') === 'true') {
+        await route.fulfill({ json: { Linked: true, Result: null } });
+      } else {
+        personalRequests++;
+        await personalReady;
+        await route.fulfill({ json: { Linked: true, Result: { Recommendations: [
+          { TmdbId: 987654, MediaType: 'movie', Title: 'Cold personal result', Score: 0.8, Genres: [] },
+        ] } } });
+      }
+    });
+    try {
+      const auth = loadAuth();
+      await openHomeAs(page, auth.token, auth.userId);
+      await openDiscovery(page);
+      const tabs = page.locator('#jfh-tab-panel-discovery .jfh-discovery-tabs');
+      await expect(tabs).toBeVisible();
+      await expect(tabs.locator('.jfh-discovery-tab')).toHaveCount(3);
+      await expect.poll(() => personalRequests).toBe(1);
+      await expect.poll(() => trendingRequests).toBe(1);
+      const personal = tabs.locator('[data-tab="trakt"]');
+      await personal.click();
+      await expect.poll(() => personalRequests).toBe(1);
+      await expect(personal).toHaveAttribute('aria-selected', 'true');
+      await expect(tabs.locator('[data-tab="trending"]')).toBeVisible();
+      const resultCard = page.locator('#jfh-tab-panel-discovery .jfh-discovery-card[data-tmdb="987654"]');
+      await expect(resultCard).toHaveCount(0);
+      releasePersonal();
+      await expect(resultCard).toHaveCount(1);
+      await expect(resultCard).toBeVisible();
+      expect(personalRequests).toBe(1);
+      expect(trendingRequests).toBe(1);
+    } finally {
+      releasePersonal();
+    }
   });
 });
 

@@ -39,7 +39,11 @@ export function ajaxRouter(routes: Record<string, unknown>, failures: string[] =
       }
       calls.push({ url: String(opts.url), body, method: opts.type });
       if (failures.some((f) => String(opts.url).includes(f))) return Promise.reject(new Error('down'));
-      return Promise.resolve(matchRoute(String(opts.url), routes));
+      const url = String(opts.url);
+      const statusOnly = url.endsWith('/Trakt?statusOnly=true');
+      const result = matchRoute(statusOnly && !Object.prototype.hasOwnProperty.call(routes, url)
+        ? url.replace('?statusOnly=true', '') : url, routes) as any;
+      return Promise.resolve(statusOnly ? { Linked: result?.Linked === true, Result: null } : result);
     },
   };
   return calls;

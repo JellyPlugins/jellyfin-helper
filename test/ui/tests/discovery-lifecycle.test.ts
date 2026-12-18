@@ -104,6 +104,10 @@ function clientDocument(options: { modern?: boolean; hash?: string; lateApi?: bo
   const dispatch = (request: { url: string; type?: string }) => {
     const sourceReply = sourceReplies.get(request.url);
     if (sourceReply) return sourceReply();
+    if (request.url === statusPath) {
+      const personalReply = sourceReplies.get(personalPath);
+      if (personalReply) return personalReply().then((response: any) => ({ Linked: response?.Linked === true, Result: null }));
+    }
     if (request.url === '/JellyfinHelper/Discovery/My') return reply();
     if (request.url.includes('/Trakt')) return Promise.reject({ status: 403 });
     return Promise.resolve({});
@@ -149,6 +153,7 @@ type ClientDocument = ReturnType<typeof clientDocument>;
 const translationsPath = '/JellyfinHelper/Translations';
 const externalLinksPath = '/JellyfinHelper/Discovery/My/ExternalLinks';
 const personalPath = '/JellyfinHelper/Discovery/My/Trakt';
+const statusPath = personalPath + '?statusOnly=true';
 const trendingPath = '/JellyfinHelper/Discovery/My/Trakt/Trending';
 const permissionsPath = '/JellyfinHelper/Discovery/My/RequestPermissions/radarr?mediaType=movie';
 
@@ -157,10 +162,12 @@ const currentResponses = (): Record<string, () => Promise<unknown>> => ({
   [translationsPath]: () => Promise.resolve(currentTranslations()),
   [externalLinksPath]: () => Promise.resolve({ SeerrUrl: 'https://current.example/' }),
   [personalPath]: () => Promise.resolve({ Linked: false, Result: null }),
+  [statusPath]: () => Promise.resolve({ Linked: false, Result: null }),
   [trendingPath]: () => Promise.resolve(recommendations('Current trending', '/poster.jpg', 124)),
 });
 
 const staleResponseCases = [
+  { source: 'Trakt status', path: statusPath, oldResponse: () => ({ Linked: true, Result: null }) },
   { source: 'Trakt personal', path: personalPath, oldResponse: () => ({ Linked: true, Result: recommendations('Old private recommendations') }) },
   { source: 'Trakt trending', path: trendingPath, oldResponse: () => recommendations('Old private recommendations') },
   { source: 'translations', path: translationsPath, oldResponse: () => ({ discoveryRequest: 'Old request', discoveryTitle: 'Old Discovery' }) },
@@ -191,6 +198,40 @@ async function openDialog(client: ClientDocument, dialog: 'profile' | 'dismiss')
 }
 
 describe.each([false, true])('shipped Discovery lifecycle with modern layout %s', modern => {
+  test('an inactive Discovery panel preloads both linked Trakt sources before any click', async () => {
+    const status = deferred<unknown>();
+    const personal = deferred<unknown>();
+    const trending = deferred<unknown>();
+    const client = clientDocument({ modern, responses: {
+      [statusPath]: () => status.promise,
+      [personalPath]: () => personal.promise,
+      [trendingPath]: () => trending.promise,
+    } });
+    await settle();
+    expect(client.entry()).not.toBeNull();
+    expect(client.panel()!.classList.contains('is-active')).toBe(false);
+    expect(client.requests().filter(request => request.url === statusPath)).toHaveLength(1);
+    expect(client.requests().filter(request => request.url === personalPath)).toHaveLength(0);
+    status.resolve({ Linked: true, Result: null });
+    await settle();
+    expect(client.requests().filter(request => request.url === personalPath)).toHaveLength(1);
+    expect(client.requests().filter(request => request.url === trendingPath)).toHaveLength(1);
+    personal.resolve({ Linked: true, Result: recommendations('Preloaded personal', undefined, 124) });
+    trending.resolve(recommendations('Preloaded trending', undefined, 125));
+    await settle();
+    expect(client.panel()!.classList.contains('is-active')).toBe(false);
+    (client.w as any).JellyfinHelperTabs.focus('discovery');
+    await settle();
+    for (const tab of ['trakt', 'trending']) {
+      (client.panel()!.querySelector(`[data-tab="${tab}"]`) as HTMLElement).click();
+      await settle();
+      expect(client.panel()!.querySelector('.jfh-discovery-card-title')).not.toBeNull();
+      expect(client.panel()!.querySelector('.jfh-discovery-spinner')).toBeNull();
+    }
+    expect(client.requests().filter(request => request.url === personalPath)).toHaveLength(1);
+    expect(client.requests().filter(request => request.url === trendingPath)).toHaveLength(1);
+  });
+
   test.each(['trakt', 'trending'])('cached %s cards recheck a refreshed own pool by typed identity, not score', async tab => {
     const root = '/JellyfinHelper/Discovery/My';
     const oldOwn = { Recommendations: [{ TmdbId: 2, MediaType: 'movie', Title: 'Old own title', Score: .7 }] };
@@ -237,6 +278,8 @@ describe.each([false, true])('shipped Discovery lifecycle with modern layout %s'
       [root]: () => Promise.resolve(recommendations('Movie')),
       [externalLinksPath]: () => Promise.resolve({ TraktEnabled: true }),
       [personalPath]: () => Promise.resolve({ Linked: true, Result: recommendations('Trakt movie') }),
+      [statusPath]: () => Promise.resolve({ Linked: true, Result: null }),
+      [trendingPath]: () => Promise.resolve(recommendations('Trending movie', undefined, 124)),
       [permissionsPath]: () => Promise.resolve({ CanRequest: true, Profiles: profiles('Movie') }),
       [root + '/Request']: () => ++posts === 1 ? pending.promise : Promise.resolve({ Success: true }),
     } });
@@ -386,6 +429,8 @@ describe.each([false, true])('shipped Discovery lifecycle with modern layout %s'
       [root]: () => Promise.resolve(pool()),
       [externalLinksPath]: () => Promise.resolve({ TraktEnabled: true }),
       [personalPath]: () => Promise.resolve({ Linked: true, Result: pool() }),
+      [statusPath]: () => Promise.resolve({ Linked: true, Result: null }),
+      [trendingPath]: () => Promise.resolve(recommendations('Trending movie', undefined, 124)),
       [permissionsPath]: () => Promise.resolve({ CanRequest: true, Profiles: [] }),
       [root + '/Request']: () => ++posts === 1 ? originalRequest.promise : replacementRequest.promise,
     } });
@@ -764,9 +809,18 @@ describe.each([false, true])('shipped Discovery lifecycle with modern layout %s'
   test.each(staleResponseCases)('late $source $outcome cannot affect a replacement $transition session', async ({ path, oldResponse, transition, outcome }) => {
     const pending = deferred<unknown>();
     const responses = currentResponses();
-    const client = clientDocument({ modern, responses: { ...responses, [path]: () => pending.promise } });
+    const client = clientDocument({ modern, responses: { ...responses,
+      ...(path === personalPath ? { [statusPath]: () => Promise.resolve({ Linked: true, Result: null }) } : {}),
+      [path]: () => pending.promise } });
     client.setReply(() => Promise.resolve(recommendations('Current recommendations')));
     await settle();
+    if (path === personalPath) {
+      (client.w as any).JellyfinHelperTabs.focus('discovery');
+      await settle();
+      (client.panel()!.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+      await settle();
+      client.setSourceReply(statusPath, responses[statusPath]);
+    }
     expect(client.requests()).toContainEqual(expect.objectContaining({ url: path, type: 'GET' }));
     client.setSourceReply(path, responses[path]);
     if (transition === 'token') client.setSession('a', 'replacement-token');

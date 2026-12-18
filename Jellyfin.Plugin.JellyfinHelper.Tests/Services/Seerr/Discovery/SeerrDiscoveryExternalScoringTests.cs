@@ -1549,6 +1549,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             var cached = new DiscoveryResult { UserId = user, GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [new() { TmdbId = 77, MediaType = "movie" }, new() { TmdbId = 700, MediaType = "tv" }, new() { TmdbId = 78, MediaType = "movie" }] };
             var withheld = service.FilterConsumedItems(user, cached);
             Assert.Empty(withheld.Recommendations);
+            Assert.True(withheld.RefreshDeferred);
             Assert.Equal(cached.GeneratedAt, withheld.GeneratedAt);
             Assert.Equal(3, cached.Recommendations.Count);
             Assert.Null(await service.ScoreExternalCandidatesAsync(user, [Candidate(78)], TestContext.Current.CancellationToken));
@@ -1556,7 +1557,11 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             fail = false;
             clock.ExpireDeadlines();
             await FeedbackWriter(store).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-            Assert.Equal(78, Assert.Single(service.FilterConsumedItems(user, cached).Recommendations).TmdbId);
+            var recovered = service.FilterConsumedItems(user, cached);
+            Assert.Equal(78, Assert.Single(recovered.Recommendations).TmdbId);
+            Assert.False(recovered.RefreshDeferred);
+            Assert.Equal(cached.GeneratedAt, recovered.GeneratedAt);
+            Assert.False(cached.RefreshDeferred);
             Assert.Equal(3, cached.Recommendations.Count);
         }
         finally
@@ -1649,7 +1654,16 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             var pool = new DiscoveryResult { Recommendations = [new() { TmdbId = 77, MediaType = "movie" }, new() { TmdbId = 78, MediaType = "movie" }] };
             var view = service.FilterConsumedItems(user, pool);
             Assert.Equal(changed ? 0 : 2, view.Recommendations.Count);
-            if (changed) Assert.Equal(78, Assert.Single(service.FilterConsumedItems(user, pool).Recommendations).TmdbId);
+            Assert.Equal(changed, view.RefreshDeferred);
+            Assert.Equal(pool.GeneratedAt, view.GeneratedAt);
+            if (changed)
+            {
+                var recovered = service.FilterConsumedItems(user, pool);
+                Assert.Equal(78, Assert.Single(recovered.Recommendations).TmdbId);
+                Assert.False(recovered.RefreshDeferred);
+                Assert.Equal(pool.GeneratedAt, recovered.GeneratedAt);
+            }
+            Assert.False(pool.RefreshDeferred);
             Assert.Equal(2, pool.Recommendations.Count);
         }
         finally { store.Dispose(); if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
@@ -1692,8 +1706,17 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
             var pool = new DiscoveryResult { UserId = user.Id, Recommendations = [new() { TmdbId = 77, MediaType = "movie" }, new() { TmdbId = 78, MediaType = "movie" }] };
             var view = service.FilterConsumedItems(user.Id, pool);
             Assert.Equal(changed ? 0 : 2, view.Recommendations.Count);
+            Assert.Equal(changed, view.RefreshDeferred);
+            Assert.Equal(pool.GeneratedAt, view.GeneratedAt);
             _libraryManager.Verify(library => library.GetItemList(It.IsAny<InternalItemsQuery>()), Times.Once);
-            if (changed) Assert.Equal(78, Assert.Single(service.FilterConsumedItems(user.Id, pool).Recommendations).TmdbId);
+            if (changed)
+            {
+                var recovered = service.FilterConsumedItems(user.Id, pool);
+                Assert.Equal(78, Assert.Single(recovered.Recommendations).TmdbId);
+                Assert.False(recovered.RefreshDeferred);
+                Assert.Equal(pool.GeneratedAt, recovered.GeneratedAt);
+            }
+            Assert.False(pool.RefreshDeferred);
             Assert.Equal(2, pool.Recommendations.Count);
             Assert.Equal(changed ? 1 : 0, history.LibraryEpoch);
         }
@@ -1925,8 +1948,10 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         Assert.Equal(0, _detailCalls);
     }
 
-    [Fact]
-    public void WarmOwnPoolDeliveryUsesTheLightweightAggregateAndNeverBuildsAFullWatchProfile()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WarmOwnPoolDeliveryUsesTheLightweightAggregateAndNeverBuildsAFullWatchProfile(bool deferred)
     {
         var user = Guid.NewGuid();
         var service = CreateService();
@@ -1934,9 +1959,13 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         _history.Setup(history => history.GetCurrentMediaTarget(user)).Returns(.8);
         _history.Setup(history => history.GetUserWatchProfile(user)).Throws(new InvalidOperationException("full profile must not be rebuilt on cached delivery"));
         var cached = MediaPool(user, .2);
+        cached.RefreshDeferred = deferred;
         var delivered = service.FilterConsumedItems(user, cached);
         Assert.Equal(.8, delivered.TargetSeriesShare);
         Assert.NotEmpty(delivered.Recommendations);
+        Assert.Equal(deferred, delivered.RefreshDeferred);
+        Assert.Equal(deferred, cached.RefreshDeferred);
+        Assert.Equal(cached.GeneratedAt, delivered.GeneratedAt);
         _history.Verify(history => history.GetUserWatchProfile(user), Times.Never);
         _history.Verify(history => history.GetCurrentMediaTarget(user), Times.Once);
     }
@@ -1966,9 +1995,96 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var saved = new DiscoveryResult { UserId = user, UserName = "owner", GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [new() { TmdbId = 700, MediaType = "movie" }] };
         var withheld = service.FilterConsumedItems(user, saved);
         Assert.Empty(withheld.Recommendations);
+        Assert.True(withheld.RefreshDeferred);
         Assert.Equal(saved.GeneratedAt, withheld.GeneratedAt);
         Assert.Equal(saved.UserName, withheld.UserName);
         Assert.Single(saved.Recommendations);
+        _history.Setup(history => history.GetUserParentalPolicy(user)).Returns((true, (int?)null));
+        var recovered = service.FilterConsumedItems(user, saved);
+        Assert.Single(recovered.Recommendations);
+        Assert.False(recovered.RefreshDeferred);
+        Assert.Equal(saved.GeneratedAt, recovered.GeneratedAt);
+        Assert.False(saved.RefreshDeferred);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnverifiedInitialPolicyDefersTheCachedViewUntilTheSamePoolCanBeVerified(bool throws)
+    {
+        var user = Guid.NewGuid();
+        var service = CreateService();
+        if (throws) _history.Setup(history => history.GetUserParentalPolicy(user)).Throws(new InvalidOperationException("policy unavailable"));
+        else _history.Setup(history => history.GetUserParentalPolicy(user)).Returns((false, (int?)null));
+        var cached = new DiscoveryResult { UserId = user, GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [new() { TmdbId = 78, MediaType = "movie" }] };
+        var withheld = service.FilterConsumedItems(user, cached);
+        Assert.Empty(withheld.Recommendations);
+        Assert.True(withheld.RefreshDeferred);
+        Assert.Equal(cached.GeneratedAt, withheld.GeneratedAt);
+        _history.Setup(history => history.GetUserParentalPolicy(user)).Returns((true, (int?)null));
+        var recovered = service.FilterConsumedItems(user, cached);
+        Assert.Equal(78, Assert.Single(recovered.Recommendations).TmdbId);
+        Assert.False(recovered.RefreshDeferred);
+        Assert.Equal(cached.GeneratedAt, recovered.GeneratedAt);
+        Assert.Single(cached.Recommendations);
+        Assert.False(cached.RefreshDeferred);
+        Assert.Equal(0, _detailCalls);
+    }
+
+    [Theory]
+    [InlineData(false, "certification")]
+    [InlineData(true, "certification")]
+    [InlineData(false, "consumed")]
+    [InlineData(true, "consumed")]
+    [InlineData(false, "requested")]
+    [InlineData(true, "requested")]
+    public void StableEmptyFilteringPreservesOnlyTheIncomingDeferral(bool deferred, string exclusion)
+    {
+        var user = Guid.NewGuid();
+        var service = CreateService(configureFeedback: store => store.Setup(value => value.GetDismissedItems(user))
+            .Returns(exclusion == "consumed" ? new HashSet<(int, string)> { (78, "movie") } : new HashSet<(int, string)>()));
+        _history.Setup(history => history.GetUserParentalPolicy(user)).Returns((true, (int?)6));
+        var cached = new DiscoveryResult
+        {
+            UserId = user, GeneratedAt = DateTime.UtcNow.AddDays(-1), RefreshDeferred = deferred,
+            Recommendations = [new() { TmdbId = 78, MediaType = "movie", AlreadyRequested = exclusion == "requested",
+                CertificationScore = exclusion == "certification" ? 18 : 6, CertificationPolicyCountry = "*" }]
+        };
+        var filtered = service.FilterConsumedItems(user, cached);
+        Assert.Empty(filtered.Recommendations);
+        Assert.Equal(deferred, filtered.RefreshDeferred);
+        Assert.Equal(cached.GeneratedAt, filtered.GeneratedAt);
+        Assert.Single(cached.Recommendations);
+        Assert.Equal(deferred, cached.RefreshDeferred);
+    }
+
+    [Fact]
+    public void CertificationCountryChangedDuringCachedFilteringDefersWithoutChangingThePool()
+    {
+        var user = Guid.NewGuid();
+        var configuration = new ServerConfiguration { MetadataCountryCode = "DE" };
+        var reads = 0;
+        var server = new Mock<IServerConfigurationManager>();
+        server.SetupGet(manager => manager.Configuration).Returns(configuration);
+        var service = CreateService(serverConfiguration: server.Object);
+        _history.Setup(history => history.GetUserParentalPolicy(user)).Returns(() =>
+        {
+            if (++reads == 2) configuration.MetadataCountryCode = "US";
+            return (true, (int?)6);
+        });
+        var cached = new DiscoveryResult { UserId = user, GeneratedAt = DateTime.UtcNow.AddDays(-1), Recommendations = [new() { TmdbId = 78, MediaType = "movie", CertificationScore = 6, CertificationPolicyCountry = "DE" }] };
+        var withheld = service.FilterConsumedItems(user, cached);
+        Assert.Empty(withheld.Recommendations);
+        Assert.True(withheld.RefreshDeferred);
+        Assert.Equal(cached.GeneratedAt, withheld.GeneratedAt);
+        configuration.MetadataCountryCode = "DE";
+        var recovered = service.FilterConsumedItems(user, cached);
+        Assert.Single(recovered.Recommendations);
+        Assert.False(recovered.RefreshDeferred);
+        Assert.Equal(cached.GeneratedAt, recovered.GeneratedAt);
+        Assert.Single(cached.Recommendations);
+        Assert.False(cached.RefreshDeferred);
+        Assert.Equal(0, _detailCalls);
     }
 
     [Theory]
@@ -2765,7 +2881,9 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var loaded = Assert.Single(await cache.LoadAsync(TestContext.Current.CancellationToken));
         Assert.Single(service.FilterConsumedItems(user, loaded).Recommendations);
         configuration.MetadataCountryCode = "US";
-        Assert.Empty(service.FilterConsumedItems(user, loaded).Recommendations);
+        var filtered = service.FilterConsumedItems(user, loaded);
+        Assert.Empty(filtered.Recommendations);
+        Assert.False(filtered.RefreshDeferred);
         var recommendation = Assert.Single(loaded.Recommendations);
         Assert.Equal("DE", recommendation.CertificationPolicyCountry);
         Assert.Equal("DE", recommendation.Clone().CertificationPolicyCountry);

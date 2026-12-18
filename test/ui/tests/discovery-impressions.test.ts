@@ -10,6 +10,7 @@ afterAll(saveCoverage);
 
 const FIRST = '00000000-0000-0000-0000-000000000001';
 const SECOND = '00000000-0000-0000-0000-000000000002';
+const traktStatusPath = '/JellyfinHelper/Discovery/My/Trakt?statusOnly=true';
 
 describe('UI prepared source cache', () => {
   let directory = '';
@@ -115,7 +116,7 @@ describe('UI prepared source cache', () => {
     const coverage = (globalThis as any).__coverage__;
     const key = Object.keys(coverage ?? {}).find(key => key.endsWith('/' + directory.split(/[\\/]/).pop() + '/fixture.js'));
     expect(key !== undefined).toBe(instrumented);
-    const hits = () => key ? Object.values(coverage[key].s).reduce((sum: number, count: any) => sum + count, 0) : 0;
+    const hits = () => key ? Object.values(coverage[key].s as Record<string, number>).reduce((sum, count) => sum + count, 0) : 0;
     const before = hits();
     first.schedule();
     vi.advanceTimersByTime(10);
@@ -215,6 +216,587 @@ describe('Discovery delivery-bound impressions', () => {
       Recommendations: [{ TmdbId: 1, MediaType: 'movie', Title: 'Movie 1', Score: 0.7, Genres: ['Drama'], AlreadyRequested: false, AvailabilityVerified: true, ...overrides }] };
   }
 
+  test.each(['own', 'trakt', 'trending'])('visible empty deferred %s gets one automatic recheck after the existing empty window', async source => {
+    const gridHost = await mountTabs();
+    if (source !== 'own') switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My' + (source === 'own' ? '' : '/Trakt' + (source === 'trending' ? '/Trending' : ''));
+    const pending = deferGets(endpoint);
+    const load = source === 'own' ? ui.renderOwnTab : source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
+    load(gridHost, true);
+    const empty = { Recommendations: [], RefreshDeferred: true };
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: empty } : empty);
+    await flush();
+    expect(gridHost.querySelector('.jfh-discovery-card')).toBeNull();
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+    expect(gridHost.textContent).toContain('We will check again automatically shortly.');
+    await vi.advanceTimersByTimeAsync(14999);
+    expect(pending).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending).toHaveLength(2);
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+    expect(gridHost.querySelector('.jfh-discovery-spinner')).toBeNull();
+    expect(gridHost.textContent).toContain('We will check again automatically shortly.');
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] };
+    pending[1].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect((gridHost.querySelector('[data-tmdb="9"]') as any)._jfhDeliveryId).toBe(SECOND);
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+    expect(pending).toHaveLength(2);
+  });
+
+  test('repeated empty deferred renders neither postpone the timer nor start an automatic retry loop', async () => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    const empty = { Recommendations: [], RefreshDeferred: true };
+    pending[0].resolve(empty);
+    await flush();
+    await vi.advanceTimersByTimeAsync(10000);
+    ui.renderCards(host, empty);
+    ui.renderCards(host, empty);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(pending).toHaveLength(2);
+    pending[1].resolve({ ...empty });
+    await flush();
+    ui.renderCards(host, empty);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(2);
+    expect(host.querySelector('.jfh-discovery-card')).toBeNull();
+    expect(host.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+    expect(host.textContent).toContain('Please try again shortly.');
+    expect(host.textContent).not.toContain('automatically');
+  });
+
+  test('an accepted genuine empty closes a spent episode so a later deferred response gets one new attempt', async () => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    pending[1].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(pending).toHaveLength(2);
+    ui.renderOwnTab(host, true);
+    pending[2].resolve({ Recommendations: [] });
+    await flush();
+    expect(host.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+    ui.renderOwnTab(host, true);
+    pending[3].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(14999);
+    expect(pending).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending).toHaveLength(5);
+    pending[4].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(5);
+  });
+
+  test.each(['initially-away', 'away-before-fire'])('viewport entry re-arms an unused %s deferred attempt at its original deadline', async phase => {
+    let visible = phase !== 'initially-away';
+    const rect = host.getBoundingClientRect();
+    vi.spyOn(host, 'getBoundingClientRect').mockImplementation(() => visible ? rect : { ...rect, top: 2000, bottom: 2100 });
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    expect(host.querySelector('.jfh-discovery-card')).toBeNull();
+    await vi.advanceTimersByTimeAsync(10000);
+    visible = false;
+    VisibilityObserver.instances.filter(observer => observer.targets.has(host)).forEach(observer => observer.show());
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(pending).toHaveLength(1);
+    visible = true;
+    VisibilityObserver.instances.filter(observer => observer.targets.has(host)).forEach(observer => observer.show());
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending).toHaveLength(2);
+    expect(VisibilityObserver.instances.filter(observer => observer.targets.has(host) && observer.active)).toHaveLength(0);
+    pending[1].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each(['source', 'route', 'session'])('deferred viewport observers disconnect on %s teardown and queued callbacks cannot fetch', async boundary => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(gridHost, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    const observer = VisibilityObserver.instances.find(observer => observer.targets.has(gridHost) && observer.active)!;
+    expect(observer).toBeDefined();
+    if (boundary === 'source') switchTab('trending');
+    else if (boundary === 'route') { window.history.replaceState(null, '', '#/details?id=1'); ui.syncDiscoveryLifecycle(); }
+    else ui.invalidateDiscoveryResult();
+    expect(observer.active).toBe(false);
+    observer.showQueued();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(1);
+  });
+
+  test.each(['own', 'trakt', 'trending'].flatMap(source => ['hidden', 'viewport'].map(boundary => [source, boundary])))('accepted automatic %s cards hidden by %s apply on visible return without a GET', async (source, boundary) => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    if (source !== 'own') switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My' + (source === 'own' ? '' : '/Trakt' + (source === 'trending' ? '/Trending' : ''));
+    const pending = deferGets(endpoint);
+    (source === 'own' ? ui.renderOwnTab : source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, true);
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: { Recommendations: [], RefreshDeferred: true } } : { Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    let inViewport = false;
+    const rect = gridHost.getBoundingClientRect();
+    if (boundary === 'hidden') gridHost.hidden = true;
+    else vi.spyOn(gridHost, 'getBoundingClientRect').mockImplementation(() => inViewport ? rect : { ...rect, top: 2000, bottom: 2100 });
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9, Genres: ['New genre'] }] };
+    pending[1].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBeNull();
+    const gets = calls.filter(call => call.method === 'GET').length;
+    if (boundary === 'hidden') {
+      gridHost.hidden = false;
+      ui.syncDiscoveryLifecycle();
+    } else {
+      inViewport = true;
+      VisibilityObserver.instances.filter(observer => observer.targets.has(gridHost)).forEach(observer => observer.show());
+    }
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect(gridHost.textContent).toContain('New genre');
+    expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each(['newer', 'detached', 'token', 'source'])('hidden automatic projections cannot replace a %s owner on return', async boundary => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(gridHost, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    gridHost.hidden = true;
+    pending[1].resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9, Genres: ['Obsolete genre'] }] });
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBeNull();
+    if (boundary === 'newer') ui.renderCards(gridHost, { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 10, Genres: ['Current genre'] }] });
+    else if (boundary === 'detached') gridHost.remove();
+    else if (boundary === 'token') (globalThis as any).ApiClient.accessToken = () => 'replacement-token';
+    else switchTab('trending');
+    gridHost.hidden = false;
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBeNull();
+    expect(gridHost.textContent).not.toContain('Obsolete genre');
+    if (boundary === 'newer') expect(gridHost.querySelector('[data-tmdb="10"]')).not.toBeNull();
+    if (boundary !== 'token') expect(pending).toHaveLength(2);
+  });
+
+  test.each(['genuine-empty', 'retained-nonempty'])('%s results never schedule a deferred automatic recheck', async kind => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve(kind === 'genuine-empty' ? { Recommendations: [], RefreshDeferred: false } : { ...freshDelivery(), RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(1);
+    expect(host.querySelector('.jfh-discovery-card') !== null).toBe(kind === 'retained-nonempty');
+  });
+
+  test.each(['leave', 'hidden', 'document-hidden', 'inactive', 'detached', 'token', 'user', 'server', 'logout', 'generation'])('a scheduled deferred recheck cannot fetch after %s ownership or visibility changes', async boundary => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    const client = (globalThis as any).ApiClient;
+    if (boundary === 'leave') window.history.replaceState(null, '', '#/details?id=1');
+    else if (boundary === 'hidden') host.hidden = true;
+    else if (boundary === 'document-hidden') vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    else if (boundary === 'inactive') host.classList.add('tabContent');
+    else if (boundary === 'detached') host.remove();
+    else if (boundary === 'token') client.accessToken = () => 'replacement-token';
+    else if (boundary === 'user') client.getCurrentUserId = () => 'replacement-user';
+    else if (boundary === 'server') client.getUrl = (path: string) => 'https://replacement.example' + path;
+    else if (boundary === 'logout') client.getCurrentUserId = () => '';
+    else ui.invalidateDiscoveryResult();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(1);
+    expect(host.querySelector('.jfh-discovery-card')).toBeNull();
+  });
+
+  test('a foreground own load joins the pending automatic recheck without another GET', async () => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(pending).toHaveLength(2);
+    ui.renderOwnTab(host, true);
+    expect(pending).toHaveLength(2);
+    pending[1].resolve(freshDelivery());
+    await flush();
+    expect(host.querySelector('[data-tmdb="1"]')).not.toBeNull();
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each(['trakt', 'trending'])('a completed automatic own GET reconciles full-pool exclusions in the current %s view without another fetch', async source => {
+    const gridHost = await mountTabs(true);
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt' + (source === 'trending' ? '/Trending' : '');
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    const trakt = { ...freshDelivery(), Recommendations: [4, 9].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) };
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.url === endpoint ? Promise.resolve(source === 'trakt' ? { Linked: true, Result: trakt } : trakt) : response;
+    };
+    switchTab(source);
+    (source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, true);
+    await flush();
+    switchTab('own');
+    await flush();
+    calls.length = 0;
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(gridHost, true);
+    pending[0].resolve({ Recommendations: [], OwnPoolItemKeys: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(pending).toHaveLength(2);
+    switchTab(source);
+    const remaining = gridHost.querySelector('[data-tmdb="9"]') as any;
+    const receipt = remaining._jfhDeliveryId;
+    const expires = remaining._jfhDeliveryExpiresAt;
+    expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
+    const gets = calls.filter(call => call.method === 'GET').length;
+    const own = { ...freshDelivery(), DeliveryId: FIRST, OwnPoolItemKeys: ['movie-4', 'movie-30'],
+      Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 30, Title: 'Own only' }] };
+    pending[1].resolve(own);
+    await flush();
+    await vi.advanceTimersByTimeAsync(201);
+    expect(gridHost.querySelector('[data-tmdb="4"]')).toBeNull();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBe(remaining);
+    expect(remaining._jfhDeliveryId).toBe(receipt);
+    expect(remaining._jfhDeliveryExpiresAt).toBe(expires);
+    expect((gridHost as any)._jfhDiscoverySource).toBe(source);
+    expect(gridHost.querySelector('[data-tmdb="30"]')).toBeNull();
+    expect(gridHost.textContent).not.toContain('Own only');
+    expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each(['trakt', 'trending'])('expired own exclusion membership is compared when the live %s pool becomes eligible again', async source => {
+    const gridHost = await mountTabs(true);
+    switchTab(source);
+    await flush();
+    const data = { ...freshDelivery(), Recommendations: [4, 9].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) };
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt' + (source === 'trending' ? '/Trending' : '');
+    const pending = deferGets(endpoint);
+    (source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, true);
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    const remaining = gridHost.querySelector('[data-tmdb="9"]');
+    const gets = calls.filter(call => call.method === 'GET').length;
+    ui.setCachedDiscoveryResult({ Recommendations: [], OwnPoolItemKeys: ['movie-4'], DeliveryExpiresAtUtc: new Date(Date.now() + 1).toISOString() });
+    await vi.advanceTimersByTimeAsync(201);
+    expect(ui.getCachedDiscoveryResult()).toBeNull();
+    expect(gridHost.querySelector('[data-tmdb="4"]')).toBeNull();
+    ui.setCachedDiscoveryResult({ Recommendations: [], OwnPoolItemKeys: [] });
+    expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBe(remaining);
+    expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
+  });
+
+  test.each(['null', 'same-object'])('distinct successful personal GETs renew the empty cache for %s payloads', async kind => {
+    const gridHost = await mountTabs();
+    switchTab('trakt');
+    await flush();
+    const pending = deferGets('/JellyfinHelper/Discovery/My/Trakt');
+    const result = kind === 'null' ? null : { Recommendations: [] };
+    ui.renderTraktPersonal(gridHost, true);
+    pending[0].resolve({ Linked: true, Result: result });
+    await flush();
+    await vi.advanceTimersByTimeAsync(10000);
+    ui.renderTraktPersonal(gridHost, true);
+    pending[1].resolve({ Linked: true, Result: result });
+    await flush();
+    await vi.advanceTimersByTimeAsync(14999);
+    ui.renderTraktPersonal(gridHost, false);
+    expect(pending).toHaveLength(2);
+    expect(gridHost.textContent).toContain('No Trakt recommendations');
+    await vi.advanceTimersByTimeAsync(1);
+    ui.renderTraktPersonal(gridHost, false);
+    expect(pending).toHaveLength(3);
+  });
+
+  test('a linked null automatic response takes the accepted genuine empty path, caches it, and ends the retry episode', async () => {
+    const gridHost = await mountTabs();
+    switchTab('trakt');
+    await flush();
+    const pending = deferGets('/JellyfinHelper/Discovery/My/Trakt');
+    ui.renderTraktPersonal(gridHost, true);
+    pending[0].resolve({ Linked: true, Result: { Recommendations: [], RefreshDeferred: true } });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    pending[1].resolve({ Linked: true, Result: null });
+    await flush();
+    expect(gridHost.textContent).toContain('No Trakt recommendations');
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+    expect(host.querySelector('[data-tab="trakt"]')).not.toBeNull();
+    ui.renderTraktPersonal(gridHost, false);
+    expect(pending).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each([401, 403].flatMap(status => ['foreground', 'preload'].map(stage => [status, stage] as const)))('an authoritative Trakt %s %s denial revokes the other in-flight source and retains the live own grid', async (status, stage) => {
+    const gridHost = await mountTabs(true);
+    const pending = deferGets();
+    if (stage === 'preload') {
+      ui.invalidateDiscoveryResult();
+      ui.setCachedDiscoveryResult({ ...freshDelivery(), DeliveryId: FIRST });
+      ui.renderDiscovery(host, false);
+    } else {
+      switchTab('trakt');
+      ui.renderTraktPersonal(gridHost, true);
+      switchTab('trending');
+      ui.renderTraktTrending(gridHost, true);
+      switchTab('own');
+    }
+    await flush();
+    const ownCard = gridHost.querySelector('[data-tmdb="1"]');
+    const observer = (gridHost as any)._jfhImpressionObserver;
+    const requestButton = ownCard!.querySelector('[data-jfh-action="request"]') as HTMLButtonElement;
+    requestButton.disabled = true;
+    const focus = ownCard!.querySelector('[data-jfh-action="poster"]') as HTMLElement;
+    focus.focus();
+    const personal = pending.find(request => request.url.endsWith('/Trakt'))!;
+    const trending = pending.find(request => request.url.endsWith('/Trending'))!;
+    personal.reject({ status });
+    await flush();
+    expect(host.querySelector('.jfh-discovery-tabs')).toBeNull();
+    expect(host.querySelector('.jfh-discovery-tab-host')).toBe(gridHost);
+    expect(host.querySelector('[data-tmdb="1"]')).toBe(ownCard);
+    expect((gridHost as any)._jfhImpressionObserver).toBe(observer);
+    expect(document.activeElement).toBe(focus);
+    expect(requestButton.disabled).toBe(true);
+    trending.resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] });
+    await flush();
+    expect(host.querySelector('[data-tmdb="9"]')).toBeNull();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    client.ajax = (options: any) => options.url === traktStatusPath ? Promise.resolve({ Linked: true }) : ajax(options);
+    ui.renderDiscovery(host, false);
+    await flush();
+    expect(host.querySelector('[data-tab="trending"]')).not.toBeNull();
+    expect(host.querySelector('.jfh-discovery-tab-host')).toBe(gridHost);
+    expect(gridHost.querySelector('[data-tmdb="1"]')).toBe(ownCard);
+    expect((gridHost as any)._jfhImpressionObserver).toBe(observer);
+    expect(document.activeElement).toBe(focus);
+    expect(requestButton.disabled).toBe(true);
+    expect(host.querySelector('[data-tmdb="9"]')).toBeNull();
+  });
+
+  test.each(['deferred', 'empty', 'results'])('cancelling a plain protected dialog applies only the latest %s projection without requesting', async latest => {
+    const gridHost = await mountTabs();
+    const card = gridHost.querySelector('[data-tmdb="1"]')!;
+    const trigger = card.querySelector('[data-jfh-action="request"]')!;
+    const pending = deferGets();
+    ui.showProfilePopup(1, 'movie', trigger, [{ ServerId: 1, ProfileId: 1, ProfileName: 'Test profile' }]);
+    const popup = document.getElementById('jfhDiscoveryPopup')!;
+    const focus = document.activeElement;
+    ui.renderCards(gridHost, { Recommendations: [], RefreshDeferred: true });
+    expect(card.isConnected).toBe(true);
+    expect(document.activeElement).toBe(focus);
+    ui.renderCards(gridHost, { Recommendations: [], RefreshDeferred: false });
+    if (latest === 'deferred') ui.renderCards(gridHost, { Recommendations: [], RefreshDeferred: true });
+    if (latest === 'results') ui.renderCards(gridHost, { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9, Genres: ['Latest genre'] }] });
+    expect(card.isConnected).toBe(true);
+    (popup.querySelector('.jfh-discovery-popup-cancel') as HTMLButtonElement).click();
+    await vi.advanceTimersByTimeAsync(201);
+    expect(gridHost.querySelector('[data-tmdb="1"]')).toBeNull();
+    expect(gridHost.querySelector('[data-tmdb="9"]') !== null).toBe(latest === 'results');
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred') !== null).toBe(latest === 'deferred');
+    expect(pending).toHaveLength(0);
+    expect(calls.filter(call => call.method === 'POST' && call.url.endsWith('/Request'))).toHaveLength(0);
+  });
+
+  test.each(['generation', 'source'])('closing a protected dialog cannot apply an obsolete %s projection', async boundary => {
+    const gridHost = await mountTabs();
+    const trigger = gridHost.querySelector('[data-tmdb="1"] [data-jfh-action="request"]')!;
+    ui.showProfilePopup(1, 'movie', trigger, [{ ServerId: 1, ProfileId: 1, ProfileName: 'Test profile' }]);
+    ui.renderCards(gridHost, { Recommendations: [], RefreshDeferred: true });
+    expect(gridHost.querySelector('[data-tmdb="1"]')).not.toBeNull();
+    if (boundary === 'generation') ui.invalidateDiscoveryResult();
+    else switchTab('trending');
+    ui.closeDiscoveryPopup(trigger);
+    await vi.advanceTimersByTimeAsync(201);
+    if (boundary === 'source') {
+      expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+      expect((gridHost as any)._jfhDiscoverySource).toBe('trending');
+    } else expect(gridHost.querySelector('[data-tmdb="1"]')).not.toBeNull();
+  });
+
+  test('switching away cancels the deferred timer without consuming the source automatic attempt', async () => {
+    const gridHost = await mountTabs();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(gridHost, true);
+    const empty = { Recommendations: [], RefreshDeferred: true };
+    pending[0].resolve(empty);
+    await flush();
+    await vi.advanceTimersByTimeAsync(10000);
+    switchTab('trakt');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(pending).toHaveLength(1);
+    switchTab('own');
+    expect(pending).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(pending).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending).toHaveLength(2);
+    pending[1].resolve({ ...empty });
+    await flush();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(2);
+    expect(gridHost.textContent).not.toContain('automatically');
+  });
+
+  test.each(['before-payload', 'after-queue'])('a modal opened %s blocks automatic work without consuming or extending the source attempt', async phase => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    const popup = document.createElement('div');
+    popup.id = 'jfhDiscoveryPopup';
+    if (phase === 'before-payload') document.body.appendChild(popup);
+    const empty = { Recommendations: [], RefreshDeferred: true };
+    pending[0].resolve(empty);
+    await flush();
+    if (phase === 'after-queue') {
+      expect(host.textContent).toContain('We will check again automatically shortly.');
+      await vi.advanceTimersByTimeAsync(10000);
+      document.body.appendChild(popup);
+      await vi.advanceTimersByTimeAsync(5000);
+    } else await vi.advanceTimersByTimeAsync(15000);
+    expect(pending).toHaveLength(1);
+    expect(host.textContent).not.toContain('automatically');
+    for (let render = 0; render < 3; render++) ui.renderCards(host, empty);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(pending).toHaveLength(1);
+    expect(popup.isConnected).toBe(true);
+    popup.remove();
+    ui.renderCards(host, empty);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending).toHaveLength(2);
+    expect(host.querySelector('.jfh-discovery-card')).toBeNull();
+    pending[1].resolve({ ...empty });
+    await flush();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(2);
+    expect(host.textContent).not.toContain('automatically');
+  });
+
+  test.each(['trakt', 'trending'])('genuine empty %s uses its source message instead of claiming a scheduled task is required', async source => {
+    const gridHost = await mountTabs();
+    switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt' + (source === 'trending' ? '/Trending' : '');
+    const pending = deferGets(endpoint);
+    (source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, true);
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: { Recommendations: [] } } : { Recommendations: [] });
+    await flush();
+    expect(gridHost.textContent).toContain('No Trakt recommendations are currently available. Try again later.');
+    expect(gridHost.textContent).not.toContain('scheduled task');
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(1);
+  });
+
+  test('a deferred payload cached before activation keeps its acquisition deadline', async () => {
+    host.classList.add('tabContent');
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    expect(host.textContent).not.toContain('automatically');
+    await vi.advanceTimersByTimeAsync(10000);
+    host.classList.add('is-active');
+    ui.renderOwnTab(host, false);
+    expect(host.textContent).toContain('We will check again automatically shortly.');
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(pending).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each(['hidden', 'token', 'generation'])('a pending automatic response respects %s changes before publication or rendering', async boundary => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(pending).toHaveLength(2);
+    if (boundary === 'hidden') host.hidden = true;
+    else if (boundary === 'token') (globalThis as any).ApiClient.accessToken = () => 'replacement-token';
+    else ui.invalidateDiscoveryResult();
+    pending[1].resolve(freshDelivery());
+    await flush();
+    expect(host.querySelector('.jfh-discovery-card')).toBeNull();
+    if (boundary === 'hidden') expect(ui.getCachedDiscoveryResult()?.DeliveryId).toBe(SECOND);
+    else expect(ui.getCachedDiscoveryResult()).toBeNull();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each(['hidden', 'detached', 'source'].flatMap(boundary => [401, 403].map(status => [boundary, status] as const)))('an owned automatic %s-view denial %s revokes current Discovery access without rendering the old view', async (boundary, status) => {
+    const gridHost = await mountTabs();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(gridHost, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(pending).toHaveLength(2);
+    if (boundary === 'hidden') gridHost.hidden = true;
+    else if (boundary === 'detached') gridHost.remove();
+    else switchTab('trakt');
+    const current = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] };
+    ui.setCachedDiscoveryResult(current);
+    expect(ui.getCachedDiscoveryResult()).toBe(current);
+    const content = gridHost.firstElementChild;
+    const cards = Array.from(gridHost.querySelectorAll('.jfh-discovery-card'));
+    pending[1].reject({ status });
+    await flush();
+    expect(ui.getCachedDiscoveryResult()).toBeNull();
+    expect(gridHost.firstElementChild).toBe(content);
+    expect(Array.from(gridHost.querySelectorAll('.jfh-discovery-card'))).toEqual(cards);
+    expect(gridHost.querySelector('[data-tmdb="9"]')).toBeNull();
+    const count = calls.length;
+    ui.bootstrapDiscovery();
+    await flush();
+    expect(calls).toHaveLength(count);
+    expect(pending).toHaveLength(2);
+  });
+
+  test.each(['token', 'generation'])('an obsolete automatic denial cannot revoke the replacement %s owner cache', async boundary => {
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
+    ui.renderOwnTab(host, true);
+    pending[0].resolve({ Recommendations: [], RefreshDeferred: true });
+    await flush();
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(pending).toHaveLength(2);
+    if (boundary === 'token') (globalThis as any).ApiClient.accessToken = () => 'replacement-token';
+    else ui.invalidateDiscoveryResult();
+    const current = freshDelivery();
+    ui.setCachedDiscoveryResult(current);
+    const before = host.innerHTML;
+    pending[1].reject({ status: 403 });
+    await flush();
+    expect(ui.getCachedDiscoveryResult()).toBe(current);
+    expect(host.innerHTML).toBe(before);
+    expect(pending).toHaveLength(2);
+  });
+
   async function mountTabs(trackPanel = false) {
     const root = '/JellyfinHelper/Discovery/My';
     const own = { ...freshDelivery(), DeliveryId: FIRST };
@@ -248,6 +830,335 @@ describe('Discovery delivery-bound impressions', () => {
     };
     return pending;
   }
+
+  async function mountUnlinkedTrending() {
+    await mountTabs();
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.url === traktStatusPath ? Promise.resolve({ Linked: false, Result: null }) : response;
+    };
+    ui.renderTraktNotLinked(host.querySelector('.jfh-discovery-tab-host'));
+    ui.renderDiscovery(host, false);
+    await flush();
+    switchTab('trending');
+    await flush();
+    calls.length = 0;
+    return host.querySelector('.jfh-discovery-tab-host') as HTMLElement;
+  }
+
+  test.each(['trakt', 'trending'])('a deferred %s refresh keeps delivered cards and marks their old result explicitly', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    const originalCard = gridHost.querySelector('.jfh-discovery-card');
+    const generated = '2026-12-17T07:00:00Z';
+    const id = source === 'trakt' ? 2 : 3;
+    const data = { ...freshDelivery(), GeneratedAt: generated, RefreshDeferred: true,
+      Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: id, Title: source === 'trakt' ? 'Personal' : 'Trending' }] };
+    ui.renderCards(gridHost, data);
+    expect(gridHost.querySelector('.jfh-discovery-card')).toBe(originalCard);
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')?.textContent).toMatch(/last available/i);
+    expect(gridHost.textContent).not.toContain('No suggestions available');
+    expect(data.GeneratedAt).toBe(generated);
+    ui.renderCards(gridHost, { ...data, RefreshDeferred: false,
+      Recommendations: [...data.Recommendations, { ...freshDelivery().Recommendations[0], TmdbId: 9 }] });
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+    expect(gridHost.querySelectorAll('.jfh-discovery-card')).toHaveLength(2);
+  });
+
+  test.each(['trakt', 'trending'])('a deferred %s response without safe old cards is not presented as an empty Trakt list', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    ui.renderCards(gridHost, { RefreshDeferred: true, Recommendations: [] });
+    expect(gridHost.querySelectorAll('.jfh-discovery-card')).toHaveLength(0);
+    expect(gridHost.textContent).toMatch(/temporarily deferred/i);
+    expect(gridHost.textContent).not.toContain('No suggestions available');
+    expect(gridHost.textContent).not.toContain('next scheduled task');
+    expect(calls.filter(call => call.method === 'POST' && call.url.endsWith('/Request'))).toHaveLength(0);
+  });
+
+  test.each(['trakt', 'trending'])('a deferred %s result cannot restore an already consumed card', async source => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab(source);
+    await flush();
+    const id = source === 'trakt' ? 2 : 3;
+    ui.consumeDiscoveryItem(id, 'movie');
+    ui.renderCards(gridHost, { ...freshDelivery(), RefreshDeferred: true,
+      Recommendations: [id, 9].map(TmdbId => ({ ...freshDelivery().Recommendations[0], TmdbId })) });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(gridHost.querySelector(`[data-tmdb="${id}"]`)).toBeNull();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+  });
+
+  test.each([false, true])('confirmed unlink cannot restore a cached personal result while global Trending remains available, deferred=%s', async deferred => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    switchTab('trakt');
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My/Trakt';
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let linked = true;
+    client.ajax = (options: any) => options.url === traktStatusPath
+      ? Promise.resolve({ Linked: linked, Result: null }) : options.url === endpoint
+      ? Promise.resolve({ Linked: linked, Result: linked ? { ...freshDelivery(), RefreshDeferred: deferred,
+        Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 2 }] } : null })
+      : ajax(options);
+    ui.renderTraktPersonal(gridHost, true);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="2"]')).not.toBeNull();
+    linked = false;
+    ui.renderTraktPersonal(gridHost, true);
+    await flush();
+    ui.renderTraktPersonal(gridHost, false);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="2"]')).toBeNull();
+    expect(gridHost.textContent).toContain('not linked');
+    switchTab('trending');
+    await flush();
+    expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+    linked = true;
+    ui.renderDiscovery(host, false);
+    await flush();
+    expect(host.querySelector('[data-tab="trakt"]')).not.toBeNull();
+    switchTab('trakt');
+    await flush();
+    expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="2"]')).not.toBeNull();
+  });
+
+  test.each([false, true].flatMap(linked => [false, true].map(remount => [linked, remount] as const)))(
+    'a personal renewal reporting unlinked preserves Trending on same-user remount, linked=%s, remount=%s', async (linked, remount) => {
+      const gridHost = await mountTabs(true);
+      switchTab('trakt');
+      await flush();
+      const client = (globalThis as any).ApiClient;
+      const ajax = client.ajax;
+      client.ajax = (options: any) => options.url === '/JellyfinHelper/Discovery/My/Trakt'
+        ? Promise.resolve({ Linked: false, Result: null }) : ajax(options);
+      ui.renderTraktPersonal(gridHost, true);
+      await flush();
+      expect(gridHost.querySelector('[data-tmdb="2"]')).toBeNull();
+      expect(gridHost.textContent).toContain('not linked');
+      switchTab('trending');
+      await flush();
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      const pending = deferGets(traktStatusPath);
+      if (remount) {
+        host.remove();
+        host = document.createElement('div');
+        document.body.appendChild(host);
+      }
+      ui.renderDiscovery(host, false);
+      expect(pending).toHaveLength(1);
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+      pending[0].resolve({ Linked: linked, Result: null });
+      await flush();
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(host.querySelector('[data-tab="trakt"]') !== null).toBe(linked);
+      expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+    },
+  );
+
+  test('a negative same-user link probe expires so a later mount detects relinking', async () => {
+    await mountTabs(true);
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let linked = false;
+    let probes = 0;
+    client.ajax = (options: any) => {
+      if (options.url !== traktStatusPath) return ajax(options);
+      probes++;
+      return Promise.resolve({ Linked: linked, Result: null });
+    };
+    ui.renderTraktNotLinked(host.querySelector('.jfh-discovery-tab-host'));
+    ui.renderDiscovery(host, false);
+    await flush();
+    expect(host.querySelector('[data-tab="trakt"]')).toBeNull();
+    expect(probes).toBe(1);
+    linked = true;
+    await vi.advanceTimersByTimeAsync(15001);
+    ui.renderDiscovery(host, false);
+    await flush();
+    expect(probes).toBe(2);
+    expect(host.querySelector('[data-tab="trakt"]')).not.toBeNull();
+  });
+
+  test.each([false, true].flatMap(linked => [false, true].map(remount => [linked, remount] as const)))(
+    'a negative link recheck preserves the same-session Trending selection while pending and after linked=%s, remount=%s', async (linked, remount) => {
+      const gridHost = await mountUnlinkedTrending();
+      const card = gridHost.querySelector('[data-tmdb="3"]');
+      const pending = deferGets(traktStatusPath);
+      await vi.advanceTimersByTimeAsync(15001);
+      if (remount) {
+        host.remove();
+        host = document.createElement('div');
+        document.body.appendChild(host);
+      }
+      ui.renderDiscovery(host, false);
+      ui.renderDiscovery(host, false);
+      expect(pending).toHaveLength(1);
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(host.querySelector('[data-tab="trakt"]')).toBeNull();
+      expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+      if (!remount) expect(host.querySelector('[data-tmdb="3"]')).toBe(card);
+      pending[0].resolve({ Linked: linked, Result: null });
+      await flush();
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(host.querySelector('[data-tab="trakt"]') !== null).toBe(linked);
+      expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+      ui.renderDiscovery(host, false);
+      await flush();
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(pending).toHaveLength(1);
+      expect(calls.filter(call => call.method === 'GET' && call.url === '/JellyfinHelper/Discovery/My')).toHaveLength(0);
+    },
+  );
+
+  test('an account change still resets Trending before the replacement account link probe completes', async () => {
+    await mountUnlinkedTrending();
+    const pending = deferGets(traktStatusPath);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'user-2';
+    ui.renderDiscovery(host, false);
+    expect(pending).toHaveLength(1);
+    expect(host.querySelector('.jfh-discovery-tabs')).toBeNull();
+    expect(host.querySelector('[data-tmdb="3"]')).toBeNull();
+    pending[0].resolve({ Linked: false, Result: null });
+    await flush();
+    expect(host.querySelector('[data-tab="own"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('false');
+    expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="1"]')).not.toBeNull();
+  });
+
+  test('unknown status for a replacement account cannot borrow Trending and retries next mount', async () => {
+    await mountUnlinkedTrending();
+    const pending = deferGets(traktStatusPath);
+    (globalThis as any).ApiClient.getCurrentUserId = () => 'user-2';
+    ui.renderDiscovery(host, false);
+    expect(pending).toHaveLength(1);
+    expect(host.querySelector('.jfh-discovery-tabs')).toBeNull();
+    expect(host.querySelector('[data-tmdb="3"]')).toBeNull();
+    pending[0].reject({ status: 503 });
+    await flush();
+    expect(host.querySelector('.jfh-discovery-tabs')).toBeNull();
+    expect(host.querySelector('[data-tmdb="3"]')).toBeNull();
+    ui.renderDiscovery(host, false);
+    expect(pending).toHaveLength(2);
+    pending[1].resolve({ Linked: false, Result: null });
+    await flush();
+    expect(host.querySelector('[data-tab="own"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(host.querySelector('[data-tab="trakt"]')).toBeNull();
+  });
+
+  test.each([401, 403])('a same-user link recheck still resets Trending on access denied, status=%s', async status => {
+    await mountUnlinkedTrending();
+    const pending = deferGets(traktStatusPath);
+    await vi.advanceTimersByTimeAsync(15001);
+    ui.renderDiscovery(host, false);
+    expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+    pending[0].reject({ status });
+    await flush();
+    expect(host.querySelector('.jfh-discovery-tabs')).toBeNull();
+    expect(host.querySelector('[data-tmdb="3"]')).toBeNull();
+    expect(host.querySelector('[data-tmdb="1"]')).not.toBeNull();
+  });
+
+  test.each(['timeout', 'unknown', 'network'])('a same-user %s status preserves Trending and retries next mount', async outcome => {
+    const gridHost = await mountUnlinkedTrending();
+    const card = gridHost.querySelector('[data-tmdb="3"]');
+    const pending = deferGets(traktStatusPath);
+    await vi.advanceTimersByTimeAsync(15001);
+    ui.renderDiscovery(host, false);
+    expect(pending).toHaveLength(1);
+    if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(12000);
+    else pending[0].reject(outcome === 'unknown' ? { status: 503 } : new Error('offline'));
+    await flush();
+    expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(host.querySelector('[data-tmdb="3"]')).toBe(card);
+    expect(host.querySelector('[data-tab="trakt"]')).toBeNull();
+    if (outcome === 'timeout') {
+      pending[0].resolve({ Linked: true, Result: null });
+      await flush();
+      expect(host.querySelector('[data-tab="trakt"]')).toBeNull();
+    }
+    ui.renderDiscovery(host, false);
+    expect(pending).toHaveLength(2);
+    expect(host.querySelector('[data-tmdb="3"]')).toBe(card);
+    pending[1].resolve({ Linked: true, Result: null });
+    await flush();
+    expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(host.querySelector('[data-tab="trakt"]')).not.toBeNull();
+    expect(host.querySelector('[data-tmdb="3"]')).not.toBeNull();
+  });
+
+  test.each(['own', 'trakt', 'trending'].flatMap(source => ['consuming', 'dialog'].flatMap(protection =>
+    ['deferred', 'empty', 'results'].map(latest => [source, protection, latest]))))(
+    'a protected %s card (%s) shows deferred status immediately and reconciles the latest %s state', async (source, protection, latest) => {
+      const gridHost = await mountTabs();
+      if (source !== 'own') switchTab(source);
+      await flush();
+      const id = source === 'own' ? 1 : source === 'trakt' ? 2 : 3;
+      const card = gridHost.querySelector(`[data-tmdb="${id}"]`)!;
+      const scope = gridHost.querySelector('.jfh-discovery-container')!;
+      const client = (globalThis as any).ApiClient;
+      const ajax = client.ajax;
+      client.ajax = (options: any) => {
+        const response = ajax(options);
+        return options.type === 'POST' && options.url.endsWith('/Request') ? Promise.resolve({ Success: true }) : response;
+      };
+      const pending = deferGets();
+      const trigger = card.querySelector('[data-jfh-action="request"]')!;
+      ui.submitRequest(id, 'movie', null, null, null, trigger);
+      if (protection === 'dialog') ui.showProfilePopup(id, 'movie', trigger, [{ ServerId: 1, ProfileId: 1, ProfileName: 'Test profile' }]);
+      await flush();
+      const popup = document.getElementById('jfhDiscoveryPopup');
+      const focused = document.activeElement;
+      expect(protection === 'consuming' ? (card as any)._jfhConsuming : (window as any).JellyfinHelperUi.ownsDialogTrigger(card)).toBe(true);
+      ui.renderCards(gridHost, { RefreshDeferred: true, Recommendations: [] });
+      expect(card.isConnected).toBe(true);
+      expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')?.textContent).toMatch(/last available/i);
+      expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')?.getAttribute('role')).toBe('status');
+      expect(document.getElementById('jfhDiscoveryPopup')).toBe(popup);
+      expect(document.activeElement).toBe(focused);
+      ui.renderCards(gridHost, { RefreshDeferred: false, Recommendations: [] });
+      expect(card.isConnected).toBe(true);
+      expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+      if (latest === 'deferred') ui.renderCards(gridHost, { RefreshDeferred: true, Recommendations: [] });
+      if (latest === 'results') ui.renderCards(gridHost, { ...freshDelivery(), RefreshDeferred: false,
+        Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] });
+      if (popup) (popup.querySelector('.jfh-discovery-popup-cancel') as HTMLButtonElement).click();
+      await vi.advanceTimersByTimeAsync(protection === 'dialog' ? 201 : 5300);
+      expect(card.isConnected).toBe(false);
+      expect(pending).toHaveLength(1);
+      ui.checkEmptyDiscoveryState(scope);
+      if (latest === 'deferred') {
+        expect(gridHost.textContent).toMatch(/temporarily deferred/i);
+        expect(gridHost.textContent).not.toContain('No suggestions available');
+        expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+      } else {
+        expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+        if (latest === 'empty') expect(gridHost.textContent).toContain(source === 'own' ? 'No suggestions available' : 'No Trakt recommendations are currently available');
+        else expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+      }
+      const data = { ...freshDelivery(), RefreshDeferred: false, Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 10 }] };
+      pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+      await flush();
+      expect(gridHost.querySelector('[data-tmdb="10"]')).not.toBeNull();
+      expect(gridHost.querySelector('.jfh-discovery-refresh-deferred')).toBeNull();
+      expect(calls.filter(call => call.method === 'POST' && call.url.endsWith('/Request'))).toHaveLength(1);
+    },
+  );
 
   test.each(['success', 'failure'])('a permission %s after an unrelated mutation restores the pending button without submitting', async outcome => {
     render(FIRST, [1, 2]);
@@ -359,20 +1270,19 @@ describe('Discovery delivery-bound impressions', () => {
     expect((host.querySelector('[data-tmdb="4"]') as any)._jfhDeliveryId).toBe(SECOND);
   });
 
-  test('a new own visit supersedes background work from before switching away and back', async () => {
+  test('a new own visit shares background work and owns its current render callback', async () => {
     const gridHost = await mountTabs();
-    const pending = deferGets();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
     ui.maybeRefreshInBackground(gridHost);
     switchTab('trakt');
     switchTab('own');
-    expect(pending).toHaveLength(2);
-    pending[0].resolve({ Recommendations: [] });
+    expect(pending).toHaveLength(1);
+    pending[0].resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] });
     await flush();
+    expect(pending).toHaveLength(1);
+    expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
+    expect((gridHost.querySelector('[data-tmdb="4"]') as any)._jfhDeliveryId).toBe(SECOND);
     ui.renderOwnTab(gridHost, false);
-    expect(pending).toHaveLength(2);
-    expect(gridHost.querySelector('[data-tmdb="1"]')).not.toBeNull();
-    pending[1].resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] });
-    await flush();
     expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
   });
 
@@ -383,7 +1293,7 @@ describe('Discovery delivery-bound impressions', () => {
     for (let i = 2; i <= 129; i++) ui.rememberInvalidDiscoveryDelivery(`00000000-0000-0000-0000-${String(i).padStart(12, '0')}`);
     expect(ui.traktCacheFresh(ui.makeTraktCacheEntry({ ...freshDelivery(), DeliveryId: FIRST }, 'user-1'))).toBe(true);
     expect(ui.traktCacheFresh(ui.makeTraktCacheEntry({ ...freshDelivery(), DeliveryId: SECOND }, 'user-1'))).toBe(false);
-    expect(Date.parse(ui.getCachedDiscoveryResult().DeliveryExpiresAtUtc)).toBeLessThan(Date.now());
+    expect(ui.getCachedDiscoveryResult()).toBeNull();
     const pending = deferGets();
     await show();
     expect(pending).toHaveLength(1);
@@ -405,7 +1315,7 @@ describe('Discovery delivery-bound impressions', () => {
     reject({ status: 400, responseJSON: { Message: 'No matching recent discovery delivery.' } });
     await flush();
     expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
-    expect(Date.parse(ui.getCachedDiscoveryResult().DeliveryExpiresAtUtc)).toBeLessThan(Date.now());
+    expect(ui.getCachedDiscoveryResult()).toBeNull();
     expect((gridHost.querySelector('[data-tmdb="2"]') as any)._jfhDeliveryId).toBe(SECOND);
   });
 
@@ -472,9 +1382,10 @@ describe('Discovery delivery-bound impressions', () => {
     expect(ui.getCachedDiscoveryResult().Recommendations).toEqual([]);
   });
 
-  test.each(['trakt', 'trending'])('late %s responses and errors cannot empty the own grid', async source => {
+  test.each(['trakt', 'trending'].flatMap(source => ['success', 'failure'].map(outcome => [source, outcome])))('a shared late %s %s cannot empty the own grid', async (source, outcome) => {
     const gridHost = await mountTabs();
     switchTab(source);
+    await flush();
     const endpoint = source === 'trakt' ? '/JellyfinHelper/Discovery/My/Trakt' : '/JellyfinHelper/Discovery/My/Trakt/Trending';
     const pending = deferGets(endpoint);
     const load = source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
@@ -483,8 +1394,9 @@ describe('Discovery delivery-bound impressions', () => {
     switchTab(source);
     load(gridHost, true);
     switchTab('own');
-    pending[1].resolve(source === 'trakt' ? { Linked: true, Result: { Recommendations: [] } } : { Recommendations: [] });
-    pending[0].reject({ status: 403 });
+    expect(pending).toHaveLength(1);
+    if (outcome === 'success') pending[0].resolve(source === 'trakt' ? { Linked: true, Result: { Recommendations: [] } } : { Recommendations: [] });
+    else pending[0].reject({ status: 403 });
     await flush();
     expect(gridHost.querySelector('[data-tmdb="1"]')).not.toBeNull();
     expect(gridHost.querySelector('.jfh-discovery-msg')).toBeNull();
@@ -495,6 +1407,7 @@ describe('Discovery delivery-bound impressions', () => {
   test.each(['trakt', 'trending'])('cold %s callers in one visit share the successful foreground response', async source => {
     const gridHost = await mountTabs();
     switchTab(source);
+    await flush();
     const endpoint = source === 'trakt' ? '/JellyfinHelper/Discovery/My/Trakt' : '/JellyfinHelper/Discovery/My/Trakt/Trending';
     const pending = deferGets(endpoint);
     const load = source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
@@ -614,9 +1527,73 @@ describe('Discovery delivery-bound impressions', () => {
     }
   });
 
+  test('a current same-source observer renews a shared rejected POST after leaving and returning to that source', async () => {
+    await mountTabs();
+    const shell = host;
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    render(FIRST, [4], new Date(Date.now() + 300_000).toISOString());
+    const card = host.querySelector('.jfh-discovery-card')!;
+    const originalObserver = VisibilityObserver.instances.at(-1)!;
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let reject!: (error: unknown) => void;
+    const fresh = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] };
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      if (options.type === 'POST' && posts().length === 1) return new Promise((_resolve, fail) => { reject = fail; });
+      return options.url === '/JellyfinHelper/Discovery/My' ? Promise.resolve(fresh) : response;
+    };
+    await show();
+    expect(posts()).toHaveLength(1);
+    (shell.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    (shell.querySelector('[data-tab="own"]') as HTMLElement).click();
+    await flush();
+    expect(card.isConnected).toBe(true);
+    expect(host.querySelector('.jfh-discovery-card')).toBe(card);
+    ui.observeVisibleDiscoveryCards(host);
+    const currentObserver = VisibilityObserver.instances.at(-1)!;
+    expect(currentObserver).not.toBe(originalObserver);
+    await show();
+    expect(posts()).toHaveLength(1);
+    const getsBefore = calls.filter(call => call.method === 'GET').length;
+    reject({ status: 400, responseJSON: { Success: false, Message: 'No matching recent discovery delivery.' } });
+    await flush();
+    const renewalGets = calls.filter(call => call.method === 'GET').slice(getsBefore);
+    expect(renewalGets.map(call => call.url)).toEqual(['/JellyfinHelper/Discovery/My']);
+    expect((host.querySelector('[data-tmdb="4"]') as any)._jfhDeliveryId).toBe(SECOND);
+    expect(posts()).toHaveLength(1);
+    originalObserver.showQueued();
+    await show();
+    await show();
+    expect(posts().map(post => post.body)).toEqual([
+      { DeliveryId: FIRST, Items: [{ TmdbId: 4, MediaType: 'movie' }] },
+      { DeliveryId: SECOND, Items: [{ TmdbId: 4, MediaType: 'movie' }] },
+    ]);
+  });
+
+  test.each(['detached', 'obsolete'])('a rejected impression cannot renew a %s observer', async boundary => {
+    render(FIRST);
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let reject!: (error: unknown) => void;
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.type === 'POST' ? new Promise((_resolve, fail) => { reject = fail; }) : response;
+    };
+    await show();
+    if (boundary === 'detached') host.remove();
+    else window.history.replaceState(null, '', '#/home?replacement=1');
+    reject({ status: 400 });
+    await flush();
+    expect(calls.filter(call => call.method === 'GET')).toHaveLength(0);
+    expect(posts()).toHaveLength(1);
+  });
+
   test.each(['trakt', 'trending'])('a %s delivery renewal shares its current foreground GET', async source => {
     const gridHost = await mountTabs();
     switchTab(source);
+    await flush();
     const endpoint = '/JellyfinHelper/Discovery/My/Trakt' + (source === 'trending' ? '/Trending' : '');
     const pending = deferGets(endpoint);
     const load = source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
@@ -712,10 +1689,12 @@ describe('Discovery delivery-bound impressions', () => {
   test.each(['trakt', 'trending'])('older %s responses cannot replace a newer source cache or delivery', async source => {
     const gridHost = await mountTabs();
     switchTab(source);
+    await flush();
     const endpoint = source === 'trakt' ? '/JellyfinHelper/Discovery/My/Trakt' : '/JellyfinHelper/Discovery/My/Trakt/Trending';
     const pending = deferGets(endpoint);
     const load = source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
     load(gridHost, true);
+    ui.invalidateDiscoveryResult();
     switchTab('own');
     switchTab(source);
     load(gridHost, true);
@@ -794,6 +1773,7 @@ describe('Discovery delivery-bound impressions', () => {
     const old = VisibilityObserver.instances.at(-1)!;
     old.show();
     switchTab(source);
+    await flush();
     const current = VisibilityObserver.instances.at(-1)!;
     old.showQueued();
     vi.advanceTimersByTime(1);
@@ -862,6 +1842,8 @@ describe('Discovery delivery-bound impressions', () => {
   test.each(['trakt', 'trending'])('an evicted unexpired %s delivery renews only that source and reports its new token', async source => {
     const gridHost = await mountTabs();
     switchTab(source);
+    await flush();
+    calls.length = 0;
     const root = '/JellyfinHelper/Discovery/My';
     const endpoint = source === 'trakt' ? root + '/Trakt' : root + '/Trakt/Trending';
     const third = '00000000-0000-0000-0000-000000000003';
@@ -920,6 +1902,7 @@ describe('Discovery delivery-bound impressions', () => {
     };
     ui.renderDiscovery(host, true);
     await flush();
+    ui.invalidateDiscoveryResult();
     switchTab('trending');
     expect(pending).toHaveLength(2);
     pending[1]({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] });
@@ -1051,7 +2034,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(calls.filter(call => call.method === 'POST' && !call.url.endsWith('/Impressions'))).toHaveLength(1);
   });
 
-  test.each(['trakt', 'trending'])('a same-panel Home hash change restarts the cold %s load without rendering its old response', async source => {
+  test.each(['trakt', 'trending'])('a pool mutation before a Home hash change restarts the cold %s load without rendering its old response', async source => {
     await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1060,6 +2043,7 @@ describe('Discovery delivery-bound impressions', () => {
     switchTab(source);
     const endpoint = source === 'trakt' ? '/JellyfinHelper/Discovery/My/Trakt' : '/JellyfinHelper/Discovery/My/Trakt/Trending';
     const old = pending.filter(request => request.url === endpoint).at(-1)!;
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home?tab=3';
     ui.syncDiscoveryLifecycle();
     const current = pending.filter(request => request.url === endpoint).at(-1)!;
@@ -1074,7 +2058,45 @@ describe('Discovery delivery-bound impressions', () => {
     expect((host.querySelector('.jfh-discovery-tab-host') as any)._jfhDiscoverySource).toBe(source);
   });
 
-  test.each(['trakt', 'trending'].flatMap(source => [false, true].map(navigate => [source, navigate] as const)))('a new Home panel shares cold %s work only within its visit (navigate=%s)', async (source, navigate) => {
+  test.each(['own', 'trakt', 'trending'].flatMap(source => ['cold', 'refill'].map(phase => [source, phase])))('an unchanged %s pool shares its pending %s GET across a Home hash change and renders only into the current view', async (source, phase) => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    if (source !== 'own') switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My' + (source === 'own' ? '' : '/Trakt' + (source === 'trending' ? '/Trending' : ''));
+    if (phase === 'cold') ui.invalidateDiscoveryResult();
+    const pending = deferGets(endpoint);
+    let consumedId: number | undefined;
+    if (phase === 'cold') {
+      (source === 'own' ? ui.renderOwnTab : source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, true);
+    } else {
+      const card = gridHost.querySelector('.jfh-discovery-card') as HTMLElement;
+      consumedId = Number(card.dataset.tmdb);
+      ui.executeDismiss(consumedId, 'movie', card.querySelector('[data-jfh-action="dismiss"]'));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(card.isConnected).toBe(false);
+    }
+    expect(pending).toHaveLength(1);
+    const oldObserver = (gridHost as any)._jfhImpressionObserver as VisibilityObserver | null;
+    window.location.hash = '#/home?tab=3';
+    ui.syncDiscoveryLifecycle();
+    expect(pending).toHaveLength(1);
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] };
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect((gridHost.querySelector('[data-tmdb="9"]') as any)._jfhDeliveryId).toBe(SECOND);
+    expect(gridHost.querySelector('.jfh-discovery-spinner')).toBeNull();
+    expect((gridHost as any)._jfhDiscoverySource).toBe(source);
+    if (consumedId) expect(gridHost.querySelector(`[data-tmdb="${consumedId}"]`)).toBeNull();
+    oldObserver?.showQueued();
+    await flush();
+    expect(posts()).toHaveLength(0);
+    expect(pending).toHaveLength(1);
+  });
+
+  test.each(['trakt', 'trending'].flatMap(source => [false, true].map(navigate => [source, navigate] as const)))('a new Home panel shares cold %s work unless its pool changed (mutate and navigate=%s)', async (source, navigate) => {
     await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1084,6 +2106,7 @@ describe('Discovery delivery-bound impressions', () => {
     switchTab(source);
     const old = pending.filter(request => request.url === endpoint).at(-1)!;
     if (navigate) {
+      ui.invalidateDiscoveryResult();
       window.location.hash = '#/home?tab=3';
       ui.syncDiscoveryLifecycle();
     }
@@ -1190,13 +2213,14 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('.jfh-discovery-card[data-tmdb="4"]')).not.toBeNull();
   });
 
-  test.each(['success', 'failure'])('a cold own Home hash change rejects the old visit %s and owns the new GET', async outcome => {
+  test.each(['success', 'failure'])('a pool mutation before a cold own Home hash change rejects the old %s and owns the new GET', async outcome => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
     ui.setCachedDiscoveryResult(null);
-    const pending = deferGets();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
     ui.renderOwnTab(gridHost, true);
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home?tab=3';
     ui.syncDiscoveryLifecycle();
     expect(pending.filter(request => request.url === '/JellyfinHelper/Discovery/My')).toHaveLength(2);
@@ -1210,14 +2234,15 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('.jfh-discovery-card[data-tmdb="4"]')).not.toBeNull();
   });
 
-  test.each([false, true])('a renamed cold own panel reuses only work from its current visit (navigate=%s)', async navigate => {
+  test.each([false, true])('a renamed cold own panel reuses work unless its pool changed (mutate and navigate=%s)', async navigate => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
     ui.setCachedDiscoveryResult(null);
-    const pending = deferGets();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
     ui.renderOwnTab(gridHost, true);
     if (navigate) {
+      ui.invalidateDiscoveryResult();
       window.location.hash = '#/home?tab=3';
       ui.syncDiscoveryLifecycle();
     }
@@ -1382,7 +2407,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(ui.getCachedDiscoveryResult().DeliveryId).toBe(SECOND);
   });
 
-  test.each(['own', 'trakt', 'trending'])('a surviving %s panel restarts its unfinished refill after a Home hash change', async source => {
+  test.each(['own', 'trakt', 'trending'])('a surviving %s panel restarts its unfinished refill when its pool changes before a Home hash change', async source => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1397,6 +2422,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(pending).toHaveLength(1);
     expect(gridHost.querySelector('.jfh-discovery-card')).toBeNull();
     expect(gridHost.querySelector('.jfh-discovery-spinner')).toBeNull();
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home?tab=3';
     ui.syncDiscoveryLifecycle();
     expect(pending).toHaveLength(2);
@@ -1547,7 +2573,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
   });
 
-  test.each(['trakt', 'trending'])('consuming the last %s cached card forces a new GET on a rapid Home return', async source => {
+  test.each(['trakt', 'trending'])('a pool change after consuming the last %s cached card forces a new GET on a rapid Home return', async source => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1561,6 +2587,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(pending).toHaveLength(1);
     window.location.hash = '#/details?id=1';
     ui.syncDiscoveryLifecycle();
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home';
     ui.syncDiscoveryLifecycle();
     (source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, false);
@@ -1610,7 +2637,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
   });
 
-  test.each(['trakt', 'trending'].flatMap(source => ['request', 'dismiss'].map(action => [source, action])))('a partial %s cache cannot abandon a pending %s refill across Home leave and return', async (source, action) => {
+  test.each(['trakt', 'trending'].flatMap(source => ['request', 'dismiss'].map(action => [source, action])))('a partial %s cache cannot abandon a pending %s refill when its pool changes across Home leave and return', async (source, action) => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1636,6 +2663,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
     window.location.hash = '#/details?id=2';
     ui.syncDiscoveryLifecycle();
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home';
     ui.syncDiscoveryLifecycle();
     expect(pending).toHaveLength(2);

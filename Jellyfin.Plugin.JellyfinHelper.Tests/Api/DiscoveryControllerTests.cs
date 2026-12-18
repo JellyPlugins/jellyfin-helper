@@ -68,6 +68,50 @@ public class DiscoveryControllerTests : IDisposable
         Assert.IsType<OkObjectResult>(result.Result);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Get_PreservesFilteredDeferralWithoutChangingTheCachedPool(bool deferred)
+    {
+        var user = Guid.NewGuid();
+        var generation = DateTime.UtcNow.AddDays(-1);
+        var pool = new DiscoveryResult
+        {
+            UserId = user,
+            UserName = "User",
+            GeneratedAt = generation,
+            Recommendations = [
+                new DiscoveryRecommendation { TmdbId = 1, MediaType = "movie", AlreadyRequested = true },
+                new DiscoveryRecommendation { TmdbId = 2, MediaType = "movie" },
+                new DiscoveryRecommendation { TmdbId = 3, MediaType = "movie" }
+            ]
+        };
+        Assert.True(await _cache.SaveAsync([pool], TestContext.Current.CancellationToken));
+        _discoveryMock.Setup(service => service.MaxVisiblePerUser).Returns(10);
+        _discoveryMock.Setup(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>()))
+            .Returns((Guid _, DiscoveryResult original) => new DiscoveryResult
+            {
+                UserId = user,
+                GeneratedAt = original.GeneratedAt,
+                RefreshDeferred = deferred,
+                Recommendations = deferred ? [] : original.Recommendations
+            });
+
+        var action = await CreateController().GetDiscoveryResults(cancellationToken: TestContext.Current.CancellationToken);
+        var results = Assert.IsType<IReadOnlyList<DiscoveryResult>>(Assert.IsType<OkObjectResult>(action.Result).Value, exactMatch: false);
+        var view = Assert.Single(results);
+        Assert.Equal(deferred, view.RefreshDeferred);
+        Assert.Equal(generation, view.GeneratedAt);
+        Assert.Equal(user, view.UserId);
+        Assert.Equal(deferred ? Array.Empty<int>() : new[] { 2, 3 }, view.Recommendations.Select(item => item.TmdbId));
+        Assert.Null(view.DeliveryId);
+        _discoveryMock.Verify(service => service.FilterConsumedItems(user, It.IsAny<DiscoveryResult>()), Times.Once);
+        var cached = Assert.Single(await _cache.LoadAsync(TestContext.Current.CancellationToken));
+        Assert.False(cached.RefreshDeferred);
+        Assert.Equal(3, cached.Recommendations.Count);
+        Assert.Equal(generation, cached.GeneratedAt);
+    }
+
     [Fact]
     public async Task PostRequest_InvalidTmdbId_ReturnsBadRequest()
     {

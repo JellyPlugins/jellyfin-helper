@@ -73,6 +73,29 @@ public sealed class OfficialTraktPluginReaderTests : IDisposable
 
     private static string Iso(DateTimeOffset value) => value.ToString("o", CultureInfo.InvariantCulture);
 
+    [Theory]
+    [InlineData("linked", true)]
+    [InlineData("empty", false)]
+    [InlineData("expired", false)]
+    [InlineData("malformed", null)]
+    [InlineData("missing", null)]
+    public void PersonalSourceLinkStatusMapsRealReaderCompleteAndUnreadableInventories(string state, bool? expected)
+    {
+        if (state != "missing")
+        {
+            WriteConfig(state switch
+            {
+                "linked" => OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(1))),
+                "expired" => OneUser(InventoryOwner, "synthetic", "unused", Iso(Now.AddHours(-1))),
+                "empty" => "<PluginConfiguration><TraktUsers/></PluginConfiguration>",
+                _ => "<PluginConfiguration>",
+            });
+        }
+
+        var service = new TraktPersonalSourceService(Create(() => true, _configPath), () => Now);
+        Assert.Equal(expected, service.GetLinkStatus(InventoryOwner, new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { TraktSourcingEnabled = true }));
+    }
+
     public static TheoryData<string, bool> InventoryLayouts => new()
     {
         { "<PluginConfiguration><TraktUsers><LinkedAccount/></TraktUsers></PluginConfiguration>", false },

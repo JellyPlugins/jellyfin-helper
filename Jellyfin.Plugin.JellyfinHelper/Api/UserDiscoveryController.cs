@@ -130,7 +130,17 @@ public sealed class UserDiscoveryController : ControllerBase
         // Exclusion membership is the complete current pool, not only its ten delivered cards.
         var ownPoolKeys = userResult.Recommendations.Select(DiscoveryItemKey)
             .Select(key => string.Create(CultureInfo.InvariantCulture, $"{key.MediaType}-{key.TmdbId}")).Distinct().ToArray();
-        userResult = _discovery.FilterConsumedItems(currentUserId, userResult) ?? new DiscoveryResult { UserId = currentUserId, GeneratedAt = userResult.GeneratedAt };
+        var originalPool = userResult;
+        var filtered = _discovery.FilterConsumedItems(currentUserId, originalPool);
+        if (!originalPool.RefreshDeferred && originalPool.Recommendations.Count > 0
+            && filtered is { RefreshDeferred: true, Recommendations.Count: 0 })
+        {
+            // A concurrent feedback handoff may settle immediately. Revalidate the full
+            // original pool once, never substitute its unchecked cards for a held view.
+            filtered = _discovery.FilterConsumedItems(currentUserId, originalPool);
+        }
+
+        userResult = filtered ?? new DiscoveryResult { UserId = currentUserId, GeneratedAt = originalPool.GeneratedAt, RefreshDeferred = true };
 
         // Filter persisted pool: exclude dismissed/requested, serve next N. Normalize MediaType
         // like DiscoveryFeedbackStore does so matching is case-insensitive.
@@ -152,6 +162,7 @@ public sealed class UserDiscoveryController : ControllerBase
             UserName = userResult.UserName,
             Recommendations = visible,
             GeneratedAt = userResult.GeneratedAt,
+            RefreshDeferred = userResult.RefreshDeferred,
             OwnPoolItemKeys = ownPoolKeys
         };
         return Ok(RememberDelivered(currentUserId, response));
@@ -228,7 +239,7 @@ public sealed class UserDiscoveryController : ControllerBase
 
     private DiscoveryResult? RememberDelivered(Guid userId, DiscoveryResult? result)
     {
-        if (result is null || result.UserId != userId)
+        if (result is null || result.UserId != userId || (result.RefreshDeferred && result.Recommendations.Count == 0))
         {
             return result;
         }
@@ -995,11 +1006,13 @@ public sealed class UserDiscoveryController : ControllerBase
     ///     message; otherwise it is a DiscoveryResult. 403 when Trakt is disabled by the admin.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="statusOnly">Whether to read link status without fetching or delivering recommendations.</param>
     /// <returns>A link-status envelope or a scored discovery result.</returns>
     [HttpGet("Trakt")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    public async Task<ActionResult<TraktDiscoveryResponse>> GetMyTrakt(CancellationToken cancellationToken)
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<ActionResult<TraktDiscoveryResponse>> GetMyTrakt(CancellationToken cancellationToken, [FromQuery] bool statusOnly = false)
     {
         var accessError = CheckTraktAccess();
         if (accessError is not null)
@@ -1011,6 +1024,21 @@ public sealed class UserDiscoveryController : ControllerBase
         if (userId == null)
         {
             return Unauthorized();
+        }
+
+        if (statusOnly)
+        {
+            var linkStatus = await _traktDiscovery.GetLinkStatusAsync(userId.Value, cancellationToken).ConfigureAwait(false);
+            if (linkStatus is null)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new RequestResult
+                {
+                    Success = false,
+                    Message = "Trakt link status is temporarily unavailable. Please retry.",
+                });
+            }
+
+            return Ok(new TraktDiscoveryResponse { Linked = linkStatus.Value, Result = null });
         }
 
         // Link state is resolved by the discovery service from the official Trakt plugin's token, so a
@@ -1075,6 +1103,7 @@ public sealed class UserDiscoveryController : ControllerBase
             return null;
         }
 
+        var refreshDeferred = result.RefreshDeferred;
         var ownKeys = new HashSet<(int TmdbId, string MediaType)>();
         if (GetCurrentUserId() is Guid userId)
         {
@@ -1093,6 +1122,7 @@ public sealed class UserDiscoveryController : ControllerBase
             UserName = result.UserName,
             Recommendations = result.Recommendations.Where(item => !ownKeys.Contains(DiscoveryItemKey(item))).Take(_discovery.MaxVisiblePerUser).ToList(),
             GeneratedAt = result.GeneratedAt,
+            RefreshDeferred = refreshDeferred || result.RefreshDeferred,
         };
     }
 

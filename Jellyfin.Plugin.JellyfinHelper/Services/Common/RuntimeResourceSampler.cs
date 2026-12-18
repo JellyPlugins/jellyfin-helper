@@ -13,6 +13,7 @@ internal sealed partial class RuntimeResourceSampler
 {
     internal static readonly TimeSpan GcObservationLifetime = TimeSpan.FromSeconds(30);
     internal static readonly TimeSpan PreReadObservationLifetime = TimeSpan.FromMilliseconds(250);
+    private static readonly string[] ArcEvictableCounters = ["mru_evictable_data", "mru_evictable_metadata", "mfu_evictable_data", "mfu_evictable_metadata"];
     private readonly Func<ManagedSample> _managed;
     private readonly Func<SystemSample?> _system;
     private readonly TimeProvider _clock;
@@ -83,7 +84,10 @@ internal sealed partial class RuntimeResourceSampler
 
             return new(currentSystem.TotalBytes - Math.Min(currentSystem.AvailableBytes, currentSystem.TotalBytes), currentSystem.TotalBytes, managed.HeapBytes, allowance, managed.Processors)
             {
-                MemoryEvidence = evidence, GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds)
+                MemoryEvidence = evidence, GcObservationAgeSeconds = Math.Max(0, gcAge.TotalSeconds),
+                // A smaller GC allowance may hide a hard limit not covered by the OS counters.
+                HeadroomBytes = managed.AvailableBytes <= 0 || managed.AvailableBytes < currentSystem.AllowanceBytes ? null : currentSystem.HeadroomBytes,
+                HasHeadroomReserve = currentSystem.HasHeadroomReserve, ZfsReclaimableBytes = currentSystem.ZfsReclaimableBytes
             };
         }
 
@@ -153,33 +157,134 @@ internal sealed partial class RuntimeResourceSampler
 
         if (OperatingSystem.IsLinux())
         {
-            return CaptureLinuxMemory(ReadOptional);
+            return CaptureLinuxMemory(path => ReadEvidence(path));
         }
 
         return null;
     }
 
+    // Dictionary-backed fixtures use null for confirmed absence, not read failures.
     internal static SystemSample? CaptureLinuxMemory(Func<string, string?> read)
+        => CaptureLinuxMemory(path =>
+        {
+            var content = read(path);
+            return (content, content is null);
+        });
+
+    internal static SystemSample? CaptureLinuxMemory(Func<string, (string? Content, bool ConfirmedAbsent)> read)
     {
-        var host = ParseLinuxMemory(read("/proc/meminfo"), null, null);
+        var host = ParseLinuxMemory(read("/proc/meminfo").Content, "max", null);
         if (host is null)
         {
             return null;
         }
 
-        var current = host.Value;
-        var directories = CgroupDirectories(read("/proc/self/cgroup"), read("/proc/self/mountinfo"));
+        var current = ApplyZfsMemory(host.Value, read("/proc/spl/kstat/zfs/arcstats").Content);
+        var memberships = read("/proc/self/cgroup").Content;
+        var mounts = read("/proc/self/mountinfo").Content;
+        var groups = (memberships ?? string.Empty).Split('\n').Select(MemoryMembership).OfType<CgroupMembership>().ToArray();
+        var knownHierarchy = groups.Length > 0 && groups.All(group => group.Path.Length > 0
+            && (mounts ?? string.Empty).Split('\n').Any(mount => ResolveCgroupMount(group, mount) is { HierarchyRoot: true }));
+        var directories = CgroupDirectories(memberships, mounts);
         foreach (var directory in directories.Distinct())
         {
             var limit = read(directory.Path + (directory.Unified ? "/memory.max" : "/memory.limit_in_bytes"));
-            var usage = read(directory.Path + (directory.Unified ? "/memory.current" : "/memory.usage_in_bytes"));
-            current = ApplyContainerMemory(current, host.Value.TotalBytes, limit, usage, read(directory.Path + "/memory.stat"), directory.Unified);
+            var usage = read(directory.Path + (directory.Unified ? "/memory.current" : "/memory.usage_in_bytes")).Content;
+            // Only confirmed absence identifies a real v2 root; unreadable limits cannot rule out hidden ancestors.
+            if (directory.RealRootCandidate)
+            {
+                if (limit.ConfirmedAbsent && limit.Content is null)
+                {
+                    continue;
+                }
+
+                knownHierarchy = false;
+            }
+
+            current = ApplyContainerMemory(current, host.Value.TotalBytes, limit.Content, usage, read(directory.Path + "/memory.stat").Content, directory.Unified);
         }
 
-        return current;
+        // Process '/' and limited or namespaced mount roots cannot rule out hidden ancestors.
+        return knownHierarchy ? current : current with { HeadroomBytes = null };
     }
 
-    private static IEnumerable<(string Path, bool Unified)> CgroupDirectories(string? memberships, string? mounts)
+    private static SystemSample ApplyZfsMemory(SystemSample host, string? statistics)
+    {
+        var reclaimable = ParseZfsReclaimable(statistics, host.TotalBytes);
+        if (!reclaimable.HasValue)
+        {
+            return host;
+        }
+
+        // MemAvailable may already include this cache. Max is a lower bound without double counting.
+        var headroom = Math.Max(host.AvailableBytes, reclaimable.Value);
+        return host with
+        {
+            HeadroomBytes = headroom, ZfsReclaimableBytes = reclaimable,
+            HasHeadroomReserve = headroom > Math.Min(536_870_912, host.TotalBytes * .10)
+        };
+    }
+
+    private static long? ParseZfsReclaimable(string? statistics, long physicalTotal)
+    {
+        var counters = ParseArcCounters(statistics);
+        if (counters is null)
+        {
+            return null;
+        }
+
+        var size = counters["size"];
+        var minimum = counters["c_min"];
+        var evictable = SumArcEvictable(counters);
+        if (size > physicalTotal || minimum > physicalTotal || !evictable.HasValue || evictable > size)
+        {
+            return null;
+        }
+
+        return Math.Min(evictable.Value, Math.Max(0, size - minimum));
+    }
+
+    private static Dictionary<string, long>? ParseArcCounters(string? statistics)
+    {
+        var counters = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var line in (statistics ?? string.Empty).Split('\n'))
+        {
+            var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length == 0 || !IsArcCounter(fields[0]))
+            {
+                continue;
+            }
+
+            if (fields.Length != 3 || fields[1] != "4" || !long.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+                || !counters.TryAdd(fields[0], value))
+            {
+                return null;
+            }
+        }
+
+        return counters.Count == 6 ? counters : null;
+    }
+
+    private static bool IsArcCounter(string name) => name is "size" or "c_min" || ArcEvictableCounters.Contains(name, StringComparer.Ordinal);
+
+    private static long? SumArcEvictable(Dictionary<string, long> counters)
+    {
+        var total = 0L;
+        foreach (var name in ArcEvictableCounters)
+        {
+            var value = counters[name];
+            if (value > long.MaxValue - total)
+            {
+                return null;
+            }
+
+            total += value;
+        }
+
+        return total;
+    }
+
+    private static IEnumerable<(string Path, bool Unified, bool RealRootCandidate)> CgroupDirectories(string? memberships, string? mounts)
     {
         var found = false;
         foreach (var group in (memberships ?? string.Empty).Split('\n').Select(MemoryMembership).OfType<CgroupMembership>())
@@ -195,7 +300,7 @@ internal sealed partial class RuntimeResourceSampler
                 var path = resolved.Leaf;
                 while (path.Length >= resolved.Root.Length)
                 {
-                    yield return (path, group.Unified);
+                    yield return (path, group.Unified, resolved.RealRootCandidate && path == resolved.Root);
                     if (path == resolved.Root)
                     {
                         break;
@@ -208,8 +313,8 @@ internal sealed partial class RuntimeResourceSampler
 
         if (!found)
         {
-            yield return ("/sys/fs/cgroup", true);
-            yield return ("/sys/fs/cgroup/memory", false);
+            yield return ("/sys/fs/cgroup", true, false);
+            yield return ("/sys/fs/cgroup/memory", false, false);
         }
     }
 
@@ -225,7 +330,7 @@ internal sealed partial class RuntimeResourceSampler
         return unified || parts[1].Split(',').Contains("memory", StringComparer.Ordinal) ? new(parts[2].TrimEnd('/'), unified) : null;
     }
 
-    private static (string Leaf, string Root)? ResolveCgroupMount(CgroupMembership group, string line)
+    private static (string Leaf, string Root, bool RealRootCandidate, bool HierarchyRoot)? ResolveCgroupMount(CgroupMembership group, string line)
     {
         var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var separator = Array.IndexOf(fields, "-");
@@ -237,7 +342,8 @@ internal sealed partial class RuntimeResourceSampler
 
         var mountRoot = MountPath(fields[3]);
         var mountPoint = MountPath(fields[4]);
-        if (!mountPoint.StartsWith('/') || mountPoint.Split('/').Any(part => part is "." or ".."))
+        if (!mountRoot.StartsWith('/') || mountRoot.Split('/').Any(part => part is "." or "..")
+            || !mountPoint.StartsWith('/') || mountPoint.Split('/').Any(part => part is "." or ".."))
         {
             return null;
         }
@@ -249,7 +355,7 @@ internal sealed partial class RuntimeResourceSampler
         }
 
         var leaf = relative.Length == 0 ? mountPoint : mountPoint.TrimEnd('/') + "/" + relative.TrimStart('/');
-        return (leaf, mountPoint);
+        return (leaf, mountPoint, group.Unified && group.Path.Length > 0 && mountRoot == "/", mountRoot == "/");
     }
 
     private static string? RelativeCgroupPath(string path, string root)
@@ -293,9 +399,14 @@ internal sealed partial class RuntimeResourceSampler
 
     private static SystemSample ApplyContainerMemory(SystemSample current, long hostTotal, string? limit, string? usage, string? statistics, bool unified)
     {
-        if (!long.TryParse(limit?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var containerLimit) || containerLimit <= 0 || containerLimit > hostTotal)
+        if (unified && limit?.Trim() == "max")
         {
             return current;
+        }
+
+        if (!long.TryParse(limit?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var containerLimit) || containerLimit <= 0)
+        {
+            return current with { HeadroomBytes = null };
         }
 
         var allowance = Math.Min(current.AllowanceBytes, containerLimit);
@@ -303,13 +414,22 @@ internal sealed partial class RuntimeResourceSampler
         {
             var workingSet = containerUsage - ReclaimableFileCache(statistics, unified, containerUsage);
             var free = Math.Max(0, containerLimit - workingSet);
-            if ((double)free / containerLimit <= (double)current.AvailableBytes / current.TotalBytes)
+            // Relative pressure and absolute headroom can come from different ancestors.
+            var headroom = containerUsage <= containerLimit && current.HeadroomBytes.HasValue ? Math.Min(current.HeadroomBytes.Value, free) : (long?)null;
+            var hasReserve = current.HasHeadroomReserve && free > Math.Min(536_870_912, containerLimit * .10);
+            if (containerLimit <= hostTotal && (double)free / containerLimit <= (double)current.AvailableBytes / current.TotalBytes)
             {
-                return new(containerLimit, free) { AllowanceBytes = allowance, ContainerPressure = true };
+                return new(containerLimit, free)
+                {
+                    AllowanceBytes = allowance, ContainerPressure = true, HeadroomBytes = headroom,
+                    HasHeadroomReserve = hasReserve, ZfsReclaimableBytes = current.ZfsReclaimableBytes
+                };
             }
+
+            return current with { AllowanceBytes = allowance, HeadroomBytes = headroom, HasHeadroomReserve = hasReserve };
         }
 
-        return current with { AllowanceBytes = allowance };
+        return current with { AllowanceBytes = allowance, HeadroomBytes = null };
     }
 
     private static long ReclaimableFileCache(string? statistics, bool unified, long charge)
@@ -393,14 +513,21 @@ internal sealed partial class RuntimeResourceSampler
     }
 
     internal static string? ReadOptional(string path)
+        => ReadEvidence(path).Content;
+
+    internal static (string? Content, bool ConfirmedAbsent) ReadEvidence(string path, Func<string, string>? read = null)
     {
         try
         {
-            return File.ReadAllText(path);
+            return (read is null ? File.ReadAllText(path) : read(path), false);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return (null, true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return null;
+            return (null, false);
         }
     }
 
@@ -432,6 +559,12 @@ internal sealed partial class RuntimeResourceSampler
     internal readonly record struct SystemSample(long TotalBytes, long AvailableBytes)
     {
         internal long AllowanceBytes { get; init; } = TotalBytes;
+
+        internal long? HeadroomBytes { get; init; } = AvailableBytes >= 0 && AvailableBytes <= TotalBytes ? AvailableBytes : null;
+
+        internal long? ZfsReclaimableBytes { get; init; }
+
+        internal bool HasHeadroomReserve { get; init; } = AvailableBytes > Math.Min(536_870_912, TotalBytes * .10);
 
         internal bool ContainerPressure { get; init; }
     }

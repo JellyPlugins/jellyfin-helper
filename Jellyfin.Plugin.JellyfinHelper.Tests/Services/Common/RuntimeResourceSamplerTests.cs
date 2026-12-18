@@ -7,6 +7,513 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 public sealed class RuntimeResourceSamplerTests
 {
     [Theory]
+    [InlineData("/sys/fs/cgroup", false)]
+    [InlineData("/sys/fs/own-memory", false)]
+    [InlineData("/sys/fs/cgroup", true)]
+    [InlineData("/sys/fs/own-memory", true)]
+    public void RealV2RootWithoutMemoryInterfacesPreservesMeasuredHeadroomAtAnyMountPoint(string mountPoint, bool arc)
+    {
+        var files = arc ? ArcHeadroomFiles() : HeadroomFiles();
+        files["/proc/self/mountinfo"] = $"24 1 0:22 / {mountPoint} rw - cgroup2 cgroup rw\n";
+        files[mountPoint + "/helper/memory.max"] = "6442450944";
+        files[mountPoint + "/helper/memory.current"] = "304942616";
+        var reads = new List<string>();
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => { reads.Add(path); return files.GetValueOrDefault(path); }), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.False(files.ContainsKey(mountPoint + "/memory.max"));
+        Assert.False(files.ContainsKey(mountPoint + "/memory.current"));
+        Assert.Contains(mountPoint + "/memory.max", reads);
+        Assert.Contains(mountPoint + "/memory.current", reads);
+        Assert.Equal(arc ? 1073741824L : 5675343872L, sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.False(sample.IsPressured);
+    }
+
+    [Theory]
+    [InlineData("/sys/fs/cgroup", false, false)]
+    [InlineData("/sys/fs/own-memory", false, false)]
+    [InlineData("/sys/fs/cgroup", true, false)]
+    [InlineData("/sys/fs/own-memory", true, false)]
+    [InlineData("/sys/fs/cgroup", false, true)]
+    [InlineData("/sys/fs/own-memory", false, true)]
+    [InlineData("/sys/fs/cgroup", true, true)]
+    [InlineData("/sys/fs/own-memory", true, true)]
+    public void UnreadableRealV2RootLimitCannotAdmitDespiteHealthyLeafAndReadableRootUsage(string mountPoint, bool arc, bool denied)
+    {
+        var files = arc ? ArcHeadroomFiles() : HeadroomFiles();
+        files["/proc/self/mountinfo"] = $"24 1 0:22 / {mountPoint} rw - cgroup2 cgroup rw\n";
+        files[mountPoint + "/helper/memory.max"] = "6442450944";
+        files[mountPoint + "/helper/memory.current"] = "304942616";
+        files[mountPoint + "/memory.current"] = "304942616";
+        var reads = new List<string>();
+        string Read(string path)
+        {
+            reads.Add(path);
+            if (path == mountPoint + "/memory.max")
+            {
+                if (denied) throw new UnauthorizedAccessException("Root limit is unreadable.");
+                throw new IOException("Root limit read failed.");
+            }
+
+            return files.TryGetValue(path, out var content) ? content : throw new FileNotFoundException("No memory interface.");
+        }
+
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => RuntimeResourceSampler.ReadEvidence(path, Read)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.Equal(arc ? 67122192384L : 61513957376L, sample.MemoryLoadBytes);
+        Assert.Equal(67189301248, sample.MemoryThresholdBytes);
+        Assert.Equal("os-current", sample.MemoryEvidence);
+        Assert.True(sample.IsPressured);
+        Assert.Equal(arc ? 1073741824L : (long?)null, sample.ZfsReclaimableBytes);
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.max"));
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.current"));
+        Assert.All(reads.GroupBy(path => path), group => Assert.Single(group));
+    }
+
+    [Theory]
+    [InlineData("/sys/fs/cgroup", false, false)]
+    [InlineData("/sys/fs/own-memory", false, true)]
+    [InlineData("/sys/fs/cgroup", true, true)]
+    [InlineData("/sys/fs/own-memory", true, false)]
+    public void ConfirmedAbsentRealV2RootLimitPreservesHeadroomThroughEvidenceReader(string mountPoint, bool arc, bool missingDirectory)
+    {
+        var files = arc ? ArcHeadroomFiles() : HeadroomFiles();
+        files["/proc/self/mountinfo"] = $"24 1 0:22 / {mountPoint} rw - cgroup2 cgroup rw\n";
+        files[mountPoint + "/helper/memory.max"] = "6442450944";
+        files[mountPoint + "/helper/memory.current"] = "304942616";
+        var reads = new List<string>();
+        string Read(string path)
+        {
+            reads.Add(path);
+            if (files.TryGetValue(path, out var content)) return content;
+            if (missingDirectory) throw new DirectoryNotFoundException("No memory interface directory.");
+            throw new FileNotFoundException("No memory interface.");
+        }
+
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => RuntimeResourceSampler.ReadEvidence(path, Read)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal(arc ? 1073741824L : 5675343872L, sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.False(sample.IsPressured);
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.max"));
+        Assert.Equal(1, reads.Count(path => path == mountPoint + "/memory.current"));
+        Assert.All(reads.GroupBy(path => path), group => Assert.Single(group));
+    }
+
+    [Theory]
+    [InlineData("/", false)]
+    [InlineData("/", true)]
+    [InlineData("/docker/xyz", false)]
+    [InlineData("/docker/xyz", true)]
+    public void ProcessNamespaceRootCannotProveHiddenAncestorHeadroomEvenWithHealthyVisibleFiniteMemory(string mountRoot, bool arc)
+    {
+        var files = arc ? ArcHeadroomFiles() : HeadroomFiles();
+        files["/proc/self/cgroup"] = "0::/\n";
+        files["/proc/self/mountinfo"] = $"24 1 0:22 {mountRoot} /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+        files["/sys/fs/cgroup/memory.max"] = "6442450944";
+        files["/sys/fs/cgroup/memory.current"] = "304942616";
+        var reads = new List<string>();
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => { reads.Add(path); return files.GetValueOrDefault(path); }), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.True(sample.IsPressured);
+        Assert.DoesNotContain("/sys/fs/memory.max", reads);
+        Assert.DoesNotContain("/sys/fs/cgroup/helper/memory.max", reads);
+        if (arc) Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+    }
+
+    [Theory]
+    [InlineData("/", "6442450944", false)]
+    [InlineData("/", "max", false)]
+    [InlineData("/docker/xyz", "6442450944", false)]
+    [InlineData("/docker/xyz", "max", false)]
+    [InlineData("/", "6442450944", true)]
+    [InlineData("/", "max", true)]
+    [InlineData("/docker/xyz", "6442450944", true)]
+    [InlineData("/docker/xyz", "max", true)]
+    public void HealthyVisibleV2MountRootCannotProveHiddenAncestorsForANestedProcess(string mountRoot, string limit, bool arc)
+    {
+        var files = arc ? ArcHeadroomFiles() : HeadroomFiles();
+        files["/proc/self/cgroup"] = mountRoot == "/" ? "0::/helper\n" : "0::/docker/xyz/helper\n";
+        files["/proc/self/mountinfo"] = $"24 1 0:22 {mountRoot} /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+        files["/sys/fs/cgroup/memory.max"] = limit;
+        files["/sys/fs/cgroup/memory.current"] = "304942616";
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.Equal(arc ? 67122192384L : 61513957376L, sample.MemoryLoadBytes);
+        Assert.Equal(67189301248, sample.MemoryThresholdBytes);
+        Assert.Equal("os-current", sample.MemoryEvidence);
+        Assert.True(sample.IsPressured);
+        if (arc) Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+    }
+
+    [Theory]
+    [InlineData("6442450944")]
+    [InlineData("9223372036854771712")]
+    public void HealthyLimitedV1MountRootCannotProveHiddenAncestorsForANestedProcess(string limit)
+    {
+        var files = new Dictionary<string, string>
+        {
+            ["/proc/meminfo"] = "MemTotal: 65614552 kB\nMemAvailable: 5542328 kB\n",
+            ["/proc/self/cgroup"] = "8:memory:/docker/xyz/helper\n",
+            ["/proc/self/mountinfo"] = "24 1 0:22 /docker/xyz /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+            ["/sys/fs/cgroup/memory/helper/memory.limit_in_bytes"] = "6442450944",
+            ["/sys/fs/cgroup/memory/helper/memory.usage_in_bytes"] = "304942616",
+            ["/sys/fs/cgroup/memory/memory.limit_in_bytes"] = limit,
+            ["/sys/fs/cgroup/memory/memory.usage_in_bytes"] = "304942616"
+        };
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.Equal(61513957376, sample.MemoryLoadBytes);
+        Assert.Equal(67189301248, sample.MemoryThresholdBytes);
+        Assert.Equal("os-current", sample.MemoryEvidence);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Theory]
+    [InlineData("/docker/xyz", "/docker/xyz/helper", "/sys/fs/cgroup/memory.max")]
+    [InlineData("/", "/helper", "/sys/fs/cgroup/helper/memory.max")]
+    [InlineData("/", "/helper", "/sys/fs/cgroup/helper/memory.current")]
+    [InlineData("/", "/services/helper", "/sys/fs/cgroup/services/memory.max")]
+    [InlineData("/", "/services/helper", "/sys/fs/cgroup/services/memory.current")]
+    public void MissingNamespacedMountRootOrNonRootInterfacesCannotUseArcToProveHeadroom(string mountRoot, string membership, string missing)
+    {
+        var files = ArcHeadroomFiles();
+        files["/proc/self/cgroup"] = $"0::{membership}\n";
+        files["/proc/self/mountinfo"] = $"24 1 0:22 {mountRoot} /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+        if (membership == "/services/helper")
+        {
+            files["/sys/fs/cgroup/services/helper/memory.max"] = "6442450944";
+            files["/sys/fs/cgroup/services/helper/memory.current"] = "304942616";
+            files["/sys/fs/cgroup/services/memory.max"] = "6442450944";
+            files["/sys/fs/cgroup/services/memory.current"] = "304942616";
+        }
+
+        files.Remove(missing);
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.Equal(6442450944, sample.AvailableMemoryBytes);
+        Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("bad")]
+    [InlineData("0")]
+    [InlineData("6442450944")]
+    public void RealRootExemptionDoesNotHideMalformedLimitsOrMissingUsageForAnExplicitFiniteLimit(string limit)
+    {
+        var files = ArcHeadroomFiles();
+        files["/sys/fs/cgroup/memory.max"] = limit;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Theory]
+    [InlineData("304942616", 304942616L, 6442450944L, false)]
+    [InlineData("6400000000", 304942616L, 6442450944L, true)]
+    [InlineData("304942616", 4510000000L, 6442450944L, true)]
+    [InlineData(null, 304942616L, 6442450944L, true)]
+    [InlineData("304942616", 304942616L, 3221225472L, true)]
+    public void VerifiedArcEvictionRelievesOnlyHostPressureAndCannotHideContainerHeapOrUnknownLimits(string? charge, long heap, long allowance, bool pressured)
+    {
+        var files = ArcHeadroomFiles();
+        if (charge is null) files.Remove("/sys/fs/cgroup/helper/memory.current");
+        else files["/sys/fs/cgroup/helper/memory.current"] = charge;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, heap, allowance, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal(pressured, sample.IsPressured);
+        Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+        Assert.Equal(67122192384, sample.MemoryLoadBytes);
+        Assert.Equal(67189301248, sample.MemoryThresholdBytes);
+        Assert.Equal("os-current", sample.MemoryEvidence);
+        if (!pressured) Assert.Equal(1073741824, sample.HeadroomBytes);
+    }
+
+    [Fact]
+    public void SelectedContainerDiagnosticsRetainArcEvidenceWithoutReceivingItsCredit()
+    {
+        var files = ArcHeadroomFiles();
+        files["/proc/meminfo"] = "MemTotal: 65614552 kB\nMemAvailable: 5542328 kB\n";
+        files["/sys/fs/cgroup/helper/memory.current"] = "6400000000";
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal("os-container-current", sample.MemoryEvidence);
+        Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+        Assert.Equal(42450944, sample.HeadroomBytes);
+        Assert.Equal(6400000000, sample.MemoryLoadBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Theory]
+    [InlineData(2147483648L, 1073741824L, 314572800L, 314572800L)]
+    [InlineData(2147483648L, 1879048192L, 1073741824L, 268435456L)]
+    [InlineData(2147483648L, 2147483648L, 1073741824L, 0L)]
+    [InlineData(2147483648L, 3221225472L, 1073741824L, 0L)]
+    [InlineData(2147483648L, 0L, 0L, 0L)]
+    public void ArcCreditNeverAddsOverlappingAvailabilityOrCreditsPinnedSizeOrTheMinimumFloor(long size, long minimum, long evictable, long credit)
+    {
+        var files = ArcHeadroomFiles();
+        files["/proc/meminfo"] = "MemTotal: 65614552 kB\nMemAvailable: 307200 kB\n";
+        files["/proc/spl/kstat/zfs/arcstats"] = ArcStatistics(size, minimum, evictable, 0, 0, 0);
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal(credit, sample.ZfsReclaimableBytes);
+        Assert.Equal(314572800, sample.HeadroomBytes);
+        Assert.False(sample.HasHeadroomReserve);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Theory]
+    [InlineData("size")]
+    [InlineData("c_min")]
+    [InlineData("mru_evictable_data")]
+    [InlineData("mru_evictable_metadata")]
+    [InlineData("mfu_evictable_data")]
+    [InlineData("mfu_evictable_metadata")]
+    public void EveryRequiredArcCounterMustBePresentUniqueAndWellFormed(string counter)
+    {
+        var original = ArcStatistics();
+        var line = original.Split('\n').Single(value => value.StartsWith(counter + " ", StringComparison.Ordinal));
+        foreach (var statistics in new[] { original.Replace(line + "\n", string.Empty, StringComparison.Ordinal), original + line + "\n", original.Replace(line, counter, StringComparison.Ordinal) })
+        {
+            AssertNoArcCredit(statistics);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("size 4 2147483648", "size 3 2147483648")]
+    [InlineData("size 4 2147483648", "size 4 -1")]
+    [InlineData("size 4 2147483648", "size 4 9223372036854775808")]
+    [InlineData("size 4 2147483648", "size 4 67189301249")]
+    [InlineData("c_min 4 1073741824", "c_min 4 67189301249")]
+    [InlineData("mru_evictable_data 4 268435456", "mru_evictable_data 4 2147483648")]
+    [InlineData("mru_evictable_data 4 268435456", "mru_evictable_data 4 9223372036854775807")]
+    [InlineData("mru_evictable_data 4 268435456", "mru_evictable_data 4 +268435456")]
+    [InlineData("mru_evictable_data 4 268435456", "mru_evictable_data 4 268435456 extra")]
+    [InlineData("mru_evictable_data 4 268435456", "mru_evictable_data 4 invalid")]
+    public void UnavailableMalformedOverflowingOrInconsistentArcStatisticsNeverManufactureHeadroom(string? find, string? replacement)
+        => AssertNoArcCredit(replacement is null ? find : ArcStatistics().Replace(find!, replacement, StringComparison.Ordinal));
+
+    [Theory]
+    [InlineData("/proc/self/cgroup")]
+    [InlineData("/proc/self/mountinfo")]
+    [InlineData("/sys/fs/cgroup/helper/memory.max")]
+    public void VerifiedArcCannotBypassAnUnobservedContainerHierarchy(string missing)
+    {
+        var files = ArcHeadroomFiles();
+        files.Remove(missing);
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+        Assert.Null(sample.HeadroomBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Fact]
+    public void VerifiedHostArcCannotCreditANearlyFullAncestorWithAHealthyLeaf()
+    {
+        var files = ArcHeadroomFiles();
+        files["/proc/self/cgroup"] = "0::/services/helper\n";
+        files["/sys/fs/cgroup/services/helper/memory.max"] = "6442450944";
+        files["/sys/fs/cgroup/services/helper/memory.current"] = "304942616";
+        files["/sys/fs/cgroup/services/memory.max"] = "2147483648";
+        files["/sys/fs/cgroup/services/memory.current"] = "2047483648";
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal("os-current", sample.MemoryEvidence);
+        Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+        Assert.Equal(100000000, sample.HeadroomBytes);
+        Assert.False(sample.HasHeadroomReserve);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Fact]
+    public void ArcEvidenceUsesTheExistingBoundedOsReuseAndFreshAdmissionRules()
+    {
+        var files = ArcHeadroomFiles();
+        var clock = new SamplerClock();
+        var probes = 0;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => { probes++; return RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)); }, clock);
+        Assert.False(sampler.Capture().IsPressured);
+        files.Remove("/proc/spl/kstat/zfs/arcstats");
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        var reused = sampler.CaptureBeforeCatalogRead();
+        Assert.False(reused.IsPressured);
+        Assert.Equal(1073741824, reused.ZfsReclaimableBytes);
+        Assert.Equal("os-recent", reused.MemoryEvidence);
+        Assert.Equal(1, probes);
+        var fresh = sampler.Capture();
+        Assert.True(fresh.IsPressured);
+        Assert.Null(fresh.ZfsReclaimableBytes);
+        Assert.Equal(2, probes);
+        files["/proc/spl/kstat/zfs/arcstats"] = ArcStatistics();
+        Assert.False(sampler.Capture().IsPressured);
+        files.Remove("/proc/spl/kstat/zfs/arcstats");
+        clock.Advance(RuntimeResourceSampler.PreReadObservationLifetime + TimeSpan.FromTicks(1));
+        var expired = sampler.CaptureBeforeCatalogRead();
+        Assert.True(expired.IsPressured);
+        Assert.Null(expired.ZfsReclaimableBytes);
+        Assert.Equal("os-current", expired.MemoryEvidence);
+        Assert.Equal(4, probes);
+    }
+
+    private static void AssertNoArcCredit(string? statistics)
+    {
+        var files = ArcHeadroomFiles();
+        if (statistics is null) files.Remove("/proc/spl/kstat/zfs/arcstats");
+        else files["/proc/spl/kstat/zfs/arcstats"] = statistics;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.ZfsReclaimableBytes);
+        Assert.Equal(67108864, sample.HeadroomBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    private static Dictionary<string, string> ArcHeadroomFiles()
+    {
+        var files = HeadroomFiles();
+        files["/proc/meminfo"] = "MemTotal: 65614552 kB\nMemAvailable: 65536 kB\n";
+        files["/proc/spl/kstat/zfs/arcstats"] = ArcStatistics();
+        return files;
+    }
+
+    private static string ArcStatistics(long size = 2147483648, long minimum = 1073741824, long mruData = 268435456, long mruMetadata = 268435456, long mfuData = 268435456, long mfuMetadata = 268435456)
+        => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"13 1 0x01 100 10000 1 1\nname type data\nsize 4 {size}\nc_min 4 {minimum}\nmru_evictable_data 4 {mruData}\nmru_evictable_metadata 4 {mruMetadata}\nmfu_evictable_data 4 {mfuData}\nmfu_evictable_metadata 4 {mfuMetadata}\nmemory_available_bytes 3 -100\n");
+
+    [Theory]
+    [InlineData("304942616", 304942616L, 6442450944L, false)]
+    [InlineData("6200000000", 304942616L, 6442450944L, true)]
+    [InlineData("304942616", 4510000000L, 6442450944L, true)]
+    [InlineData(null, 304942616L, 6442450944L, true)]
+    [InlineData("bad", 304942616L, 6442450944L, true)]
+    [InlineData("-1", 304942616L, 6442450944L, true)]
+    [InlineData("6442450945", 304942616L, 6442450944L, true)]
+    [InlineData("304942616", 304942616L, 3221225472L, true)]
+    public void MeasuredHeadroomAdmitsTheReportedHostOnlyWhenEveryContainerAndHeapConstraintAllowsIt(string? charge, long heap, long managedAllowance, bool pressured)
+    {
+        var files = HeadroomFiles();
+        if (charge is null) files.Remove("/sys/fs/cgroup/helper/memory.current");
+        else files["/sys/fs/cgroup/helper/memory.current"] = charge;
+        var sampler = new RuntimeResourceSampler(() => new(4, 61513957376, 67189301248, heap, managedAllowance, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal(pressured, sample.IsPressured);
+        Assert.Equal(Math.Min(6442450944, managedAllowance), sample.AvailableMemoryBytes);
+        if (charge is null or "bad" or "-1" or "6442450945" || managedAllowance < 6442450944) Assert.Null(sample.HeadroomBytes);
+        else Assert.NotNull(sample.HeadroomBytes);
+        if (!pressured)
+        {
+            Assert.Equal(5675343872, sample.HeadroomBytes);
+            Assert.Equal(61513957376, sample.MemoryLoadBytes);
+            Assert.Equal(67189301248, sample.MemoryThresholdBytes);
+            Assert.Equal("os-current", sample.MemoryEvidence);
+            Assert.True(sample.MemoryLoadBytes >= sample.MemoryThresholdBytes * .90);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryAncestorRetainsItsAbsoluteReserveEvenWhenTheHostHasTheWorstFreeFraction(bool parent)
+    {
+        var files = HeadroomFiles();
+        files["/sys/fs/cgroup/helper/memory.max"] = "1073741824";
+        files["/sys/fs/cgroup/helper/memory.current"] = "973741824";
+        if (parent)
+        {
+            files["/proc/self/cgroup"] = "0::/services/helper\n";
+            files["/sys/fs/cgroup/services/helper/memory.max"] = "536870912";
+            files["/sys/fs/cgroup/services/helper/memory.current"] = "100000000";
+            files["/sys/fs/cgroup/services/memory.max"] = "1073741824";
+            files["/sys/fs/cgroup/services/memory.current"] = "973741824";
+        }
+
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Equal("os-current", sample.MemoryEvidence);
+        Assert.Equal(100000000, sample.HeadroomBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Theory]
+    [InlineData("/sys/fs/cgroup/helper/memory.max")]
+    [InlineData("/proc/self/cgroup")]
+    [InlineData("/proc/self/mountinfo")]
+    public void IncompleteHierarchyEvidenceCannotUseHostHeadroomToOverrideRelativePressure(string missing)
+    {
+        var files = HeadroomFiles();
+        files.Remove(missing);
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    private static Dictionary<string, string> HeadroomFiles() => new()
+    {
+        ["/proc/meminfo"] = "MemTotal: 65614552 kB\nMemAvailable: 5542328 kB\n",
+        ["/proc/self/cgroup"] = "0::/helper\n",
+        ["/proc/self/mountinfo"] = "24 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
+        ["/sys/fs/cgroup/helper/memory.max"] = "6442450944",
+        ["/sys/fs/cgroup/helper/memory.current"] = "304942616"
+    };
+
+    [Theory]
+    [InlineData("304942616", false)]
+    [InlineData("6200000000", true)]
+    [InlineData(null, true)]
+    public void V1RequiresCompleteUsageCountersForEveryFiniteAncestor(string? charge, bool pressured)
+    {
+        var files = new Dictionary<string, string>
+        {
+            ["/proc/meminfo"] = "MemTotal: 65614552 kB\nMemAvailable: 5542328 kB\n",
+            ["/proc/self/cgroup"] = "8:memory:/helper\n",
+            ["/proc/self/mountinfo"] = "24 1 0:22 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+            ["/sys/fs/cgroup/memory/helper/memory.limit_in_bytes"] = "6442450944",
+            ["/sys/fs/cgroup/memory/memory.limit_in_bytes"] = "9223372036854771712",
+            ["/sys/fs/cgroup/memory/memory.usage_in_bytes"] = "100000000"
+        };
+        if (charge is not null) files["/sys/fs/cgroup/memory/helper/memory.usage_in_bytes"] = charge;
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, 6442450944, 4), () => RuntimeResourceSampler.CaptureLinuxMemory(path => files.GetValueOrDefault(path)), new SamplerClock());
+        Assert.Equal(pressured, sampler.Capture().IsPressured);
+        files.Remove("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+        Assert.Null(sampler.Capture().HeadroomBytes);
+        Assert.True(sampler.Capture().IsPressured);
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(6442450944L)]
+    public void HostOnlyCountersCannotProveHeadroomForAnUnknownOrSmallerManagedAllowance(long managedAllowance)
+    {
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 304942616, managedAllowance, 4), () => new(67189301248, 5675343872), new SamplerClock());
+        var sample = sampler.Capture();
+        Assert.Null(sample.HeadroomBytes);
+        Assert.True(sample.IsPressured);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void PreReadReuseKeepsHeapAllowanceProcessorsAndGcObservationsLive(bool container)
@@ -465,6 +972,7 @@ public sealed class RuntimeResourceSamplerTests
         var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(system);
         Assert.Equal(100000, captured.TotalBytes);
         Assert.Equal(1000, captured.AvailableBytes);
+        Assert.Null(captured.HeadroomBytes);
     }
 
     [Theory]
@@ -472,6 +980,8 @@ public sealed class RuntimeResourceSamplerTests
     [InlineData("0::/other/helper\n", "24 1 0:22 /services /sys/fs/cgroup rw - cgroup2 cgroup rw\n")]
     [InlineData("invalid", "invalid")]
     [InlineData("0::/helper\n", "24 1 0:22 / ../../foreign rw - cgroup2 cgroup rw\n")]
+    [InlineData("0::/helper\n", "24 1 0:22 relative /sys/fs/cgroup rw - cgroup2 cgroup rw\n")]
+    [InlineData("0::/helper\n", "24 1 0:22 /../foreign /sys/fs/cgroup rw - cgroup2 cgroup rw\n")]
     [InlineData("8:memory:/helper\n", "24 1 0:22 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu\n")]
     public void InvalidOrUnrelatedCgroupPathsCannotSampleOutsideTheMemoryHierarchy(string membership, string mounts)
     {
@@ -503,6 +1013,7 @@ public sealed class RuntimeResourceSamplerTests
         var captured = Assert.IsType<RuntimeResourceSampler.SystemSample>(system);
         Assert.Equal(100000, captured.TotalBytes);
         Assert.Equal(5000, captured.AvailableBytes);
+        Assert.Null(captured.HeadroomBytes);
         Assert.DoesNotContain("/sys/fs/memory.max", reads);
         Assert.DoesNotContain("/sys/fs/cgroup/memory.max", reads);
     }

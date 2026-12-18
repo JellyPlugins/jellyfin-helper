@@ -14,6 +14,70 @@ namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Common;
 public sealed class ResourceBudgetTests
 {
     [Fact]
+    public void VerifiedArcAdmissionAndDiagnosticsRoundTripRetainAllContainerAndHeapGuards()
+    {
+        var charge = "100000000";
+        var files = new Dictionary<string, string>
+        {
+            ["/proc/meminfo"] = "MemTotal: 65614552 kB\nMemAvailable: 65536 kB\n",
+            ["/proc/self/cgroup"] = "0::/helper\n",
+            ["/proc/self/mountinfo"] = "24 1 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
+            ["/sys/fs/cgroup/helper/memory.max"] = "1073741824",
+            ["/proc/spl/kstat/zfs/arcstats"] = "name type data\nsize 4 2147483648\nc_min 4 1073741824\nmru_evictable_data 4 1073741824\nmru_evictable_metadata 4 0\nmfu_evictable_data 4 0\nmfu_evictable_metadata 4 0\n"
+        };
+        var sampler = new RuntimeResourceSampler(() => new(4, 0, 0, 1, 1073741824, 4),
+            () => RuntimeResourceSampler.CaptureLinuxMemory(path => path == "/sys/fs/cgroup/helper/memory.current" ? charge : files.GetValueOrDefault(path)), new FixedBudgetClock());
+        var resources = new ResourceBudget(sampler);
+        resources.RequireCapacity();
+        var sample = resources.Capture();
+        Assert.Equal(973741824, sample.HeadroomBytes);
+        Assert.Equal(1073741824, sample.ZfsReclaimableBytes);
+        var json = System.Text.Json.JsonSerializer.Serialize(sample);
+        var roundTrip = Assert.IsType<ResourceUsage>(System.Text.Json.JsonSerializer.Deserialize<ResourceUsage>(json));
+        Assert.Equal(sample, roundTrip);
+        Assert.False(roundTrip.IsPressured);
+        Assert.Equal(4, resources.ResponseLimit);
+        Assert.Equal(2, resources.WorkerLimit);
+        charge = "1070000000";
+        Assert.Throws<RuntimeMemoryPressureException>(() => resources.RequireCapacity());
+        Assert.Equal(1, resources.Deferrals);
+    }
+
+    [Fact]
+    public void KnownHeadroomAdmitsReportedHostPressureWithoutIncreasingResponseOrWorkerBudgets()
+    {
+        var charge = "304942616";
+        var sampler = new RuntimeResourceSampler(() => new(4, 61513957376, 67189301248, 304942616, 6442450944, 4),
+            () => RuntimeResourceSampler.ParseLinuxMemory("MemTotal: 65614552 kB\nMemAvailable: 5542328 kB\n", "6442450944", charge), new FixedBudgetClock());
+        var resources = new ResourceBudget(sampler);
+        resources.RequireCapacity();
+        Assert.Equal(5675343872, resources.Capture().HeadroomBytes);
+        Assert.Equal(4, resources.ResponseLimit);
+        Assert.Equal(2, resources.WorkerLimit);
+        Assert.Equal(0, resources.Deferrals);
+        charge = "6200000000";
+        Assert.Throws<RuntimeMemoryPressureException>(() => resources.RequireCapacity());
+        Assert.Equal(1, resources.Deferrals);
+        charge = "304942616";
+        resources.RequireCapacity();
+        Assert.Equal(1, resources.Deferrals);
+    }
+
+    [Theory]
+    [InlineData("gc-bounded")]
+    [InlineData("heap-current")]
+    [InlineData(null)]
+    public void HeadroomCannotOverrideUnknownOrGcOnlyPressureEvidence(string? evidence)
+    {
+        var resources = new ResourceBudget(() => new ResourceUsage(99, 100, 1, 6442450944, 4)
+        {
+            MemoryEvidence = evidence, HeadroomBytes = 5675343872, HasHeadroomReserve = true
+        });
+        Assert.Throws<RuntimeMemoryPressureException>(() => resources.RequireCapacity());
+        Assert.Equal(1, resources.Deferrals);
+    }
+
+    [Fact]
     public void FreshCapacityAdmissionCannotReuseTheHealthyPreReadOsSample()
     {
         var free = 900L;
