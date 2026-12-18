@@ -130,7 +130,17 @@ public sealed class UserDiscoveryController : ControllerBase
         // Exclusion membership is the complete current pool, not only its ten delivered cards.
         var ownPoolKeys = userResult.Recommendations.Select(DiscoveryItemKey)
             .Select(key => string.Create(CultureInfo.InvariantCulture, $"{key.MediaType}-{key.TmdbId}")).Distinct().ToArray();
-        userResult = _discovery.FilterConsumedItems(currentUserId, userResult) ?? new DiscoveryResult { UserId = currentUserId, GeneratedAt = userResult.GeneratedAt };
+        var originalPool = userResult;
+        var filtered = _discovery.FilterConsumedItems(currentUserId, originalPool);
+        if (!originalPool.RefreshDeferred && originalPool.Recommendations.Count > 0
+            && filtered is { RefreshDeferred: true, Recommendations.Count: 0 })
+        {
+            // A concurrent feedback handoff may settle immediately. Revalidate the full
+            // original pool once, never substitute its unchecked cards for a held view.
+            filtered = _discovery.FilterConsumedItems(currentUserId, originalPool);
+        }
+
+        userResult = filtered ?? new DiscoveryResult { UserId = currentUserId, GeneratedAt = originalPool.GeneratedAt, RefreshDeferred = true };
 
         // Filter persisted pool: exclude dismissed/requested, serve next N. Normalize MediaType
         // like DiscoveryFeedbackStore does so matching is case-insensitive.
@@ -152,6 +162,7 @@ public sealed class UserDiscoveryController : ControllerBase
             UserName = userResult.UserName,
             Recommendations = visible,
             GeneratedAt = userResult.GeneratedAt,
+            RefreshDeferred = userResult.RefreshDeferred,
             OwnPoolItemKeys = ownPoolKeys
         };
         return Ok(RememberDelivered(currentUserId, response));

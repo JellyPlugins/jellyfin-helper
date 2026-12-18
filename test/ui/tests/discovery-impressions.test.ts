@@ -689,20 +689,19 @@ describe('Discovery delivery-bound impressions', () => {
     expect((host.querySelector('[data-tmdb="4"]') as any)._jfhDeliveryId).toBe(SECOND);
   });
 
-  test('a new own visit supersedes background work from before switching away and back', async () => {
+  test('a new own visit shares background work and owns its current render callback', async () => {
     const gridHost = await mountTabs();
     const pending = deferGets('/JellyfinHelper/Discovery/My');
     ui.maybeRefreshInBackground(gridHost);
     switchTab('trakt');
     switchTab('own');
-    expect(pending).toHaveLength(2);
-    pending[0].resolve({ Recommendations: [] });
+    expect(pending).toHaveLength(1);
+    pending[0].resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] });
     await flush();
+    expect(pending).toHaveLength(1);
+    expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
+    expect((gridHost.querySelector('[data-tmdb="4"]') as any)._jfhDeliveryId).toBe(SECOND);
     ui.renderOwnTab(gridHost, false);
-    expect(pending).toHaveLength(2);
-    expect(gridHost.querySelector('[data-tmdb="1"]')).not.toBeNull();
-    pending[1].resolve({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] });
-    await flush();
     expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
   });
 
@@ -713,7 +712,7 @@ describe('Discovery delivery-bound impressions', () => {
     for (let i = 2; i <= 129; i++) ui.rememberInvalidDiscoveryDelivery(`00000000-0000-0000-0000-${String(i).padStart(12, '0')}`);
     expect(ui.traktCacheFresh(ui.makeTraktCacheEntry({ ...freshDelivery(), DeliveryId: FIRST }, 'user-1'))).toBe(true);
     expect(ui.traktCacheFresh(ui.makeTraktCacheEntry({ ...freshDelivery(), DeliveryId: SECOND }, 'user-1'))).toBe(false);
-    expect(Date.parse(ui.getCachedDiscoveryResult().DeliveryExpiresAtUtc)).toBeLessThan(Date.now());
+    expect(ui.getCachedDiscoveryResult()).toBeNull();
     const pending = deferGets();
     await show();
     expect(pending).toHaveLength(1);
@@ -735,7 +734,7 @@ describe('Discovery delivery-bound impressions', () => {
     reject({ status: 400, responseJSON: { Message: 'No matching recent discovery delivery.' } });
     await flush();
     expect(calls.filter(call => call.method === 'GET')).toHaveLength(gets);
-    expect(Date.parse(ui.getCachedDiscoveryResult().DeliveryExpiresAtUtc)).toBeLessThan(Date.now());
+    expect(ui.getCachedDiscoveryResult()).toBeNull();
     expect((gridHost.querySelector('[data-tmdb="2"]') as any)._jfhDeliveryId).toBe(SECOND);
   });
 
@@ -802,7 +801,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(ui.getCachedDiscoveryResult().Recommendations).toEqual([]);
   });
 
-  test.each(['trakt', 'trending'])('late %s responses and errors cannot empty the own grid', async source => {
+  test.each(['trakt', 'trending'].flatMap(source => ['success', 'failure'].map(outcome => [source, outcome])))('a shared late %s %s cannot empty the own grid', async (source, outcome) => {
     const gridHost = await mountTabs();
     switchTab(source);
     await flush();
@@ -814,8 +813,9 @@ describe('Discovery delivery-bound impressions', () => {
     switchTab(source);
     load(gridHost, true);
     switchTab('own');
-    pending[1].resolve(source === 'trakt' ? { Linked: true, Result: { Recommendations: [] } } : { Recommendations: [] });
-    pending[0].reject({ status: 403 });
+    expect(pending).toHaveLength(1);
+    if (outcome === 'success') pending[0].resolve(source === 'trakt' ? { Linked: true, Result: { Recommendations: [] } } : { Recommendations: [] });
+    else pending[0].reject({ status: 403 });
     await flush();
     expect(gridHost.querySelector('[data-tmdb="1"]')).not.toBeNull();
     expect(gridHost.querySelector('.jfh-discovery-msg')).toBeNull();
@@ -946,6 +946,69 @@ describe('Discovery delivery-bound impressions', () => {
     }
   });
 
+  test('a current same-source observer renews a shared rejected POST after leaving and returning to that source', async () => {
+    await mountTabs();
+    const shell = host;
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    render(FIRST, [4], new Date(Date.now() + 300_000).toISOString());
+    const card = host.querySelector('.jfh-discovery-card')!;
+    const originalObserver = VisibilityObserver.instances.at(-1)!;
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let reject!: (error: unknown) => void;
+    const fresh = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] };
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      if (options.type === 'POST' && posts().length === 1) return new Promise((_resolve, fail) => { reject = fail; });
+      return options.url === '/JellyfinHelper/Discovery/My' ? Promise.resolve(fresh) : response;
+    };
+    await show();
+    expect(posts()).toHaveLength(1);
+    (shell.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    (shell.querySelector('[data-tab="own"]') as HTMLElement).click();
+    await flush();
+    expect(card.isConnected).toBe(true);
+    expect(host.querySelector('.jfh-discovery-card')).toBe(card);
+    ui.observeVisibleDiscoveryCards(host);
+    const currentObserver = VisibilityObserver.instances.at(-1)!;
+    expect(currentObserver).not.toBe(originalObserver);
+    await show();
+    expect(posts()).toHaveLength(1);
+    const getsBefore = calls.filter(call => call.method === 'GET').length;
+    reject({ status: 400, responseJSON: { Success: false, Message: 'No matching recent discovery delivery.' } });
+    await flush();
+    const renewalGets = calls.filter(call => call.method === 'GET').slice(getsBefore);
+    expect(renewalGets.map(call => call.url)).toEqual(['/JellyfinHelper/Discovery/My']);
+    expect((host.querySelector('[data-tmdb="4"]') as any)._jfhDeliveryId).toBe(SECOND);
+    expect(posts()).toHaveLength(1);
+    originalObserver.showQueued();
+    await show();
+    await show();
+    expect(posts().map(post => post.body)).toEqual([
+      { DeliveryId: FIRST, Items: [{ TmdbId: 4, MediaType: 'movie' }] },
+      { DeliveryId: SECOND, Items: [{ TmdbId: 4, MediaType: 'movie' }] },
+    ]);
+  });
+
+  test.each(['detached', 'obsolete'])('a rejected impression cannot renew a %s observer', async boundary => {
+    render(FIRST);
+    const client = (globalThis as any).ApiClient;
+    const ajax = client.ajax;
+    let reject!: (error: unknown) => void;
+    client.ajax = (options: any) => {
+      const response = ajax(options);
+      return options.type === 'POST' ? new Promise((_resolve, fail) => { reject = fail; }) : response;
+    };
+    await show();
+    if (boundary === 'detached') host.remove();
+    else window.history.replaceState(null, '', '#/home?replacement=1');
+    reject({ status: 400 });
+    await flush();
+    expect(calls.filter(call => call.method === 'GET')).toHaveLength(0);
+    expect(posts()).toHaveLength(1);
+  });
+
   test.each(['trakt', 'trending'])('a %s delivery renewal shares its current foreground GET', async source => {
     const gridHost = await mountTabs();
     switchTab(source);
@@ -1050,6 +1113,7 @@ describe('Discovery delivery-bound impressions', () => {
     const pending = deferGets(endpoint);
     const load = source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
     load(gridHost, true);
+    ui.invalidateDiscoveryResult();
     switchTab('own');
     switchTab(source);
     load(gridHost, true);
@@ -1257,6 +1321,7 @@ describe('Discovery delivery-bound impressions', () => {
     };
     ui.renderDiscovery(host, true);
     await flush();
+    ui.invalidateDiscoveryResult();
     switchTab('trending');
     expect(pending).toHaveLength(2);
     pending[1]({ ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 4 }] });
@@ -1388,7 +1453,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(calls.filter(call => call.method === 'POST' && !call.url.endsWith('/Impressions'))).toHaveLength(1);
   });
 
-  test.each(['trakt', 'trending'])('a same-panel Home hash change restarts the cold %s load without rendering its old response', async source => {
+  test.each(['trakt', 'trending'])('a pool mutation before a Home hash change restarts the cold %s load without rendering its old response', async source => {
     await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1397,6 +1462,7 @@ describe('Discovery delivery-bound impressions', () => {
     switchTab(source);
     const endpoint = source === 'trakt' ? '/JellyfinHelper/Discovery/My/Trakt' : '/JellyfinHelper/Discovery/My/Trakt/Trending';
     const old = pending.filter(request => request.url === endpoint).at(-1)!;
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home?tab=3';
     ui.syncDiscoveryLifecycle();
     const current = pending.filter(request => request.url === endpoint).at(-1)!;
@@ -1411,7 +1477,45 @@ describe('Discovery delivery-bound impressions', () => {
     expect((host.querySelector('.jfh-discovery-tab-host') as any)._jfhDiscoverySource).toBe(source);
   });
 
-  test.each(['trakt', 'trending'].flatMap(source => [false, true].map(navigate => [source, navigate] as const)))('a new Home panel shares cold %s work only within its visit (navigate=%s)', async (source, navigate) => {
+  test.each(['own', 'trakt', 'trending'].flatMap(source => ['cold', 'refill'].map(phase => [source, phase])))('an unchanged %s pool shares its pending %s GET across a Home hash change and renders only into the current view', async (source, phase) => {
+    const gridHost = await mountTabs(true);
+    ui.syncDiscoveryLifecycle();
+    await flush();
+    if (source !== 'own') switchTab(source);
+    await flush();
+    const endpoint = '/JellyfinHelper/Discovery/My' + (source === 'own' ? '' : '/Trakt' + (source === 'trending' ? '/Trending' : ''));
+    if (phase === 'cold') ui.invalidateDiscoveryResult();
+    const pending = deferGets(endpoint);
+    let consumedId: number | undefined;
+    if (phase === 'cold') {
+      (source === 'own' ? ui.renderOwnTab : source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, true);
+    } else {
+      const card = gridHost.querySelector('.jfh-discovery-card') as HTMLElement;
+      consumedId = Number(card.dataset.tmdb);
+      ui.executeDismiss(consumedId, 'movie', card.querySelector('[data-jfh-action="dismiss"]'));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(card.isConnected).toBe(false);
+    }
+    expect(pending).toHaveLength(1);
+    const oldObserver = (gridHost as any)._jfhImpressionObserver as VisibilityObserver | null;
+    window.location.hash = '#/home?tab=3';
+    ui.syncDiscoveryLifecycle();
+    expect(pending).toHaveLength(1);
+    const data = { ...freshDelivery(), Recommendations: [{ ...freshDelivery().Recommendations[0], TmdbId: 9 }] };
+    pending[0].resolve(source === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
+    expect((gridHost.querySelector('[data-tmdb="9"]') as any)._jfhDeliveryId).toBe(SECOND);
+    expect(gridHost.querySelector('.jfh-discovery-spinner')).toBeNull();
+    expect((gridHost as any)._jfhDiscoverySource).toBe(source);
+    if (consumedId) expect(gridHost.querySelector(`[data-tmdb="${consumedId}"]`)).toBeNull();
+    oldObserver?.showQueued();
+    await flush();
+    expect(posts()).toHaveLength(0);
+    expect(pending).toHaveLength(1);
+  });
+
+  test.each(['trakt', 'trending'].flatMap(source => [false, true].map(navigate => [source, navigate] as const)))('a new Home panel shares cold %s work unless its pool changed (mutate and navigate=%s)', async (source, navigate) => {
     await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1421,6 +1525,7 @@ describe('Discovery delivery-bound impressions', () => {
     switchTab(source);
     const old = pending.filter(request => request.url === endpoint).at(-1)!;
     if (navigate) {
+      ui.invalidateDiscoveryResult();
       window.location.hash = '#/home?tab=3';
       ui.syncDiscoveryLifecycle();
     }
@@ -1527,13 +1632,14 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('.jfh-discovery-card[data-tmdb="4"]')).not.toBeNull();
   });
 
-  test.each(['success', 'failure'])('a cold own Home hash change rejects the old visit %s and owns the new GET', async outcome => {
+  test.each(['success', 'failure'])('a pool mutation before a cold own Home hash change rejects the old %s and owns the new GET', async outcome => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
     ui.setCachedDiscoveryResult(null);
-    const pending = deferGets();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
     ui.renderOwnTab(gridHost, true);
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home?tab=3';
     ui.syncDiscoveryLifecycle();
     expect(pending.filter(request => request.url === '/JellyfinHelper/Discovery/My')).toHaveLength(2);
@@ -1547,14 +1653,15 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('.jfh-discovery-card[data-tmdb="4"]')).not.toBeNull();
   });
 
-  test.each([false, true])('a renamed cold own panel reuses only work from its current visit (navigate=%s)', async navigate => {
+  test.each([false, true])('a renamed cold own panel reuses work unless its pool changed (mutate and navigate=%s)', async navigate => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
     ui.setCachedDiscoveryResult(null);
-    const pending = deferGets();
+    const pending = deferGets('/JellyfinHelper/Discovery/My');
     ui.renderOwnTab(gridHost, true);
     if (navigate) {
+      ui.invalidateDiscoveryResult();
       window.location.hash = '#/home?tab=3';
       ui.syncDiscoveryLifecycle();
     }
@@ -1719,7 +1826,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(ui.getCachedDiscoveryResult().DeliveryId).toBe(SECOND);
   });
 
-  test.each(['own', 'trakt', 'trending'])('a surviving %s panel restarts its unfinished refill after a Home hash change', async source => {
+  test.each(['own', 'trakt', 'trending'])('a surviving %s panel restarts its unfinished refill when its pool changes before a Home hash change', async source => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1734,6 +1841,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(pending).toHaveLength(1);
     expect(gridHost.querySelector('.jfh-discovery-card')).toBeNull();
     expect(gridHost.querySelector('.jfh-discovery-spinner')).toBeNull();
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home?tab=3';
     ui.syncDiscoveryLifecycle();
     expect(pending).toHaveLength(2);
@@ -1884,7 +1992,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
   });
 
-  test.each(['trakt', 'trending'])('consuming the last %s cached card forces a new GET on a rapid Home return', async source => {
+  test.each(['trakt', 'trending'])('a pool change after consuming the last %s cached card forces a new GET on a rapid Home return', async source => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1898,6 +2006,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(pending).toHaveLength(1);
     window.location.hash = '#/details?id=1';
     ui.syncDiscoveryLifecycle();
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home';
     ui.syncDiscoveryLifecycle();
     (source === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending)(gridHost, false);
@@ -1947,7 +2056,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('[data-tmdb="9"]')).not.toBeNull();
   });
 
-  test.each(['trakt', 'trending'].flatMap(source => ['request', 'dismiss'].map(action => [source, action])))('a partial %s cache cannot abandon a pending %s refill across Home leave and return', async (source, action) => {
+  test.each(['trakt', 'trending'].flatMap(source => ['request', 'dismiss'].map(action => [source, action])))('a partial %s cache cannot abandon a pending %s refill when its pool changes across Home leave and return', async (source, action) => {
     const gridHost = await mountTabs(true);
     ui.syncDiscoveryLifecycle();
     await flush();
@@ -1973,6 +2082,7 @@ describe('Discovery delivery-bound impressions', () => {
     expect(gridHost.querySelector('[data-tmdb="4"]')).not.toBeNull();
     window.location.hash = '#/details?id=2';
     ui.syncDiscoveryLifecycle();
+    ui.invalidateDiscoveryResult();
     window.location.hash = '#/home';
     ui.syncDiscoveryLifecycle();
     expect(pending).toHaveLength(2);

@@ -18,6 +18,8 @@ changelog: |-
   - Explain delayed refreshes instead of showing a misleading empty list
   - Restore recommendations after relinking; isolate user refresh failures
   - Show Trakt tabs without waiting for personal recommendations
+  - Preload Discovery results and keep completed loads across tab switches
+  - Report pending Trakt refreshes while background work continues
   - Respect Trakt retry delays and account for reclaimable ZFS cache
   - Preserve container and heap memory safeguards
   - Requires Jellyfin 12.4; no data or settings reset

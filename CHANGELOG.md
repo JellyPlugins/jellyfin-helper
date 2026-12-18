@@ -12,16 +12,18 @@ Requires Jellyfin 12.4. No reset of media, watch history or settings is required
 ### Fixed
 
 - Trakt recommendations remain available during temporary refresh delays, while current access restrictions and excluded titles are still respected.
-- Discovery shows a refresh-delay notice instead of a misleading empty list and identifies previously available results.
+- Discovery shows a refresh-delay notice instead of a misleading empty list, including when current access or exclusion checks cannot yet be completed.
 - Trakt recommendations reappear after relinking your account. A failed refresh for one user no longer delays recommendations for other users.
 - Trakt tabs no longer wait for personal recommendations to finish loading; temporary failures during a status recheck preserve an already available tab selection.
+- Discovery loads recommendations in the background and keeps completed responses when you switch tabs.
+- Personal Trakt requests report a pending refresh instead of waiting for the entire background fetch. Visibility feedback recovers from outdated delivery records after tab changes.
 - Trakt refreshes respect the provider's retry delay after a rejected request.
 - Memory checks account for reclaimable ZFS cache and available host/container memory, rather than treating high host memory usage alone as exhaustion. Container and heap safeguards remain in place.
 
 ### Tests
 
 - Regression tests cover expired Trakt results, temporary refresh delays and recovery, account relinking, user isolation, retry delays and container memory limits.
-- UI checks cover refresh notices, retained recommendations, account relinking and tab availability while personal recommendations are still loading.
+- UI checks cover background loading, rapid tab changes, refresh notices, retained recommendations, account relinking and recovery from outdated delivery records.
 
 ## [3.1.1.4] - 2026-12-11
 

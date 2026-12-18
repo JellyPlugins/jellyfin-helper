@@ -28,7 +28,7 @@
     var EXTERNAL_LINKS_URL = '/JellyfinHelper/Discovery/My/ExternalLinks';
 
     // Remounts render instantly from the last good payload for the same user; mutations
-    // and 403s clear it. A silent background refetch keeps it fresh, so there is no TTL.
+    // and denials clear it. Delivery expiry and the short empty backoff still apply.
     var _discoveryResultCache = null;
     var _backgroundRefreshInFlight = null;
     // Bumped on every mutation and on user change; a fetch captures it at start
@@ -59,6 +59,7 @@
             generation: _discoveryGeneration,
             userId: currentDiscoveryUserId(),
             client: client,
+            server: client?.getUrl?.(API_URL) || '',
             token: client?.accessToken?.() || ''
         };
     }
@@ -68,9 +69,11 @@
     }
 
     function isSameDiscoverySession(request) {
+        if (!request) return false;
         var current = captureDiscoveryRequest();
         return request.userId === current.userId
-            && request.client === current.client && request.token === current.token && !isLoginPage() && _hostSessionChanges === 0;
+            && request.client === current.client && request.server === current.server && request.token === current.token
+            && !isLoginPage() && _hostSessionChanges === 0;
     }
 
     function beginDiscoverySourceRequest(source) {
@@ -86,7 +89,7 @@
 
     function fetchForegroundTrakt(source, view, url) {
         var pending = _foregroundTraktRequests[source];
-        if (pending?.promise && isCurrentDiscoverySourceRequest(pending) && isCurrentDiscoveryVisit(pending.view)) return pending;
+        if (pending?.promise && isCurrentDiscoverySourceRequest(pending)) return pending;
         var request = beginDiscoverySourceRequest(source);
         request.view = view;
         _foregroundTraktRequests[source] = request;
@@ -125,7 +128,7 @@
 
     function fetchOwnDiscovery(view) {
         var request = _sourceRequests[TAB_OWN];
-        if (request?.promise && !request.settled && isCurrentDiscoverySourceRequest(request) && isCurrentDiscoveryVisit(request.view)) {
+        if (request?.promise && !request.settled && isCurrentDiscoverySourceRequest(request)) {
             return request;
         }
         request = beginDiscoverySourceRequest(TAB_OWN);
@@ -398,7 +401,10 @@
     function getCachedDiscoveryResult() {
         // Never serve one user's recommendations to another after an in-tab
         // account switch.
-        if (_discoveryResultCache && _discoveryResultCache.userId === currentDiscoveryUserId()) {
+        if (_discoveryResultCache && _discoveryResultCache.userId === currentDiscoveryUserId()
+            && isSameDiscoverySession(_discoveryResultCache.session) && discoveryDeliveryFresh(_discoveryResultCache.data)) {
+            if (!_discoveryResultCache.data?.Recommendations?.length
+                && Date.now() - _discoveryResultCache.storedAt >= TRAKT_EMPTY_CACHE_MS) return null;
             return _discoveryResultCache.data;
         }
         return null;
@@ -406,7 +412,8 @@
 
     function setCachedDiscoveryResult(data) {
         var previous = getCachedDiscoveryResult();
-        _discoveryResultCache = { data: data, userId: currentDiscoveryUserId() };
+        if (_discoveryResultCache?.data === data && isSameDiscoverySession(_discoveryResultCache.session)) return;
+        _discoveryResultCache = { data: data, userId: currentDiscoveryUserId(), session: captureDiscoveryRequest(), storedAt: Date.now() };
         if (_activeTab !== TAB_TRAKT && _activeTab !== TAB_TRENDING) return;
         // Compare membership, not recommendation rank: reordered own cards change no exclusions.
         var before = ownDiscoveryItemKeys(previous);
@@ -472,14 +479,13 @@
     function maybeRefreshInBackground(container) {
         var viewContainer = container.querySelector('.jfh-discovery-tab-host') || container;
         var view = captureDiscoveryView(viewContainer);
-        if (_backgroundRefreshInFlight && isCurrentDiscoverySourceRequest(_backgroundRefreshInFlight)
-            && isCurrentDiscoveryVisit(_backgroundRefreshInFlight.view)) {
-            _backgroundRefreshInFlight.target = viewContainer;
-            return;
-        }
-        var request = fetchOwnDiscovery(view);
+        var request;
+        if (_backgroundRefreshInFlight && isCurrentDiscoverySourceRequest(_backgroundRefreshInFlight)) {
+            request = _backgroundRefreshInFlight;
+        } else request = fetchOwnDiscovery(view);
         request.target = viewContainer;
         _backgroundRefreshInFlight = request;
+        var previous = getCachedDiscoveryResult();
         request.promise
             .then(function (data) {
                 // Discard if a mutation happened, or the user switched, while the
@@ -488,7 +494,6 @@
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
                 }
-                var previous = _discoveryResultCache?.data;
                 setCachedDiscoveryResult(data);
                 var changed = !previous
                     || discoveryGeneratedAt(data) > discoveryGeneratedAt(previous)
@@ -515,7 +520,7 @@
                 }
             })
             .catch(function (err) {
-                if (isCurrentDiscoverySourceRequest(request) && err?.status === 403) {
+                if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) {
                     disableDiscoveryUi();
                 }
             })
@@ -601,6 +606,7 @@
     // Keyed by user; cleared on mutation via invalidateDiscoveryResult.
     var _trendingPreloadInFlight = false;
     var _trendingPreloadUserId = null;
+    var _personalPreloadRequest = null;
     // Shared own-grid fetch: concurrent mounts attach to one request instead of
     // firing duplicate GETs (shell-first render + probe-finally re-render).
     var _ownFetchPromise = null;
@@ -624,10 +630,15 @@
         _traktProbeInFlight = false;
         _trendingPreloadInFlight = false;
         _trendingPreloadUserId = null;
+        _personalPreloadRequest = null;
     }
 
     function renderDiscovery(container, forceRefresh) {
         container.classList.add('jfh-ui-surface');
+        if (!probeTraktStatus(container, forceRefresh)) renderShell(container, forceRefresh);
+    }
+
+    function probeTraktStatus(container, forceRefresh) {
         // Probe Trakt once per account so one user's result never gates another user's tabs.
         // With Trakt off the panel stays the single ensemble grid, without layout shift.
         var probeUserId = currentDiscoveryUserId();
@@ -645,14 +656,16 @@
             // would let the next (possibly unlinked) account briefly see the personal tab until its probe returns.
             if (!sameUserLinkRecheck) _traktLinked = false;
             // Cold/account probes render the own grid immediately; a link recheck keeps the selected global tab.
-            renderShell(container, forceRefresh);
-            scheduleTraktPending(container, probeUserId);
+            if (container) {
+                renderShell(container, forceRefresh);
+                scheduleTraktPending(container, probeUserId);
+            }
             if (sameUserProbeRunning) {
-                return;
+                return true;
             }
             _traktProbeInFlight = true;
             var probeSeq = ++_traktProbeSeq;
-            var probeRequest = beginDiscoverySourceRequest(TAB_TRAKT);
+            var probeRequest = captureDiscoveryRequest();
             var probeSettled = false;
             var probeTimer = setTimeout(function () {
                 // Unknown status must not revoke this session's known global access.
@@ -665,8 +678,8 @@
                     _traktEnabled = false;
                     _traktProbeUserId = null;
                 }
-                hideTraktPending(container);
-                if (sameUserLinkRecheck && probeUserId === currentDiscoveryUserId() && document.contains(container)) renderShell(container, false);
+                if (container) hideTraktPending(container);
+                if (sameUserLinkRecheck && probeUserId === currentDiscoveryUserId() && container?.isConnected) renderShell(container, false);
             }, TRAKT_PROBE_TIMEOUT_MS);
             ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt?statusOnly=true'), dataType: 'json' })
                 .then(function (resp) {
@@ -678,6 +691,11 @@
                     // still offering Trending (which needs no link).
                     _traktLinked = resp?.Linked === true;
                     _traktProbeCheckedAt = Date.now();
+                    if (!_traktLinked) {
+                        _traktPersonalCache = null;
+                        delete _sourceRequests[TAB_TRAKT];
+                        delete _foregroundTraktRequests[TAB_TRAKT];
+                    }
                 })
                 .catch(function (err) {
                     if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
@@ -706,8 +724,12 @@
                         return;
                     }
                     // Only the current account's mounted panel can upgrade its shell.
-                    if (probeUserId !== currentDiscoveryUserId()) { _traktEnabled = null; return; }
-                    if (!document.contains(container)) { return; }
+                    if (!isSameDiscoverySession(probeRequest)) return;
+                    container = container?.isConnected ? container : _tabPanel;
+                    if (!container?.isConnected) {
+                        if (_traktEnabled) maybePreloadTrakt();
+                        return;
+                    }
                     // Cold probes only upgrade the shell; an explicit denial also retires old tabs.
                     // Either way the pending slot is done: the tab bar replaces it, or the
                     // off path removes it without a trace.
@@ -716,10 +738,10 @@
                         renderShell(container, forceRefresh);
                     }
                 });
-            return;
+            return true;
         }
 
-        renderShell(container, forceRefresh);
+        return false;
     }
 
     // Schedules the uncommented pending slot reserving the tab bar's place while the
@@ -794,9 +816,8 @@
         window.JellyfinHelperUi.syncTabs(list, '.jfh-discovery-tab', list.querySelector('.jfh-discovery-tab-active'), function () { return host; });
         host.hidden = false;
         host.setAttribute('aria-labelledby', 'jfh-discovery-subtab-' + _activeTab);
-        // Warm the trending pool in the background while the user reads the first
-        // tab, so opening Trending usually hits the cache instead of cold-fetching.
-        maybePreloadTrending();
+        // Preloads share the foreground flights, so switching tabs cannot duplicate provider work.
+        maybePreloadTrakt();
         if (_activeTab === TAB_TRAKT) {
             renderTraktPersonal(host, forceRefresh);
         } else if (_activeTab === TAB_TRENDING) {
@@ -826,7 +847,9 @@
         if (!userId) { return; }
         if (_traktEnabled !== true) { return; }
         if (traktCacheFresh(_traktTrendingCache)) { return; }
-        if (_trendingPreloadInFlight && _trendingPreloadUserId === userId) { return; }
+        var pending = _sourceRequests[TAB_TRENDING];
+        if (_trendingPreloadInFlight && _trendingPreloadUserId === userId
+            && pending && isCurrentDiscoverySourceRequest(pending)) { return; }
         _trendingPreloadInFlight = true;
         _trendingPreloadUserId = userId;
         var startedGeneration = _discoveryGeneration;
@@ -836,17 +859,39 @@
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
                 }
-                _traktTrendingCache = makeTraktCacheEntry(data, userId);
+                cacheTraktResult(TAB_TRENDING, data, userId);
             })
-            .catch(function () {
-                // Ignored by design: a tab click retries with a spinner, so a failed
-                // silent preload must never surface an error or clear Trakt state.
+            .catch(function (err) {
+                if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) resetTraktState();
+                // Transient failures stay silent; a later interaction can retry without a polling loop.
             })
             .finally(function () {
                 if (userId === _trendingPreloadUserId && _discoveryGeneration === startedGeneration) {
                     _trendingPreloadInFlight = false;
                 }
             });
+    }
+
+    function maybePreloadTrakt() {
+        maybePreloadTrending();
+        if (_traktEnabled !== true || !_traktLinked || !currentDiscoveryUserId() || traktCacheFresh(_traktPersonalCache)) return;
+        if (_personalPreloadRequest && isCurrentDiscoverySourceRequest(_personalPreloadRequest)) return;
+        var request = fetchForegroundTrakt(TAB_TRAKT, captureDiscoveryVisit(), '/JellyfinHelper/Discovery/My/Trakt');
+        _personalPreloadRequest = request;
+        request.promise.then(function (resp) {
+            if (!isCurrentDiscoverySourceRequest(request)) return;
+            if (resp?.Linked !== true) {
+                _traktPersonalCache = null;
+                _traktLinked = false;
+                _traktProbeCheckedAt = 0;
+                return;
+            }
+            cacheTraktResult(TAB_TRAKT, resp.Result, request.userId);
+        }).catch(function (err) {
+            if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) resetTraktState();
+        }).finally(function () {
+            if (_personalPreloadRequest === request) _personalPreloadRequest = null;
+        });
     }
 
     function tabButton(tab, label) {
@@ -866,7 +911,7 @@
             var cached = getCachedDiscoveryResult();
             if (cached) {
                 renderCards(container, cached);
-                maybeRefreshInBackground(container);
+                if (cached?.Recommendations?.length) maybeRefreshInBackground(container);
                 return;
             }
         }
@@ -879,12 +924,13 @@
         // twice for the same user/generation. Attach to the in-flight request
         // instead of firing a duplicate GET; each caller renders into its own host.
         if (_ownFetchPromise && _ownFetchUserId === startedUserId && _ownFetchGeneration === startedGeneration
-            && isCurrentDiscoverySourceRequest(_ownFetchRequest) && isCurrentDiscoveryVisit(_ownFetchRequest.view)) {
+            && isCurrentDiscoverySourceRequest(_ownFetchRequest)) {
             var sharedRequest = _ownFetchRequest;
             _ownFetchPromise.then(function (data) {
                 if (!isCurrentDiscoverySourceRequest(sharedRequest)) {
                     return;
                 }
+                setCachedDiscoveryResult(data);
                 if (!document.contains(container)) {
                     return;
                 }
@@ -894,7 +940,6 @@
                 if (container.querySelector('.jfh-discovery-tabs')) {
                     return;
                 }
-                setCachedDiscoveryResult(data);
                 if (!isCurrentDiscoveryView(container, view)) return;
                 renderCards(container, data);
                 // An own render replaces the container content and may have wiped a
@@ -927,6 +972,7 @@
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
                 }
+                setCachedDiscoveryResult(data);
                 if (!document.contains(container)) {
                     return;
                 }
@@ -935,7 +981,6 @@
                 if (container.querySelector('.jfh-discovery-tabs')) {
                     return;
                 }
-                setCachedDiscoveryResult(data);
                 if (!isCurrentDiscoveryView(container, view)) return;
                 renderCards(container, data);
                 // Same pending-slot re-schedule as the shared-fetch path above.
@@ -961,7 +1006,7 @@
             return;
         }
         var fallback = getCachedDiscoveryResult();
-        if (err?.status === 403) {
+        if (err?.status === 401 || err?.status === 403) {
             disableDiscoveryUi();
         } else if (fallback) {
             // Transient failure: rather show the last known cards than a blank page.
@@ -1008,18 +1053,32 @@
     }
 
     function traktCacheFresh(entry) {
-        if (!entry || entry.needsRefill || entry.userId !== currentDiscoveryUserId()) {
+        if (!entry || entry.needsRefill || entry.userId !== currentDiscoveryUserId() || !isSameDiscoverySession(entry.session)) {
             return false;
         }
-        if (_invalidDiscoveryDeliveries.has(entry.data?.DeliveryId)) return false;
+        if (!discoveryDeliveryFresh(entry.data)) return false;
         if (isEmptyTraktResult(entry.data)) {
             return (Date.now() - entry.storedAt) < TRAKT_EMPTY_CACHE_MS;
         }
-        return !entry.data?.DeliveryExpiresAtUtc || Date.parse(entry.data.DeliveryExpiresAtUtc) > Date.now();
+        return true;
+    }
+
+    function discoveryDeliveryFresh(data) {
+        return !_invalidDiscoveryDeliveries.has(data?.DeliveryId)
+            && (!data?.DeliveryExpiresAtUtc || Date.parse(data.DeliveryExpiresAtUtc) > Date.now());
     }
 
     function makeTraktCacheEntry(data, userId) {
-        return { data: data, userId: userId, storedAt: Date.now() };
+        return { data: data, userId: userId, storedAt: Date.now(), session: captureDiscoveryRequest() };
+    }
+
+    function cacheTraktResult(source, data, userId) {
+        var previous = source === TAB_TRAKT ? _traktPersonalCache : _traktTrendingCache;
+        if (previous?.data === data && previous?.userId === userId && isSameDiscoverySession(previous.session)) return data;
+        var entry = makeTraktCacheEntry(data, userId);
+        if (source === TAB_TRAKT) _traktPersonalCache = entry;
+        else _traktTrendingCache = entry;
+        return data;
     }
 
     function renderTraktPersonal(host, forceRefresh) {
@@ -1043,8 +1102,8 @@
                     if (isCurrentDiscoveryView(host, view)) renderTraktNotLinked(host);
                     return;
                 }
-                _traktPersonalCache = makeTraktCacheEntry(resp.Result, startedUserId);
-                if (isCurrentDiscoveryView(host, view)) renderCards(host, resp.Result);
+                var data = cacheTraktResult(TAB_TRAKT, resp.Result, startedUserId);
+                if (isCurrentDiscoveryView(host, view)) renderCards(host, data);
             })
             .catch(function (err) {
                 // Same stale-response guard as the success path: a 403 from the
@@ -1074,7 +1133,7 @@
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
                 }
-                _traktTrendingCache = makeTraktCacheEntry(data, startedUserId);
+                data = cacheTraktResult(TAB_TRENDING, data, startedUserId);
                 if (isCurrentDiscoveryView(host, view)) renderCards(host, data);
             })
             .catch(function (err) {
@@ -1088,7 +1147,7 @@
 
     function renderTraktError(host, err) {
         stopDiscoveryImpressions(host);
-        if (err?.status === 403) {
+        if (err?.status === 401 || err?.status === 403) {
             // Feature toggled off mid-session: hide the tabs on the next mount.
             resetTraktState();
         }
@@ -1147,7 +1206,8 @@
         settleStaleDiscoveryConsumption(container);
         container.classList.add('jfh-ui-surface');
         // Cached and in-flight Trakt responses can predate the current own pool. Never mutate either cache.
-        var ownKeys = _activeTab === TAB_TRAKT || _activeTab === TAB_TRENDING ? ownDiscoveryItemKeys(getCachedDiscoveryResult()) : null;
+        var ownPool = _discoveryResultCache && isSameDiscoverySession(_discoveryResultCache.session) ? _discoveryResultCache.data : null;
+        var ownKeys = _activeTab === TAB_TRAKT || _activeTab === TAB_TRENDING ? ownDiscoveryItemKeys(ownPool) : null;
         var recommendations = (Array.isArray(userDiscovery?.Recommendations) ? userDiscovery.Recommendations : []).filter(function (item) {
             return !_consumedDiscoveryItems.has(discoveryCardKey(item.TmdbId, item.MediaType))
                 && !ownKeys?.has(discoveryCardKey(item.TmdbId, String(item.MediaType || '').trim() || 'movie'));
@@ -1304,7 +1364,7 @@
         var context = card.closest('.jfh-ui-surface')?._jfhImpressionContext;
         return context && context.owner._jfhImpressionObserver === context.observer
             && isCurrentDiscoveryView(context.owner, context.view) && isCurrentDiscoveryRequest(context.request)
-            && context.view.source === flight.context?.view.source && context.view.visit === flight.context?.view.visit
+            && context.view.source === flight.context?.view.source
             && card.isConnected && context.grid.contains(card) && card._jfhDeliveryId === flight.deliveryId
             && discoveryImpressionItem(card) && isDiscoveryCardHalfVisible(card) ? context : null;
     }
@@ -2539,6 +2599,7 @@
     // the previous user's terminal 403 or in-flight probe, so a change resets the bootstrap gate.
     var _probedUserId = null;
     var _sessionApiClient = null;
+    var _sessionServer = '';
     var _sessionToken = '';
     var _bootstrapSequence = 0;
     var _bootstrapRequest = null;
@@ -2551,6 +2612,7 @@
         injectStyles();
         registerDiscoveryTab();
         injectNavigation();
+        probeTraktStatus(null, false);
     }
 
     function handleDiscoveryProbe(data, startedUserId, request) {
@@ -2562,16 +2624,16 @@
         _bootstrapped = true;
         // Seed the own-grid cache with the probe payload: it is what the first mount
         // would fetch moments later, so the initial render is a cache hit.
-        _discoveryResultCache = { data: data || { Recommendations: [] }, userId: startedUserId };
+        setCachedDiscoveryResult(data || { Recommendations: [] });
         initDiscoveryUiFull();
     }
 
     function probeDiscoveryAvailability(startedUserId, request) {
         request = request || captureDiscoveryRequest();
         if (!isCurrentDiscoveryRequest(request)) return;
-        request = beginDiscoverySourceRequest(TAB_OWN);
+        request = fetchOwnDiscovery(captureDiscoveryVisit());
         _bootstrapRequest = request;
-        ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl(API_URL), dataType: 'json' })
+        request.promise
             .then(function (data) {
                 handleDiscoveryProbe(data, startedUserId, request);
             })
@@ -2637,6 +2699,7 @@
         _probeInFlight = false;
         _probedUserId = null;
         _sessionApiClient = null;
+        _sessionServer = '';
         _sessionToken = '';
     }
 
@@ -2645,6 +2708,7 @@
         var session = captureDiscoveryRequest();
         _probedUserId = session.userId;
         _sessionApiClient = session.client;
+        _sessionServer = session.server;
         _sessionToken = session.token;
         _discoveryDisabled = true;
     }
@@ -2666,11 +2730,12 @@
             });
             return;
         }
-        if (session.userId !== _probedUserId || session.client !== _sessionApiClient || session.token !== _sessionToken) {
+        if (session.userId !== _probedUserId || session.client !== _sessionApiClient || session.server !== _sessionServer || session.token !== _sessionToken) {
             // A new session must never inherit rendered cards or pending work from the previous session.
             teardownDiscoveryEntryPoints();
             _probedUserId = session.userId;
             _sessionApiClient = session.client;
+            _sessionServer = session.server;
             _sessionToken = session.token;
         }
         if (_bootstrapped || _discoveryDisabled || _probeInFlight || !isOnHomePage()) return;
@@ -2722,8 +2787,8 @@
             teardownDiscoveryEntryPoints();
         }
         if (_lifecycleState?.hash !== hash || _lifecycleState.userId !== session.userId
-            || _lifecycleState.client !== session.client || _lifecycleState.token !== session.token) {
-            _lifecycleState = { hash: hash, userId: session.userId, client: session.client, token: session.token };
+            || _lifecycleState.client !== session.client || _lifecycleState.server !== session.server || _lifecycleState.token !== session.token) {
+            _lifecycleState = { hash: hash, userId: session.userId, client: session.client, server: session.server, token: session.token };
             bootstrapDiscovery();
             window.JellyfinHelperTabs?.refresh?.();
         }

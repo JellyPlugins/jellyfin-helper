@@ -1295,6 +1295,33 @@ describe('popup finalize + styles', () => {
 });
 
 describe('bootstrap probe handlers', () => {
+  test.each([false, true])('authorized entry preloads Trakt without mounting a panel, linked %s', async linked => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const registry = fakeTabRegistry();
+    const sidebar = document.createElement('div');
+    sidebar.className = 'mainDrawer-scrollContainer';
+    document.body.appendChild(sidebar);
+    setHash('#/home');
+    const own = '/JellyfinHelper/Discovery/My';
+    ui.probeDiscoveryAvailability('u1');
+    expect(pending.map(p => p.url)).toEqual([own]);
+    pending[0].resolve({ Recommendations: [rec({ Title: 'own', TmdbId: 7 })] });
+    await flush();
+    expect(sidebar.querySelector('.jfhelper-nav-discovery')).not.toBeNull();
+    expect(registry.entries).toHaveLength(1);
+    expect(document.querySelector('.jfh-discovery-tab-host')).toBeNull();
+    const status = own + '/Trakt?statusOnly=true';
+    expect(pending.filter(p => p.url === status)).toHaveLength(1);
+    expect(pending.filter(p => p.url === own + '/Trakt')).toHaveLength(0);
+    pending.find(p => p.url === status)!.resolve({ Linked: linked, Result: null });
+    await flush();
+    expect(pending.filter(p => p.url === own + '/Trakt/Trending')).toHaveLength(1);
+    expect(pending.filter(p => p.url === own + '/Trakt')).toHaveLength(linked ? 1 : 0);
+    expect(pending.filter(p => p.url === own)).toHaveLength(1);
+    expect(pending.filter(p => /RequestPermissions|\/Request$/.test(p.url))).toHaveLength(0);
+  });
+
   test('handleDiscoveryProbe with recommendations seeds the cache and injects full UI', () => {
     const ui = freshDiscoveryHelpers();
     ajaxRouter({}, { userId: 'u1' });
@@ -1851,7 +1878,7 @@ describe('renderDiscovery probe + shell flows', () => {
     await flush();
     expect(el.querySelectorAll('.jfh-discovery-tab')).toHaveLength(3);
     expect(el.querySelector('[data-tab="own"]')?.getAttribute('aria-selected')).toBe('true');
-    expect(pending.filter(p => p.url === personal)).toHaveLength(0);
+    expect(pending.filter(p => p.url === personal)).toHaveLength(1);
     expect(pending.filter(p => /RequestPermissions|\/Request$/.test(p.url))).toHaveLength(0);
     (el.querySelector('[data-tab="trakt"]') as HTMLElement).click();
     expect(pending.filter(p => p.url === personal)).toHaveLength(1);
@@ -1867,6 +1894,114 @@ describe('renderDiscovery probe + shell flows', () => {
     await flush();
     expect(pending.filter(p => p.url === personal)).toHaveLength(1);
     expect(el.querySelector('.jfh-discovery-card-title')?.getAttribute('title')).toBe('personal delivery');
+  });
+
+  test('pending own data is cached across source switches and a detached original host', async () => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const el = makeMarker();
+    const own = '/JellyfinHelper/Discovery/My';
+    ui.renderDiscovery(el, false);
+    pending.find(p => p.url === own + '/Trakt?statusOnly=true')!.resolve({ Linked: true, Result: null });
+    await flush();
+    (el.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    (el.querySelector('[data-tab="own"]') as HTMLElement).click();
+    expect(pending.filter(p => p.url === own)).toHaveLength(1);
+    (el.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    el.remove();
+    pending.find(p => p.url === own)!.resolve({ Recommendations: [rec({ Title: 'cached own', TmdbId: 7 })] });
+    await flush();
+    expect(ui.getCachedDiscoveryResult()?.Recommendations[0].Title).toBe('cached own');
+    document.body.appendChild(el);
+    (el.querySelector('[data-tab="own"]') as HTMLElement).click();
+    expect(el.querySelector('.jfh-discovery-card-title')?.getAttribute('title')).toBe('cached own');
+    expect(el.querySelector('.jfh-discovery-spinner')).toBeNull();
+  });
+
+  test.each(['trakt', 'trending'])('a %s preload is shared across repeated tab visits', async tab => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const el = makeMarker();
+    ui.renderDiscovery(el, false);
+    pending.find(p => p.url.endsWith('?statusOnly=true'))!.resolve({ Linked: true, Result: null });
+    await flush();
+    const path = '/JellyfinHelper/Discovery/My/Trakt' + (tab === 'trending' ? '/Trending' : '');
+    for (let visit = 0; visit < 2; visit++) {
+      (el.querySelector(`[data-tab="${tab}"]`) as HTMLElement).click();
+      (el.querySelector('[data-tab="own"]') as HTMLElement).click();
+    }
+    expect(pending.filter(p => p.url === path)).toHaveLength(1);
+    const data = { Recommendations: [rec({ Title: 'background delivery' })] };
+    pending.find(p => p.url === path)!.resolve(tab === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    (el.querySelector(`[data-tab="${tab}"]`) as HTMLElement).click();
+    expect(pending.filter(p => p.url === path)).toHaveLength(1);
+    expect(el.querySelector('.jfh-discovery-card-title')?.getAttribute('title')).toBe('background delivery');
+    expect(el.querySelector('.jfh-discovery-spinner')).toBeNull();
+  });
+
+  test('a status probe never supersedes an existing personal flight', async () => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const original = makeMarker();
+    const el = makeMarker();
+    const path = '/JellyfinHelper/Discovery/My/Trakt';
+    ui.renderTraktPersonal(original, true);
+    ui.renderDiscovery(el, false);
+    pending.find(p => p.url === path + '?statusOnly=true')!.resolve({ Linked: true, Result: null });
+    await flush();
+    (el.querySelector('[data-tab="trakt"]') as HTMLElement).click();
+    expect(pending.filter(p => p.url === path)).toHaveLength(1);
+    pending.find(p => p.url === path)!.resolve({ Linked: true, Result: { Recommendations: [rec({ Title: 'original flight' })] } });
+    await flush();
+    expect(el.querySelector('.jfh-discovery-card-title')?.getAttribute('title')).toBe('original flight');
+  });
+
+  test.each(['trakt', 'trending'])('an expired preloaded %s delivery is not reused', async tab => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const el = makeMarker();
+    ui.renderDiscovery(el, false);
+    pending.find(p => p.url.endsWith('?statusOnly=true'))!.resolve({ Linked: true, Result: null });
+    await flush();
+    const path = '/JellyfinHelper/Discovery/My/Trakt' + (tab === 'trending' ? '/Trending' : '');
+    const data = { Recommendations: [rec({ Title: 'expired' })], DeliveryId: 'expired', DeliveryExpiresAtUtc: new Date(Date.now() + 1000).toISOString() };
+    pending.find(p => p.url === path)!.resolve(tab === 'trakt' ? { Linked: true, Result: data } : data);
+    await flush();
+    await vi.advanceTimersByTimeAsync(1001);
+    (el.querySelector(`[data-tab="${tab}"]`) as HTMLElement).click();
+    expect(pending.filter(p => p.url === path)).toHaveLength(2);
+    expect(el.querySelector('.jfh-discovery-card-title')).toBeNull();
+    expect(el.querySelector('.jfh-discovery-spinner')).not.toBeNull();
+  });
+
+  test.each(['trakt', 'trending'])('a current deferred empty %s response does not restore previous cards', async tab => {
+    const ui = freshDiscoveryHelpers();
+    const path = '/JellyfinHelper/Discovery/My/Trakt' + (tab === 'trending' ? '/Trending' : '');
+    const initial = { Recommendations: [rec({ Title: 'previous delivery' })] };
+    ajaxRouter({ [path]: tab === 'trakt' ? { Linked: true, Result: initial } : initial });
+    const el = makeMarker();
+    const render = tab === 'trakt' ? ui.renderTraktPersonal : ui.renderTraktTrending;
+    render(el, true);
+    await flush();
+    expect(el.textContent).toContain('previous delivery');
+    const client = (globalThis as any).ApiClient;
+    const pending = deferredAjaxRouter();
+    client.ajax = (globalThis as any).ApiClient.ajax;
+    (globalThis as any).ApiClient = client;
+    const empty = { Recommendations: [], RefreshDeferred: true };
+    render(el, true);
+    pending[0].resolve(tab === 'trakt' ? { Linked: true, Result: empty } : empty);
+    await flush();
+    expect(el.querySelector('.jfh-discovery-card-title')).toBeNull();
+    expect(el.textContent).not.toContain('previous delivery');
+    expect(el.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+    render(el, false);
+    expect(pending).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(15001);
+    expect(pending).toHaveLength(1);
+    render(el, false);
+    expect(pending).toHaveLength(2);
   });
 
   test('renders the own grid immediately, then upgrades to the tab bar', async () => {
@@ -2036,6 +2171,61 @@ describe('renderDiscovery probe + shell flows', () => {
 });
 
 describe('renderOwnTab shared fetch + renderOwnError', () => {
+  test('current deferred own emptiness replaces old cards and retries only after the empty window on interaction', async () => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const host = makeMarker();
+    ui.setCachedDiscoveryResult({ Recommendations: [rec({ Title: 'old own' })], OwnPoolItemKeys: ['movie-603'] });
+    ui.renderOwnTab(host, true);
+    const empty = { Recommendations: [], OwnPoolItemKeys: [], RefreshDeferred: true };
+    pending[0].resolve(empty);
+    await flush();
+    expect(ui.getCachedDiscoveryResult()).toBe(empty);
+    expect(host.querySelector('.jfh-discovery-card-title')).toBeNull();
+    expect(host.textContent).not.toContain('old own');
+    expect(host.querySelector('.jfh-discovery-refresh-deferred')).not.toBeNull();
+    ui.renderOwnTab(host, false);
+    expect(pending).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(15001);
+    expect(pending).toHaveLength(1);
+    ui.renderOwnTab(host, false);
+    expect(pending).toHaveLength(2);
+    expect(host.querySelector('.jfh-discovery-spinner')).not.toBeNull();
+  });
+
+  test('an expired own receipt is not reused', () => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const host = makeMarker();
+    ui.setCachedDiscoveryResult({ Recommendations: [rec({ Title: 'expired' })], DeliveryId: 'expired-own', DeliveryExpiresAtUtc: new Date(Date.now() - 1).toISOString() });
+    ui.renderOwnTab(host, false);
+    expect(pending).toHaveLength(1);
+    expect(host.querySelector('.jfh-discovery-card-title')).toBeNull();
+    expect(host.querySelector('.jfh-discovery-spinner')).not.toBeNull();
+  });
+
+  test.each(['user', 'token', 'client', 'server'])('pending own data and its cache cannot be borrowed after a %s change', async transition => {
+    const ui = freshDiscoveryHelpers();
+    const pending = deferredAjaxRouter();
+    const first = makeMarker();
+    ui.renderOwnTab(first, true);
+    const client = (globalThis as any).ApiClient;
+    if (transition === 'user') client.getCurrentUserId = () => 'u2';
+    else if (transition === 'token') client.accessToken = () => 'replacement-token';
+    else if (transition === 'server') client.getUrl = (path: string) => 'https://replacement.example' + path;
+    else (globalThis as any).ApiClient = { ...client };
+    const second = makeMarker();
+    ui.renderOwnTab(second, false);
+    expect(pending).toHaveLength(2);
+    pending[0].resolve({ Recommendations: [rec({ Title: 'old session' })] });
+    await flush();
+    expect(ui.getCachedDiscoveryResult()).toBeNull();
+    expect(second.querySelector('.jfh-discovery-card-title')).toBeNull();
+    pending[1].resolve({ Recommendations: [rec({ Title: 'current session' })] });
+    await flush();
+    expect(second.querySelector('.jfh-discovery-card-title')?.getAttribute('title')).toBe('current session');
+  });
+
   test('concurrent own-tab renders share one request and both hosts render', async () => {
     const ui = freshDiscoveryHelpers();
     const pending = deferredAjaxRouter({ userId: 'u1' });
@@ -2608,7 +2798,7 @@ describe('probe + own-fetch residual branches', () => {
     expect(h2.textContent).toContain('Could not load discovery suggestions');
   });
 
-  test('a non-shared own fetch skips a detached container on success', async () => {
+  test('a non-shared own fetch caches valid data without rendering into a detached container', async () => {
     const ui = freshDiscoveryHelpers();
     const pending = deferredAjaxRouter({ userId: 'u1' });
     const h1 = document.createElement('div');
@@ -2617,7 +2807,8 @@ describe('probe + own-fetch residual branches', () => {
     h1.remove();
     pending[0].resolve({ Recommendations: [rec({ Title: 'gone' })] });
     await flush();
-    expect(ui.getCachedDiscoveryResult()).toBeNull();
+    expect(ui.getCachedDiscoveryResult()?.Recommendations[0].Title).toBe('gone');
+    expect(h1.querySelector('.jfh-discovery-card')).toBeNull();
   });
 
   test('renderOwnError without a cache still refuses to overwrite a tab shell', () => {

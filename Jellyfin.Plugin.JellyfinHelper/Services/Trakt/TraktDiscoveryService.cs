@@ -106,6 +106,9 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
     /// </summary>
     internal Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
 
+    /// <summary>Gets or sets the caller-wait clock without changing the shared producer's deadline.</summary>
+    internal TimeProvider RequestTimeProvider { get; set; } = TimeProvider.System;
+
     /// <summary>Gets optional shared provider metadata persistence configured by the registration factory.</summary>
     internal Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine.TitleMetadataCache? MetadataCache { get; init; }
 
@@ -115,7 +118,10 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         => Convert.ToHexString(HMACSHA256.HashData(SourceIdentityKey, Encoding.UTF8.GetBytes(source.ClientId + "\0" + source.AccessToken)));
 
     /// <inheritdoc />
-    public async Task<DiscoveryResult?> GetPersonalAsync(Guid userId, CancellationToken cancellationToken)
+    public Task<DiscoveryResult?> GetPersonalAsync(Guid userId, CancellationToken cancellationToken)
+        => GetPersonalCoreAsync(userId, limitCallerWait: true, cancellationToken);
+
+    private async Task<DiscoveryResult?> GetPersonalCoreAsync(Guid userId, bool limitCallerWait, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var config = GetConfig();
@@ -177,7 +183,16 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             return null;
         }
 
-        var result = await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        PersonalScoredResult? result;
+        try
+        {
+            result = await WaitForPersonalFlightAsync(fetch, config, limitCallerWait, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (limitCallerWait)
+        {
+            return await HandlePersonalCallerTimeoutAsync(userId, config, expectedSource, cancellationToken).ConfigureAwait(false);
+        }
+
         if (result is not null && result.Lease.ProducerIdentity != binding)
         {
             return null;
@@ -203,6 +218,34 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
         }
 
         return response;
+    }
+
+    private Task<PersonalScoredResult?> WaitForPersonalFlightAsync(Task<PersonalScoredResult?> fetch, PluginConfiguration config, bool limitCallerWait, CancellationToken cancellationToken)
+    {
+        // A tab request must not wait for the entire shared production budget.
+        // Timing out this waiter leaves the producer and its reservation untouched.
+        var callerWait = TimeSpan.FromSeconds(Math.Min(config.TraktTimeoutSeconds, 30));
+        return limitCallerWait
+            ? fetch.WaitAsync(callerWait, RequestTimeProvider, cancellationToken)
+            : fetch.WaitAsync(cancellationToken);
+    }
+
+    private async Task<DiscoveryResult?> HandlePersonalCallerTimeoutAsync(Guid userId, PluginConfiguration config, TraktPersonalSource expectedSource, CancellationToken cancellationToken)
+    {
+        if (!await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken, finalPersonalCheck: true).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var retained = await ServeRetainedAsync(userId, config, expectedSource, personal: true, cancellationToken).ConfigureAwait(false);
+        if (retained is not null)
+        {
+            return retained;
+        }
+
+        return await IsCurrentSourceAsync(userId, config, expectedSource, personal: true, cancellationToken, finalPersonalCheck: true).ConfigureAwait(false)
+            ? new DiscoveryResult { UserId = userId, GeneratedAt = DateTime.UnixEpoch, RefreshDeferred = true }
+            : null;
     }
 
     private void InvalidateConfirmedUnlink(Guid userId, PluginConfiguration config, CancellationToken cancellationToken)
@@ -978,7 +1021,7 @@ public sealed class TraktDiscoveryService : ITraktDiscoveryService
             attempted++;
             try
             {
-                var result = await GetPersonalAsync(userId, cancellationToken).ConfigureAwait(false);
+                var result = await GetPersonalCoreAsync(userId, limitCallerWait: false, cancellationToken).ConfigureAwait(false);
 
                 // Count a user as warmed only when a non-empty result was produced. A null or empty outcome
                 // (backoff gate, auth failure, or genuinely empty) is not a warm, so the task summary below

@@ -535,7 +535,7 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
     await expect(tabs.locator('.jfh-discovery-tab')).toHaveCount(2);
   });
 
-  test('linked status exposes tabs before a cold personal recommendation request completes', async ({ page }) => {
+  test('linked status exposes tabs while background personal recommendations are still loading', async ({ page }) => {
     let personalRequests = 0;
     let releasePersonal = () => {};
     const personalReady = new Promise<void>(resolve => { releasePersonal = resolve; });
@@ -561,7 +561,7 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
       const tabs = page.locator('#jfh-tab-panel-discovery .jfh-discovery-tabs');
       await expect(tabs).toBeVisible();
       await expect(tabs.locator('.jfh-discovery-tab')).toHaveCount(3);
-      expect(personalRequests).toBe(0);
+      await expect.poll(() => personalRequests).toBe(1);
       const personal = tabs.locator('[data-tab="trakt"]');
       await personal.click();
       await expect.poll(() => personalRequests).toBe(1);
