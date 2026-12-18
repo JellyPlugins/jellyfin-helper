@@ -581,6 +581,7 @@
     // An unlinked user still gets the Trending tab but not the personal "Trakt for you" tab.
     var _traktLinked = false;
     var _traktProbeUserId = null;
+    var _traktProbeCheckedAt = 0;
     var _activeTab = 'own';
     var _traktPersonalCache = null;
     var _traktTrendingCache = null;
@@ -621,6 +622,7 @@
         _traktEnabled = false;
         _traktLinked = false;
         _traktProbeUserId = null;
+        _traktProbeCheckedAt = 0;
         _traktPersonalCache = null;
         _traktTrendingCache = null;
         _traktProbeResult = null;
@@ -634,7 +636,8 @@
         // Probe Trakt once per account so one user's result never gates another user's tabs.
         // With Trakt off the panel stays the single ensemble grid, without layout shift.
         var probeUserId = currentDiscoveryUserId();
-        if (_traktEnabled === null || _traktProbeUserId !== probeUserId) {
+        if (_traktEnabled === null || _traktProbeUserId !== probeUserId
+            || (_traktEnabled === true && !_traktLinked && Date.now() - _traktProbeCheckedAt >= TRAKT_EMPTY_CACHE_MS)) {
             // Read before resetting: a probe still in flight for THIS user must not
             // fire twice, but an account switch always needs a fresh probe even while
             // the previous user's request is away (its finally self-discards).
@@ -681,6 +684,7 @@
                     // Record link state so renderShell can hide the personal tab for an unlinked user while
                     // still offering Trending (which needs no link).
                     _traktLinked = resp?.Linked === true;
+                    _traktProbeCheckedAt = Date.now();
                     // Keep the probe payload: it is exactly what the personal tab
                     // would refetch, so the first visit renders without a second GET.
                     // Stamped with the fire-time generation so a payload that raced a
@@ -1136,6 +1140,8 @@
         _traktPersonalCache = null;
         _traktProbeResult = null;
         _traktLinked = false;
+        _traktProbeUserId = null;
+        _traktProbeCheckedAt = 0;
         stopDiscoveryImpressions(host);
         var msg = t('discoveryTraktNotLinkedOfficial', 'Trakt is not linked for your account. Connect your Trakt account in the official Trakt plugin; recommendations will appear here automatically.');
         host.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg"><p>' + esc(msg) + '</p></div></div>';
@@ -1434,14 +1440,14 @@
         })) return;
         stopDiscoveryImpressions(container);
         var ownedFocus = container.contains(document.activeElement);
-        var message = deferred
+        var messageText = deferred
             ? t('discoveryRefreshDeferred', 'Recommendation refresh is temporarily deferred. Please try again shortly.')
             : t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.');
-        container.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg' + (deferred ? ' jfh-discovery-refresh-deferred' : '') + '" role="status"><p>' + esc(message) + '</p></div></div>';
+        container.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg' + (deferred ? ' jfh-discovery-refresh-deferred' : '') + '" role="status"><p>' + esc(messageText) + '</p></div></div>';
         if (ownedFocus) {
-            var message = container.querySelector('.jfh-discovery-msg');
-            message.tabIndex = -1;
-            message.focus({ preventScroll: true });
+            const messageElement = container.querySelector('.jfh-discovery-msg');
+            messageElement.tabIndex = -1;
+            messageElement.focus({ preventScroll: true });
         }
     }
 
