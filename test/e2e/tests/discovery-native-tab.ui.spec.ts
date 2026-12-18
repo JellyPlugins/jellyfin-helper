@@ -567,9 +567,11 @@ test.describe('Discovery native tab - unlinked Trakt user', () => {
       await expect.poll(() => personalRequests).toBe(1);
       await expect(personal).toHaveAttribute('aria-selected', 'true');
       await expect(tabs.locator('[data-tab="trending"]')).toBeVisible();
-      await expect(page.locator('#jfh-tab-panel-discovery [data-tmdb="987654"]')).toHaveCount(0);
+      const resultCard = page.locator('#jfh-tab-panel-discovery .jfh-discovery-card[data-tmdb="987654"]');
+      await expect(resultCard).toHaveCount(0);
       releasePersonal();
-      await expect(page.locator('#jfh-tab-panel-discovery [data-tmdb="987654"]')).toBeVisible();
+      await expect(resultCard).toHaveCount(1);
+      await expect(resultCard).toBeVisible();
       expect(personalRequests).toBe(1);
     } finally {
       releasePersonal();

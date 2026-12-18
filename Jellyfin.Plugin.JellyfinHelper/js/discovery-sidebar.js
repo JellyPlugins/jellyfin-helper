@@ -701,15 +701,13 @@
                     if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
                     if (err?.status === 401 || err?.status === 403) {
                         resetTraktState();
-                    } else {
+                    } else if (sameUserLinkRecheck) {
                         // Retry unknown status on the next mount without borrowing another
                         // account's access or discarding this session's selected global tab.
-                        if (sameUserLinkRecheck) {
-                            _traktProbeCheckedAt = 0;
-                        } else {
-                            _traktEnabled = false;
-                            _traktProbeUserId = null;
-                        }
+                        _traktProbeCheckedAt = 0;
+                    } else {
+                        _traktEnabled = false;
+                        _traktProbeUserId = null;
                     }
                 })
                 .finally(function () {
