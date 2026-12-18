@@ -1141,7 +1141,6 @@
         _traktPersonalCache = null;
         _traktProbeResult = null;
         _traktLinked = false;
-        _traktProbeUserId = null;
         _traktProbeCheckedAt = 0;
         stopDiscoveryImpressions(host);
         var msg = t('discoveryTraktNotLinkedOfficial', 'Trakt is not linked for your account. Connect your Trakt account in the official Trakt plugin; recommendations will appear here automatically.');

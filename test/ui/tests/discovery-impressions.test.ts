@@ -354,6 +354,40 @@ describe('Discovery delivery-bound impressions', () => {
     expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="2"]')).not.toBeNull();
   });
 
+  test.each([false, true].flatMap(linked => [false, true].map(remount => [linked, remount] as const)))(
+    'a personal renewal reporting unlinked preserves Trending on same-user remount, linked=%s, remount=%s', async (linked, remount) => {
+      const gridHost = await mountTabs(true);
+      switchTab('trakt');
+      await flush();
+      const client = (globalThis as any).ApiClient;
+      const ajax = client.ajax;
+      client.ajax = (options: any) => options.url === '/JellyfinHelper/Discovery/My/Trakt'
+        ? Promise.resolve({ Linked: false, Result: null }) : ajax(options);
+      ui.renderTraktPersonal(gridHost, true);
+      await flush();
+      expect(gridHost.querySelector('[data-tmdb="2"]')).toBeNull();
+      expect(gridHost.textContent).toContain('not linked');
+      switchTab('trending');
+      await flush();
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      const pending = deferGets('/JellyfinHelper/Discovery/My/Trakt');
+      if (remount) {
+        host.remove();
+        host = document.createElement('div');
+        document.body.appendChild(host);
+      }
+      ui.renderDiscovery(host, false);
+      expect(pending).toHaveLength(1);
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+      pending[0].resolve({ Linked: linked, Result: linked ? { ...freshDelivery(), Recommendations: [] } : null });
+      await flush();
+      expect(host.querySelector('[data-tab="trending"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(host.querySelector('[data-tab="trakt"]') !== null).toBe(linked);
+      expect(host.querySelector('.jfh-discovery-tab-host [data-tmdb="3"]')).not.toBeNull();
+    },
+  );
+
   test('a negative same-user link probe expires so a later mount detects relinking', async () => {
     await mountTabs(true);
     const client = (globalThis as any).ApiClient;
