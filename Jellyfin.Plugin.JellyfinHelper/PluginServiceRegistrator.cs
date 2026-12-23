@@ -130,6 +130,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ISecretProtector>(CreateSecretProtector);
 
         serviceCollection.AddSingleton<Services.Trakt.External.IOfficialTraktPluginReader>(CreateOfficialTraktPluginReader);
+        serviceCollection.AddSingleton<Services.Simkl.External.IOfficialSimklPluginReader>(CreateOfficialSimklPluginReader);
 
         serviceCollection.AddSingleton<Services.Trakt.TraktCacheService>();
         serviceCollection.AddSingleton<Services.Trakt.ITraktPersonalSourceService>(sp =>
@@ -437,6 +438,28 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             configPath,
             serviceProvider.GetRequiredService<IPluginLogService>(),
             serviceProvider.GetRequiredService<ILogger<Services.Trakt.External.OfficialTraktPluginReader>>());
+    }
+
+    private static Services.Simkl.External.OfficialSimklPluginReader CreateOfficialSimklPluginReader(IServiceProvider serviceProvider)
+    {
+        var pluginManager = serviceProvider.GetService<MediaBrowser.Common.Plugins.IPluginManager>();
+        var appPaths = serviceProvider.GetService<MediaBrowser.Common.Configuration.IApplicationPaths>();
+        var configurationsPath = appPaths?.PluginConfigurationsPath;
+
+        // As for Trakt: a relative path would resolve against the process CWD, and only an active plugin counts.
+        var configPath = !string.IsNullOrEmpty(configurationsPath) && Path.IsPathFullyQualified(configurationsPath)
+            ? Path.Join(configurationsPath, Services.Simkl.External.OfficialSimklPluginReader.ConfigFileName)
+            : null;
+
+        bool IsPresent() =>
+            pluginManager?.GetPlugin(Services.Simkl.External.OfficialSimklPluginReader.PluginId) is { } plugin
+            && plugin.Manifest.Status == MediaBrowser.Model.Plugins.PluginStatus.Active;
+
+        return new Services.Simkl.External.OfficialSimklPluginReader(
+            IsPresent,
+            configPath,
+            serviceProvider.GetRequiredService<IPluginLogService>(),
+            serviceProvider.GetRequiredService<ILogger<Services.Simkl.External.OfficialSimklPluginReader>>());
     }
 
     /// <summary>

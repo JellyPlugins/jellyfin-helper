@@ -301,6 +301,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   ├── MetadataDiagnosticsControllerTests.cs           # Read-only bounded source/cache health and 41-coordinate imputation, without fitting or history writes
 │   ├── TrashControllerTests.cs
 │   ├── TraktOfficialPluginControllerTests.cs           # OfficialPluginStatus mirrors the reader's presence probe (true/false)
+│   ├── SimklOfficialPluginControllerTests.cs           # OfficialPluginStatus mirrors the reader's presence probe; admin-only route
 │   ├── UserActivityControllerTests.cs
 │   ├── UserDiscoveryControllerTests.cs
 │   ├── UserDiscoveryControllerAccessEnabledTests.cs  # Access gate ENABLED - request validation and permission surfaces
@@ -468,6 +469,9 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── LibraryInsightsServiceTraversalTests.cs  # Directory-walk over a real tree with a scripted IFileSystem for sizes/timestamps
 │   │   ├── LibraryInsightsResultTests.cs  # Null-coalescing setters; defaults safe to enumerate; reassignment-to-null clears to empty
 │   │   └── TimelineAggregatorTests.cs     # Unit tests for DetermineGranularity boundary conditions (daily/weekly/monthly/yearly thresholds), GenerateBucketStarts bucket spacing, IsDayBased detection and MergeDailySeries.
+│   ├── Simkl/                     # SIMKL discovery source tests
+│   │   └── External/                      # Official-SIMKL-plugin reader tests
+│   │       └── OfficialSimklPluginReaderTests.cs # Login states (usable/expired/outdated/missing/unknown), UTC expiry, hostile or changed config, token never printed
 │   ├── Trakt/                     # Trakt discovery source tests
 │   │   ├── TraktMapperTests.cs            # Typed mapping, rank offsets and response acquisition times preserved across reversed publication
 │   │   ├── TraktCacheServiceTests.cs      # Per-user personal + global trending get/set, TTL expiry, invalidation, per-user isolation
@@ -674,6 +678,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   ├── ApiKeyMaskResolver.cs            # Shared logic for the ApiKeyMask sentinel: IsMask(candidate) + ResolveArrKey(incoming, url, name, stored). Used by the save path (ConfigurationController) AND the stateless Test-Connection endpoints (ArrIntegrationController/SeerrController) so a masked key echoed back is resolved to the real stored key server-side and the mask is never forwarded upstream. Unresolvable mask → empty string (caller must not test).
 │   ├── DiscoveryController.cs           # Seerr Discovery API - admin (all users, services, requests)
 │   ├── TraktOfficialPluginController.cs # Admin-only GET /JellyfinHelper/Trakt/OfficialPluginStatus: reports whether the official Trakt plugin is present (shares the route prefix with TraktController; each admin Trakt concern has exactly one controller)
+│   ├── SimklOfficialPluginController.cs # Admin-only GET /JellyfinHelper/Simkl/OfficialPluginStatus: reports whether the official SIMKL plugin is present
 │   ├── UserDiscoveryController.cs       # Seerr Discovery API - user-facing (own results, requests)
 │   ├── DiscoverySupport.cs              # Shared helpers for both discovery controllers: GetCurrentUserId(ClaimsPrincipal) claim resolution and BuildExcludedItemKeys(store, userId, onError) union of dismissed+requested items. onError is a callback so each controller keeps its own static log template (CA2254).
 │   ├── DiscoveryRequestDto.cs           # Request submission DTO (TmdbId, MediaType, overrides)
@@ -681,6 +686,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   ├── DiscoveryImpressionsDto.cs       # Bounded visible-card identifiers; ownership and features are recovered from server-issued deliveries
 │   ├── TraktDiscoveryResponse.cs        # Trakt personal envelope (Linked flag + DiscoveryResult)
 │   ├── OfficialTraktPluginStatusResponse.cs # Admin-only GET /Trakt/OfficialPluginStatus payload: Present flag so the config page can relax the own-client-id requirement
+│   ├── OfficialSimklPluginStatusResponse.cs # Admin-only GET /Simkl/OfficialPluginStatus payload: Present flag
 │   ├── FolderBrowserController.cs       # Folder browser API (server-side directory listing)
 │   ├── RequestResult.cs                 # Generic success/failure response model
 │   ├── GrowthTimelineController.cs      # Library growth timeline API
@@ -977,6 +983,11 @@ Jellyfin.Plugin.JellyfinHelper/
 │       ├── LibraryInsightsService.cs   # Aggregates growth data into per-library insights
 │       ├── LibraryInsightsResult.cs    # Insights result DTO
 │       └── LibraryInsightEntry.cs      # Per-library insight entry
+│   ├── Simkl/                   # SIMKL discovery source (official Jellyfin SIMKL plugin, read-only)
+│   │   └── External/                # Coupling to the OFFICIAL Jellyfin SIMKL plugin, confined to one place
+│   │       ├── IOfficialSimklPluginReader.cs # Presence probe + read-only per-user login lookup contract
+│   │       ├── OfficialSimklPluginReader.cs  # Reads Jellyfin.Plugin.Simkl.xml with a hardened XmlReader; classifies the login; never refreshes or writes
+│   │       └── SimklLogin.cs                 # Login state + token snapshot; ToString omits the token
 │   ├── Trakt/                   # Trakt discovery source (official Jellyfin Trakt plugin, read-only)
 │   │   ├── TraktApi.cs              # Shared Trakt API base URL (env-overridable for e2e, defaults to api.trakt.tv)
 │   │   ├── ITraktDiscoveryService.cs # Personal (official-plugin token) + global trending (official client id) contract; both scored through the shared seam
@@ -1071,6 +1082,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `ResponseDtoTests.cs`
 - `SeerrControllerTests.cs` - Tests SeerrController TestConnection input validation and success/failure/timeout responses
 - `TraktOfficialPluginControllerTests.cs` - Tests TraktOfficialPluginController OfficialPluginStatus mirrors the reader's presence probe
+- `SimklOfficialPluginControllerTests.cs` - Tests SimklOfficialPluginController status and its admin-only route
 - `TranslationsControllerTests.cs` - Tests TranslationsController language lookup, config-default fallback, and lang-code validation
 - `TraktDiscoveryDtoTests.cs` - Tests Trakt discovery DTOs (linked/unlinked envelope, JSON round-trips)
 - `TrashControllerTests.cs`
@@ -1385,6 +1397,8 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `SeerrController.cs`
 - `SeerrTestRequest.cs` - Request DTO carrying URL and API key for testing a Seerr connection
 - `TraktOfficialPluginController.cs` - Admin-only GET OfficialPluginStatus under the same route prefix; reports official-plugin presence
+- `SimklOfficialPluginController.cs` - Admin-only GET OfficialPluginStatus for the official SIMKL plugin
+- `OfficialSimklPluginStatusResponse.cs`
 - `SeerrUrlResponse.cs`
 - `TranslationsController.cs`
 - `TrashAccessEntry.cs`
