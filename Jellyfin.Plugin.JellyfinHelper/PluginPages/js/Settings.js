@@ -63,18 +63,22 @@ function refreshDiscoveryAccessState() {
     return discEnabled;
 }
 
-// Set by the official Trakt plugin probe. The row shows only when present and Discovery is on.
+// Set by the official Trakt plugin probe. The sourcing row shows only when its plugin is present and Discovery is on.
 var _traktPluginPresent = false;
 
 // Visible only with the official plugin present and Discovery on. The stored value is kept while hidden.
-function refreshTraktRowState() {
-    var row = document.getElementById('traktSourcingRow');
-    var hint = document.getElementById('traktSourcingHint');
+function refreshSourcingRowState(service, pluginPresent) {
+    var row = document.getElementById(service + 'SourcingRow');
+    var hint = document.getElementById(service + 'SourcingHint');
     if (!row) return;
     var discChk = document.getElementById('cfgDiscoveryUserAccess');
-    var show = _traktPluginPresent && !!(discChk?.checked && !discChk?.disabled);
+    var show = pluginPresent && !!(discChk?.checked && !discChk?.disabled);
     row.style.display = show ? '' : 'none';
     if (hint) hint.style.display = show ? '' : 'none';
+}
+
+function refreshTraktRowState() {
+    refreshSourcingRowState('trakt', _traktPluginPresent);
 }
 
 // Show/hide the Recommendations tab button+content based on TaskMode
@@ -1294,22 +1298,27 @@ function attachSeerrHandlers() {
 }
 
 /**
- * Probe the official plugin status and refresh the Trakt row, which shows only
- * with the plugin present and Discovery access on.
+ * Probe an official plugin status and hand the result to its sourcing row. A failed probe counts as absent.
  */
-function loadTraktOfficialStatus() {
-    var row = document.getElementById('traktSourcingRow');
-    if (!row) return;
-    apiGet('JellyfinHelper/Trakt/OfficialPluginStatus', function (res) {
-        _traktPluginPresent = !!(res && (res.Present || res.present));
-        refreshTraktRowState();
+function probeOfficialPlugin(service, apiPath, onResult) {
+    if (!document.getElementById(service + 'SourcingRow')) return;
+    function apply(present) {
+        onResult(present);
         // Re-snapshot unless the user already edited: the load-time snapshot used the
         // pre-probe null, so tab leave would report phantom unsaved changes.
         if (!_settingsInteracted) takeSettingsSnapshot();
+    }
+    apiGet(apiPath, function (res) {
+        apply(!!(res && (res.Present || res.present)));
     }, function () {
-        _traktPluginPresent = false;
+        apply(false);
+    });
+}
+
+function loadTraktOfficialStatus() {
+    probeOfficialPlugin('trakt', 'JellyfinHelper/Trakt/OfficialPluginStatus', function (present) {
+        _traktPluginPresent = present;
         refreshTraktRowState();
-        if (!_settingsInteracted) takeSettingsSnapshot();
     });
 }
 

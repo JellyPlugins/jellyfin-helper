@@ -36,7 +36,7 @@
     var _discoveryGeneration = 0;
     // Source requests can supersede each other without invalidating another tab's cache.
     var _sourceRequests = {};
-    var _foregroundTraktRequests = {};
+    var _foregroundServiceRequests = {};
     var _discoveryViewGeneration = 0;
     var _discoverySourceVisit = 0;
     var _consumedDiscoveryItems = new Set();
@@ -89,15 +89,16 @@
         return isCurrentDiscoveryRequest(request) && _sourceRequests[request.source] === request;
     }
 
-    function fetchForegroundTrakt(source, view, url) {
-        var pending = _foregroundTraktRequests[source];
+    // Fetches a service tab's list; concurrent callers for the same tab share one request.
+    function fetchForegroundService(source, view) {
+        var pending = _foregroundServiceRequests[source];
         if (pending?.promise && isCurrentDiscoverySourceRequest(pending)) return pending;
         var request = beginDiscoverySourceRequest(source);
         request.view = view;
-        _foregroundTraktRequests[source] = request;
-        request.promise = request.client.ajax({ type: 'GET', url: request.client.getUrl(url), dataType: 'json' });
+        _foregroundServiceRequests[source] = request;
+        request.promise = request.client.ajax({ type: 'GET', url: request.client.getUrl(SERVICE_TABS[source].url), dataType: 'json' });
         function settled() {
-            if (_foregroundTraktRequests[source] === request) delete _foregroundTraktRequests[source];
+            if (_foregroundServiceRequests[source] === request) delete _foregroundServiceRequests[source];
         }
         request.promise.then(settled, settled);
         return request;
@@ -375,7 +376,7 @@
             '.jfh-discovery-tab-active { background: #00a4dc; color: #fff; box-shadow: 0 2px 8px rgba(0,164,220,0.35); }' +
             // Narrow panels: slightly smaller tab labels so all three fit without truncation.
             '@container (max-width: 479px) { .jfh-discovery-tab { font-size: 0.8em; padding: 0.5em 0.4em; } }' +
-            // Trakt pending slot: uncommented mini-spinner reserving roughly the tab bar's
+            // Service pending slot: uncommented mini-spinner reserving roughly the tab bar's
             // height while the silent probe runs. The tab bar replaces it on success, a
             // 403/timeout removes it without a trace.
             '.jfh-trakt-pending { display: flex; justify-content: center; align-items: center; min-height: 40px; margin: 0 0 1em 0; }' +
@@ -409,7 +410,7 @@
         if (_discoveryResultCache && _discoveryResultCache.userId === currentDiscoveryUserId()
             && isSameDiscoverySession(_discoveryResultCache.session) && discoveryDeliveryFresh(_discoveryResultCache.data)) {
             if (!_discoveryResultCache.data?.Recommendations?.length
-                && Date.now() - _discoveryResultCache.storedAt >= TRAKT_EMPTY_CACHE_MS) return null;
+                && Date.now() - _discoveryResultCache.storedAt >= SERVICE_EMPTY_CACHE_MS) return null;
             return _discoveryResultCache.data;
         }
         return null;
@@ -419,13 +420,13 @@
         var previous = _discoveryResultCache && isSameDiscoverySession(_discoveryResultCache.session) ? _discoveryResultCache.data : null;
         if (_discoveryResultCache?.data === data && isSameDiscoverySession(_discoveryResultCache.session)) return;
         _discoveryResultCache = { data: data, userId: currentDiscoveryUserId(), session: captureDiscoveryRequest(), storedAt: Date.now() };
-        if (_activeTab !== TAB_TRAKT && _activeTab !== TAB_TRENDING) return;
+        if (!SERVICE_TABS[_activeTab]) return;
         // Compare membership, not recommendation rank: reordered own cards change no exclusions.
         var before = ownDiscoveryItemKeys(previous);
         var after = ownDiscoveryItemKeys(data);
         if (before.size === after.size && Array.from(before).every(function (key) { return after.has(key); })) return;
         var host = _tabPanel?.querySelector('.jfh-discovery-tab-host');
-        var cached = _activeTab === TAB_TRAKT ? _traktPersonalCache : _traktTrendingCache;
+        var cached = getServiceCache(_activeTab);
         if (host?.isConnected && host._jfhDiscoverySource === _activeTab && cached?.userId === currentDiscoveryUserId()
             && isSameDiscoverySession(cached.session) && discoveryDeliveryFresh(cached.data)) {
             renderCards(host, cached.data);
@@ -446,15 +447,12 @@
         cancelDeferredDiscoveryRechecks();
         _deferredDiscoveryRechecks = {};
         // A request/dismiss mutates the shared candidate pool, so every tab's
-        // cache is stale - not just the own-tab one. Nulling the Trakt caches
+        // cache is stale - not just the own-tab one. Nulling the service caches
         // keeps a pre-mutation card from reappearing if the user switches tabs
-        // before the delayed refresh runs. (The caches are hoisted vars declared
-        // further down.) The generation bump below invalidates in-flight Trakt
-        // GETs via their startedGeneration guard.
+        // before the delayed refresh runs. The generation bump below invalidates
+        // in-flight service GETs via their startedGeneration guard.
         _discoveryResultCache = null;
-        _traktPersonalCache = null;
-        _traktTrendingCache = null;
-        _trendingPreloadInFlight = false;
+        for (var source of Object.keys(SERVICE_TABS)) setServiceCache(source, null);
         _ownFetchPromise = null;
         _backgroundRefreshInFlight = null;
         // Any GET already in flight predates this invalidation and must not
@@ -462,7 +460,7 @@
         _discoveryGeneration++;
         for (var request of Object.values(_sourceRequests)) request.projectionObserver?.disconnect();
         _sourceRequests = {};
-        _foregroundTraktRequests = {};
+        _foregroundServiceRequests = {};
     }
 
     // Normalized timestamp used to decide whether a background fetch returned
@@ -510,10 +508,10 @@
                     || discoveryVisibleKey(data) !== discoveryVisibleKey(previous);
                 // Render into the panel that is live now, not the one captured at
                 // call time, because Jellyfin may have rebuilt it while we were away.
-                // With Trakt tabs on, the shell owns _tabPanel: only refresh the
+                // With service tabs on, the shell owns _tabPanel: only refresh the
                 // own-tab host, and only while it is still the active tab.
                 var target = null;
-                if (_traktEnabled) {
+                if (anyServiceEnabled()) {
                     var liveHost = _tabPanel?.querySelector('.jfh-discovery-tab-host');
                     if (_activeTab === TAB_OWN && liveHost && document.contains(liveHost)) {
                         target = liveHost;
@@ -589,33 +587,15 @@
 
     // The active tab persists across remounts; each tab keeps its own cache
     // so switching tabs is instant and never shows another tab's data.
-    var _traktEnabled = null;
-    // Whether THIS user is linked to Trakt (distinct from _traktEnabled, which is the global feature switch).
-    // An unlinked user still gets the Trending tab but not the personal "Trakt for you" tab.
-    var _traktLinked = false;
-    var _traktProbeUserId = null;
-    var _traktProbeCheckedAt = 0;
     var _activeTab = 'own';
-    var _traktPersonalCache = null;
-    var _traktTrendingCache = null;
-    // Guards a second probe while one is in flight for the same user (re-mounts
-    // and late resolvers otherwise fan out duplicate Trakt probes).
-    var _traktProbeInFlight = false;
-    // Sequence per fired probe so a stale timeout/finally can never clobber a newer probe's state.
-    var _traktProbeSeq = 0;
     // Delayed pending-slot reveal: fast probes (e.g. instant local 403s) never flash
     // a spinner; only a genuinely slow probe shows one.
-    var TRAKT_PENDING_REVEAL_MS = 300;
+    var SERVICE_PENDING_REVEAL_MS = 300;
     // Silent probe budget: past this the tab stays single-grid and the next mount re-probes.
-    var TRAKT_PROBE_TIMEOUT_MS = 12000;
-    // A null/empty Trakt result is cached only this long, mirroring the server-side empty backoff: enough to
+    var SERVICE_PROBE_TIMEOUT_MS = 12000;
+    // A null/empty service result is cached only this long, mirroring the server-side empty backoff: enough to
     // absorb duplicate tab loads, short enough that a genuine first result is not hidden behind an empty entry.
-    var TRAKT_EMPTY_CACHE_MS = 15000;
-    // Background trending preload so the first tab click usually hits the cache.
-    // Keyed by user; cleared on mutation via invalidateDiscoveryResult.
-    var _trendingPreloadInFlight = false;
-    var _trendingPreloadUserId = null;
-    var _personalPreloadRequest = null;
+    var SERVICE_EMPTY_CACHE_MS = 15000;
     // Shared own-grid fetch: concurrent mounts attach to one request instead of
     // firing duplicate GETs (shell-first render + probe-finally re-render).
     var _ownFetchPromise = null;
@@ -627,36 +607,103 @@
     var TAB_TRAKT = 'trakt';
     var TAB_TRENDING = 'trending';
 
-    // Clears every Trakt client-side state so the next mount re-probes from scratch.
+    function createServiceState() {
+        return {
+            // The global feature switch as this session's last probe saw it; null until a probe has answered.
+            enabled: null,
+            // Whether THIS user is linked to the service. An unlinked user still gets the trending tab but not
+            // the personal one.
+            linked: false,
+            probeUserId: null,
+            probeCheckedAt: 0,
+            // Guards a second probe while one is in flight for the same user (re-mounts
+            // and late resolvers otherwise fan out duplicate probes).
+            probeInFlight: false,
+            // Sequence per fired probe so a stale timeout/finally can never clobber a newer probe's state.
+            probeSeq: 0,
+            personalCache: null,
+            trendingCache: null,
+            // Running background preloads by tab, so the first tab click usually hits the cache.
+            preloads: {}
+        };
+    }
+
+    // The external services Discovery can show. Each keeps its own state, so one never decides about the other.
+    var SERVICES = {
+        trakt: {
+            state: createServiceState(),
+            statusUrl: API_URL + '/Trakt?statusOnly=true',
+            disabledMessage: ['discoveryTraktDisabled', 'Trakt is not enabled. Ask your server administrator to enable it in Jellyfin Helper settings.']
+        }
+    };
+
+    // Every service tab in display order. Personal tabs need a linked account; messages are [key, fallback].
+    var SERVICE_TABS = {
+        [TAB_TRAKT]: {
+            service: SERVICES.trakt, personal: true, url: API_URL + '/Trakt',
+            label: ['discoveryTabTraktForYou', 'Trakt for you'],
+            emptyMessage: ['discoveryTraktNoResults', 'No Trakt recommendations are currently available. Try again later.']
+        },
+        [TAB_TRENDING]: {
+            service: SERVICES.trakt, personal: false, url: API_URL + '/Trakt/Trending',
+            label: ['discoveryTabTraktTrending', 'Trakt trending'],
+            emptyMessage: ['discoveryTraktNoResults', 'No Trakt recommendations are currently available. Try again later.']
+        }
+    };
+
+    function anyServiceEnabled() {
+        return Object.values(SERVICES).some(function (service) { return service.state.enabled === true; });
+    }
+
+    function isServiceTabAvailable(source) {
+        var tab = SERVICE_TABS[source];
+        return tab.service.state.enabled === true && (!tab.personal || tab.service.state.linked);
+    }
+
+    function serviceTabsOf(service) {
+        return Object.keys(SERVICE_TABS).filter(function (source) { return SERVICE_TABS[source].service === service; });
+    }
+
+    function getServiceCache(source) {
+        var tab = SERVICE_TABS[source];
+        return tab.personal ? tab.service.state.personalCache : tab.service.state.trendingCache;
+    }
+
+    function setServiceCache(source, entry) {
+        var tab = SERVICE_TABS[source];
+        if (tab.personal) tab.service.state.personalCache = entry;
+        else tab.service.state.trendingCache = entry;
+    }
+
+    // Clears all client-side state of one service so the next mount re-probes it from scratch.
     // Used when the feature is toggled off mid-session (403) or the account changes.
-    function resetTraktState() {
-        _traktEnabled = false;
-        _traktLinked = false;
-        _traktProbeUserId = null;
-        _traktProbeCheckedAt = 0;
-        _traktPersonalCache = null;
-        _traktTrendingCache = null;
-        _traktProbeInFlight = false;
-        _traktProbeSeq++;
-        _trendingPreloadInFlight = false;
-        _trendingPreloadUserId = null;
-        _personalPreloadRequest = null;
-        for (var source of [TAB_TRAKT, TAB_TRENDING]) {
+    function resetServiceState(service) {
+        var probeSeq = service.state.probeSeq + 1;
+        service.state = createServiceState();
+        service.state.enabled = false;
+        service.state.probeSeq = probeSeq;
+        for (var source of serviceTabsOf(service)) {
             _sourceRequests[source]?.projectionObserver?.disconnect();
             delete _sourceRequests[source];
-            delete _foregroundTraktRequests[source];
-            var state = _deferredDiscoveryRechecks[source];
-            if (state) cancelDeferredDiscoveryRecheck(state);
+            delete _foregroundServiceRequests[source];
+            var recheck = _deferredDiscoveryRechecks[source];
+            if (recheck) cancelDeferredDiscoveryRecheck(recheck);
             delete _deferredDiscoveryRechecks[source];
         }
     }
 
-    function denyTraktAccess(container) {
-        resetTraktState();
+    function denyServiceAccess(service, container) {
+        resetServiceState(service);
+        // The reset supersedes the status check that was refused, so that one no longer removes its mark.
+        hideServicePending(_tabPanel?.isConnected ? _tabPanel : container);
         var panel = null;
         if (_tabPanel?.isConnected) panel = _tabPanel;
         else if (container?.querySelector('.jfh-discovery-tabs')) panel = container;
         if (!panel?.isConnected || !isOnHomePage()) return;
+        if (anyServiceEnabled()) {
+            refreshShellForService(service, panel, false);
+            return;
+        }
         var host = panel.querySelector('.jfh-discovery-tab-host');
         var retainOwn = host?._jfhDiscoverySource === TAB_OWN;
         cancelDeferredDiscoveryRechecks();
@@ -670,163 +717,202 @@
 
     function renderDiscovery(container, forceRefresh) {
         container.classList.add('jfh-ui-surface');
-        if (!probeTraktStatus(container, forceRefresh)) renderShell(container, forceRefresh);
+        probeServices(container, forceRefresh);
     }
 
-    function probeTraktStatus(container, forceRefresh) {
-        // Probe Trakt once per account so one user's result never gates another user's tabs.
-        // With Trakt off the panel stays the single ensemble grid, without layout shift.
-        var probeUserId = currentDiscoveryUserId();
-        if (_traktEnabled === null || _traktProbeUserId !== probeUserId
-            || (_traktEnabled === true && !_traktLinked && Date.now() - _traktProbeCheckedAt >= TRAKT_EMPTY_CACHE_MS)) {
-            // Read before resetting: a probe still in flight for THIS user must not
-            // fire twice, but an account switch always needs a fresh probe even while
-            // the previous user's request is away (its finally self-discards).
-            var sameUserProbeRunning = _traktProbeInFlight && _traktProbeUserId === probeUserId;
-            // A personal-link recheck does not revoke this account's known global Trending access.
-            var sameUserLinkRecheck = _traktEnabled === true && _traktProbeUserId === probeUserId;
-            _traktProbeUserId = probeUserId;
-            if (!sameUserLinkRecheck) _traktEnabled = null;
-            // Clear the per-user link flag on an account switch too: leaving a prior user's _traktLinked=true
-            // would let the next (possibly unlinked) account briefly see the personal tab until its probe returns.
-            if (!sameUserLinkRecheck) _traktLinked = false;
-            // Cold/account probes render the own grid immediately; a link recheck keeps the selected global tab.
-            if (container) {
-                renderShell(container, forceRefresh);
-                scheduleTraktPending(container, probeUserId);
-            }
-            if (sameUserProbeRunning) {
-                return true;
-            }
-            _traktProbeInFlight = true;
-            var probeSeq = ++_traktProbeSeq;
-            var probeRequest = captureDiscoveryRequest();
-            var probeSettled = false;
-            var probeTimer = setTimeout(function () {
-                // Unknown status must not revoke this session's known global access.
-                if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
-                probeSettled = true;
-                _traktProbeInFlight = false;
-                if (sameUserLinkRecheck) {
-                    _traktProbeCheckedAt = 0;
-                } else {
-                    _traktEnabled = false;
-                    _traktProbeUserId = null;
-                }
-                if (container) hideTraktPending(container);
-                if (sameUserLinkRecheck && probeUserId === currentDiscoveryUserId() && container?.isConnected) renderShell(container, false);
-            }, TRAKT_PROBE_TIMEOUT_MS);
-            ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('/JellyfinHelper/Discovery/My/Trakt?statusOnly=true'), dataType: 'json' })
-                .then(function (resp) {
-                    // Superseded probes never own shared state; only the newest
-                    // status response can decide this session's tab availability.
-                    if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
-                    _traktEnabled = true;
-                    // Record link state so renderShell can hide the personal tab for an unlinked user while
-                    // still offering Trending (which needs no link).
-                    _traktLinked = resp?.Linked === true;
-                    _traktProbeCheckedAt = Date.now();
-                    if (!_traktLinked) {
-                        _traktPersonalCache = null;
-                        delete _sourceRequests[TAB_TRAKT];
-                        delete _foregroundTraktRequests[TAB_TRAKT];
-                    }
-                })
-                .catch(function (err) {
-                    if (probeSettled || probeSeq !== _traktProbeSeq || !isSameDiscoverySession(probeRequest)) { return; }
-                    if (err?.status === 401 || err?.status === 403) {
-                        denyTraktAccess(container);
-                    } else if (sameUserLinkRecheck) {
-                        // Retry unknown status on the next mount without borrowing another
-                        // account's access or discarding this session's selected global tab.
-                        _traktProbeCheckedAt = 0;
-                    } else {
-                        _traktEnabled = false;
-                        _traktProbeUserId = null;
-                    }
-                })
-                .finally(function () {
-                    probeSettled = true;
-                    clearTimeout(probeTimer);
-                    // Only the newest probe owns the in-flight flag; a stale finally must
-                    // not clear it while the replacement request is away.
-                    if (probeSeq === _traktProbeSeq) {
-                        _traktProbeInFlight = false;
-                    } else {
-                        // Superseded: the replacement probe owns state and UI from here.
-                        return;
-                    }
-                    // Only the current account's mounted panel can upgrade its shell.
-                    if (!isSameDiscoverySession(probeRequest)) return;
-                    container = container?.isConnected ? container : _tabPanel;
-                    if (!container?.isConnected) {
-                        if (_traktEnabled) maybePreloadTrakt();
-                        return;
-                    }
-                    // Cold probes only upgrade the shell; an explicit denial also retires old tabs.
-                    // Either way the pending slot is done: the tab bar replaces it, or the
-                    // off path removes it without a trace.
-                    hideTraktPending(container);
-                    if (_traktEnabled || sameUserLinkRecheck) {
-                        renderShell(container, forceRefresh);
-                    }
-                });
-            return true;
+    // Probes each service once per account so one user's result never gates another user's tabs.
+    // With every service off the panel stays the single ensemble grid, without layout shift.
+    function probeServices(container, forceRefresh) {
+        var probes = Object.values(SERVICES).map(prepareServiceProbe).filter(Boolean);
+        // Cold/account probes render the own grid immediately; a link recheck keeps the selected global tab.
+        if (container) {
+            renderShell(container, forceRefresh);
+            if (probes.length) scheduleServicePending(container, currentDiscoveryUserId());
         }
+        for (var probe of probes) {
+            if (!probe.alreadyRunning) sendServiceProbe(probe, container, forceRefresh);
+        }
+    }
 
-        return false;
+    // Returns the probe a service needs now, with its state already prepared for it, or null when its status is known.
+    function prepareServiceProbe(service) {
+        var state = service.state;
+        var userId = currentDiscoveryUserId();
+        var sameUser = state.probeUserId === userId;
+        if (state.enabled !== null && sameUser
+            && (!state.enabled || state.linked || Date.now() - state.probeCheckedAt < SERVICE_EMPTY_CACHE_MS)) return null;
+        // Read before resetting: a probe still in flight for THIS user must not
+        // fire twice, but an account switch always needs a fresh probe even while
+        // the previous user's request is away (its finally self-discards).
+        var alreadyRunning = state.probeInFlight && sameUser;
+        // A personal-link recheck does not revoke this account's known global Trending access.
+        var linkRecheck = state.enabled === true && sameUser;
+        state.probeUserId = userId;
+        // Clear the per-user link flag on an account switch too: leaving a prior user's linked=true
+        // would let the next (possibly unlinked) account briefly see the personal tab until its probe returns.
+        if (!linkRecheck) {
+            state.enabled = null;
+            state.linked = false;
+        }
+        return { service: service, userId: userId, linkRecheck: linkRecheck, alreadyRunning: alreadyRunning };
+    }
+
+    function sendServiceProbe(probe, container, forceRefresh) {
+        var service = probe.service;
+        var linkRecheck = probe.linkRecheck;
+        service.state.probeInFlight = true;
+        var probeSeq = ++service.state.probeSeq;
+        var probeRequest = captureDiscoveryRequest();
+        var probeSettled = false;
+        function isStale() {
+            return probeSettled || probeSeq !== service.state.probeSeq || !isSameDiscoverySession(probeRequest);
+        }
+        function statusUnknown() {
+            if (linkRecheck) {
+                // Retry unknown status on the next mount without borrowing another
+                // account's access or discarding this session's selected global tab.
+                service.state.probeCheckedAt = 0;
+            } else {
+                service.state.enabled = false;
+                service.state.probeUserId = null;
+            }
+        }
+        var probeTimer = setTimeout(function () {
+            // Unknown status must not revoke this session's known global access.
+            if (isStale()) { return; }
+            probeSettled = true;
+            service.state.probeInFlight = false;
+            statusUnknown();
+            container = container?.isConnected ? container : _tabPanel;
+            if (!container?.isConnected) return;
+            hideServicePending(container);
+            if (linkRecheck) refreshShellForService(service, container, false);
+        }, SERVICE_PROBE_TIMEOUT_MS);
+        ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl(service.statusUrl), dataType: 'json' })
+            .then(function (resp) {
+                // Superseded probes never own shared state; only the newest
+                // status response can decide this session's tab availability.
+                if (isStale()) { return; }
+                service.state.enabled = true;
+                // Record link state so renderShell can hide the personal tab for an unlinked user while
+                // still offering Trending (which needs no link).
+                service.state.linked = resp?.Linked === true;
+                service.state.probeCheckedAt = Date.now();
+                if (!service.state.linked) dropPersonalResult(service);
+            })
+            .catch(function (err) {
+                if (isStale()) { return; }
+                if (err?.status === 401 || err?.status === 403) denyServiceAccess(service, container);
+                else statusUnknown();
+            })
+            .finally(function () {
+                probeSettled = true;
+                clearTimeout(probeTimer);
+                // Only the newest probe owns the in-flight flag and the UI; a stale finally must
+                // not clear it while the replacement request is away.
+                if (probeSeq !== service.state.probeSeq) return;
+                service.state.probeInFlight = false;
+                // Only the current account's mounted panel can upgrade its shell.
+                if (!isSameDiscoverySession(probeRequest)) return;
+                container = container?.isConnected ? container : _tabPanel;
+                if (!container?.isConnected) {
+                    preloadServiceTabs(service);
+                    return;
+                }
+                // Cold probes only upgrade the shell; an explicit denial also retires old tabs.
+                // Once no other service can add tabs, the pending slot is done: the tab bar
+                // replaces it, or the off path removes it without a trace.
+                hideServicePending(container);
+                if (service.state.enabled || linkRecheck) {
+                    refreshShellForService(service, container, forceRefresh);
+                }
+            });
+    }
+
+    // Forgets the personal list and any request for it that is still away.
+    function dropPersonalResult(service) {
+        var source = serviceTabsOf(service).find(function (tab) { return SERVICE_TABS[tab].personal; });
+        service.state.personalCache = null;
+        delete _sourceRequests[source];
+        delete _foregroundServiceRequests[source];
     }
 
     // Schedules the uncommented pending slot reserving the tab bar's place while the
     // silent probe runs. Delayed so fast probes never flash it; guarded so it only ever
     // appears while a probe is genuinely outstanding and no tab bar exists yet.
-    function scheduleTraktPending(container, probeUserId) {
+    function scheduleServicePending(container, probeUserId) {
         setTimeout(function () {
             if (probeUserId !== currentDiscoveryUserId()) { return; }
             if (!document.contains(container)) { return; }
-            if (!_traktProbeInFlight || _traktEnabled) { return; }
+            if (!anyServiceProbeInFlight() || anyServiceEnabled()) { return; }
             if (container.querySelector('.jfh-trakt-pending') || container.querySelector('.jfh-discovery-tabs')) { return; }
             var row = document.createElement('div');
             row.className = 'jfh-trakt-pending';
             row.setAttribute('role', 'status');
             row.innerHTML = '<span class="jfh-trakt-pending-dot" aria-hidden="true"></span>';
             container.insertBefore(row, container.firstChild);
-        }, TRAKT_PENDING_REVEAL_MS);
+        }, SERVICE_PENDING_REVEAL_MS);
     }
 
-    function hideTraktPending(container) {
-        if (!document.contains(container)) { return; }
+    function anyServiceProbeInFlight() {
+        return Object.values(SERVICES).some(function (service) { return service.state.probeInFlight; });
+    }
+
+    function hideServicePending(container) {
+        // While another service may still add the tab bar, its place stays reserved.
+        if (!document.contains(container) || (anyServiceProbeInFlight() && !anyServiceEnabled())) { return; }
         var row = container.querySelector('.jfh-trakt-pending');
         if (row) { row.remove(); }
     }
 
-    // Builds the tab bar (when Trakt is on) plus a content host, then renders the active tab into the host.
-    // With Trakt off there is no tab bar and the host fills with the own-grid directly.
+    // Builds the tab bar (when a service is on) plus a content host, then renders the active tab into the host.
+    // With every service off there is no tab bar and the host fills with the own-grid directly.
     function renderShell(container, forceRefresh) {
         container.classList.add('jfh-ui-surface');
         var host = container.querySelector('.jfh-discovery-tab-host');
-        if (!_traktEnabled) {
-            renderUnavailableTraktShell(container, host, forceRefresh);
+        if (!anyServiceEnabled()) {
+            renderShellWithoutTabs(container, host, forceRefresh);
             return;
         }
 
+        host = renderTabBar(container);
+        // Preloads share the foreground flights, so switching tabs cannot duplicate provider work.
+        for (var service of Object.values(SERVICES)) preloadServiceTabs(service);
+        if (SERVICE_TABS[_activeTab]) {
+            renderServiceTab(_activeTab, host, forceRefresh);
+        } else {
+            renderRetainedOwnHost(host, forceRefresh);
+        }
+    }
+
+    // Shows what one service's answer changed. While another service keeps the tab bar and the open tab is
+    // not this service's, only the bar changes.
+    function refreshShellForService(service, container, forceRefresh) {
+        var others = Object.values(SERVICES).some(function (other) { return other !== service && other.state.enabled === true; });
+        if (!others || SERVICE_TABS[_activeTab]?.service === service || !container.querySelector('.jfh-discovery-tabs')) {
+            renderShell(container, forceRefresh);
+            return;
+        }
+        renderTabBar(container);
+        preloadServiceTabs(service);
+    }
+
+    // Brings the tab bar in line with the available tabs and returns the host of the active one.
+    function renderTabBar(container) {
+        var host = container.querySelector('.jfh-discovery-tab-host');
         // An unlinked user cannot have a personal tab; if it was the active tab (e.g. after an account switch),
         // fall back to the own grid so the host never shows a tab whose button is absent.
-        if (!_traktLinked && _activeTab === TAB_TRAKT) {
+        if (SERVICE_TABS[_activeTab] && !isServiceTabAvailable(_activeTab)) {
             selectDiscoverySource(TAB_OWN);
         }
 
-        var personalButton = _traktLinked
-            ? tabButton(TAB_TRAKT, t('discoveryTabTraktForYou', 'Trakt for you'))
-            : '';
+        var available = Object.keys(SERVICE_TABS).filter(isServiceTabAvailable);
         var tabs =
             '<div class="jfh-discovery-container"><div class="jfh-discovery-tabs" role="tablist">' +
             tabButton(TAB_OWN, t('discoveryTabForYou', 'For you')) +
-            personalButton +
-            tabButton(TAB_TRENDING, t('discoveryTabTraktTrending', 'Trakt trending')) +
+            available.map(function (source) { return tabButton(source, t(...SERVICE_TABS[source].label)); }).join('') +
             '</div><div class="jfh-discovery-tab-host"></div></div>';
-        var shape = _traktLinked ? 'linked' : 'unlinked';
-        var list = ensureDiscoveryTabLayout(container, host, tabs, shape);
+        var list = ensureDiscoveryTabLayout(container, host, tabs, available.join(' '));
 
         bindDiscoveryTabHandlers(container);
 
@@ -836,18 +922,10 @@
         window.JellyfinHelperUi.syncTabs(list, '.jfh-discovery-tab', list.querySelector('.jfh-discovery-tab-active'), function () { return host; });
         host.hidden = false;
         host.setAttribute('aria-labelledby', 'jfh-discovery-subtab-' + _activeTab);
-        // Preloads share the foreground flights, so switching tabs cannot duplicate provider work.
-        maybePreloadTrakt();
-        if (_activeTab === TAB_TRAKT) {
-            renderTraktPersonal(host, forceRefresh);
-        } else if (_activeTab === TAB_TRENDING) {
-            renderTraktTrending(host, forceRefresh);
-        } else {
-            renderRetainedOwnHost(host, forceRefresh);
-        }
+        return host;
     }
 
-    function renderUnavailableTraktShell(container, host, forceRefresh) {
+    function renderShellWithoutTabs(container, host, forceRefresh) {
         selectDiscoverySource(TAB_OWN);
         if (host) {
             container.querySelector('.jfh-discovery-tabs')?.remove();
@@ -909,56 +987,37 @@
         }
     }
 
-    function maybePreloadTrending() {
-        var userId = currentDiscoveryUserId();
-        if (!userId) { return; }
-        if (_traktEnabled !== true) { return; }
-        if (traktCacheFresh(_traktTrendingCache)) { return; }
-        var pending = _sourceRequests[TAB_TRENDING];
-        if (_trendingPreloadInFlight && _trendingPreloadUserId === userId
-            && pending && isCurrentDiscoverySourceRequest(pending)) { return; }
-        _trendingPreloadInFlight = true;
-        _trendingPreloadUserId = userId;
-        var startedGeneration = _discoveryGeneration;
-        var request = fetchForegroundTrakt(TAB_TRENDING, captureDiscoveryVisit(), '/JellyfinHelper/Discovery/My/Trakt/Trending');
-        request.promise
-            .then(function (data) {
-                if (!isCurrentDiscoverySourceRequest(request)) {
-                    return;
-                }
-                cacheTraktResult(TAB_TRENDING, data, userId, request);
-            })
-            .catch(function (err) {
-                if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) denyTraktAccess();
-                // Transient failures stay silent; a later interaction can retry without a polling loop.
-            })
-            .finally(function () {
-                if (userId === _trendingPreloadUserId && _discoveryGeneration === startedGeneration) {
-                    _trendingPreloadInFlight = false;
-                }
-            });
+    function preloadServiceTabs(service) {
+        // Trending first: it needs no linked account.
+        for (var source of serviceTabsOf(service).reverse()) preloadServiceTab(source);
     }
 
-    function maybePreloadTrakt() {
-        maybePreloadTrending();
-        if (_traktEnabled !== true || !_traktLinked || !currentDiscoveryUserId() || traktCacheFresh(_traktPersonalCache)) return;
-        if (_personalPreloadRequest && isCurrentDiscoverySourceRequest(_personalPreloadRequest)) return;
-        var request = fetchForegroundTrakt(TAB_TRAKT, captureDiscoveryVisit(), '/JellyfinHelper/Discovery/My/Trakt');
-        _personalPreloadRequest = request;
+    function preloadServiceTab(source) {
+        var tab = SERVICE_TABS[source];
+        var preloads = tab.service.state.preloads;
+        if (!isServiceTabAvailable(source) || !currentDiscoveryUserId() || serviceCacheFresh(getServiceCache(source))) return;
+        if (preloads[source] && isCurrentDiscoverySourceRequest(preloads[source])) return;
+        var request = fetchForegroundService(source, captureDiscoveryVisit());
+        preloads[source] = request;
         request.promise.then(function (resp) {
             if (!isCurrentDiscoverySourceRequest(request)) return;
-            if (resp?.Linked !== true) {
-                _traktPersonalCache = null;
-                _traktLinked = false;
-                _traktProbeCheckedAt = 0;
+            if (tab.personal && resp?.Linked !== true) {
+                markServiceUnlinked(tab.service);
                 return;
             }
-            cacheTraktResult(TAB_TRAKT, normalizePersonalTraktResult(resp), request.userId, request);
+            cacheServiceResult(source, tab.personal ? normalizePersonalResult(resp) : resp, request.userId, request);
         }).catch(function (err) {
-            if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) denyTraktAccess();
+            if (isCurrentDiscoverySourceRequest(request) && (err?.status === 401 || err?.status === 403)) denyServiceAccess(tab.service);
+            // Transient failures stay silent; a later interaction can retry without a polling loop.
         }).finally(function () {
-            if (_personalPreloadRequest === request) _personalPreloadRequest = null;
+            if (preloads[source] === request) delete preloads[source];
         });
+    }
+
+    function markServiceUnlinked(service) {
+        service.state.personalCache = null;
+        service.state.linked = false;
+        service.state.probeCheckedAt = 0;
     }
 
     function tabButton(tab, label) {
@@ -1011,7 +1070,7 @@
                 renderCards(container, data, sharedRequest);
                 // An own render replaces the container content and may have wiped a
                 // shown pending slot; re-schedule it (no-op unless a probe is still out).
-                scheduleTraktPending(container, startedUserId);
+                scheduleServicePending(container, startedUserId);
             }).catch(function (err) {
                 // Same staleness contract as the success path: a mutation or account
                 // switch during the fetch makes this failure another render's problem.
@@ -1051,7 +1110,7 @@
                 if (!isCurrentDiscoveryView(container, view)) return;
                 renderCards(container, data, request);
                 // Same pending-slot re-schedule as the shared-fetch path above.
-                scheduleTraktPending(container, startedUserId);
+                scheduleServicePending(container, startedUserId);
             })
             .catch(function (err) {
                 // Same staleness contract as above: drop the failure when a mutation
@@ -1080,7 +1139,7 @@
             // A tab shell built meanwhile owns the UI; do not overwrite it.
             if (!container.querySelector('.jfh-discovery-tabs')) {
                 renderCards(container, fallback);
-                scheduleTraktPending(container, currentDiscoveryUserId());
+                scheduleServicePending(container, currentDiscoveryUserId());
             }
             return;
         }
@@ -1103,10 +1162,10 @@
         }
         // Error renders replace the container content too; re-schedule the pending
         // slot (no-op unless a probe is still genuinely outstanding).
-        scheduleTraktPending(container, currentDiscoveryUserId());
+        scheduleServicePending(container, currentDiscoveryUserId());
     }
 
-    // Unlike the ensemble "own" tab, the Trakt tabs serve purely from the instant cache and do not
+    // Unlike the ensemble "own" tab, the service tabs serve purely from the instant cache and do not
     // self-refresh in the background: the scheduled task warms both server-side pools, so a tab load
     // reflects the latest warmed data without a client-side refetch loop. A card mutation still bumps
     // _discoveryGeneration and nulls these caches, so the next render re-fetches fresh data.
@@ -1114,18 +1173,18 @@
     // A null or empty Result is cached only briefly (mirroring the server-side empty backoff) so duplicate
     // tab loads coalesce, but a genuine first result that the server produced moments later is not hidden
     // behind a long-lived empty entry. A non-empty result stays cached for the session as before.
-    // A Trakt result is the DiscoveryResult object renderCards consumes; empty means no Recommendations to show.
-    function isEmptyTraktResult(data) {
+    // A service result is the DiscoveryResult object renderCards consumes; empty means no Recommendations to show.
+    function isEmptyServiceResult(data) {
         return !data?.Recommendations?.length;
     }
 
-    function traktCacheFresh(entry) {
+    function serviceCacheFresh(entry) {
         if (!entry || entry.needsRefill || entry.userId !== currentDiscoveryUserId() || !isSameDiscoverySession(entry.session)) {
             return false;
         }
         if (!discoveryDeliveryFresh(entry.data)) return false;
-        if (isEmptyTraktResult(entry.data)) {
-            return (Date.now() - entry.storedAt) < TRAKT_EMPTY_CACHE_MS;
+        if (isEmptyServiceResult(entry.data)) {
+            return (Date.now() - entry.storedAt) < SERVICE_EMPTY_CACHE_MS;
         }
         return true;
     }
@@ -1135,34 +1194,35 @@
             && (!data?.DeliveryExpiresAtUtc || Date.parse(data.DeliveryExpiresAtUtc) > Date.now());
     }
 
-    function makeTraktCacheEntry(data, userId) {
+    function makeServiceCacheEntry(data, userId) {
         return { data: data, userId: userId, storedAt: Date.now(), session: captureDiscoveryRequest() };
     }
 
-    function normalizePersonalTraktResult(response) {
+    function normalizePersonalResult(response) {
         return response.Result == null ? { Recommendations: [] } : response.Result;
     }
 
-    function cacheTraktResult(source, data, userId, request) {
-        var previous = source === TAB_TRAKT ? _traktPersonalCache : _traktTrendingCache;
+    function cacheServiceResult(source, data, userId, request) {
+        var previous = getServiceCache(source);
         if (request && previous?.request === request && isSameDiscoverySession(previous.session)) return previous.data;
-        var entry = makeTraktCacheEntry(data, userId);
+        var entry = makeServiceCacheEntry(data, userId);
         entry.request = request;
-        if (source === TAB_TRAKT) _traktPersonalCache = entry;
-        else _traktTrendingCache = entry;
+        setServiceCache(source, entry);
         return data;
     }
 
-    function renderTraktPersonal(host, forceRefresh) {
-        if (!forceRefresh && traktCacheFresh(_traktPersonalCache)) {
-            renderCards(host, _traktPersonalCache.data);
+    function renderServiceTab(source, host, forceRefresh) {
+        var tab = SERVICE_TABS[source];
+        var cached = getServiceCache(source);
+        if (!forceRefresh && serviceCacheFresh(cached)) {
+            renderCards(host, cached.data);
             return;
         }
         stopDiscoveryImpressions(host);
         host.innerHTML = spinnerHtml();
         var startedUserId = currentDiscoveryUserId();
         var view = captureDiscoveryView(host);
-        var request = fetchForegroundTrakt(TAB_TRAKT, view, '/JellyfinHelper/Discovery/My/Trakt');
+        var request = fetchForegroundService(source, view);
         request.promise
             .then(function (resp) {
                 // Drop results that raced an account switch or a mutation:
@@ -1170,65 +1230,33 @@
                 if (!isCurrentDiscoverySourceRequest(request)) {
                     return;
                 }
-                if (resp?.Linked !== true) {
-                    if (isCurrentDiscoveryView(host, view)) renderTraktNotLinked(host);
+                if (tab.personal && resp?.Linked !== true) {
+                    if (isCurrentDiscoveryView(host, view)) renderServiceNotLinked(tab.service, host);
                     return;
                 }
-                var data = cacheTraktResult(TAB_TRAKT, normalizePersonalTraktResult(resp), startedUserId, request);
+                var data = cacheServiceResult(source, tab.personal ? normalizePersonalResult(resp) : resp, startedUserId, request);
                 if (isCurrentDiscoveryView(host, view)) renderCards(host, data, request);
             })
             .catch(function (err) {
                 // Same stale-response guard as the success path: a 403 from the
-                // previous account must not reset the new user's Trakt state.
+                // previous account must not reset the new user's service state.
                 if (!isCurrentDiscoverySourceRequest(request)) return;
-                if (err?.status === 401 || err?.status === 403) { denyTraktAccess(host); return; }
+                if (err?.status === 401 || err?.status === 403) { denyServiceAccess(tab.service, host); return; }
                 if (!isCurrentDiscoveryView(host, view)) {
                     return;
                 }
-                renderTraktError(host, err);
+                renderServiceError(tab.service, host, err);
             });
     }
 
-    // Global trending tab: no linking required, just fetch and render the per-user-scored pool.
-    function renderTraktTrending(host, forceRefresh) {
-        if (!forceRefresh && traktCacheFresh(_traktTrendingCache)) {
-            renderCards(host, _traktTrendingCache.data);
-            return;
-        }
-
-        stopDiscoveryImpressions(host);
-        host.innerHTML = spinnerHtml();
-        var startedUserId = currentDiscoveryUserId();
-        var view = captureDiscoveryView(host);
-        var request = fetchForegroundTrakt(TAB_TRENDING, view, '/JellyfinHelper/Discovery/My/Trakt/Trending');
-        request.promise
-            .then(function (data) {
-                // Same account-switch/mutation guard as the other tabs.
-                if (!isCurrentDiscoverySourceRequest(request)) {
-                    return;
-                }
-                data = cacheTraktResult(TAB_TRENDING, data, startedUserId, request);
-                if (isCurrentDiscoveryView(host, view)) renderCards(host, data, request);
-            })
-            .catch(function (err) {
-                // Same stale-response guard as the success path (see personal tab).
-                if (!isCurrentDiscoverySourceRequest(request)) return;
-                if (err?.status === 401 || err?.status === 403) { denyTraktAccess(host); return; }
-                if (!isCurrentDiscoveryView(host, view)) {
-                    return;
-                }
-                renderTraktError(host, err);
-            });
-    }
-
-    function renderTraktError(host, err) {
+    function renderServiceError(service, host, err) {
         stopDiscoveryImpressions(host);
         if (err?.status === 401 || err?.status === 403) {
             // Feature toggled off mid-session: hide the tabs on the next mount.
-            resetTraktState();
+            resetServiceState(service);
         }
         var msg = (err?.status === 403)
-            ? t('discoveryTraktDisabled', 'Trakt is not enabled. Ask your server administrator to enable it in Jellyfin Helper settings.')
+            ? t(...service.disabledMessage)
             : t('discoveryLoadError', 'Could not load discovery suggestions.');
         host.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg jfh-discovery-error"><p>' + esc(msg) + '</p></div></div>';
     }
@@ -1239,14 +1267,22 @@
 
     // Trakt is sourced only through the official Trakt plugin, so there is no in-app connect flow; a not-linked
     // user is told to link in that plugin, after which recommendations appear here automatically.
-    function renderTraktNotLinked(host) {
-        _traktPersonalCache = null;
-        _traktLinked = false;
-        _traktProbeCheckedAt = 0;
+    function renderServiceNotLinked(service, host) {
+        markServiceUnlinked(service);
         stopDiscoveryImpressions(host);
         var msg = t('discoveryTraktNotLinkedOfficial', 'Trakt is not linked for your account. Connect your Trakt account in the official Trakt plugin; recommendations will appear here automatically.');
         host.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg"><p>' + esc(msg) + '</p></div></div>';
     }
+
+    // Trakt under its established names: thin wrappers around the per-service functions above.
+    function resetTraktState() { resetServiceState(SERVICES.trakt); }
+    function isEmptyTraktResult(data) { return isEmptyServiceResult(data); }
+    function traktCacheFresh(entry) { return serviceCacheFresh(entry); }
+    function makeTraktCacheEntry(data, userId) { return makeServiceCacheEntry(data, userId); }
+    function renderTraktPersonal(host, forceRefresh) { renderServiceTab(TAB_TRAKT, host, forceRefresh); }
+    function renderTraktTrending(host, forceRefresh) { renderServiceTab(TAB_TRENDING, host, forceRefresh); }
+    function renderTraktError(host, err) { renderServiceError(SERVICES.trakt, host, err); }
+    function renderTraktNotLinked(host) { renderServiceNotLinked(SERVICES.trakt, host); }
 
     // Cards and their interaction/animation state belong to one source. Same-source refreshes
     // reconcile in place; source changes must not transplant a pending or completed request.
@@ -1328,9 +1364,9 @@
     }
 
     function projectedDiscoveryRecommendations(data) {
-        // Exclusion membership outlives cache freshness; cached Trakt payloads remain unmodified.
+        // Exclusion membership outlives cache freshness; cached service payloads remain unmodified.
         var ownPool = _discoveryResultCache && isSameDiscoverySession(_discoveryResultCache.session) ? _discoveryResultCache.data : null;
-        var ownKeys = _activeTab === TAB_TRAKT || _activeTab === TAB_TRENDING ? ownDiscoveryItemKeys(ownPool) : null;
+        var ownKeys = SERVICE_TABS[_activeTab] ? ownDiscoveryItemKeys(ownPool) : null;
         return (Array.isArray(data?.Recommendations) ? data.Recommendations : []).filter(function (item) {
             return !_consumedDiscoveryItems.has(discoveryCardKey(item.TmdbId, item.MediaType))
                 && !ownKeys?.has(discoveryCardKey(item.TmdbId, String(item.MediaType || '').trim() || 'movie'));
@@ -1628,8 +1664,8 @@
             }
             return t('discoveryRefreshDeferred', 'Recommendation refresh is temporarily deferred. Please try again shortly.');
         }
-        return source === TAB_TRAKT || source === TAB_TRENDING
-            ? t('discoveryTraktNoResults', 'No Trakt recommendations are currently available. Try again later.')
+        return SERVICE_TABS[source]
+            ? t(...SERVICE_TABS[source].emptyMessage)
             : t('discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.');
     }
 
@@ -1643,8 +1679,7 @@
     function isVisibleDeferredDiscoveryView(container, view) {
         if (_discoveryDisabled || !isOnHomePage() || document.visibilityState !== 'visible'
             || _activeTab !== view.source || !isCurrentDiscoveryView(container, view)) return false;
-        if ((view.source === TAB_TRAKT && (_traktEnabled !== true || !_traktLinked))
-            || (view.source === TAB_TRENDING && _traktEnabled !== true)) return false;
+        if (SERVICE_TABS[view.source] && !isServiceTabAvailable(view.source)) return false;
         for (var node = container; node; node = node.parentElement) {
             var style = window.getComputedStyle(node);
             if (node.hidden || node.classList.contains('hide') || node.getAttribute('aria-hidden') === 'true'
@@ -1672,13 +1707,11 @@
     }
 
     function deferredDiscoveryDeadline(source) {
-        var entry = _discoveryResultCache;
-        if (source === TAB_TRAKT) entry = _traktPersonalCache;
-        else if (source === TAB_TRENDING) entry = _traktTrendingCache;
+        var entry = SERVICE_TABS[source] ? getServiceCache(source) : _discoveryResultCache;
         var knownAt = Date.now();
         if (entry && isSameDiscoverySession(entry.session) && entry.data?.RefreshDeferred === true
             && Array.isArray(entry.data.Recommendations) && entry.data.Recommendations.length === 0) knownAt = entry.storedAt;
-        return knownAt + TRAKT_EMPTY_CACHE_MS;
+        return knownAt + SERVICE_EMPTY_CACHE_MS;
     }
 
     function canRecheckDeferredDiscovery(container, view, request) {
@@ -1720,7 +1753,7 @@
 
     function scheduleDeferredDiscoveryRecheck(container) {
         var view = captureDiscoveryView(container);
-        if (![TAB_OWN, TAB_TRAKT, TAB_TRENDING].includes(view.source)) return;
+        if (view.source !== TAB_OWN && !SERVICE_TABS[view.source]) return;
         var state = _deferredDiscoveryRechecks[view.source];
         if (shouldCancelDeferredDiscoveryRecheck(state, container)) cancelDeferredDiscoveryRecheck(state);
         if (!container._jfhDeferredDiscoveryEmpty || !currentDiscoveryUserId()) return;
@@ -1798,7 +1831,7 @@
         function expired(data) {
             return data?.DeliveryId === deliveryId ? { ...data, DeliveryExpiresAtUtc: new Date(Date.now() - 1).toISOString() } : data;
         }
-        for (var entry of [_discoveryResultCache, _traktPersonalCache, _traktTrendingCache]) {
+        for (var entry of [_discoveryResultCache, ...Object.keys(SERVICE_TABS).map(getServiceCache)]) {
             if (entry) entry.data = expired(entry.data);
         }
         for (var card of document.querySelectorAll('.jfh-discovery-card')) {
@@ -1806,16 +1839,14 @@
         }
     }
 
-    function handleUnlinkedDiscoveryRefresh(container, view, visibleOnly) {
+    function handleUnlinkedDiscoveryRefresh(service, container, view, visibleOnly) {
         var ownsVisibleView = !visibleOnly || isVisibleDeferredDiscoveryView(container, view);
-        _traktPersonalCache = null;
-        _traktLinked = false;
-        _traktProbeCheckedAt = 0;
-        if (isCurrentDiscoveryView(container, view) && ownsVisibleView) renderTraktNotLinked(container);
+        markServiceUnlinked(service);
+        if (isCurrentDiscoveryView(container, view) && ownsVisibleView) renderServiceNotLinked(service, container);
     }
 
     function cacheRefreshedDiscoveryResult(source, data, userId, request) {
-        if (source === TAB_TRAKT || source === TAB_TRENDING) return cacheTraktResult(source, data, userId, request);
+        if (SERVICE_TABS[source]) return cacheServiceResult(source, data, userId, request);
         setCachedDiscoveryResult(data);
         return data;
     }
@@ -1830,24 +1861,18 @@
         }
         var source = container._jfhDiscoverySource;
         var view = captureDiscoveryView(container);
-        var own = !source || source === TAB_OWN;
-        var url = API_URL;
-        if (source === TAB_TRAKT) {
-            url = API_URL + '/Trakt';
-        } else if (source === TAB_TRENDING) {
-            url = API_URL + '/Trakt/Trending';
-        }
-        request = own ? fetchOwnDiscovery(view) : fetchForegroundTrakt(source, view, url);
+        var tab = SERVICE_TABS[source];
+        request = tab ? fetchForegroundService(source, view) : fetchOwnDiscovery(view);
         container._jfhDeliveryRefreshInFlight = request;
         container._jfhActiveRefill = refill ? { request: request, view: view } : null;
         var responsePromise = request.promise;
         responsePromise.then(function (response) {
             if (!isCurrentDiscoverySourceRequest(request) || _discoveryDisabled) return;
-            if (source === TAB_TRAKT && response?.Linked !== true) {
-                handleUnlinkedDiscoveryRefresh(container, view, visibleOnly);
+            if (tab?.personal && response?.Linked !== true) {
+                handleUnlinkedDiscoveryRefresh(tab.service, container, view, visibleOnly);
                 return;
             }
-            var data = source === TAB_TRAKT ? normalizePersonalTraktResult(response) : response;
+            var data = tab?.personal ? normalizePersonalResult(response) : response;
             if (!data || !Array.isArray(data.Recommendations)) {
                 if (refill && isCurrentDiscoveryView(container, view) && !container.querySelector('.jfh-discovery-card')) renderEmptySidebarCards(container);
                 return;
@@ -1863,13 +1888,13 @@
             renderCards(container, data, request);
         }).catch(function (error) {
             if (!isCurrentDiscoverySourceRequest(request)) return;
-            if ((error?.status === 401 || error?.status === 403) && (visibleOnly || source === TAB_TRAKT || source === TAB_TRENDING)) {
-                if (source === TAB_TRAKT || source === TAB_TRENDING) denyTraktAccess(container);
+            if ((error?.status === 401 || error?.status === 403) && (visibleOnly || tab)) {
+                if (tab) denyServiceAccess(tab.service, container);
                 else disableDiscoveryUi();
                 return;
             }
             if (!isCurrentDiscoveryView(container, view)) return;
-            if (error?.status === 403 && source !== TAB_TRAKT && source !== TAB_TRENDING) disableDiscoveryUi();
+            if (error?.status === 403 && !tab) disableDiscoveryUi();
             else if (refill) checkEmptyDiscoveryState(container.querySelector('.jfh-discovery-container'));
         }).finally(function () {
             if (container._jfhDeliveryRefreshInFlight !== request) return;
@@ -1906,16 +1931,18 @@
             }) } : data;
         }
         var own = _discoveryResultCache;
-        var personal = _traktPersonalCache;
-        var trending = _traktTrendingCache;
+        var serviceEntries = Object.keys(SERVICE_TABS).map(function (source) { return { source: source, entry: getServiceCache(source) }; });
         invalidateDiscoveryResult();
         if (own) _discoveryResultCache = { ...own, data: filtered(own.data) };
-        if (personal) _traktPersonalCache = { ...personal, data: filtered(personal.data) };
-        if (trending) _traktTrendingCache = { ...trending, data: filtered(trending.data) };
-        if (personal?.data?.Recommendations?.length && !_traktPersonalCache.data?.Recommendations?.length) _traktPersonalCache = null;
-        if (trending?.data?.Recommendations?.length && !_traktTrendingCache.data?.Recommendations?.length) _traktTrendingCache = null;
-        if (_traktPersonalCache && (personal?.data?.Recommendations?.length || 0) > (_traktPersonalCache.data?.Recommendations?.length || 0)) _traktPersonalCache.needsRefill = true;
-        if (_traktTrendingCache && (trending?.data?.Recommendations?.length || 0) > (_traktTrendingCache.data?.Recommendations?.length || 0)) _traktTrendingCache.needsRefill = true;
+        for (var { source, entry } of serviceEntries) {
+            if (!entry) continue;
+            var before = entry.data?.Recommendations?.length || 0;
+            var data = filtered(entry.data);
+            var after = data?.Recommendations?.length || 0;
+            // A list this title emptied is loaded again; a shortened one is topped up on its next render.
+            if (before && !after) continue;
+            setServiceCache(source, before > after ? { ...entry, data: data, needsRefill: true } : { ...entry, data: data });
+        }
         // Mutations invalidate the captured generation. Fresh observers receive an initial
         // visibility check from the browser for remaining cards without weakening session guards.
         resumeDiscoveryImpressions();
@@ -2048,7 +2075,7 @@
                 '<span class="material-icons" aria-hidden="true" style="font-size:0.95em;">open_in_new</span> Seerr</a>';
         }
         // Use only canonical, validated API slugs; never guess one from a title.
-        if (_traktEnabled && typeof r.TraktSlug === 'string' && /^[a-z0-9-]{1,100}$/.test(r.TraktSlug)) {
+        if (SERVICES.trakt.state.enabled && typeof r.TraktSlug === 'string' && /^[a-z0-9-]{1,100}$/.test(r.TraktSlug)) {
             var traktPath = mediaType === 'tv' ? 'shows' : 'movies';
             var traktExtUrl = 'https://trakt.tv/' + traktPath + '/' + r.TraktSlug;
             html += '<a class="jfh-discovery-flip-link" href="' + esc(traktExtUrl) + '" data-href="' + esc(traktExtUrl) + '" target="_blank" rel="noopener noreferrer">' +
@@ -2086,9 +2113,8 @@
         }
         var scorePercent = Math.max(0, Math.min(100, Math.round((Number(r.Score) || 0) * 100)));
         var scoreClass = getDiscoveryScoreClass(scorePercent);
-        // Trakt's ranking is independent of our local match percentage.
-        var isTraktTab = _activeTab === TAB_TRAKT || _activeTab === TAB_TRENDING;
-        var localScoreTag = isTraktTab ? ' <span class="jfh-discovery-local-score">' + esc(t('discoveryLocalScore', 'Local score')) + '</span>' : '';
+        // A service's ranking is independent of our local match percentage.
+        var localScoreTag = SERVICE_TABS[_activeTab] ? ' <span class="jfh-discovery-local-score">' + esc(t('discoveryLocalScore', 'Local score')) + '</span>' : '';
         return '<div class="jfh-discovery-score ' + scoreClass + '"><div class="jfh-discovery-score-bar" style="width:' + scorePercent + '%"></div></div><div class="jfh-discovery-score-text">' + scorePercent + '% ' + t('recsMatch', 'match') + localScoreTag + '</div>';
     }
 
@@ -2905,7 +2931,7 @@
         injectStyles();
         registerDiscoveryTab();
         injectNavigation();
-        probeTraktStatus(null, false);
+        probeServices(null, false);
     }
 
     function handleDiscoveryProbe(data, startedUserId, request) {
@@ -2955,10 +2981,11 @@
     function teardownDiscoveryEntryPoints() {
         _bootstrapSequence++;
         _bootstrapRequest = null;
-        _traktProbeSeq++;
         invalidateDiscoveryResult();
-        resetTraktState();
-        _traktEnabled = null;
+        for (var service of Object.values(SERVICES)) {
+            resetServiceState(service);
+            service.state.enabled = null;
+        }
         selectDiscoverySource(TAB_OWN);
         _backgroundRefreshInFlight = null;
         _seerrBaseUrl = '';
