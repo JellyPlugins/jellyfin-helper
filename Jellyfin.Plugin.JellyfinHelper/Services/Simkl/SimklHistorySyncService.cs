@@ -17,14 +17,19 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Simkl;
 
 /// <summary>
-///     Brings a user's saved history up to date when the user is active: it imports the whole library whenever
-///     SIMKL reports a change. Nothing is saved until the whole library has been read, so a failure costs a
-///     repeat, never data. The instance must be a singleton, because it allows one sync per user at a time.
+///     Brings a user's saved history up to date when the user is active: a full import once, then only what
+///     changed. Nothing is saved until the whole library has been read, so a failure costs a repeat, never data.
+///     Missing ids are looked up after that and saved once more. The instance must be a singleton, because it
+///     allows one sync per user at a time.
 /// </summary>
 public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposable
 {
     private const string LogSource = "Simkl";
     private const string PlanToWatch = "plantowatch";
+
+    // SIMKL limits neither the number nor the rate of detail calls. The client still spaces them out, so this
+    // many take several minutes.
+    private const int MaxLookupsPerSync = 1000;
 
     private static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan FailureWait = TimeSpan.FromMinutes(5);
@@ -102,7 +107,7 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
 
         var saved = history is not null;
         var status = _statuses.GetValueOrDefault(userId);
-        var importing = status is { Importing: true } && !saved;
+        var importing = status is { Importing: true } && (!saved || status.CompletingImport);
         var login = _reader.Read(userId, _time.GetUtcNow());
         return login.State switch
         {
@@ -163,6 +168,7 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
         }
         finally
         {
+            status.CompletingImport = false;
             status.Importing = false;
         }
     }
@@ -200,14 +206,46 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
 
     private static void Merge(
         Dictionary<long, SimklHistoryItem> items,
-        SimklLibrary library)
+        SimklLibrary library,
+        Dictionary<long, SimklHistoryItem> known)
     {
         foreach (var (type, row) in Rows(library))
         {
             var ids = row.Media.Ids;
-            items[ids.Simkl] = new SimklHistoryItem(
+            var item = new SimklHistoryItem(
                 ids.Simkl, type, row.AnimeType, row.Status, row.UserRating, row.LastWatchedAt, ids.Tmdb, ids.Tvdb, ids.Imdb, IdsResolved: false);
+
+            // SIMKL's rows never contain what was looked up, so the answers are carried over.
+            if (known.TryGetValue(ids.Simkl, out var old) && old.IdsResolved)
+            {
+                item = WithMissingIds(item, old.TmdbId, old.TvdbId, old.ImdbId, old.AnimeType);
+            }
+
+            items[ids.Simkl] = item;
         }
+    }
+
+    private static SimklHistoryItem WithMissingIds(SimklHistoryItem item, int tmdbId, int tvdbId, string? imdbId, string? animeType)
+        => item with
+        {
+            AnimeType = item.AnimeType ?? animeType,
+            TmdbId = item.TmdbId > 0 ? item.TmdbId : tmdbId,
+            TvdbId = item.TvdbId > 0 ? item.TvdbId : tvdbId,
+            ImdbId = string.IsNullOrEmpty(item.ImdbId) ? imdbId : item.ImdbId,
+            IdsResolved = true,
+        };
+
+    // Only ids that decide a match are worth a call: IMDb for an anime movie, whose TMDb id may be its parent
+    // show's, and TMDb for everything else. Plan to Watch titles are never matched.
+    private static bool NeedsLookup(SimklHistoryItem item)
+    {
+        if (item.IdsResolved || item.Status == PlanToWatch)
+        {
+            return false;
+        }
+
+        var animeMovie = item.Type == SimklType.Anime && string.Equals(item.AnimeType, "movie", StringComparison.OrdinalIgnoreCase);
+        return animeMovie ? string.IsNullOrEmpty(item.ImdbId) : item.TmdbId <= 0;
     }
 
     private static bool SameItems(IReadOnlyList<SimklHistoryItem> saved, Dictionary<long, SimklHistoryItem> items)
@@ -327,9 +365,15 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
 
         if (await RunAsync(attempt, status, ct).ConfigureAwait(false) is { } updated)
         {
+            // Set before saving, so that a first import is not reported as ready in between.
+            status.CompletingImport = attempt.History is null;
             if (await SaveAsync(userId, status, updated, ct).ConfigureAwait(false))
             {
                 status.LastFailure = null;
+                if (await LookUpMissingIdsAsync(updated, status, ct).ConfigureAwait(false) is { } completed)
+                {
+                    await SaveAsync(userId, status, completed, ct).ConfigureAwait(false);
+                }
             }
 
             return;
@@ -462,11 +506,77 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
             return ItemsById(attempt.History);
         }
 
-        return await ImportAsync(attempt, ct).ConfigureAwait(false);
+        // An empty timestamp comes from an account that was still empty, and SIMKL cannot be asked for changes
+        // since then.
+        if (saved is null || saved.All.Length == 0)
+        {
+            return await ImportAsync(attempt, ct).ConfigureAwait(false);
+        }
+
+        var items = await ReadChangesAsync(attempt, saved, activities, ct).ConfigureAwait(false);
+        return items is null && (attempt.IdsAreDoubtful || attempt.Problem == SimklOutcome.TooLarge)
+            ? await ImportAsync(attempt, ct).ConfigureAwait(false)
+            : items;
+    }
+
+    private async Task<Dictionary<long, SimklHistoryItem>?> ReadChangesAsync(
+        Attempt attempt,
+        SimklActivities saved,
+        SimklActivities activities,
+        CancellationToken ct)
+    {
+        var (userId, token) = (attempt.UserId, attempt.Token);
+        if (!attempt.Take(await _client.GetLibraryChangesAsync(userId, token, saved.All, ct).ConfigureAwait(false), out var changes))
+        {
+            return null;
+        }
+
+        var items = ItemsById(attempt.History);
+        Merge(items, changes, items);
+
+        if (activities.RemovedChanged(saved))
+        {
+            if (!attempt.Take(await _client.GetLibraryIdsAsync(userId, token, ct).ConfigureAwait(false), out var library))
+            {
+                return null;
+            }
+
+            var present = Rows(library).Select(entry => entry.Row.Media.Ids.Simkl).ToHashSet();
+            if (items.Count > 0 && !items.Keys.Any(present.Contains))
+            {
+                // Either the library was emptied or the answer is not what it seems; only the library can tell.
+                attempt.IdsAreDoubtful = true;
+                return null;
+            }
+
+            foreach (var id in items.Keys.Where(id => !present.Contains(id)).ToList())
+            {
+                items.Remove(id);
+            }
+        }
+
+        if (activities.RatingsChanged(saved))
+        {
+            if (!attempt.Take(await _client.GetRatingChangesAsync(userId, token, saved.All, ct).ConfigureAwait(false), out var ratings))
+            {
+                return null;
+            }
+
+            foreach (var (_, row) in Rows(ratings))
+            {
+                if (items.TryGetValue(row.Media.Ids.Simkl, out var item))
+                {
+                    items[item.SimklId] = item with { Rating = row.UserRating };
+                }
+            }
+        }
+
+        return items;
     }
 
     private async Task<Dictionary<long, SimklHistoryItem>?> ImportAsync(Attempt attempt, CancellationToken ct)
     {
+        var known = ItemsById(attempt.History);
         var items = new Dictionary<long, SimklHistoryItem>();
         foreach (var type in ImportOrder)
         {
@@ -478,7 +588,7 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
                     return null;
                 }
 
-                Merge(items, library);
+                Merge(items, library, known);
                 continue;
             }
 
@@ -491,11 +601,56 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
                     return null;
                 }
 
-                Merge(items, part);
+                Merge(items, part, known);
             }
         }
 
         return items;
+    }
+
+    // Null when nothing was found out. A title that could not be looked up stays unresolved for the next sync.
+    private async Task<SimklHistory?> LookUpMissingIdsAsync(SimklHistory history, UserStatus status, CancellationToken ct)
+    {
+        var found = new Dictionary<long, SimklHistoryItem>();
+
+        // Titles that failed before go last, so that they cannot use up every sync's allowance.
+        var due = history.Items
+            .Where(NeedsLookup)
+            .OrderBy(item => status.FailedLookups.Contains(item.SimklId))
+            .Take(MaxLookupsPerSync)
+            .ToList();
+        foreach (var item in due)
+        {
+            // This can take minutes, in which SIMKL may be switched off.
+            if (!_sourcingEnabled())
+            {
+                break;
+            }
+
+            var result = await _client.GetDetailAsync(item.Type, item.SimklId, ct).ConfigureAwait(false);
+            if (result is { Outcome: SimklOutcome.Ok, Data: { } detail })
+            {
+                var ids = detail.Media.Ids;
+                found[item.SimklId] = WithMissingIds(item, ids.Tmdb, ids.Tvdb, ids.Imdb, detail.AnimeType);
+                status.FailedLookups.Remove(item.SimklId);
+                continue;
+            }
+
+            if (result.Outcome == SimklOutcome.DailyLimit || result.RetryAfter is not null)
+            {
+                break;
+            }
+
+            status.FailedLookups.Add(item.SimklId);
+        }
+
+        return found.Count == 0
+            ? null
+            : history with
+            {
+                Revision = history.Revision + 1,
+                Items = [.. history.Items.Select(item => found.GetValueOrDefault(item.SimklId, item))],
+            };
     }
 
     private void Warn(string message) => _pluginLog.LogWarning(LogSource, message, logger: _logger);
@@ -511,6 +666,7 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
     private sealed class UserStatus
     {
         private volatile bool _importing;
+        private volatile bool _completingImport;
         private volatile Failure? _lastFailure;
 
         /// <summary>Gets or sets a value indicating whether a sync was accepted and is not over; an import when nothing is saved.</summary>
@@ -518,6 +674,13 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
         {
             get => _importing;
             set => _importing = value;
+        }
+
+        /// <summary>Gets or sets a value indicating whether the running sync is a first import whose missing ids are still being looked up.</summary>
+        public bool CompletingImport
+        {
+            get => _completingImport;
+            set => _completingImport = value;
         }
 
         /// <summary>Gets or sets why the last sync failed; null when it did not.</summary>
@@ -529,6 +692,9 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
 
         /// <summary>Gets or sets the newest revision seen. Used by the user's running sync only.</summary>
         public long LastRevision { get; set; }
+
+        /// <summary>Gets the titles whose lookup failed. Used by the user's running sync only.</summary>
+        public HashSet<long> FailedLookups { get; } = [];
     }
 
     // One sync of one user. History is what a failure leaves in place.
@@ -547,6 +713,9 @@ public sealed class SimklHistorySyncService : ISimklHistorySyncService, IDisposa
         public SimklOutcome? Problem { get; private set; }
 
         public TimeSpan? RetryAfter { get; private set; }
+
+        // The ids answer contained none of the saved titles.
+        public bool IdsAreDoubtful { get; set; }
 
         public bool HasNewToken => History is not null && History.TokenFingerprint != Fingerprint;
 

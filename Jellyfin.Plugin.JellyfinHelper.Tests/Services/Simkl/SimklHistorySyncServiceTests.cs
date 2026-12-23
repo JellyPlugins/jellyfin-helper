@@ -51,6 +51,13 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
         _client.Libraries[SimklType.Anime] = [Row(3, tmdb: 103, animeType: "tv")];
     }
 
+    public enum LookupEnd
+    {
+        Cancelled,
+        Crashed,
+        DiskFull,
+    }
+
     private SimklHistory Saved => _store.Get(_user) ?? throw new InvalidOperationException("Nothing is saved.");
 
     [Fact]
@@ -110,7 +117,7 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
                 "library:Movie", "library:Movie:plantowatch", "library:Movie:completed", "library:Movie:dropped",
                 "library:Anime", .. both.Select(status => "library:Anime:" + status),
             ],
-            _client.TakeCalls());
+            _client.TakeCalls().Where(call => !call.StartsWith("detail", StringComparison.Ordinal)));
         Assert.Equal(["dropped", "hold"], Saved.Items.OrderBy(item => item.SimklId).Select(item => item.Status));
     }
 
@@ -137,26 +144,33 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
         Assert.Equal(_clock.Value, Saved.LastCheckedAtUtc);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Changed_ImportsEverythingAgain(bool fails)
+    [Fact]
+    public async Task Changed_UsesSavedTimestamp()
     {
         await FirstSyncAsync();
-        var before = Saved;
         _client.Activities = Activities(T1);
-        _client.Libraries[SimklType.Movie] = [Row(9, tmdb: 109)];
-        if (fails)
-        {
-            _client.Fail("library:Anime");
-        }
+        _client.Changes = Library(movies: [Row(1, tmdb: 101, status: "dropped"), Row(4, tmdb: 104)]);
 
         await SyncAsync();
 
-        Assert.Equal(FirstSync[1..], _client.TakeCalls());
-        Assert.Equal(fails ? before.Items.Select(item => item.SimklId).Order() : [2L, 3L, 9L], Saved.Items.Select(item => item.SimklId).Order());
-        Assert.Equal(fails ? before.ActivitiesJson : _client.Activities.Raw.GetRawText(), Saved.ActivitiesJson);
-        Assert.Equal(fails ? FirstRevision : FirstRevision + 1, Saved.Revision);
+        Assert.Equal(["activities", "changes:" + T0], _client.TakeCalls());
+        Assert.Equal([1L, 2L, 3L, 4L], Saved.Items.Select(item => item.SimklId).Order());
+        Assert.Equal("dropped", Item(1).Status);
+        Assert.Equal(FirstRevision + 1, Saved.Revision);
+        Assert.Equal(_client.Activities.Raw.GetRawText(), Saved.ActivitiesJson);
+    }
+
+    [Fact]
+    public async Task ChangesWithoutAnyDifference_KeepTheRevision()
+    {
+        await FirstSyncAsync();
+        _client.Activities = Activities(T1);
+        _client.Changes = Library(movies: [Row(1, tmdb: 101)]);
+
+        await SyncAsync();
+
+        Assert.Equal(FirstRevision, Saved.Revision);
+        Assert.Contains(T1, Saved.ActivitiesJson, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -174,6 +188,108 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
         Assert.Equal(imports ? FirstSync[1..] : ["activities"], _client.TakeCalls());
         Assert.Equal(imports, Saved.Items.Any(item => item.SimklId == 9));
         Assert.Equal(!imports, Saved.Items.Any(item => item.SimklId == 1));
+    }
+
+    [Theory]
+    [InlineData("changes:" + T0)]
+    [InlineData("ids")]
+    [InlineData("ratings:" + T0)]
+    public async Task ChangesTooLarge_ImportsEverythingAgain(string tooLarge)
+    {
+        await FirstSyncAsync();
+        _client.Activities = Activities(T1, removed: T1, rated: T1);
+        _client.Ids = Library(movies: [Row(1)]);
+        _client.Fail(tooLarge, SimklOutcome.TooLarge);
+        _client.Libraries[SimklType.Movie] = [Row(9, tmdb: 109)];
+
+        await SyncAsync();
+
+        Assert.Equal([tooLarge, .. FirstSync[2..]], _client.TakeCalls()[^4..]);
+        Assert.Equal([2L, 3L, 9L], Saved.Items.Select(item => item.SimklId).Order());
+        Assert.Equal(FirstRevision + 1, Saved.Revision);
+    }
+
+    [Fact]
+    public async Task ChangesTooLarge_FailedImportKeepsEverything()
+    {
+        await FirstSyncAsync();
+        var before = Saved;
+        _client.Activities = Activities(T1);
+        _client.Fail("changes:" + T0, SimklOutcome.TooLarge);
+        _client.Fail("library:Anime");
+        _client.Libraries[SimklType.Movie] = [];
+
+        await SyncAsync();
+
+        Assert.Equal(before.Items, Saved.Items);
+        Assert.Equal(before.ActivitiesJson, Saved.ActivitiesJson);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Removed_DropsMissingTitles(bool removed)
+    {
+        await FirstSyncAsync();
+        _client.Activities = Activities(T1, removed: removed ? T1 : null);
+        _client.Ids = Library(movies: [Row(1, status: string.Empty)], anime: [Row(3, status: string.Empty)]);
+
+        await SyncAsync();
+
+        Assert.Equal(removed, _client.TakeCalls().Contains("ids"));
+        Assert.Equal(removed ? [1L, 3L] : [1L, 2L, 3L], Saved.Items.Select(item => item.SimklId).Order());
+        Assert.Equal("completed", Item(1).Status);
+        Assert.Equal(removed ? FirstRevision + 1 : FirstRevision, Saved.Revision);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RatingsChanged_UpdatesRating(bool rated)
+    {
+        await FirstSyncAsync();
+        _client.Activities = Activities(T1, rated: rated ? T1 : null);
+        _client.Ratings = Library(
+            movies: [Row(1, rating: 3), Row(99, rating: 9)],
+            shows: [Row(2, rating: null)]);
+
+        await SyncAsync();
+
+        Assert.Equal(rated, _client.TakeCalls().Contains("ratings:" + T0));
+        Assert.Equal(rated ? 3 : 8, Item(1).Rating);
+        Assert.Equal(rated ? null : 8, Item(2).Rating);
+        Assert.Equal("watching", Item(2).Status);
+        Assert.Equal(3, Saved.Items.Count);
+    }
+
+    [Theory]
+    [InlineData("changes:" + T0)]
+    [InlineData("ids")]
+    [InlineData("ratings:" + T0)]
+    public async Task ChangeFails_KeepsOldSnapshotAndItems(string failing)
+    {
+        await FirstSyncAsync();
+        var before = Saved;
+        _client.Activities = Activities(T1, removed: T1, rated: T1);
+        _client.Changes = Library(movies: [Row(4, tmdb: 104)]);
+        _client.Ids = Library(movies: [Row(4)]);
+        _client.Fail(failing);
+
+        await SyncAsync();
+
+        Assert.Equal(before.Items, Saved.Items);
+        Assert.Equal(before.ActivitiesJson, Saved.ActivitiesJson);
+        Assert.Equal(before.Revision, Saved.Revision);
+        Assert.Equal(SimklUserState.Ready, _sync.GetState(_user));
+
+        _client.TakeCalls();
+        _client.Failures.Clear();
+        _clock.Advance(TimeSpan.FromMinutes(6));
+        await SyncAsync();
+
+        Assert.Contains("changes:" + T0, _client.TakeCalls());
+        Assert.Null(Saved.RetryAfterUtc);
+        Assert.Contains(T1, Saved.ActivitiesJson, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -444,6 +560,198 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task MissingTmdb_ResolvedFromDetailOnce()
+    {
+        _client.Libraries[SimklType.Movie] = [.. Enumerable.Range(1000, 1010).Select(id => Row(id))];
+        _client.Details = (type, id) => Detail(id, tmdb: id == 1000 ? 0 : (int)id * 2, imdb: "tt" + id);
+
+        await FirstSyncAsync(takeCalls: false);
+        Assert.Equal(1000, DetailCalls().Length);
+        Assert.Equal(FirstRevision + 1, Saved.Revision);
+        Assert.Equal(2002, Item(1001).TmdbId);
+        Assert.Equal("tt1001", Item(1001).ImdbId);
+        Assert.True(Item(1000).IdsResolved);
+        Assert.Equal(0, Item(1000).TmdbId);
+
+        await SyncAsync();
+        Assert.Equal(10, DetailCalls().Length);
+        Assert.Equal(FirstRevision + 2, Saved.Revision);
+
+        _clock.Advance(TimeSpan.FromMinutes(31));
+        await SyncAsync();
+        Assert.Equal(["activities"], _client.TakeCalls());
+    }
+
+    [Fact]
+    public async Task FirstImport_IsSavedBeforeTheLookupsAndReportsImportingUntilTheyEnd()
+    {
+        _client.Libraries[SimklType.Anime] = [Row(10, animeType: "tv"), Row(11, animeType: "tv")];
+        _client.Details = (_, id) => Detail(id, tmdb: (int)id * 2);
+        var release = _client.Block("detail:Anime:11");
+
+        _sync.RequestSync(_user);
+        await EventuallyAsync(() => _client.Calls.Contains("detail:Anime:11"));
+
+        Assert.Equal(4, Saved.Items.Count);
+        Assert.Equal(FirstRevision, Saved.Revision);
+        Assert.False(Item(10).IdsResolved);
+        Assert.Equal(SimklUserState.Importing, _sync.GetState(_user));
+        _reader.State = SimklLoginState.Expired;
+        Assert.Equal(SimklUserState.Importing, _sync.GetState(_user));
+        _reader.State = SimklLoginState.Usable;
+
+        release.SetResult();
+        await EventuallyAsync(() => _sync.GetState(_user) == SimklUserState.Ready);
+        Assert.Equal((20, 22), (Item(10).TmdbId, Item(11).TmdbId));
+        Assert.Equal(FirstRevision + 1, Saved.Revision);
+    }
+
+    [Theory]
+    [InlineData(LookupEnd.Cancelled)]
+    [InlineData(LookupEnd.Crashed)]
+    [InlineData(LookupEnd.DiskFull)]
+    public async Task InterruptedLookups_KeepTheImportAndGoOnNextTime(LookupEnd end)
+    {
+        _client.Libraries[SimklType.Movie] = [Row(10), Row(11)];
+        var release = _client.Block("detail:Movie:11");
+        using var cancel = new CancellationTokenSource();
+        var running = _sync.SyncAsync(_user, cancel.Token);
+        await EventuallyAsync(() => _client.Calls.Contains("detail:Movie:11"));
+        switch (end)
+        {
+            case LookupEnd.Cancelled:
+                await cancel.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+                break;
+            case LookupEnd.Crashed:
+                _client.Crash = new InvalidOperationException();
+                release.SetResult();
+                await running;
+                break;
+            default:
+                _failSaves = true;
+                release.SetResult();
+                await running;
+                break;
+        }
+
+        Assert.Equal(4, Saved.Items.Count);
+        Assert.Equal(FirstRevision, Saved.Revision);
+        Assert.Equal(SimklUserState.Ready, _sync.GetState(_user));
+
+        release.TrySetResult();
+        _client.Crash = null;
+        _failSaves = false;
+        _client.TakeCalls();
+        _clock.Advance(TimeSpan.FromMinutes(31));
+        await SyncAsync();
+
+        Assert.Equal(["activities", "detail:Movie:10", "detail:Movie:11"], _client.TakeCalls().Order());
+        Assert.True(Item(10).IdsResolved && Item(11).IdsResolved);
+        Assert.Equal(FirstRevision + 1, Saved.Revision);
+    }
+
+    [Fact]
+    public async Task LaterSync_StaysReadyDuringItsLookups()
+    {
+        await FirstSyncAsync();
+        _client.Activities = Activities(T1);
+        _client.Changes = Library(movies: [Row(10)]);
+        var release = _client.Block("detail:Movie:10");
+        var running = SyncAsync();
+        await EventuallyAsync(() => _client.Calls.Contains("detail:Movie:10"));
+
+        Assert.Equal(SimklUserState.Ready, _sync.GetState(_user));
+        Assert.Contains(Saved.Items, item => item.SimklId == 10);
+
+        release.SetResult();
+        await running;
+        Assert.True(Item(10).IdsResolved);
+    }
+
+    [Fact]
+    public async Task SwitchedOff_EndsTheLookups()
+    {
+        _client.Libraries[SimklType.Movie] = [Row(10), Row(11), Row(12)];
+        _client.Details = (_, id) =>
+        {
+            _enabled = false;
+            return Detail(id, tmdb: 500);
+        };
+
+        await SyncAsync();
+
+        Assert.Equal(["detail:Movie:10"], DetailCalls());
+        Assert.Equal(500, Item(10).TmdbId);
+    }
+
+    [Fact]
+    public async Task IdsAreLookedUpOnlyWhereTheyHelpMatching()
+    {
+        _client.Libraries[SimklType.Movie] = [Row(10, status: "plantowatch"), Row(11, tmdb: 111), Row(12, imdb: "tt12")];
+        _client.Libraries[SimklType.Show] = [];
+        _client.Libraries[SimklType.Anime] =
+        [
+            Row(20, tmdb: 120, animeType: "movie"), Row(21, imdb: "tt21", animeType: "movie"), Row(22, imdb: "tt22", animeType: "tv"),
+        ];
+
+        await SyncAsync();
+
+        Assert.Equal(["detail:Anime:20", "detail:Anime:22", "detail:Movie:12"], DetailCalls().Order());
+    }
+
+    [Theory]
+    [InlineData(SimklOutcome.Failed, false, 3)]
+    [InlineData(SimklOutcome.Failed, true, 1)]
+    [InlineData(SimklOutcome.DailyLimit, false, 1)]
+    public async Task FailedLookup_IsLeftForLaterAndDoesNotFailTheSync(SimklOutcome outcome, bool retryAfter, int expectedLookups)
+    {
+        _client.Libraries[SimklType.Movie] = [Row(10), Row(11), Row(12)];
+        _client.Fail("detail:Movie:10", outcome, retryAfter ? TimeSpan.FromHours(1) : null);
+
+        await FirstSyncAsync(takeCalls: false);
+
+        Assert.Equal(expectedLookups, DetailCalls().Length);
+        Assert.False(Item(10).IdsResolved);
+        Assert.Null(Saved.RetryAfterUtc);
+
+        _client.Failures.Clear();
+        await SyncAsync();
+        Assert.Contains("detail:Movie:10", DetailCalls());
+        Assert.All(Saved.Items.Where(item => item.Type == SimklType.Movie), item => Assert.True(item.IdsResolved));
+    }
+
+    [Fact]
+    public async Task TitlesWhoseLookupKeepsFailing_DoNotHoldUpTheRest()
+    {
+        _client.Libraries[SimklType.Movie] = [.. Enumerable.Range(1000, 1010).Select(id => Row(id))];
+        for (var id = 1000; id < 2000; id++)
+        {
+            _client.Fail("detail:Movie:" + id);
+        }
+
+        await FirstSyncAsync();
+        await SyncAsync();
+
+        Assert.All(Enumerable.Range(2000, 10), id => Assert.True(Item(id).IdsResolved));
+    }
+
+    [Fact]
+    public async Task ChangedRow_KeepsResolvedIds()
+    {
+        _client.Libraries[SimklType.Movie] = [Row(10)];
+        _client.Details = (_, id) => Detail(id, tmdb: 500, imdb: "tt500");
+        await FirstSyncAsync();
+        _client.Activities = Activities(T1);
+        _client.Changes = Library(movies: [Row(10, status: "dropped", imdb: "tt501")]);
+
+        await SyncAsync();
+
+        Assert.Empty(DetailCalls());
+        Assert.Equal(("dropped", 500, "tt501", true), (Item(10).Status, Item(10).TmdbId, Item(10).ImdbId, Item(10).IdsResolved));
+    }
+
+    [Fact]
     public async Task Disabled_MakesNoCalls()
     {
         _enabled = false;
@@ -577,6 +885,28 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
         await SyncAsync();
         Assert.True(Saved.Revision > third);
         Assert.InRange(Saved.Revision, 1, (1L << 53) - 1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IdsAnswerWithoutAnyKnownTitle_IsCheckedByAFullImport(bool reallyEmpty)
+    {
+        await FirstSyncAsync();
+        _client.Activities = Activities(T1, removed: T1);
+        if (reallyEmpty)
+        {
+            foreach (var type in Enum.GetValues<SimklType>())
+            {
+                _client.Libraries[type] = [];
+            }
+        }
+
+        await SyncAsync();
+
+        Assert.Equal(["activities", "changes:" + T0, "ids", .. FirstSync[2..]], _client.TakeCalls());
+        Assert.Equal(reallyEmpty ? 0 : 3, Saved.Items.Count);
+        Assert.Equal(reallyEmpty ? FirstRevision + 1 : FirstRevision, Saved.Revision);
     }
 
     [Theory]
@@ -775,6 +1105,32 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
         Assert.Empty(_client.TakeCalls());
     }
 
+    [Theory]
+    [InlineData("changes:" + T0)]
+    [InlineData("ids")]
+    public async Task CancelledChange_KeepsTheSnapshotAndRepeatsTheSameRequest(string interrupted)
+    {
+        await FirstSyncAsync();
+        var before = await File.ReadAllTextAsync(Directory.GetFiles(_root)[0], TestContext.Current.CancellationToken);
+        _client.Activities = Activities(T1, removed: T1);
+        _client.Changes = Library(movies: [Row(4, tmdb: 104)]);
+        _client.Ids = Library(movies: [Row(1), Row(4)]);
+        var block = _client.Block(interrupted);
+        using var cancel = new CancellationTokenSource();
+        var running = _sync.SyncAsync(_user, cancel.Token);
+        await EventuallyAsync(() => _client.Calls.Contains(interrupted));
+
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+
+        Assert.Equal(before, await File.ReadAllTextAsync(Directory.GetFiles(_root)[0], TestContext.Current.CancellationToken));
+        _client.TakeCalls();
+        block.SetResult();
+        await SyncAsync();
+        Assert.Equal(["activities", "changes:" + T0, "ids"], _client.TakeCalls());
+        Assert.Equal([1L, 4L], Saved.Items.Select(item => item.SimklId).Order());
+    }
+
     public void Dispose()
     {
         foreach (var service in _services)
@@ -788,9 +1144,9 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
         }
     }
 
-    private static SimklActivities Activities(string all)
+    private static SimklActivities Activities(string all, string? removed = null, string? rated = null)
     {
-        var movies = new { removed_from_list = T0, rated_at = T0 };
+        var movies = new { removed_from_list = removed ?? T0, rated_at = rated ?? T0 };
         return SimklJson.Activities(JsonSerializer.SerializeToElement(new { all = all.Length == 0 ? null : all, movies }));
     }
 
@@ -801,6 +1157,9 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
     private static SimklLibrary Library(
         SimklLibraryItem[]? movies = null, SimklLibraryItem[]? shows = null, SimklLibraryItem[]? anime = null)
         => new(movies ?? [], shows ?? [], anime ?? []);
+
+    private static SimklDetail Detail(long id, int tmdb = 0, string? imdb = null)
+        => new(new SimklMedia("Secret Title", 2020, new SimklIds(id, null, tmdb, 0, imdb)), null, []);
 
     private static async Task EventuallyAsync(Func<bool> condition)
     {
@@ -815,15 +1174,20 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
     private Task SyncAsync() => _sync.SyncAsync(_user, TestContext.Current.CancellationToken);
 
     // Leaves the user with a saved history and the next check due.
-    private async Task FirstSyncAsync()
+    private async Task FirstSyncAsync(bool takeCalls = true)
     {
         await SyncAsync();
         Assert.NotNull(_store.Get(_user));
         _clock.Advance(TimeSpan.FromMinutes(31));
-        _client.TakeCalls();
+        if (takeCalls)
+        {
+            _client.TakeCalls();
+        }
     }
 
     private SimklHistoryItem Item(long id) => Saved.Items.Single(item => item.SimklId == id);
+
+    private string[] DetailCalls() => [.. _client.TakeCalls().Where(call => call.StartsWith("detail:", StringComparison.Ordinal))];
 
     private void Restart()
     {
@@ -914,6 +1278,14 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
 
         public SimklActivities Activities { get; set; } = SimklHistorySyncServiceTests.Activities(T0);
 
+        public SimklLibrary Changes { get; set; } = Library();
+
+        public SimklLibrary Ids { get; set; } = Library();
+
+        public SimklLibrary Ratings { get; set; } = Library();
+
+        public Func<SimklType, long, SimklDetail> Details { get; set; } = (_, id) => Detail(id);
+
         public Guid? FailingUser { get; set; }
 
         public Exception? Crash { get; set; }
@@ -953,19 +1325,19 @@ public sealed class SimklHistorySyncServiceTests : IDisposable
         }
 
         public Task<SimklResult<SimklLibrary>> GetLibraryChangesAsync(Guid userId, string token, string dateFrom, CancellationToken ct)
-            => throw new NotSupportedException();
+            => AnswerAsync("changes:" + dateFrom, userId, () => Changes, ct);
 
         public Task<SimklResult<SimklLibrary>> GetLibraryIdsAsync(Guid userId, string token, CancellationToken ct)
-            => throw new NotSupportedException();
+            => AnswerAsync("ids", userId, () => Ids, ct);
 
         public Task<SimklResult<SimklLibrary>> GetRatingChangesAsync(Guid userId, string token, string dateFrom, CancellationToken ct)
-            => throw new NotSupportedException();
+            => AnswerAsync("ratings:" + dateFrom, userId, () => Ratings, ct);
 
         public Task<SimklResult<long>> GetAccountIdAsync(Guid userId, string token, CancellationToken ct)
             => AnswerAsync("account", userId, () => AccountId, ct);
 
         public Task<SimklResult<SimklDetail>> GetDetailAsync(SimklType type, long simklId, CancellationToken ct)
-            => throw new NotSupportedException();
+            => AnswerAsync($"detail:{type}:{simklId}", null, () => Details(type, simklId), ct);
 
         public Task<SimklResult<IReadOnlyList<SimklTrendingItem>>> GetTrendingAsync(SimklType type, string? etag, CancellationToken ct)
             => throw new NotSupportedException();

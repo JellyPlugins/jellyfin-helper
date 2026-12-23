@@ -13,7 +13,7 @@ public enum SimklUserState
     /// <summary>The user has to sign in again in the official SIMKL plugin.</summary>
     SignInAgain,
 
-    /// <summary>The history has not been read yet and is about to be, or is being read.</summary>
+    /// <summary>The history has not been read yet and is about to be, or is being read, or its missing ids are being looked up for the first time.</summary>
     Importing,
 
     /// <summary>A saved history can be used.</summary>
