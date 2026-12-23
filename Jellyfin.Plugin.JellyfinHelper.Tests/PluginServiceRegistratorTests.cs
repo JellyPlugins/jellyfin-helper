@@ -389,6 +389,37 @@ public class PluginServiceRegistratorTests : IDisposable
             p => (p.Product?.Name ?? string.Empty).Contains("JellyfinHelper", System.StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("Simkl", 2 * 1024 * 1024)]
+    [InlineData("SimklImport", 100 * 1024 * 1024)]
+    public void RegisterServices_SimklClients_IdentifyThemselvesAndBoundResponses(string name, int maxBytes)
+    {
+        var sc = Register();
+        sc.AddLogging();
+        using var provider = sc.BuildServiceProvider();
+
+        var client = provider.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient(name);
+
+        var product = Assert.Single(client.DefaultRequestHeaders.UserAgent).Product;
+        Assert.Equal("jellyfin-helper", product?.Name);
+        Assert.False(string.IsNullOrEmpty(product?.Version));
+        Assert.Equal(System.Threading.Timeout.InfiniteTimeSpan, client.Timeout);
+        Assert.Equal(maxBytes, client.MaxResponseContentBufferSize);
+    }
+
+    [Fact]
+    public void RegisterServices_SimklApiClient_IsOneSharedInstance()
+    {
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        using var provider = sc.BuildServiceProvider();
+
+        Assert.Same(
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklApiClient>(),
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklApiClient>());
+    }
+
     [Fact]
     public void RegisterServices_UnknownClientName_FallsBackToDefaultTimeout()
     {

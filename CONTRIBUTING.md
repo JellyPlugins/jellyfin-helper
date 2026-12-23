@@ -471,6 +471,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   └── TimelineAggregatorTests.cs     # Unit tests for DetermineGranularity boundary conditions (daily/weekly/monthly/yearly thresholds), GenerateBucketStarts bucket spacing, IsDayBased detection and MergeDailySeries.
 │   ├── Simkl/                     # SIMKL discovery source tests
 │   │   ├── SimklApiTests.cs               # Base-url defaults and override rules
+│   │   ├── SimklApiClientTests.cs         # Request shapes, lenient parsing, outcomes, rate limits, one-at-a-time account calls, token never logged
 │   │   ├── SimklRateLimitHandlerTests.cs  # Which 429 bodies change Retry-After; body stays readable
 │   │   ├── SimklStubHandler.cs            # Delegate-backed HTTP handler shared by the SIMKL tests
 │   │   └── External/                      # Official-SIMKL-plugin reader tests
@@ -990,6 +991,8 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── SimklApi.cs              # SIMKL API and CDN base URLs (env-overridable for e2e) and request identity
 │   │   ├── SimklModels.cs           # SIMKL response types and the tolerant mapping of its JSON
 │   │   ├── SimklRateLimitHandler.cs # Reads a 429 body: a rate_limit burst waits one second, daily limits keep Retry-After
+│   │   ├── ISimklApiClient.cs       # Read-only SIMKL API contract
+│   │   ├── SimklApiClient.cs        # All SIMKL HTTP calls; API calls run one at a time, tokens only to the API host
 │   │   └── External/                # Coupling to the OFFICIAL Jellyfin SIMKL plugin, confined to one place
 │   │       ├── IOfficialSimklPluginReader.cs # Presence probe + read-only per-user login lookup contract
 │   │       ├── OfficialSimklPluginReader.cs  # Reads Jellyfin.Plugin.Simkl.xml with a hardened XmlReader; classifies the login; never refreshes or writes

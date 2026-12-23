@@ -124,6 +124,21 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
             .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "trakt", () => TimeSpan.FromSeconds(Plugin.Instance?.Configuration?.TraktTimeoutSeconds ?? 30)));
 
+        // Order matters: the rate-limit handler sits inside the resilience handler, so the coordinator sees the
+        // corrected wait. Imports get their own client because a large library takes minutes to build.
+        void AddSimklClient(string name, TimeSpan timeout, long responseBytes) =>
+            serviceCollection.AddHttpClient(name, client =>
+            {
+                client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+                client.MaxResponseContentBufferSize = responseBytes;
+                client.DefaultRequestHeaders.UserAgent.ParseAdd($"{Services.Simkl.SimklApi.AppName}/{Services.Simkl.SimklApi.AppVersion}");
+            }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
+                .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "simkl", () => timeout))
+                .AddHttpMessageHandler(() => new Services.Simkl.SimklRateLimitHandler());
+
+        AddSimklClient(Services.Simkl.SimklApiClient.ClientName, TimeSpan.FromSeconds(30), maxResponseBytes);
+        AddSimklClient(Services.Simkl.SimklApiClient.ImportClientName, TimeSpan.FromSeconds(300), HttpResponseReader.CatalogMaxBytes);
+
         // The provider stays private to this plugin so keyrings can neither affect nor be affected by
         // Jellyfin's or other plugins' providers. Ring files are unencrypted at rest on Linux, locked
         // down to the service account (0700) - same trust boundary as Jellyfin's own config and database.
@@ -132,6 +147,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<Services.Trakt.External.IOfficialTraktPluginReader>(CreateOfficialTraktPluginReader);
         serviceCollection.AddSingleton<Services.Simkl.External.IOfficialSimklPluginReader>(CreateOfficialSimklPluginReader);
 
+        serviceCollection.AddSingleton<Services.Simkl.ISimklApiClient, Services.Simkl.SimklApiClient>();
         serviceCollection.AddSingleton<Services.Trakt.TraktCacheService>();
         serviceCollection.AddSingleton<Services.Trakt.ITraktPersonalSourceService>(sp =>
             new Services.Trakt.TraktPersonalSourceService(
