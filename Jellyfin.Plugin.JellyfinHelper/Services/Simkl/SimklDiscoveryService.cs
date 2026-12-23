@@ -15,16 +15,20 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.JellyfinHelper.Services.Simkl;
 
 /// <summary>
-///     Builds the SIMKL trending list in the background, one build per user at a time, and keeps them in memory
+///     Builds both SIMKL lists in the background, one build per user and list at a time, and keeps them in memory
 ///     only. While a newer list is being built, or cannot be, the earlier one stays visible and is marked deferred.
 /// </summary>
 public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
 {
     private const string LogSource = "Simkl";
+    private const string Tv = "tv";
+    private const int PersonalPerMediaType = 20;
     private const int TrendingLimit = 40;
+    private const int MaximumDetails = 2048;
 
     private static readonly TimeSpan ResultLifetime = TimeSpan.FromHours(12);
     private static readonly TimeSpan TrendingLifetime = TimeSpan.FromHours(24);
+    private static readonly TimeSpan DetailLifetime = TimeSpan.FromDays(7);
     private static readonly TimeSpan FailureWait = TimeSpan.FromMinutes(5);
 
     // For answers that can change without SIMKL: no watch profile yet, feedback locked, Seerr down, everything owned.
@@ -52,16 +56,22 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
 
     // Guards the lists, the trending pool, its refresh and _disposed.
     private readonly Lock _gate = new();
+    private readonly Dictionary<Guid, UserList> _personal = [];
     private readonly Dictionary<Guid, UserList> _trending = [];
 
     // Touched only by the one running refresh.
     private readonly Dictionary<SimklType, TrendingFile> _files = [];
+
+    // Touched only while holding _detailGate.
+    private readonly SemaphoreSlim _detailGate = new(1, 1);
+    private readonly Dictionary<(SimklType Type, long SimklId), Detail> _details = [];
 
     private TrendingPool? _pool;
     private DateTime _poolDueAtUtc;
     private Task? _poolRefresh;
     private bool _disposed;
     private bool _filesChanged;
+    private DateTime _detailsPausedUntilUtc;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="SimklDiscoveryService"/> class.
@@ -102,6 +112,39 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
     internal int MaximumUsers { get; init; } = 512;
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
+
+    /// <inheritdoc />
+    public async Task<DiscoveryResult?> GetPersonalAsync(Guid userId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!IsActive())
+        {
+            return null;
+        }
+
+        if (!_histories.TryGet(userId, out var history))
+        {
+            return Deferred(userId);
+        }
+
+        if (!Counts(history))
+        {
+            lock (_gate)
+            {
+                _personal.Remove(userId);
+            }
+
+            return null;
+        }
+
+        var request = new ListRequest(
+            userId,
+            history!.AccountId,
+            new ListVersion(history.Revision),
+            token => BuildPersonalAsync(userId, history, token),
+            () => _histories.TryGet(userId, out var latest) && Counts(latest) && latest!.AccountId == history.AccountId);
+        return await ReadAsync(_personal, request, UtcNow + CallerWait, ct).ConfigureAwait(false);
+    }
 
     /// <inheritdoc />
     public async Task<DiscoveryResult?> GetTrendingAsync(Guid userId, CancellationToken ct)
@@ -163,6 +206,7 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
 
         _shutdown.Cancel();
         _shutdown.Dispose();
+        _detailGate.Dispose();
     }
 
     private static DiscoveryResult Deferred(Guid userId)
@@ -342,6 +386,65 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
         }
     }
 
+    private async Task<BuildOutcome> BuildPersonalAsync(Guid userId, SimklHistory history, CancellationToken ct)
+    {
+        var seeds = SimklSuggestionBuilder.PickSeeds(history.Items);
+        if (seeds.Count == 0)
+        {
+            return BuildOutcome.Answered(null, ResultLifetime);
+        }
+
+        var found = new List<(SimklHistoryItem Seed, IReadOnlyList<SimklRecommendation> Suggestions)>();
+        var acquiredAtUtc = UtcNow;
+        TimeSpan? pause = null;
+        foreach (var seed in seeds)
+        {
+            var detail = await GetDetailAsync(seed, ct).ConfigureAwait(false);
+            if (!IsActive())
+            {
+                return BuildOutcome.Failed(TimeSpan.Zero);
+            }
+
+            if (detail.Suggestions is { } suggestions)
+            {
+                found.Add((seed, suggestions));
+                acquiredAtUtc = detail.AcquiredAtUtc < acquiredAtUtc ? detail.AcquiredAtUtc : acquiredAtUtc;
+            }
+
+            // Later seeds can still be answered from memory, so a pause does not end the loop.
+            pause ??= detail.Pause;
+        }
+
+        if (found.Count == 0)
+        {
+            Warn("SIMKL sent no suggestions; the previous list is kept.");
+            return BuildOutcome.Failed(Longest(FailureWait, pause));
+        }
+
+        var hidden = HiddenIds(history);
+        var titles = Distinct(SimklSuggestionBuilder.Rank(found, UtcNow)
+            .Where(title => !hidden.Contains(title.Media.Ids.Simkl))
+            .Select(title => Title.Create(title.Media.Ids.Simkl, SimklMapper.Map(title, acquiredAtUtc)))
+            .OfType<Title>());
+
+        // Every title is checked before the cut, so owned titles do not take the places of available ones.
+        if (await AvailableAsync(userId, titles, ct).ConfigureAwait(false) is not { } available)
+        {
+            return BuildOutcome.Failed(ShortWait);
+        }
+
+        var shows = available.Where(candidate => candidate.MediaType == Tv).Take(PersonalPerMediaType).ToArray();
+        var movies = available.Where(candidate => candidate.MediaType != Tv).Take(PersonalPerMediaType).ToArray();
+        var chosen = available.Count > 0 && available[0].MediaType == Tv
+            ? SimklSuggestionBuilder.Interleave(shows, movies)
+            : SimklSuggestionBuilder.Interleave(movies, shows);
+        SetOrder(chosen, PredictionOrigin.SimklPersonal);
+
+        // A list that SIMKL's limit cut short is completed as soon as the limit is over.
+        var lifetime = pause is { } wait && wait < ResultLifetime ? wait : ResultLifetime;
+        return await ScoreAsync(userId, chosen, lifetime, ct).ConfigureAwait(false);
+    }
+
     private async Task<BuildOutcome> BuildTrendingAsync(Guid userId, TrendingPool pool, SimklHistory? history, CancellationToken ct)
     {
         IReadOnlyList<Title> titles = pool.Titles;
@@ -396,6 +499,53 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
 
         var scored = await _discovery.ScoreExternalCandidatesAsync(userId, candidates, ct).ConfigureAwait(false);
         return scored is null ? BuildOutcome.Unscored(ShortWait) : BuildOutcome.Answered(scored, lifetime);
+    }
+
+    // One call at a time for all users. A failed title is left alone for a while, and all of them after a limit.
+    private async Task<DetailAnswer> GetDetailAsync(SimklHistoryItem seed, CancellationToken ct)
+    {
+        await _detailGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var key = (seed.Type, seed.SimklId);
+            var now = UtcNow;
+            if (_details.TryGetValue(key, out var known) && now < known.UntilUtc)
+            {
+                return new DetailAnswer(known.Suggestions, known.AcquiredAtUtc, null);
+            }
+
+            if (now < _detailsPausedUntilUtc)
+            {
+                return new DetailAnswer(null, now, _detailsPausedUntilUtc - now);
+            }
+
+            if (!IsActive())
+            {
+                return new DetailAnswer(null, now, null);
+            }
+
+            var answer = await _client.GetDetailAsync(seed.Type, seed.SimklId, ct).ConfigureAwait(false);
+            now = UtcNow;
+            if (answer.Outcome == SimklOutcome.DailyLimit || answer.RetryAfter is not null)
+            {
+                var pause = Longest(FailureWait, answer.RetryAfter);
+                _detailsPausedUntilUtc = now + pause;
+                return new DetailAnswer(null, now, pause);
+            }
+
+            var suggestions = answer.Outcome == SimklOutcome.Ok ? answer.Data?.UsersRecommendations : null;
+            if (!_details.ContainsKey(key) && _details.Count >= MaximumDetails)
+            {
+                _details.Remove(_details.MinBy(entry => entry.Value.UntilUtc).Key);
+            }
+
+            _details[key] = new Detail(suggestions, now, now + (suggestions is null ? FailureWait : DetailLifetime));
+            return new DetailAnswer(suggestions, now, null);
+        }
+        finally
+        {
+            _detailGate.Release();
+        }
     }
 
     private Task? StartTrendingRefresh(bool onlyWhenDue)
@@ -538,6 +688,8 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
 
     private void Warn(string message) => _pluginLog.LogWarning(LogSource, message, logger: _logger);
 
+    private readonly record struct DetailAnswer(IReadOnlyList<SimklRecommendation>? Suggestions, DateTime AcquiredAtUtc, TimeSpan? Pause);
+
     // An answer can be null: nothing to suggest. A failure keeps the earlier result.
     private readonly record struct BuildOutcome(bool? Success, DiscoveryResult? Result, TimeSpan Wait)
     {
@@ -552,8 +704,8 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
 
     private readonly record struct ListState(DiscoveryResult? Result, bool Deferred);
 
-    /// <summary>What a list was built from.</summary>
-    private readonly record struct ListVersion(long History, long Pool);
+    /// <summary>What a list was built from. The personal list does not use the trending pool.</summary>
+    private readonly record struct ListVersion(long History, long Pool = 0);
 
     /// <summary>What one request reads: whose list, built from what, and how to build it.</summary>
     private sealed record ListRequest(Guid UserId, long Owner, ListVersion Version, Func<CancellationToken, Task<BuildOutcome>> Build, Func<bool> IsStillAllowed);
@@ -567,6 +719,9 @@ public sealed class SimklDiscoveryService : ISimklDiscoveryService, IDisposable
     private sealed record TrendingFile(string? ETag, IReadOnlyList<Title> Titles);
 
     private sealed record TrendingPool(long Version, IReadOnlyList<Title> Titles);
+
+    // Suggestions are null when the title could not be loaded.
+    private sealed record Detail(IReadOnlyList<SimklRecommendation>? Suggestions, DateTime AcquiredAtUtc, DateTime UntilUtc);
 
     /// <summary>One user's list. Everything in it is guarded by the service's gate.</summary>
     private sealed class UserList(long owner)

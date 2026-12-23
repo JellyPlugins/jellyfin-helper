@@ -18,7 +18,7 @@ using Xunit;
 
 namespace Jellyfin.Plugin.JellyfinHelper.Tests.Services.Simkl;
 
-/// <summary>What the SIMKL trending list contains, when SIMKL is asked, and what is shown while it is slow or down.</summary>
+/// <summary>What the two SIMKL lists contain, when SIMKL is asked, and what is shown while it is slow or down.</summary>
 public sealed class SimklDiscoveryServiceTests : IDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(20);
@@ -87,12 +87,205 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
     public void Dispose() => _service.Dispose();
 
     [Fact]
-    public async Task NullFilter_ReturnsDeferred()
+    public async Task Personal_FiltersBeforeCutting()
     {
-        Trend(SimklType.Movie, 1001);
+        Watched(_user, Seed(1));
+        _client.Suggest(1, [.. Enumerable.Range(1001, 40).Select(id => Movie(id))]);
+        _unavailable.UnionWith(Enumerable.Range(1001, 30).Select(id => (id, "movie")));
+
+        var result = await PersonalAsync();
+
+        Assert.Equal(Enumerable.Range(1031, 10), Ids(result!));
+        Assert.False(result!.RefreshDeferred);
+    }
+
+    [Fact]
+    public async Task Personal_LimitsTwentyMoviesAndTwentyShows()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, [.. Enumerable.Range(1001, 25).Select(id => Show(id)), .. Enumerable.Range(2001, 25).Select(id => Movie(id))]);
+
+        var result = await PersonalAsync();
+
+        // The best title is a show, so the shows go first.
+        Assert.Equal([1001, 2001, 1002, 2002], Ids(result!).Take(4));
+        Assert.Equal(Enumerable.Range(1001, 20).Concat(Enumerable.Range(2001, 20)), Ids(result!).Order());
+        Assert.Equal(Enumerable.Range(0, 40).Cast<int?>(), _scored.Single().Select(candidate => candidate.SourceRank));
+    }
+
+    [Fact]
+    public async Task Personal_NoHistory_ReturnsNull()
+    {
+        Assert.Null(await PersonalAsync());
+
+        Watched(_user);
+        Assert.Null(await PersonalAsync());
+        Watched(_user, Seed(1) with { Rating = 3 });
+        Assert.Null(await PersonalAsync());
+        Assert.Empty(_client.Calls);
+    }
+
+    [Fact]
+    public async Task Personal_HistoryThatCannotBeRead_IsDeferred()
+    {
+        _histories.Unreadable = true;
+
+        Assert.True((await PersonalAsync())!.RefreshDeferred);
+        Assert.Empty(_client.Calls);
+    }
+
+    [Theory]
+    [InlineData(29, true)]
+    [InlineData(30, false)]
+    public async Task Personal_KeepsTheSavedHistoryForThirtyDaysAfterTheLoginIsGone(int days, bool shown)
+    {
+        Watched(_user, Seed(1));
+        _histories.Items[_user] = _histories.Items[_user] with { LoginMissingSinceUtc = _clock.Value.AddDays(-days) };
+        _client.Suggest(1, Movie(1001));
+
+        Assert.Equal(shown, await PersonalAsync() is not null);
+    }
+
+    [Fact]
+    public async Task Personal_CachedTwelveHours_AndRebuiltOnNewRevision()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        await PersonalAsync();
+        _clock.Advance(TimeSpan.FromHours(12) - TimeSpan.FromSeconds(1));
+        await PersonalAsync();
+        Assert.Single(_scored);
+
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        var stale = await PersonalAsync();
+        Assert.True(stale!.RefreshDeferred);
+        Assert.Equal([1001], Ids(stale));
+        await SettledPersonalAsync();
+        Assert.Equal(2, _scored.Count);
+
+        _client.Suggest(2, Movie(1002));
+        Watched(_user, Seed(2));
+        Assert.Equal([1001], Ids((await PersonalAsync())!));
+        Assert.Equal([1002], Ids(await SettledPersonalAsync()));
+        Assert.Equal(3, _scored.Count);
+    }
+
+    [Fact]
+    public async Task Personal_DetailsCachedSevenDays()
+    {
+        Watched(_user, Seed(1));
+        Watched(_other, Seed(1));
+        _client.Suggest(1, Movie(1001));
+
+        await PersonalAsync();
+        Assert.Equal([1001], Ids((await PersonalAsync(_other))!));
+        Assert.Single(_client.Calls);
+
+        _clock.Advance(TimeSpan.FromDays(7) - TimeSpan.FromMinutes(1));
+        await SettledPersonalAsync();
+        Assert.Single(_client.Calls);
+
+        _clock.Advance(TimeSpan.FromDays(1));
+        await SettledPersonalAsync();
+        Assert.Equal(2, _client.Calls.Count);
+    }
+
+    [Fact]
+    public async Task Personal_AsksForOneDetailAtATime()
+    {
+        Watched(_user, Seed(1), Seed(2), Seed(3));
+        Watched(_other, Seed(4), Seed(5), Seed(6));
+        foreach (var id in Enumerable.Range(1, 6))
+        {
+            _client.Suggest(id, Movie(1000 + id));
+        }
+
+        await Task.WhenAll(PersonalAsync(), PersonalAsync(_other));
+
+        Assert.Equal(6, _client.Calls.Count);
+        Assert.Equal(1, _client.MostDetailsAtOnce);
+    }
+
+    [Fact]
+    public async Task Personal_SomeDetailsFail_UsesTheRest()
+    {
+        Watched(_user, Seed(1), Seed(2));
+        _client.Suggest(2, Movie(1002));
+        _client.Failures["detail:Movie:1"] = new(SimklOutcome.Failed);
+
+        var result = await PersonalAsync();
+
+        Assert.Equal([1002], Ids(result!));
+        Assert.False(result!.RefreshDeferred);
+    }
+
+    [Fact]
+    public async Task Personal_AllDetailsFail_KeepsPreviousResult()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        await PersonalAsync();
+        Watched(_user, Seed(2));
+        _client.Failures["detail:Movie:2"] = new(SimklOutcome.Failed);
+
+        await PersonalAsync();
+        await UntilAsync(() => _log.Count > 0);
+        var kept = await PersonalAsync();
+
+        Assert.True(kept!.RefreshDeferred);
+        Assert.Equal([1001], Ids(kept));
+        Assert.Equal(2, _client.Calls.Count);
+
+        _client.Failures.Clear();
+        _client.Suggest(2, Movie(1002));
+        _clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal([1002], Ids(await SettledPersonalAsync()));
+        Assert.All(_log, message => Assert.DoesNotContain("Title", message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Personal_AllDetailsFail_WithoutPreviousResult_IsDeferred()
+    {
+        Watched(_user, Seed(1));
+        _client.Failures["detail:Movie:1"] = new(SimklOutcome.Failed);
+
+        var first = await PersonalAsync();
+        var second = await PersonalAsync();
+
+        Assert.True(first!.RefreshDeferred);
+        Assert.Empty(first.Recommendations);
+        Assert.True(second!.RefreshDeferred);
+        Assert.Single(_client.Calls);
+    }
+
+    [Fact]
+    public async Task Personal_DailyLimit_StopsAskingUntilItIsOver()
+    {
+        Watched(_user, Seed(1), Seed(2), Seed(3));
+        Watched(_other, Seed(4));
+        _client.Suggest(1, Movie(1001));
+        _client.Failures["detail:Movie:2"] = new(SimklOutcome.DailyLimit, TimeSpan.FromHours(3));
+
+        Assert.Equal([1001], Ids((await PersonalAsync())!));
+        Assert.True((await PersonalAsync(_other))!.RefreshDeferred);
+        Assert.Equal(["detail:Movie:1", "detail:Movie:2"], _client.Calls);
+
+        // The list that was cut short is completed once the limit is over, not only after twelve hours.
+        _client.Failures.Clear();
+        _client.Suggest(2, Movie(1002));
+        _client.Suggest(3, Movie(1003));
+        _clock.Advance(TimeSpan.FromHours(3));
+        Assert.Equal([1001, 1002, 1003], Ids(await SettledPersonalAsync()));
+    }
+
+    [Fact]
+    public async Task Personal_NullFilter_ReturnsDeferred()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
         _feedbackReadable = false;
 
-        var result = await TrendingAsync();
+        var result = await PersonalAsync();
 
         Assert.True(result!.RefreshDeferred);
         Assert.Empty(result.Recommendations);
@@ -100,13 +293,140 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
 
         _feedbackReadable = true;
         _clock.Advance(TimeSpan.FromSeconds(15));
-        Assert.Equal([1001], Ids(await SettledAsync(() => TrendingAsync())));
+        Assert.Equal([1001], Ids(await SettledPersonalAsync()));
     }
 
     [Fact]
-    public async Task ScoringUnavailable_KeepsTheEarlierListUntilItWorksAgain()
+    public async Task Personal_LeavesOutTitlesOfTheHistoryBySimklId()
     {
-        Task<DiscoveryResult?> Read() => TrendingAsync();
+        Watched(
+            _user,
+            Seed(1),
+            Seed(5) with { Rating = 2 },
+            Seed(6) with { Rating = null, Status = "plantowatch" });
+
+        // The history has no TMDb id for title 5, so only its SIMKL id gives it away.
+        _client.Suggest(1, Movie(1005, simkl: 5), Movie(1006, simkl: 6), Movie(1007));
+
+        Assert.Equal([1006, 1007], Ids((await PersonalAsync())!));
+    }
+
+    [Fact]
+    public async Task Personal_SeasonsOfOneShowTakeOnePlace()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(
+            1,
+            new SimklRecommendation(Media(1001, 11), SimklType.Anime, "tv"),
+            new SimklRecommendation(Media(1001, 12), SimklType.Anime, "tv"),
+            new SimklRecommendation(Media(1002, 13), SimklType.Anime, "movie"),
+            Movie(1002, simkl: 14));
+
+        await PersonalAsync();
+
+        // The plain movie wins over the anime movie, whose TMDb id may be wrong.
+        Assert.Equal(["anime/11", "movies/14"], _scored.Single().Select(candidate => candidate.SimklPath));
+    }
+
+    [Fact]
+    public async Task Personal_AccountChange_DropsTheOldAccountsList()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        await PersonalAsync();
+
+        Watched(_user, Seed(2));
+        _histories.Items[_user] = _histories.Items[_user] with { AccountId = 99 };
+        _client.Suggest(2, Movie(1002));
+
+        Assert.Equal([1002], Ids((await PersonalAsync())!));
+
+        _histories.Items.Remove(_user);
+        Assert.Null(await PersonalAsync());
+    }
+
+    [Fact]
+    public async Task Personal_AccountChangeDuringTheBuild_DoesNotShowTheOldAccountsList()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        var release = _client.Block("detail:Movie:1");
+        var pending = PersonalAsync();
+        await UntilAsync(() => _client.Calls.Count == 1);
+
+        _histories.Items[_user] = _histories.Items[_user] with { AccountId = 99 };
+        release.SetResult();
+
+        var result = await pending;
+        Assert.True(result!.RefreshDeferred);
+        Assert.Empty(result.Recommendations);
+    }
+
+    [Fact]
+    public async Task Personal_SlowBuild_AnswersDeferredAndFinishesInTheBackground()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        var release = _client.Block("detail:Movie:1");
+        var pending = PersonalAsync();
+        await UntilAsync(() => _client.Calls.Count == 1 && _clock.HasTimer(TimeSpan.FromSeconds(30)));
+
+        _clock.Advance(TimeSpan.FromSeconds(30));
+
+        var deferred = await pending;
+        Assert.True(deferred!.RefreshDeferred);
+        Assert.Empty(deferred.Recommendations);
+
+        release.SetResult();
+        Assert.Equal([1001], Ids(await SettledPersonalAsync()));
+        Assert.Single(_client.Calls);
+    }
+
+    [Fact]
+    public async Task Personal_CallerGivingUp_DoesNotStopTheBuild()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        var release = _client.Block("detail:Movie:1");
+        using var caller = new CancellationTokenSource();
+        var pending = _service.GetPersonalAsync(_user, caller.Token);
+        await UntilAsync(() => _client.Calls.Count == 1);
+
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+
+        release.SetResult();
+        Assert.Equal([1001], Ids(await SettledPersonalAsync()));
+        Assert.Single(_client.Calls);
+    }
+
+    [Fact]
+    public async Task Personal_ScoringFails_KeepsPreviousResultAndLogsOnlyTheType()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        await PersonalAsync();
+        _score = _ => throw new InvalidOperationException("Secret Movie Title");
+        _clock.Advance(TimeSpan.FromHours(13));
+
+        await PersonalAsync();
+        await UntilAsync(() => _log.Count > 0);
+
+        var kept = await PersonalAsync();
+        Assert.True(kept!.RefreshDeferred);
+        Assert.Equal([1001], Ids(kept));
+        Assert.Contains("InvalidOperationException", Assert.Single(_log), StringComparison.Ordinal);
+        Assert.DoesNotContain("Secret", _log[0], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ScoringUnavailable_KeepsTheEarlierListUntilItWorksAgain(bool personal)
+    {
+        Task<DiscoveryResult?> Read() => personal ? PersonalAsync() : TrendingAsync();
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001), Movie(1002));
         Trend(SimklType.Movie, 1001, 1002);
         await Read();
         _score = _ => null;
@@ -141,45 +461,61 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
     [Fact]
     public async Task ScoringUnavailable_WithoutAnEarlierList_ReturnsNull()
     {
-        Trend(SimklType.Movie, 1001);
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
         _score = _ => null;
 
-        Assert.Null(await TrendingAsync());
-        Assert.Null(await TrendingAsync());
+        Assert.Null(await PersonalAsync());
+        Assert.Null(await PersonalAsync());
         Assert.Single(_scored);
+    }
+
+    [Fact]
+    public async Task ScoringUnavailable_AfterAnAccountChange_ShowsNothingOfTheOldAccount()
+    {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        await PersonalAsync();
+        Watched(_user, Seed(1));
+        _histories.Items[_user] = _histories.Items[_user] with { AccountId = 99 };
+        _score = _ => null;
+
+        Assert.Null(await PersonalAsync());
     }
 
     [Fact]
     public async Task NothingLeftToSuggest_ReplacesTheEarlierList()
     {
-        Trend(SimklType.Movie, 1001);
-        await TrendingAsync();
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
+        await PersonalAsync();
         _unavailable.Add((1001, "movie"));
         _clock.Advance(TimeSpan.FromHours(12));
 
-        await UntilAsync(async () => await TrendingAsync() is null);
+        await UntilAsync(async () => await PersonalAsync() is null);
     }
 
     [Fact]
     public async Task CachedResults_AreFilteredAndGetMissingPostersOnEveryRead()
     {
-        Trend(SimklType.Movie, 1001, 1002);
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001), Movie(1002));
         _score = result =>
         {
             result.Recommendations[1].PosterPath = null;
             return result;
         };
 
-        Assert.All((await TrendingAsync())!.Recommendations, card => Assert.NotNull(card.PosterPath));
+        Assert.All((await PersonalAsync())!.Recommendations, card => Assert.NotNull(card.PosterPath));
         _consumed.Add(1001);
-        var second = await TrendingAsync();
+        var second = await PersonalAsync();
 
         Assert.Equal("/hydrated.jpg", Assert.Single(second!.Recommendations).PosterPath);
         Assert.Equal(1, _posterCalls);
 
         // A poster loaded without certificate checks is not shown once they are required, and the other way round.
         _config.SeerrSkipCertificateValidation = true;
-        Assert.Equal("/hydrated.jpg", Assert.Single((await TrendingAsync())!.Recommendations).PosterPath);
+        Assert.Equal("/hydrated.jpg", Assert.Single((await PersonalAsync())!.Recommendations).PosterPath);
         Assert.Equal(2, _posterCalls);
     }
 
@@ -343,30 +679,40 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
         Assert.Equal(3, _client.Calls.Count);
     }
 
-    [Fact]
-    public async Task Results_CarryTheirOrigin()
+    [Theory]
+    [InlineData(true, PredictionOrigin.SimklPersonal)]
+    [InlineData(false, PredictionOrigin.SimklTrending)]
+    public async Task Results_CarryTheirOrigin(bool personal, PredictionOrigin origin)
     {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
         Trend(SimklType.Movie, 1001);
 
-        var result = await TrendingAsync();
+        var result = personal ? await PersonalAsync() : await TrendingAsync();
 
-        Assert.Equal(PredictionOrigin.SimklTrending, Assert.Single(result!.Recommendations).PredictionOrigin);
+        Assert.Equal(origin, Assert.Single(result!.Recommendations).PredictionOrigin);
         Assert.Equal(_user, result.UserId);
     }
 
     [Fact]
     public async Task ConcurrentRequests_FetchOnce()
     {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
         Trend(SimklType.Movie, 2001);
+        var detail = _client.Block("detail:Movie:1");
         var trending = _client.Block("trending:Movie:");
 
+        var personalCalls = Enumerable.Range(0, 5).Select(_ => PersonalAsync()).ToArray();
         var trendingCalls = Enumerable.Range(0, 5).Select(_ => TrendingAsync()).ToArray();
-        await UntilAsync(() => _client.Calls.Contains("trending:Movie:"));
+        await UntilAsync(() => _client.Calls.Contains("detail:Movie:1") && _client.Calls.Contains("trending:Movie:"));
+        detail.SetResult();
         trending.SetResult();
 
+        Assert.All(await Task.WhenAll(personalCalls), result => Assert.Equal([1001], Ids(result!)));
         Assert.All(await Task.WhenAll(trendingCalls), result => Assert.Equal([2001], Ids(result!)));
-        Assert.Equal(3, _client.Calls.Count);
-        Assert.Single(_scored);
+        Assert.Equal(4, _client.Calls.Count);
+        Assert.Equal(2, _scored.Count);
     }
 
     [Theory]
@@ -374,9 +720,12 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
     [InlineData("official plugin missing")]
     public async Task Disabled_ReturnsNullWithoutCalls(string reason)
     {
+        Watched(_user, Seed(1));
+        _client.Suggest(1, Movie(1001));
         Trend(SimklType.Movie, 1001);
         TurnOff(reason);
 
+        Assert.Null(await PersonalAsync());
         Assert.Null(await TrendingAsync());
         await _service.RefreshTrendingAsync(TestContext.Current.CancellationToken);
 
@@ -390,10 +739,11 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
     [InlineData("official plugin missing")]
     public async Task TurnedOffDuringTheBuild_StopsCallingAndShowsNothing(string reason)
     {
-        Trend(SimklType.Movie, 1001);
-        Trend(SimklType.Show, 1002);
-        var release = _client.Block("trending:Movie:");
-        var pending = TrendingAsync();
+        Watched(_user, Seed(1), Seed(2));
+        _client.Suggest(1, Movie(1001));
+        _client.Suggest(2, Movie(1002));
+        var release = _client.Block("detail:Movie:1");
+        var pending = PersonalAsync();
         await UntilAsync(() => _client.Calls.Count == 1);
 
         TurnOff(reason);
@@ -407,15 +757,19 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
     [Fact]
     public async Task Dispose_CancelsRunningWork()
     {
+        Watched(_user, Seed(1));
+        _client.Block("detail:Movie:1");
         _client.Block("trending:Movie:");
+        var personal = PersonalAsync();
         var trending = TrendingAsync();
-        await UntilAsync(() => _client.Calls.Contains("trending:Movie:"));
+        await UntilAsync(() => _client.Calls.Contains("detail:Movie:1") && _client.Calls.Contains("trending:Movie:"));
 
         _service.Dispose();
 
-        await trending.WaitAsync(Timeout, TestContext.Current.CancellationToken);
-        Assert.Equal(1, _client.Cancelled);
+        await Task.WhenAll(personal, trending).WaitAsync(Timeout, TestContext.Current.CancellationToken);
+        Assert.Equal(2, _client.Cancelled);
         var calls = _client.Calls.Count;
+        await PersonalAsync();
         await TrendingAsync();
         await _service.RefreshTrendingAsync(TestContext.Current.CancellationToken);
         Assert.Equal(calls, _client.Calls.Count);
@@ -463,6 +817,10 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
 
     private static SimklMedia Media(int tmdb, long simkl, string? imdb = null) => new("Title " + tmdb, 2020, new SimklIds(simkl, null, tmdb, 0, imdb ?? "tt" + (5_000_000 + simkl)));
 
+    private static SimklRecommendation Movie(int tmdb, long? simkl = null) => new(Media(tmdb, simkl ?? tmdb), SimklType.Movie, null);
+
+    private static SimklRecommendation Show(int tmdb) => new(Media(tmdb, tmdb), SimklType.Show, null);
+
     private static IEnumerable<int> Ids(DiscoveryResult result) => result.Recommendations.Select(card => card.TmdbId);
 
     private static Task UntilAsync(Func<bool> condition) => UntilAsync(() => Task.FromResult(condition()));
@@ -484,6 +842,10 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
         await UntilAsync(async () => (result = await read()) is { RefreshDeferred: false });
         return result!;
     }
+
+    private Task<DiscoveryResult> SettledPersonalAsync() => SettledAsync(() => PersonalAsync());
+
+    private Task<DiscoveryResult?> PersonalAsync(Guid? user = null) => _service.GetPersonalAsync(user ?? _user, TestContext.Current.CancellationToken);
 
     private Task<DiscoveryResult?> TrendingAsync(Guid? user = null) => _service.GetTrendingAsync(user ?? _user, TestContext.Current.CancellationToken);
 
@@ -628,10 +990,12 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
         public void Delete(Guid userId) => throw new NotSupportedException();
     }
 
-    // Answers trending files, records every call by name, and can fail or hold any of them.
+    // Answers details and trending files, records every call by name, and can fail or hold any of them.
     private sealed class FakeClient : ISimklApiClient
     {
+        private readonly Dictionary<long, SimklRecommendation[]> _suggestions = [];
         private readonly ConcurrentDictionary<string, TaskCompletionSource> _blocks = new();
+        private int _details;
         private int _cancelled;
 
         public ConcurrentQueue<string> Calls { get; } = new();
@@ -644,10 +1008,30 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
 
         public string? Crash { get; set; }
 
+        public int MostDetailsAtOnce { get; private set; }
+
         public int Cancelled => Volatile.Read(ref _cancelled);
+
+        public void Suggest(long id, params SimklRecommendation[] titles) => _suggestions[id] = titles;
 
         public TaskCompletionSource Block(string call)
             => _blocks[call] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<SimklResult<SimklDetail>> GetDetailAsync(SimklType type, long simklId, CancellationToken ct)
+        {
+            MostDetailsAtOnce = Math.Max(MostDetailsAtOnce, Interlocked.Increment(ref _details));
+            try
+            {
+                var failure = await AnswerAsync($"detail:{type}:{simklId}", ct);
+                return failure is { } problem
+                    ? new(problem.Outcome, RetryAfter: problem.RetryAfter)
+                    : new(SimklOutcome.Ok, new SimklDetail(Media(0, simklId), null, _suggestions.GetValueOrDefault(simklId, [])));
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _details);
+            }
+        }
 
         public async Task<SimklResult<IReadOnlyList<SimklTrendingItem>>> GetTrendingAsync(SimklType type, string? etag, CancellationToken ct)
         {
@@ -661,8 +1045,6 @@ public sealed class SimklDiscoveryServiceTests : IDisposable
                 ? new(SimklOutcome.NotModified, ETag: etag)
                 : new(SimklOutcome.Ok, Trending.GetValueOrDefault(type, []), ETag: "tag-" + type);
         }
-
-        public Task<SimklResult<SimklDetail>> GetDetailAsync(SimklType type, long simklId, CancellationToken ct) => throw new NotSupportedException();
 
         public Task<SimklResult<SimklActivities>> GetActivitiesAsync(Guid userId, string token, CancellationToken ct) => throw new NotSupportedException();
 
