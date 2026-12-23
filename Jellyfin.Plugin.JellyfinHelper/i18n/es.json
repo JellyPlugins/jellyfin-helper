@@ -273,6 +273,8 @@
   "seerrFillFields": "Por favor, rellena la URL y la clave API primero.",
   "traktSourcingEnabled": "Activar Trakt discovery",
   "traktSourcingHint": "Obtiene recomendaciones de Trakt a través del plugin oficial de Trakt.",
+  "simklSourcingEnabled": "Activar SIMKL discovery",
+  "simklSourcingHint": "Añade sugerencias de SIMKL a través del plugin oficial de SIMKL y oculta los títulos que has visto en SIMKL.",
   "unsavedChangesTitle": "Cambios sin guardar",
   "unsavedChangesMsg": "Tienes cambios sin guardar. ¿Qué deseas hacer?",
   "discardChanges": "Descartar cambios",

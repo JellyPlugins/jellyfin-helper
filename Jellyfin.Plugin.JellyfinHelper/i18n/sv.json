@@ -273,6 +273,8 @@
   "seerrFillFields": "Fyll i URL och API-nyckel först.",
   "traktSourcingEnabled": "Aktivera Trakt discovery",
   "traktSourcingHint": "Hämtar Trakt-rekommendationer via det officiella Trakt-pluginet.",
+  "simklSourcingEnabled": "Aktivera SIMKL discovery",
+  "simklSourcingHint": "Lägger till SIMKL-förslag via det officiella SIMKL-pluginet och döljer titlar som du har sett på SIMKL.",
   "unsavedChangesTitle": "Osparade ändringar",
   "unsavedChangesMsg": "Du har osparade inställningar. Vad vill du göra?",
   "discardChanges": "Förkasta ändringar",

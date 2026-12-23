@@ -273,6 +273,8 @@
   "seerrFillFields": "请先填写 URL 和 API 密钥。",
   "traktSourcingEnabled": "启用 Trakt 发现",
   "traktSourcingHint": "通过官方 Trakt 插件获取 Trakt 推荐。",
+  "simklSourcingEnabled": "启用 SIMKL 发现",
+  "simklSourcingHint": "通过官方 SIMKL 插件添加 SIMKL 推荐，并隐藏您在 SIMKL 上看过的内容。",
   "unsavedChangesTitle": "未保存的更改",
   "unsavedChangesMsg": "您有未保存的设置更改。您想怎么做？",
   "discardChanges": "放弃更改",

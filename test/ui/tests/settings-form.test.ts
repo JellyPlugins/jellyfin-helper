@@ -19,6 +19,7 @@ function fullForm() {
     '<div id="discoveryAccessWrapper"></div><div class="discovery-access-disabled-hint" style="display:none"></div>' +
     '<div class="help-text discovery-setup-hint"></div>' +
     '<div id="traktSourcingRow" style="display:none"></div><div id="traktSourcingHint" style="display:none"></div>' +
+    '<div id="simklSourcingRow" style="display:none"></div><div id="simklSourcingHint" style="display:none"></div>' +
     '<input id="cfgOrphanAge" value="30">' +
     '<select id="cfgTrickplayMode"><option value="DryRun">x</option><option value="Activate">y</option></select>' +
     '<select id="cfgEmptyFolderMode"><option value="DryRun">x</option></select>' +
@@ -26,6 +27,7 @@ function fullForm() {
     '<input type="checkbox" id="cfgTrash"><input id="cfgTrashPath" value=""><input id="cfgTrashDays" value="30">' +
     '<select id="cfgLang"><option value="en">en</option><option value="de">de</option></select>' +
     '<input type="checkbox" id="cfgTraktSourcingEnabled">' +
+    '<input type="checkbox" id="cfgSimklSourcingEnabled">' +
     '<div id="cfgExcludedWrapper"></div><div id="arrResult"></div>' +
     '<button id="btnSaveSettings"></button><div id="settingsMsg"></div><div id="settingsSaveBand"></div>' +
     '<button id="btnBackupExport"></button><div id="backupMsg"></div>' +
@@ -75,6 +77,27 @@ describe('buildSettingsPayload', () => {
     expect(ui.buildSettingsPayload().TraktSourcingEnabled).toBe(true);
     (document.getElementById('cfgTraktSourcingEnabled') as HTMLInputElement).checked = false;
     expect(ui.buildSettingsPayload().TraktSourcingEnabled).toBe(false);
+  });
+
+  test('simkl sends null without the plugin', async () => {
+    ajaxRouter({ 'Simkl/OfficialPluginStatus': { Present: false } });
+    fullForm();
+    ui.loadSimklOfficialStatus();
+    await flush();
+    expect(ui.buildSettingsPayload().SimklSourcingEnabled).toBeNull();
+  });
+
+  test('simkl sends the checkbox value once the plugin probe reports it present', async () => {
+    ajaxRouter({ 'Simkl/OfficialPluginStatus': { Present: true } });
+    fullForm();
+    ui.loadSimklOfficialStatus();
+    await flush();
+    const chk = document.getElementById('cfgSimklSourcingEnabled') as HTMLInputElement;
+    chk.checked = true;
+    expect(ui.buildSettingsPayload().SimklSourcingEnabled).toBe(true);
+    expect(ui.buildSettingsPayload().TraktSourcingEnabled).toBeNull();
+    chk.checked = false;
+    expect(ui.buildSettingsPayload().SimklSourcingEnabled).toBe(false);
   });
 
   test('discovery forcer drops stale true without prerequisites', () => {

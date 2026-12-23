@@ -583,6 +583,7 @@ public class ConfigurationController : ControllerBase
             : Math.Clamp(request.SeerrCleanupAgeDays, 1, 3650);
 
         ApplyTraktSettings(request, config);
+        config.SimklSourcingEnabled = request.SimklSourcingEnabled ?? config.SimklSourcingEnabled;
 
         NormalizePluginLogLevel(config);
 

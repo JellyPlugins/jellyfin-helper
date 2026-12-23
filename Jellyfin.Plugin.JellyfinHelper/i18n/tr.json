@@ -273,6 +273,8 @@
   "seerrFillFields": "Lütfen önce URL ve API Anahtarını doldurun.",
   "traktSourcingEnabled": "Trakt keşfini etkinleştir",
   "traktSourcingHint": "Trakt önerilerini resmi Trakt eklentisi üzerinden alır.",
+  "simklSourcingEnabled": "SIMKL keşfini etkinleştir",
+  "simklSourcingHint": "Resmi SIMKL eklentisi üzerinden SIMKL önerileri ekler ve SIMKL'de izlediğiniz içerikleri gizler.",
   "unsavedChangesTitle": "Kaydedilmemiş Değişiklikler",
   "unsavedChangesMsg": "Kaydedilmemiş ayar değişiklikleriniz var. Ne yapmak istersiniz?",
   "discardChanges": "Değişiklikleri At",

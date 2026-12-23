@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses 4-part versioning (`x.x.x.x`) consistent with the Jellyfin plugin ecosystem.
 
+## [Unreleased]
+
+### Added
+
+- SIMKL in Discovery: personal suggestions based on titles you finished or rated highly on SIMKL, and a weekly trending list. It needs the official Jellyfin SIMKL plugin, version 10 or later, where an administrator links each user's account. Turn on **Enable SIMKL discovery** in Settings; it is off by default. Trending also works without a linked account.
+- With SIMKL on and your account linked, titles you completed, are watching, put on hold, dropped or marked as not interesting on SIMKL are hidden from the For you, Trakt and SIMKL lists. Plan to Watch titles stay visible.
+- Your SIMKL history is checked when you open Discovery, at most every 30 minutes. The Helper only reads from SIMKL.
+
+### Tests
+
+- End-to-end tests cover the SIMKL import, its call limits and order, hidden titles in every list, and all five Discovery tabs by touch and keyboard on a narrow screen.
+
 ## [3.1.1.5] - 2026-12-18
 
 Requires Jellyfin 12.4. No reset of media, watch history or settings is required.

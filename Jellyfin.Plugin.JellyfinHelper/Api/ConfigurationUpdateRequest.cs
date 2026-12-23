@@ -91,6 +91,12 @@ public class ConfigurationUpdateRequest
     public bool? TraktSourcingEnabled { get; init; }
 
     /// <summary>
+    ///     Gets a value indicating whether SIMKL sourcing is enabled (user-facing toggle). Null when the client
+    ///     omits it (partial PUT) so the stored value is preserved; a non-null value is persisted verbatim.
+    /// </summary>
+    public bool? SimklSourcingEnabled { get; init; }
+
+    /// <summary>
     ///     Gets the Trakt HTTP request timeout in seconds. Nullable so older clients do not reset it.
     /// </summary>
     public int? TraktTimeoutSeconds { get; init; }

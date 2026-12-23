@@ -273,6 +273,8 @@
   "seerrFillFields": "Bitte zuerst URL und API-Schlüssel ausfüllen.",
   "traktSourcingEnabled": "Trakt-Discovery aktivieren",
   "traktSourcingHint": "Bezieht Trakt-Empfehlungen über das offizielle Trakt-Plugin.",
+  "simklSourcingEnabled": "SIMKL-Discovery aktivieren",
+  "simklSourcingHint": "Ergänzt SIMKL-Vorschläge über das offizielle SIMKL-Plugin und blendet Titel aus, die du auf SIMKL gesehen hast.",
   "unsavedChangesTitle": "Ungespeicherte Änderungen",
   "unsavedChangesMsg": "Du hast ungespeicherte Einstellungen. Was möchtest du tun?",
   "discardChanges": "Änderungen verwerfen",

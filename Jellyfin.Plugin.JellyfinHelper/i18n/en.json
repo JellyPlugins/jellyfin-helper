@@ -273,6 +273,8 @@
   "seerrFillFields": "Please fill in URL and API Key first.",
   "traktSourcingEnabled": "Enable Trakt discovery",
   "traktSourcingHint": "Sources Trakt recommendations through the official Trakt plugin.",
+  "simklSourcingEnabled": "Enable SIMKL discovery",
+  "simklSourcingHint": "Adds SIMKL suggestions through the official SIMKL plugin and hides titles you have watched on SIMKL.",
   "unsavedChangesTitle": "Unsaved Changes",
   "unsavedChangesMsg": "You have unsaved settings changes. What would you like to do?",
   "discardChanges": "Discard Changes",
