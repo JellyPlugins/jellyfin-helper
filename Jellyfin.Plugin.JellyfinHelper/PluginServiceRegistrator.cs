@@ -159,6 +159,18 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             TimeProvider.System,
             sp.GetRequiredService<IPluginLogService>(),
             sp.GetRequiredService<ILogger<Services.Simkl.SimklHistorySyncService>>()));
+        serviceCollection.AddSingleton<Services.Simkl.ISimklDiscoveryService>(sp => new Services.Simkl.SimklDiscoveryService(
+            sp.GetRequiredService<Services.Simkl.External.IOfficialSimklPluginReader>(),
+            sp.GetRequiredService<Services.Simkl.ISimklApiClient>(),
+            sp.GetRequiredService<Services.Simkl.ISimklHistoryStore>(),
+            sp.GetRequiredService<ISeerrDiscoveryService>(),
+            TimeProvider.System,
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILogger<Services.Simkl.SimklDiscoveryService>>())
+        {
+            MetadataCache = sp.GetRequiredService<TitleMetadataCache>()
+        });
+
         serviceCollection.AddSingleton<Services.Trakt.TraktCacheService>();
         serviceCollection.AddSingleton<Services.Trakt.ITraktPersonalSourceService>(sp =>
             new Services.Trakt.TraktPersonalSourceService(
@@ -382,7 +394,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IRecommendationCacheService>(),
             sp.GetRequiredService<IRecommendationPlaylistService>(),
             sp.GetRequiredService<ISeerrDiscoveryService>(),
-            sp.GetRequiredService<Services.Trakt.ITraktDiscoveryService>()));
+            sp.GetRequiredService<Services.Trakt.ITraktDiscoveryService>(),
+            sp.GetRequiredService<Services.Simkl.ISimklDiscoveryService>()));
 
         // Action filter for surfacing model-binding failures into the plugin log before [ApiController]'s auto-400 short-circuits the request.
         serviceCollection.AddScoped<ModelBindingLogFilter>();

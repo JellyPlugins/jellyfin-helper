@@ -28,7 +28,7 @@ public sealed class ServiceDependencyGroupTests
         var host = new HelperCleanupHostServices(null!, null!, null!, null!, null!, null!, null!);
         var cleanup = new HelperCleanupExecutionServices(null!, null!, null!, null!, null!, null!);
         var activity = new HelperCleanupActivityServices(null!, null!);
-        var recommendations = new HelperCleanupRecommendationServices(null!, null!, null!, null!, null!);
+        var recommendations = new HelperCleanupRecommendationServices(null!, null!, null!, null!, null!, null!);
         var error = Assert.Throws<ArgumentNullException>(() => new HelperCleanupTask(
             missing == "host" ? null! : host,
             missing == "cleanup" ? null! : cleanup,

@@ -1,6 +1,7 @@
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
+using Jellyfin.Plugin.JellyfinHelper.Services.Simkl;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
 
 namespace Jellyfin.Plugin.JellyfinHelper.ScheduledTasks;
@@ -11,4 +12,5 @@ namespace Jellyfin.Plugin.JellyfinHelper.ScheduledTasks;
 /// <param name="Playlists">Private playlist publication.</param>
 /// <param name="Seerr">Seerr discovery.</param>
 /// <param name="Trakt">Trakt discovery.</param>
-public sealed record HelperCleanupRecommendationServices(IRecommendationEngine Engine, IRecommendationCacheService Cache, IRecommendationPlaylistService Playlists, ISeerrDiscoveryService Seerr, ITraktDiscoveryService Trakt);
+/// <param name="Simkl">SIMKL discovery.</param>
+public sealed record HelperCleanupRecommendationServices(IRecommendationEngine Engine, IRecommendationCacheService Cache, IRecommendationPlaylistService Playlists, ISeerrDiscoveryService Seerr, ITraktDiscoveryService Trakt, ISimklDiscoveryService Simkl);

@@ -454,6 +454,36 @@ public class PluginServiceRegistratorTests : IDisposable
     }
 
     [Fact]
+    public void RegisterServices_SimklDiscovery_IsOneSharedInstanceThatFeedsTheMetadataCache()
+    {
+        ControllerTestFactory.InitializePluginInstance();
+        var present = true;
+        var reader = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.External.IOfficialSimklPluginReader>();
+        reader.Setup(value => value.IsPresent()).Returns(() => present);
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton(reader.Object);
+        sc.AddSingleton(Mock.Of<ISeerrDiscoveryService>());
+        sc.AddSingleton(Mock.Of<IServerConfigurationManager>());
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<MediaBrowser.Common.Configuration.IApplicationPaths>(paths => paths.DataPath == Path.GetTempPath()));
+        using var provider = sc.BuildServiceProvider();
+
+        var discovery = Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.SimklDiscoveryService>(
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>());
+
+        Assert.Same(discovery, provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>());
+        var cache = provider.GetRequiredService<TitleMetadataCache>();
+        Assert.Same(cache, discovery.MetadataCache);
+        var config = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration();
+        Assert.False(cache.SimklMetadataAvailable(config));
+        config.SimklSourcingEnabled = true;
+        Assert.True(cache.SimklMetadataAvailable(config));
+        present = false;
+        Assert.False(cache.SimklMetadataAvailable(config));
+    }
+
+    [Fact]
     public void RegisterServices_SimklHistorySync_IsOneSharedInstance()
     {
         var sc = Register();

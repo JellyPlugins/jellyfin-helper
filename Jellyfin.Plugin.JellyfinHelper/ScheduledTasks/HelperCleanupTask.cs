@@ -16,6 +16,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Playlist;
 using Jellyfin.Plugin.JellyfinHelper.Services.Security;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
+using Jellyfin.Plugin.JellyfinHelper.Services.Simkl;
 using Jellyfin.Plugin.JellyfinHelper.Services.Statistics;
 using Jellyfin.Plugin.JellyfinHelper.Services.Timeline;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
@@ -35,6 +36,7 @@ public class HelperCleanupTask : IScheduledTask
     private const string SeerrCleanupLogSource = "SeerrCleanup";
     private const string SeerrDiscoveryLogSource = "SeerrDiscovery";
     private const string TraktDiscoveryLogSource = "TraktDiscovery";
+    private const string SimklDiscoveryLogSource = "SimklDiscovery";
 
     private readonly IStatisticsCacheService _cacheService;
     private readonly ICleanupConfigHelper _configHelper;
@@ -56,6 +58,7 @@ public class HelperCleanupTask : IScheduledTask
     private readonly IUserActivityCacheService _userActivityCacheService;
     private readonly ISeerrDiscoveryService _seerrDiscoveryService;
     private readonly ITraktDiscoveryService _traktDiscoveryService;
+    private readonly ISimklDiscoveryService _simklDiscoveryService;
     private readonly IUserActivityInsightsService _userActivityInsightsService;
 
     /// <summary>
@@ -96,6 +99,7 @@ public class HelperCleanupTask : IScheduledTask
         _playlistService = recommendations.Playlists;
         _seerrDiscoveryService = recommendations.Seerr;
         _traktDiscoveryService = recommendations.Trakt;
+        _simklDiscoveryService = recommendations.Simkl;
     }
 
     /// <inheritdoc />
@@ -106,7 +110,7 @@ public class HelperCleanupTask : IScheduledTask
 
     /// <inheritdoc />
     public string Description =>
-        "Runs all configured cleanup and repair tasks sequentially (Trickplay, Empty Folders, Orphaned Subtitles, Link Repair, Seerr Cleanup, User Activity, Smart Recommendations, Seerr Discovery, Trakt Discovery).";
+        "Runs all configured cleanup and repair tasks sequentially (Trickplay, Empty Folders, Orphaned Subtitles, Link Repair, Seerr Cleanup, User Activity, Smart Recommendations, Seerr Discovery, Trakt Discovery, SIMKL Discovery).";
 
     /// <inheritdoc />
     public string Category => "Jellyfin Helper";
@@ -130,7 +134,8 @@ public class HelperCleanupTask : IScheduledTask
             ("User Watch Activity", config.RecommendationsTaskMode, false, (p, ct) => RunUserActivityUpdate(config, p, ct)),
             ("Smart Recommendations", config.RecommendationsTaskMode, true, (p, ct) => RunRecommendationsUpdate(config, p, ct)),
             ("Seerr Discovery", config.RecommendationsTaskMode, false, (p, ct) => RunSeerrDiscovery(config, p, ct)),
-            ("Trakt Discovery", config.RecommendationsTaskMode, false, (p, ct) => RunTraktDiscovery(config, p, ct))
+            ("Trakt Discovery", config.RecommendationsTaskMode, false, (p, ct) => RunTraktDiscovery(config, p, ct)),
+            ("SIMKL Discovery", config.RecommendationsTaskMode, false, (p, ct) => RunSimklDiscovery(config, p, ct))
         };
 
         var purge = config is { UseTrash: true, TrashRetentionDays: > 0 };
@@ -572,6 +577,22 @@ public class HelperCleanupTask : IScheduledTask
             await _traktDiscoveryService.RefreshAllAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        progress.Report(100);
+    }
+
+    private async Task RunSimklDiscovery(PluginConfiguration config, IProgress<double> progress, CancellationToken cancellationToken)
+    {
+        // Only the public trending files are refreshed. Histories are never synced from here: SIMKL allows that
+        // only on user activity. The plugin check lives in the service.
+        if (!config.DiscoveryUserAccessEnabled || !config.SimklSourcingEnabled)
+        {
+            _pluginLog.LogInfo(SimklDiscoveryLogSource, "Skipping SIMKL refresh (Discovery or sourcing disabled).", _logger);
+            progress.Report(100);
+            return;
+        }
+
+        _pluginLog.LogInfo(SimklDiscoveryLogSource, "Refreshing SIMKL trending...", _logger);
+        await _simklDiscoveryService.RefreshTrendingAsync(cancellationToken).ConfigureAwait(false);
         progress.Report(100);
     }
 }
