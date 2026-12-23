@@ -151,6 +151,14 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton(CreateSimklHistoryStore);
         serviceCollection.AddSingleton<Services.Simkl.ISimklHistoryStore>(sp => sp.GetRequiredService<Services.Simkl.SimklHistoryStore>());
         serviceCollection.AddSingleton<Services.Simkl.ISimklWatchedTitles>(sp => sp.GetRequiredService<Services.Simkl.SimklHistoryStore>());
+        serviceCollection.AddSingleton<Services.Simkl.ISimklHistorySyncService>(sp => new Services.Simkl.SimklHistorySyncService(
+            sp.GetRequiredService<Services.Simkl.External.IOfficialSimklPluginReader>(),
+            sp.GetRequiredService<Services.Simkl.ISimklApiClient>(),
+            sp.GetRequiredService<Services.Simkl.ISimklHistoryStore>(),
+            () => Plugin.Instance?.Configuration?.SimklSourcingEnabled ?? false,
+            TimeProvider.System,
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILogger<Services.Simkl.SimklHistorySyncService>>()));
         serviceCollection.AddSingleton<Services.Trakt.TraktCacheService>();
         serviceCollection.AddSingleton<Services.Trakt.ITraktPersonalSourceService>(sp =>
             new Services.Trakt.TraktPersonalSourceService(

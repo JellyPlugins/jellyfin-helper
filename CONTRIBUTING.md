@@ -475,6 +475,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── SimklApiClientTests.cs         # Request shapes, lenient parsing, outcomes, rate limits, one-at-a-time account calls, token never logged
 │   │   ├── SimklRateLimitHandlerTests.cs  # Which 429 bodies change Retry-After; body stays readable
 │   │   ├── SimklHistoryStoreTests.cs          # Saved history: restart, corrupt/unreadable files, on/off switch, 30-day rule, deletion and cleanup
+│   │   ├── SimklHistorySyncServiceTests.cs    # When SIMKL is called, what a full or incremental sync saves, waits, account switches, 30-day countdown, id lookups, user states
 │   │   ├── SimklWatchedSetTests.cs            # Which statuses hide a title and how TMDb, IMDb and TVDB ids match
 │   │   ├── SimklStubHandler.cs            # Delegate-backed HTTP handler shared by the SIMKL tests
 │   │   └── External/                      # Official-SIMKL-plugin reader tests
@@ -998,6 +999,8 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── SimklApiClient.cs        # All SIMKL HTTP calls; API calls run one at a time, tokens only to the API host
 │   │   ├── SimklHistory.cs          # Saved per-user history records and the store contract
 │   │   ├── SimklHistoryStore.cs     # One JSON file per user, cached in memory; answers the watched-title lookup
+│   │   ├── ISimklHistorySyncService.cs # Background history sync contract and the per-user state it reports
+│   │   ├── SimklHistorySyncService.cs # Full import once, then changes only; one sync per user, waits, account checks and missing-id lookups
 │   │   ├── ISimklWatchedTitles.cs   # Watched-title lookup contract for Discovery filtering
 │   │   ├── SimklWatchedSet.cs       # Watched ids of one user (TMDb, IMDb, TVDB)
 │   │   └── External/                # Coupling to the OFFICIAL Jellyfin SIMKL plugin, confined to one place
