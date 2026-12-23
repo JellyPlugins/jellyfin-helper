@@ -473,6 +473,8 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── SimklApiTests.cs               # Base-url defaults and override rules
 │   │   ├── SimklApiClientTests.cs         # Request shapes, lenient parsing, outcomes, rate limits, one-at-a-time account calls, token never logged
 │   │   ├── SimklRateLimitHandlerTests.cs  # Which 429 bodies change Retry-After; body stays readable
+│   │   ├── SimklHistoryStoreTests.cs          # Saved history: restart, corrupt/unreadable files, on/off switch, 30-day rule, deletion and cleanup
+│   │   ├── SimklWatchedSetTests.cs            # Which statuses hide a title and how TMDb, IMDb and TVDB ids match
 │   │   ├── SimklStubHandler.cs            # Delegate-backed HTTP handler shared by the SIMKL tests
 │   │   └── External/                      # Official-SIMKL-plugin reader tests
 │   │       └── OfficialSimklPluginReaderTests.cs # Login states (usable/expired/outdated/missing/unknown), UTC expiry, hostile or changed config, token never printed
@@ -993,6 +995,10 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── SimklRateLimitHandler.cs # Reads a 429 body: a rate_limit burst waits one second, daily limits keep Retry-After
 │   │   ├── ISimklApiClient.cs       # Read-only SIMKL API contract
 │   │   ├── SimklApiClient.cs        # All SIMKL HTTP calls; API calls run one at a time, tokens only to the API host
+│   │   ├── SimklHistory.cs          # Saved per-user history records and the store contract
+│   │   ├── SimklHistoryStore.cs     # One JSON file per user, cached in memory; answers the watched-title lookup
+│   │   ├── ISimklWatchedTitles.cs   # Watched-title lookup contract for Discovery filtering
+│   │   ├── SimklWatchedSet.cs       # Watched ids of one user (TMDb, IMDb, TVDB)
 │   │   └── External/                # Coupling to the OFFICIAL Jellyfin SIMKL plugin, confined to one place
 │   │       ├── IOfficialSimklPluginReader.cs # Presence probe + read-only per-user login lookup contract
 │   │       ├── OfficialSimklPluginReader.cs  # Reads Jellyfin.Plugin.Simkl.xml with a hardened XmlReader; classifies the login; never refreshes or writes

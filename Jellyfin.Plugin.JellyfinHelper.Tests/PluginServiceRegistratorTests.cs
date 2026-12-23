@@ -421,6 +421,20 @@ public class PluginServiceRegistratorTests : IDisposable
     }
 
     [Fact]
+    public void RegisterServices_SimklHistory_IsOneStoreBehindBothInterfaces()
+    {
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<MediaBrowser.Common.Configuration.IApplicationPaths>(paths => paths.DataPath == Path.GetTempPath()));
+        using var provider = sc.BuildServiceProvider();
+
+        Assert.Same(
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistoryStore>(),
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklWatchedTitles>());
+    }
+
+    [Fact]
     public void RegisterServices_UnknownClientName_FallsBackToDefaultTimeout()
     {
         // Negative sanity check: a typo'd name doesn't accidentally match one of our registrations. Confirms our named-client registrations are actually keyed on the exact names controllers use.

@@ -148,6 +148,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<Services.Simkl.External.IOfficialSimklPluginReader>(CreateOfficialSimklPluginReader);
 
         serviceCollection.AddSingleton<Services.Simkl.ISimklApiClient, Services.Simkl.SimklApiClient>();
+        serviceCollection.AddSingleton(CreateSimklHistoryStore);
+        serviceCollection.AddSingleton<Services.Simkl.ISimklHistoryStore>(sp => sp.GetRequiredService<Services.Simkl.SimklHistoryStore>());
+        serviceCollection.AddSingleton<Services.Simkl.ISimklWatchedTitles>(sp => sp.GetRequiredService<Services.Simkl.SimklHistoryStore>());
         serviceCollection.AddSingleton<Services.Trakt.TraktCacheService>();
         serviceCollection.AddSingleton<Services.Trakt.ITraktPersonalSourceService>(sp =>
             new Services.Trakt.TraktPersonalSourceService(
@@ -476,6 +479,19 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             configPath,
             serviceProvider.GetRequiredService<IPluginLogService>(),
             serviceProvider.GetRequiredService<ILogger<Services.Simkl.External.OfficialSimklPluginReader>>());
+    }
+
+    private static Services.Simkl.SimklHistoryStore CreateSimklHistoryStore(IServiceProvider serviceProvider)
+    {
+        var dataFolder = Plugin.Instance?.DataFolderPath
+            ?? Path.Join(serviceProvider.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName);
+
+        return new Services.Simkl.SimklHistoryStore(
+            Path.Join(dataFolder, Services.Simkl.SimklHistoryStore.DirectoryName),
+            () => Plugin.Instance?.Configuration?.SimklSourcingEnabled ?? false,
+            TimeProvider.System,
+            serviceProvider.GetRequiredService<IPluginLogService>(),
+            serviceProvider.GetRequiredService<ILogger<Services.Simkl.SimklHistoryStore>>());
     }
 
     /// <summary>

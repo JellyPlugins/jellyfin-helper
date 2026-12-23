@@ -190,6 +190,9 @@ public sealed class BackupService : IBackupService
             // Trakt sourcing flag, exported 1:1. TraktTimeoutSeconds is not backed up and a live value is never overwritten.
             TraktSourcingEnabled = config.TraktSourcingEnabled,
 
+            // SIMKL sourcing flag, exported 1:1. SIMKL histories and tokens are never part of a backup.
+            SimklSourcingEnabled = config.SimklSourcingEnabled,
+
             // Codecs-tab card order (plaintext ids, not a secret). Normalized so the backup is always complete.
             CodecCardOrder = CodecCardCatalog.Normalize(config.CodecCardOrder)
         };
@@ -452,7 +455,7 @@ public sealed class BackupService : IBackupService
 
             // Restored verbatim with no Discovery gate. Enforcement happens at the use sites,
             // so a stored true survives a Discovery off/on cycle.
-            RestoreTraktSettings(config, backup);
+            RestoreSourcingSettings(config, backup);
 
             // Arr instances - preserve live keys when the backup omitted them, and flag any
             // credential replacements via CredentialsChanged on the summary.
@@ -545,13 +548,14 @@ public sealed class BackupService : IBackupService
     }
 
     /// <summary>
-    ///     Restores the Trakt sourcing flag verbatim. The Discovery gate is enforced at the use sites instead.
+    ///     Restores the Trakt and SIMKL sourcing flags verbatim. The Discovery gate is enforced at the use sites instead.
     /// </summary>
     /// <param name="config">The live configuration being mutated.</param>
     /// <param name="backup">The backup data being restored.</param>
-    private static void RestoreTraktSettings(PluginConfiguration config, BackupData backup)
+    private static void RestoreSourcingSettings(PluginConfiguration config, BackupData backup)
     {
         config.TraktSourcingEnabled = backup.TraktSourcingEnabled;
+        config.SimklSourcingEnabled = backup.SimklSourcingEnabled;
     }
 
     /// <summary>
