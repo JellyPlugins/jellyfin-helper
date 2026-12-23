@@ -34,6 +34,8 @@
     // Bumped on every mutation and on user change; a fetch captures it at start
     // and its result is discarded if the generation moved on while it was away.
     var _discoveryGeneration = 0;
+    // Numbers captured requests, so a late answer can be told from a newer one.
+    var _discoveryRequestOrder = 0;
     // Source requests can supersede each other without invalidating another tab's cache.
     var _sourceRequests = {};
     var _foregroundServiceRequests = {};
@@ -57,6 +59,7 @@
     function captureDiscoveryRequest() {
         var client = typeof ApiClient === 'undefined' ? null : ApiClient;
         return {
+            order: ++_discoveryRequestOrder,
             generation: _discoveryGeneration,
             userId: currentDiscoveryUserId(),
             client: client,
@@ -364,17 +367,17 @@
             '.jfh-discovery-toast-visible { opacity: 1; pointer-events: auto; transform: translateX(-50%) translateY(0); }' +
             '.jfh-discovery-toast-hidden { opacity: 0; pointer-events: none; transform: translateX(-50%) translateY(20px); }' +
             // Sub-tab bar: one full-width segmented tray with equal-width tabs, so the row is
-            // always symmetric (centered by construction) on desktop and mobile. Long labels
-            // ellipsize instead of breaking the layout on very narrow viewports.
+            // always symmetric (centered by construction) on desktop and mobile. A tab is never
+            // narrower than its label: five of them scroll sideways on a narrow viewport.
             '.jfh-discovery-tabs { display: flex; align-items: stretch; gap: 4px; max-width: 100%; margin: 0 0 1em 0; padding: 4px; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; scrollbar-width: thin; scrollbar-color: var(--color-primary-scrollbar, rgba(0,164,220,0.4)) transparent; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.07); border-radius: 10px; }' +
             '.jfh-discovery-tabs::-webkit-scrollbar { height: 4px; }' +
             '.jfh-discovery-tabs::-webkit-scrollbar-track { background: transparent; }' +
             '.jfh-discovery-tabs::-webkit-scrollbar-thumb { background: var(--color-primary-scrollbar, rgba(0,164,220,0.4)); border-radius: 3px; }' +
-            '.jfh-discovery-tab { flex: 1 1 0; min-width: 0; display: inline-flex; align-items: center; justify-content: center; text-align: center; padding: 0.5em 1.1em; border: none; border-radius: 7px; background: transparent; color: #bbb; cursor: pointer; font-size: 0.9em; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: background 0.2s, color 0.2s, box-shadow 0.2s; }' +
+            '.jfh-discovery-tab { flex: 1 1 0; min-width: max-content; display: inline-flex; align-items: center; justify-content: center; text-align: center; padding: 0.5em 1.1em; border: none; border-radius: 7px; background: transparent; color: #bbb; cursor: pointer; font-size: 0.9em; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: background 0.2s, color 0.2s, box-shadow 0.2s; }' +
             '@media (hover:hover) and (pointer:fine) { .jfh-discovery-tab:hover { color: var(--color-text); } }' +
             '.jfh-discovery-tab:focus-visible { outline: 2px solid #00a4dc; outline-offset: 1px; }' +
             '.jfh-discovery-tab-active { background: #00a4dc; color: #fff; box-shadow: 0 2px 8px rgba(0,164,220,0.35); }' +
-            // Narrow panels: slightly smaller tab labels so all three fit without truncation.
+            // Narrow panels: slightly smaller tab labels so more of them fit without scrolling.
             '@container (max-width: 479px) { .jfh-discovery-tab { font-size: 0.8em; padding: 0.5em 0.4em; } }' +
             // Service pending slot: uncommented mini-spinner reserving roughly the tab bar's
             // height while the silent probe runs. The tab bar replaces it on success, a
@@ -606,6 +609,8 @@
     var TAB_OWN = 'own';
     var TAB_TRAKT = 'trakt';
     var TAB_TRENDING = 'trending';
+    var TAB_SIMKL = 'simkl';
+    var TAB_SIMKL_TRENDING = 'simkl-trending';
 
     function createServiceState() {
         return {
@@ -634,6 +639,11 @@
             state: createServiceState(),
             statusUrl: API_URL + '/Trakt?statusOnly=true',
             disabledMessage: ['discoveryTraktDisabled', 'Trakt is not enabled. Ask your server administrator to enable it in Jellyfin Helper settings.']
+        },
+        simkl: {
+            state: createServiceState(),
+            statusUrl: API_URL + '/Simkl?statusOnly=true',
+            disabledMessage: ['discoverySimklDisabled', 'SIMKL is not enabled. Ask your server administrator to enable it in Jellyfin Helper settings.']
         }
     };
 
@@ -648,8 +658,46 @@
             service: SERVICES.trakt, personal: false, url: API_URL + '/Trakt/Trending',
             label: ['discoveryTabTraktTrending', 'Trakt trending'],
             emptyMessage: ['discoveryTraktNoResults', 'No Trakt recommendations are currently available. Try again later.']
+        },
+        [TAB_SIMKL]: {
+            service: SERVICES.simkl, personal: true, url: API_URL + '/Simkl',
+            label: ['discoveryTabSimklForYou', 'SIMKL for you'],
+            emptyMessage: ['discoverySimklEmpty', 'No SIMKL suggestions yet. Finish or rate a few titles on SIMKL.']
+        },
+        [TAB_SIMKL_TRENDING]: {
+            service: SERVICES.simkl, personal: false, url: API_URL + '/Simkl/Trending',
+            label: ['discoveryTabSimklTrending', 'SIMKL trending'],
+            emptyMessage: ['discoveryNoResults', 'No suggestions available yet. Results will appear after the next scheduled task run.']
         }
     };
+
+    // What the SIMKL personal tab says in every state that has no list.
+    var SIMKL_STATE_MESSAGES = {
+        importing: ['discoverySimklImporting', 'Importing your SIMKL history. This can take a few minutes.'],
+        signInAgain: ['discoverySimklSignInAgain', 'Your SIMKL login has ended. Ask your server administrator to link your account again in the official SIMKL plugin.'],
+        unavailable: ['discoverySimklUnavailable', 'SIMKL is not responding. Please try again later.']
+    };
+    var SIMKL_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+    // Sooner in these states: a lost request, a restarted server or a failed import leaves nothing running. The
+    // server keeps to every wait SIMKL asks for, whatever the page sends.
+    var SIMKL_SYNC_REPEAT_MS = { importing: 60 * 1000, unavailable: 5 * 60 * 1000 };
+    // While SIMKL is importing: a status check every 10 seconds, for at most 5 minutes until the history is saved
+    // and as long again while the server looks up missing ids.
+    var SIMKL_IMPORT_CHECK_MS = 10000;
+    var SIMKL_MAX_IMPORT_CHECKS = 30;
+    // After asking for a check of a known history: when to look whether it changed.
+    var SIMKL_SYNC_CHECKS_MS = [5000, 15000, 40000];
+    // The last sync each user asked each server for: { at, loginEnded }. Outlives account switches and rebuilds of
+    // the page, so it limits them too. loginEnded: the user could not be synced since, and may sign in again.
+    var _simklSyncs = new Map();
+    var _simklHistory = createSimklHistory();
+    // Set while a changed history still has to be shown: { request, personalOnly, cleared }.
+    var _pendingDiscoveryReload = null;
+
+    // What this session knows about the user's SIMKL history, and the check that follows it.
+    function createSimklHistory() {
+        return { status: null, revision: null, order: 0, timer: null, check: null, checkedAt: 0, checksDueAt: [], importChecks: 0 };
+    }
 
     function anyServiceEnabled() {
         return Object.values(SERVICES).some(function (service) { return service.state.enabled === true; });
@@ -682,6 +730,7 @@
         service.state = createServiceState();
         service.state.enabled = false;
         service.state.probeSeq = probeSeq;
+        if (service === SERVICES.simkl) resetSimklHistory();
         for (var source of serviceTabsOf(service)) {
             _sourceRequests[source]?.projectionObserver?.disconnect();
             delete _sourceRequests[source];
@@ -739,12 +788,14 @@
         var state = service.state;
         var userId = currentDiscoveryUserId();
         var sameUser = state.probeUserId === userId;
+        var settled = state.linked && (service !== SERVICES.simkl || _simklHistory.status === 'ready');
         if (state.enabled !== null && sameUser
-            && (!state.enabled || state.linked || Date.now() - state.probeCheckedAt < SERVICE_EMPTY_CACHE_MS)) return null;
+            && (!state.enabled || settled || Date.now() - state.probeCheckedAt < SERVICE_EMPTY_CACHE_MS)) return null;
         // Read before resetting: a probe still in flight for THIS user must not
         // fire twice, but an account switch always needs a fresh probe even while
         // the previous user's request is away (its finally self-discards).
         var alreadyRunning = state.probeInFlight && sameUser;
+        if (service === SERVICES.simkl && !sameUser) resetSimklHistory();
         // A personal-link recheck does not revoke this account's known global Trending access.
         var linkRecheck = state.enabled === true && sameUser;
         state.probeUserId = userId;
@@ -793,12 +844,18 @@
                 // Superseded probes never own shared state; only the newest
                 // status response can decide this session's tab availability.
                 if (isStale()) { return; }
+                if (service === SERVICES.simkl) {
+                    if (typeof resp?.State !== 'string') { statusUnknown(); return; }
+                    // A list that belongs to another state is no longer true.
+                    if (_simklHistory.status !== resp.State) dropPersonalResult(service);
+                }
                 service.state.enabled = true;
                 // Record link state so renderShell can hide the personal tab for an unlinked user while
                 // still offering Trending (which needs no link).
                 service.state.linked = resp?.Linked === true;
                 service.state.probeCheckedAt = Date.now();
                 if (!service.state.linked) dropPersonalResult(service);
+                if (service === SERVICES.simkl) noteSimklStatus(resp, probeRequest);
             })
             .catch(function (err) {
                 if (isStale()) { return; }
@@ -875,6 +932,8 @@
             return;
         }
 
+        // A full render loads the visible list anew, so nothing is left to reload.
+        if (_pendingDiscoveryReload?.cleared) _pendingDiscoveryReload = null;
         host = renderTabBar(container);
         // Preloads share the foreground flights, so switching tabs cannot duplicate provider work.
         for (var service of Object.values(SERVICES)) preloadServiceTabs(service);
@@ -883,6 +942,7 @@
         } else {
             renderRetainedOwnHost(host, forceRefresh);
         }
+        updateSimklChecks();
     }
 
     // Shows what one service's answer changed. While another service keeps the tab bar and the open tab is
@@ -895,6 +955,7 @@
         }
         renderTabBar(container);
         preloadServiceTabs(service);
+        updateSimklChecks();
     }
 
     // Brings the tab bar in line with the available tabs and returns the host of the active one.
@@ -922,7 +983,17 @@
         window.JellyfinHelperUi.syncTabs(list, '.jfh-discovery-tab', list.querySelector('.jfh-discovery-tab-active'), function () { return host; });
         host.hidden = false;
         host.setAttribute('aria-labelledby', 'jfh-discovery-subtab-' + _activeTab);
+        revealDiscoveryTab(list.querySelector('.jfh-discovery-tab-active'));
         return host;
+    }
+
+    // Scrolls only the bar itself, never the page.
+    function revealDiscoveryTab(tab) {
+        var list = tab.parentElement;
+        var outer = list.getBoundingClientRect();
+        var inner = tab.getBoundingClientRect();
+        if (inner.left < outer.left) list.scrollLeft -= outer.left - inner.left;
+        else if (inner.right > outer.right) list.scrollLeft += inner.right - outer.right;
     }
 
     function renderShellWithoutTabs(container, host, forceRefresh) {
@@ -952,8 +1023,13 @@
                 var template = document.createElement('template');
                 template.innerHTML = tabs;
                 var replacement = template.content.querySelector('.jfh-discovery-tabs');
-                if (list) list.replaceWith(replacement);
-                else host.before(replacement);
+                if (list) {
+                    var focusedTab = list.contains(document.activeElement) ? document.activeElement.dataset.tab : null;
+                    var scrollLeft = list.scrollLeft;
+                    list.replaceWith(replacement);
+                    replacement.scrollLeft = scrollLeft;
+                    if (focusedTab) replacement.querySelector('[data-tab="' + focusedTab + '"]')?.focus({ preventScroll: true });
+                } else host.before(replacement);
                 list = replacement;
             } else {
                 container.innerHTML = tabs;
@@ -978,6 +1054,8 @@
             button.classList.toggle('jfh-discovery-tab-active', button.dataset.tab === _activeTab);
             if (button.dataset.jfhClickBound) continue;
             button.dataset.jfhClickBound = '1';
+            // The arrow keys move the focus without scrolling.
+            button.addEventListener('focus', function () { revealDiscoveryTab(this); });
             button.addEventListener('click', function () {
                 var tab = this.dataset.tab;
                 if (tab === _activeTab) { return; }
@@ -997,10 +1075,12 @@
         var preloads = tab.service.state.preloads;
         if (!isServiceTabAvailable(source) || !currentDiscoveryUserId() || serviceCacheFresh(getServiceCache(source))) return;
         if (preloads[source] && isCurrentDiscoverySourceRequest(preloads[source])) return;
+        // In every other state the server has no list to send.
+        if (source === TAB_SIMKL && _simklHistory.status !== 'ready') return;
         var request = fetchForegroundService(source, captureDiscoveryVisit());
         preloads[source] = request;
         request.promise.then(function (resp) {
-            if (!isCurrentDiscoverySourceRequest(request)) return;
+            if (!acceptServiceAnswer(tab, resp, request)) return;
             if (tab.personal && resp?.Linked !== true) {
                 markServiceUnlinked(tab.service);
                 return;
@@ -1227,7 +1307,7 @@
             .then(function (resp) {
                 // Drop results that raced an account switch or a mutation:
                 // never cache or render cross-user data.
-                if (!isCurrentDiscoverySourceRequest(request)) {
+                if (!acceptServiceAnswer(tab, resp, request)) {
                     return;
                 }
                 if (tab.personal && resp?.Linked !== true) {
@@ -1272,6 +1352,220 @@
         stopDiscoveryImpressions(host);
         var msg = t('discoveryTraktNotLinkedOfficial', 'Trakt is not linked for your account. Connect your Trakt account in the official Trakt plugin; recommendations will appear here automatically.');
         host.innerHTML = '<div class="jfh-discovery-container"><div class="jfh-discovery-msg"><p>' + esc(msg) + '</p></div></div>';
+    }
+
+    // Whether a service answer may still be used, after taking over the history status a SIMKL answer carries.
+    function acceptServiceAnswer(tab, response, request) {
+        if (!isCurrentDiscoverySourceRequest(request)) return false;
+        if (tab === SERVICE_TABS[TAB_SIMKL]) noteSimklStatus(response, request);
+        // A changed history or a lost link has just superseded this request.
+        return isCurrentDiscoverySourceRequest(request);
+    }
+
+    function resetSimklHistory() {
+        clearTimeout(_simklHistory.timer);
+        _simklHistory = createSimklHistory();
+        _pendingDiscoveryReload = null;
+    }
+
+    // Remembers the newest known status. A changed revision means other titles may be hidden now, in every tab;
+    // an account that is no longer linked loses its personal tab. Returns whether the revision changed.
+    function noteSimklStatus(response, request) {
+        var history = _simklHistory;
+        // A list is answered long after it was asked for, so a lost link in it counts even when a check overtook it.
+        if (request.order < history.order && response?.Linked === true) return false;
+        history.order = Math.max(history.order, request.order);
+        var service = SERVICES.simkl;
+        var wasLinked = service.state.linked;
+        var knownRevision = history.revision;
+        service.state.linked = response?.Linked === true;
+        service.state.probeCheckedAt = Date.now();
+        history.revision = Number(response?.Revision) || 0;
+        if (history.status !== response?.State) {
+            history.status = response?.State;
+            history.importChecks = 0;
+            clearTimeout(history.timer);
+            history.timer = null;
+        }
+        if (!service.state.linked) dropPersonalResult(service);
+        noteSimklLogin(history.status, request);
+        var revisionChanged = knownRevision !== null && knownRevision !== history.revision;
+        if (revisionChanged) {
+            history.importChecks = 0;
+            requestDiscoveryReload(false);
+        }
+        if (wasLinked !== service.state.linked && _tabPanel?.isConnected) refreshShellForService(service, _tabPanel, false);
+        updateSimklChecks();
+        return revisionChanged;
+    }
+
+    // Takes over the answer to a sync request or a status check, which no tab is waiting for.
+    function applySimklStatus(response, request) {
+        if (typeof response?.State !== 'string' || request.order < _simklHistory.order) return;
+        // The answer to a sync request already describes the login that sync used.
+        if (request.sync) request.sync.loginEnded = false;
+        var statusChanged = _simklHistory.status !== response.State;
+        var revisionChanged = noteSimklStatus(response, request);
+        if (statusChanged && !revisionChanged) requestDiscoveryReload(true);
+    }
+
+    function simklSyncKey(request) {
+        return request.userId + ' ' + request.server;
+    }
+
+    function isSimklSyncDue(request) {
+        var sync = _simklSyncs.get(simklSyncKey(request));
+        return !sync || Date.now() - sync.at >= (SIMKL_SYNC_REPEAT_MS[_simklHistory.status] ?? SIMKL_SYNC_INTERVAL_MS);
+    }
+
+    // The last sync could do nothing without a login. Once the user has signed in again, one more may be asked for
+    // before the interval is over.
+    function noteSimklLogin(status, request) {
+        var sync = _simklSyncs.get(simklSyncKey(request));
+        if (!sync) return;
+        if (status === 'signInAgain' || status === 'notLinked') sync.loginEnded = true;
+        else if (sync.loginEnded && (status === 'importing' || status === 'ready')) _simklSyncs.delete(simklSyncKey(request));
+    }
+
+    function nextSimklCheckDelay() {
+        var history = _simklHistory;
+        if (history.status === 'importing') return history.importChecks < SIMKL_MAX_IMPORT_CHECKS ? SIMKL_IMPORT_CHECK_MS : null;
+        return history.status === 'ready' && history.checksDueAt.length ? Math.max(0, history.checksDueAt[0] - Date.now()) : null;
+    }
+
+    // Asks for a sync and follows it, but only while the user is really looking at Discovery.
+    function updateSimklChecks() {
+        var history = _simklHistory;
+        var state = SERVICES.simkl.state;
+        var active = state.enabled === true && state.linked;
+        var syncDue = active && isSimklSyncDue(captureDiscoveryRequest());
+        if (!history.timer && !syncDue && (!active || nextSimklCheckDelay() === null)) return;
+        if (!active || !isDiscoveryVisible()) {
+            clearTimeout(history.timer);
+            history.timer = null;
+            return;
+        }
+        if (syncDue) requestSimklSync();
+        var delay = history.timer ? null : nextSimklCheckDelay();
+        if (delay === null) return;
+        history.timer = setTimeout(function () {
+            history.timer = null;
+            if (history === _simklHistory && isDiscoveryVisible()) checkSimklStatus();
+        }, delay);
+    }
+
+    function isDiscoveryVisible() {
+        var host = _tabPanel?.querySelector('.jfh-discovery-tab-host');
+        return !!host && _hostSessionChanges === 0 && isVisibleDeferredDiscoveryView(host, captureDiscoveryView(host));
+    }
+
+    function requestSimklSync() {
+        var request = captureDiscoveryRequest();
+        var now = Date.now();
+        var last = _simklSyncs.get(simklSyncKey(request));
+        // An early repeat does not extend the polling, which would otherwise never end.
+        if (!last || now - last.at >= SIMKL_SYNC_INTERVAL_MS) _simklHistory.importChecks = 0;
+        request.sync = { at: now, loginEnded: _simklHistory.status === 'signInAgain' };
+        _simklSyncs.set(simklSyncKey(request), request.sync);
+        _simklHistory.checkedAt = now;
+        _simklHistory.checksDueAt = SIMKL_SYNC_CHECKS_MS.map(function (delay) { return now + delay; });
+        sendSimklStatusRequest('POST', API_URL + '/Simkl/Sync', request);
+    }
+
+    function checkSimklStatus() {
+        if (_simklHistory.status === 'importing') _simklHistory.importChecks++;
+        sendSimklCheck();
+        updateSimklChecks();
+    }
+
+    function sendSimklCheck() {
+        var history = _simklHistory;
+        var now = Date.now();
+        // Checks that were missed while Discovery was hidden are made up for with this one.
+        history.checksDueAt = history.checksDueAt.filter(function (dueAt) { return dueAt > now; });
+        // One check at a time; one that hangs is given up like a probe.
+        if (history.check && now - history.check.sentAt < SERVICE_PROBE_TIMEOUT_MS) return;
+        var check = { sentAt: now };
+        history.check = check;
+        history.checkedAt = now;
+        sendSimklStatusRequest('GET', SERVICES.simkl.statusUrl, captureDiscoveryRequest()).finally(function () {
+            if (history.check === check) history.check = null;
+        });
+    }
+
+    // Nothing is polled while the user has to act or SIMKL is down, so a return to the browser tab looks once.
+    function handleDiscoveryVisibilityChange() {
+        syncDiscoveryLifecycle();
+        var history = _simklHistory;
+        var state = SERVICES.simkl.state;
+        if ((history.status !== 'signInAgain' && history.status !== 'unavailable')
+            || Date.now() - Math.max(state.probeCheckedAt, history.checkedAt) <= SERVICE_EMPTY_CACHE_MS
+            || !isDiscoveryVisible()) return;
+        sendSimklCheck();
+    }
+
+    function sendSimklStatusRequest(type, url, request) {
+        var history = _simklHistory;
+        function isStale() { return history !== _simklHistory || !isSameDiscoverySession(request); }
+        return request.client.ajax({ type: type, url: request.client.getUrl(url), dataType: 'json' }).then(function (response) {
+            if (!isStale()) applySimklStatus(response, request);
+        }, function (error) {
+            // Any other failure says nothing about the account; the next check or visit tries again.
+            if (!isStale() && (error?.status === 401 || error?.status === 403)) denyServiceAccess(SERVICES.simkl);
+        });
+    }
+
+    // Forgets outdated lists and loads the visible one again: all of them, or only the SIMKL personal one.
+    function requestDiscoveryReload(personalOnly) {
+        _pendingDiscoveryReload = {
+            request: captureDiscoveryRequest(),
+            personalOnly: personalOnly && _pendingDiscoveryReload?.personalOnly !== false,
+            cleared: false
+        };
+        runDiscoveryReload();
+    }
+
+    // Runs a requested reload as soon as it neither disturbs a request in progress nor happens out of sight.
+    function runDiscoveryReload() {
+        var reload = _pendingDiscoveryReload;
+        if (!reload || isDiscoveryActionPending()) return;
+        if (!isSameDiscoverySession(reload.request)) {
+            _pendingDiscoveryReload = null;
+            return;
+        }
+        if (!reload.cleared) {
+            if (reload.personalOnly) dropPersonalResult(SERVICES.simkl);
+            else invalidateDiscoveryResult();
+            reload.cleared = true;
+        }
+        if (reload.personalOnly && _activeTab !== TAB_SIMKL) {
+            _pendingDiscoveryReload = null;
+            return;
+        }
+        if (!isDiscoveryVisible()) return;
+        _pendingDiscoveryReload = null;
+        reloadVisibleDiscoveryList();
+    }
+
+    function isDiscoveryActionPending() {
+        return !!document.getElementById('jfhDiscoveryPopup')
+            || Array.from(document.querySelectorAll('.jfh-discovery-card [data-jfh-action="request"]')).some(function (button) {
+                return !!button._jfhPermissionRequest;
+            });
+    }
+
+    function reloadVisibleDiscoveryList() {
+        var host = _tabPanel.querySelector('.jfh-discovery-tab-host');
+        if (_activeTab === TAB_SIMKL && _simklHistory.status !== 'ready') {
+            // Only the message of the new state is left to show.
+            renderCards(host, cacheServiceResult(TAB_SIMKL, { Recommendations: [] }, currentDiscoveryUserId()));
+        } else if (host.querySelector('.jfh-discovery-card')) {
+            // Cards are updated in place. A refresh that is still away belongs to the outdated lists.
+            host._jfhDeliveryRefreshInFlight = null;
+            host._jfhActiveRefill = null;
+            host._jfhPendingRefill = null;
+            refreshDiscoveryDelivery(host, captureDiscoveryRequest());
+        } else renderShell(_tabPanel, false);
     }
 
     // Trakt under its established names: thin wrappers around the per-service functions above.
@@ -1656,6 +1950,7 @@
     function discoveryEmptyMessage(container, deferred) {
         var source = container._jfhDiscoverySource || _activeTab;
         var state = _deferredDiscoveryRechecks[source];
+        if (source === TAB_SIMKL && SIMKL_STATE_MESSAGES[_simklHistory.status]) return t(...SIMKL_STATE_MESSAGES[_simklHistory.status]);
         if (deferred) {
             if (container._jfhDeferredDiscoveryEmpty && state && (state.timer || state.inFlight)
                 && state.container === container && isCurrentDiscoveryRequest(state.request)
@@ -1867,7 +2162,7 @@
         container._jfhActiveRefill = refill ? { request: request, view: view } : null;
         var responsePromise = request.promise;
         responsePromise.then(function (response) {
-            if (!isCurrentDiscoverySourceRequest(request) || _discoveryDisabled) return;
+            if (!(tab ? acceptServiceAnswer(tab, response, request) : isCurrentDiscoverySourceRequest(request)) || _discoveryDisabled) return;
             if (tab?.personal && response?.Linked !== true) {
                 handleUnlinkedDiscoveryRefresh(tab.service, container, view, visibleOnly);
                 return;
@@ -2080,6 +2375,12 @@
             var traktExtUrl = 'https://trakt.tv/' + traktPath + '/' + r.TraktSlug;
             html += '<a class="jfh-discovery-flip-link" href="' + esc(traktExtUrl) + '" data-href="' + esc(traktExtUrl) + '" target="_blank" rel="noopener noreferrer">' +
                 '<span class="material-icons" aria-hidden="true" style="font-size:0.95em;">open_in_new</span> Trakt</a>';
+        }
+        // Same for SIMKL: only a path of the known shape is ever linked.
+        if (SERVICES.simkl.state.enabled && typeof r.SimklPath === 'string' && /^(movies|tv|anime)\/\d+(\/[a-z0-9-]*)?$/.test(r.SimklPath)) {
+            var simklExtUrl = 'https://simkl.com/' + r.SimklPath;
+            html += '<a class="jfh-discovery-flip-link" href="' + esc(simklExtUrl) + '" data-href="' + esc(simklExtUrl) + '" target="_blank" rel="noopener noreferrer">' +
+                '<span class="material-icons" aria-hidden="true" style="font-size:0.95em;">open_in_new</span> SIMKL</a>';
         }
         return html + '</div>';
     }
@@ -2314,7 +2615,7 @@
             if (!isCurrentDiscoveryRequest(request) || !container || !isCurrentDiscoveryView(container, view) || !container.contains(btn)) return;
             setDismissSiblingHidden(btn, true);
             submitRequest(tmdbId, mediaType, null, null, null, btn);
-        });
+        }).finally(runDiscoveryReload);
     }
 
     function finishDiscoveryPermissionRequest(button, request) {
@@ -2458,6 +2759,7 @@
         for (var container of document.querySelectorAll('.jfh-ui-surface')) resumeDiscoveryProjection(container);
         resumeAcceptedDiscoveryRefills();
         resumeDiscoveryImpressions();
+        runDiscoveryReload();
     }
 
     function isCurrentDiscoveryPopup(overlay, request) {
@@ -3130,6 +3432,8 @@
             resumeDiscoveryProjection(container);
             if (container._jfhDeferredDiscoveryEmpty) scheduleDeferredDiscoveryRecheck(container);
         }
+        runDiscoveryReload();
+        updateSimklChecks();
     }
 
     function beforeHostSessionChange() {
@@ -3201,7 +3505,7 @@
         window.addEventListener('popstate', syncDiscoveryLifecycle);
         window.addEventListener('pageshow', syncDiscoveryLifecycle);
         document.addEventListener('viewshow', syncDiscoveryLifecycle, true);
-        document.addEventListener('visibilitychange', syncDiscoveryLifecycle);
+        document.addEventListener('visibilitychange', handleDiscoveryVisibilityChange);
         syncDiscoveryLifecycle();
         return function () {
             disposed = true;
@@ -3213,7 +3517,7 @@
             window.removeEventListener('popstate', syncDiscoveryLifecycle);
             window.removeEventListener('pageshow', syncDiscoveryLifecycle);
             document.removeEventListener('viewshow', syncDiscoveryLifecycle, true);
-            document.removeEventListener('visibilitychange', syncDiscoveryLifecycle);
+            document.removeEventListener('visibilitychange', handleDiscoveryVisibilityChange);
             teardownDiscoveryEntryPoints();
         };
     }
