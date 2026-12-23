@@ -32,7 +32,7 @@ public interface ISeerrDiscoveryService
     /// <summary>
     ///     Scores an externally-supplied candidate set for a single user through the same per-user ensemble
     ///     pipeline the local discovery uses (exclusions, parental filter, pre-score, credits enrichment, final
-    ///     score). Used by the Trakt source. Unlike local discovery, the result preserves the source's own
+    ///     score). Used by the Trakt and SIMKL sources. Unlike local discovery, the result preserves the source's own
     ///     ordering (via <see cref="ExternalDiscoveryCandidate.SourceRank"/>) rather than re-ranking by score,
     ///     and relaxes the soft quality floors; each recommendation keeps its computed feature reason.
     /// </summary>
@@ -46,8 +46,24 @@ public interface ISeerrDiscoveryService
         CancellationToken cancellationToken);
 
     /// <summary>
-    ///     Removes dismissed/requested items from a discovery result for a user. Scoring-time exclusion
-    ///     cannot see dismissals or requests that land after the score was computed (and cached), so every
+    ///     Finds which titles must not be suggested to a user: owned, requested, dismissed, watched according to
+    ///     SIMKL, or already in "For you". Lets a source drop them before it cuts its list to size.
+    /// </summary>
+    /// <param name="jellyfinUserId">The Jellyfin user.</param>
+    /// <param name="candidates">The titles to check for ownership and SIMKL history.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>
+    ///     The TMDb ids with their media type, "movie" or "tv". A candidate recognised only by its IMDb or TVDB
+    ///     id is returned under its own TMDb id. Null when the user's feedback cannot be read.
+    /// </returns>
+    Task<IReadOnlySet<(int TmdbId, string MediaType)>?> GetUnavailableTitlesAsync(
+        Guid jellyfinUserId,
+        IReadOnlyList<ExternalDiscoveryCandidate> candidates,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    ///     Removes dismissed, requested and SIMKL-watched items from a discovery result for a user. Scoring-time exclusion
+    ///     cannot see dismissals, requests or views that land after the score was computed (and cached), so every
     ///     serve filters again; this mirrors the local pool's view-load filtering. Never mutates the input.
     /// </summary>
     /// <param name="jellyfinUserId">The Jellyfin user to filter for.</param>

@@ -348,7 +348,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         {
             SupplementalMetadata = sp.GetRequiredService<SupplementaryTitleMetadataService>(),
             Resources = sp.GetRequiredService<ResourceBudget>(),
-            Coverage = sp.GetRequiredService<MetadataCoverage>()
+            Coverage = sp.GetRequiredService<MetadataCoverage>(),
+            SimklWatched = sp.GetRequiredService<Services.Simkl.ISimklWatchedTitles>()
         });
 
         serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupHostServices(

@@ -16,6 +16,30 @@ public sealed class SeerrTitleStatusTests
     }
 
     [Theory]
+    [InlineData("movie", "null")]
+    [InlineData("tv", "{\"status\":1}")]
+    public void ValidatedStatus_CapturesExternalIds(string mediaType, string mediaInfo)
+    {
+        var result = SeerrTitleStatus.Parse($$"""{"id":123,"externalIds":{"imdbId":" TT0112159 ","tvdbId":76885},"mediaInfo":{{mediaInfo}} }""", 123, mediaType);
+        Assert.Equal("tt0112159", result.ImdbId);
+        Assert.Equal(76885, result.TvdbId);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"imdbId\":\"nm0000001\",\"tvdbId\":-1}")]
+    [InlineData("{\"imdbId\":5,\"tvdbId\":\"76885\"}")]
+    public void MissingOrInvalidExternalIds_DoNotAlterValidStatus(string externalIds)
+    {
+        var result = SeerrTitleStatus.Parse($$"""{"id":123,"externalIds":{{externalIds}} }""", 123, "movie");
+        Assert.True(result.Verified);
+        Assert.Null(result.ImdbId);
+        Assert.Equal(0, result.TvdbId);
+    }
+
+    [Theory]
     [InlineData("null")]
     [InlineData("123")]
     [InlineData("\"\"")]

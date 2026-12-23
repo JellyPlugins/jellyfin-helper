@@ -435,6 +435,25 @@ public class PluginServiceRegistratorTests : IDisposable
     }
 
     [Fact]
+    public void RegisterServices_Discovery_ReadsTheSharedSimklHistory()
+    {
+        ControllerTestFactory.InitializePluginInstance();
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton(Mock.Of<System.Net.Http.IHttpClientFactory>());
+        sc.AddSingleton(Mock.Of<IUserManager>());
+        sc.AddSingleton(Mock.Of<ILibraryManager>());
+        sc.AddSingleton(Mock.Of<IUserDataManager>());
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<MediaBrowser.Common.Configuration.IApplicationPaths>(paths => paths.DataPath == Path.GetTempPath()));
+        using var provider = sc.BuildServiceProvider();
+
+        var discovery = Assert.IsType<SeerrDiscoveryService>(provider.GetRequiredService<ISeerrDiscoveryService>());
+
+        Assert.Same(provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklWatchedTitles>(), discovery.SimklWatched);
+    }
+
+    [Fact]
     public void RegisterServices_UnknownClientName_FallsBackToDefaultTimeout()
     {
         // Negative sanity check: a typo'd name doesn't accidentally match one of our registrations. Confirms our named-client registrations are actually keyed on the exact names controllers use.

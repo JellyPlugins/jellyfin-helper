@@ -446,6 +446,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │       ├── SeerrDiscoveryReconcileFailureTests.cs  # Reconcile fail-safe catches: throwing feedback store (read and write) and an invalid Seerr URL reached after the roster was cached
 │   │       ├── SeerrDiscoveryServiceReasonTests.cs      # DetermineReason branches, threshold gates, priority ordering
 │   │       ├── SeerrDiscoveryExternalScoringTests.cs    # External scoring, current parental-policy/certification guards, forced request refresh, detail-cache isolation/expiry and provider failures
+│   │       ├── SeerrDiscoverySimklFilterTests.cs        # SIMKL-watched titles stay out of generated, externally scored and cached lists
 │   │       ├── SeerrPermissionExtensionsTests.cs        # SECURITY: HasPermission zero-flag, admin bypass, per-media-type flags, null-user throws
 │   │       └── TmdbDiscoverItemTests.cs                 # GenreIds null-coalesce, DisplayTitle fallback chain, EffectiveReleaseDate TV/movie, JSON round-trip
 │   ├── Statistics/                # Statistics service tests
