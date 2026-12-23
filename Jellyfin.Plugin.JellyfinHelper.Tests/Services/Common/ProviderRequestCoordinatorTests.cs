@@ -20,6 +20,48 @@ public sealed class ProviderRequestCoordinatorTests : IDisposable
 
     private static ResourceBudget Healthy() => new(() => new ResourceUsage(0, 100, 0, 2_147_483_648, 8));
 
+    [Fact]
+    public async Task ScopeDiscriminator_SeparatesCooldowns()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy(), () => new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc), 2, 2, 4);
+        var calls = 0;
+        using var client = new HttpClient(new ProviderResilienceHandler(coordinator, "simkl")
+        {
+            InnerHandler = new Handler((_, _) =>
+            {
+                var response = new HttpResponseMessage(++calls == 1 ? HttpStatusCode.TooManyRequests : HttpStatusCode.OK) { Content = new StringContent("{}") };
+                _ownedResponses.Add(response);
+                return Task.FromResult(response);
+            })
+        });
+
+        async Task<HttpStatusCode> Send(string account)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.example.test/sync/activities");
+            request.Options.Set(ProviderRequestCoordinator.ScopeDiscriminatorKey, account);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+            return response.StatusCode;
+        }
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, await Send("account:a"));
+        Assert.Equal(HttpStatusCode.OK, await Send("account:b"));
+        await Assert.ThrowsAsync<ProviderDeferredException>(() => Send("account:a"));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task NoDiscriminator_KeepsExistingScope()
+    {
+        using var coordinator = new ProviderRequestCoordinator(Healthy());
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://host.example.test/base/api/v3/movie");
+        request.Headers.Add("X-Api-Key", "k");
+        using var lease = await coordinator.EnterAsync(request, "arr", TestContext.Current.CancellationToken);
+
+        var expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("arr\nhttps://host.example.test\n/base\nk")));
+        Assert.Equal(expected, Assert.Single(coordinator.CaptureStatistics().Scopes).Scope);
+    }
+
     [Theory]
     [InlineData(429, false)]
     [InlineData(429, true)]

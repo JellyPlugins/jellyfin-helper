@@ -14,6 +14,9 @@ namespace Jellyfin.Plugin.JellyfinHelper.Services.Common;
 public sealed class ProviderRequestCoordinator : IDisposable
 {
     internal static readonly HttpRequestOptionsKey<CancellationToken> CallerCancellationKey = new("JellyfinHelper.ProviderCallerCancellation");
+
+    /// <summary>Optional request option that splits a provider's cooldown scope, for example per user.</summary>
+    internal static readonly HttpRequestOptionsKey<string> ScopeDiscriminatorKey = new("JellyfinHelper.ProviderScopeDiscriminator");
     private static readonly TimeSpan MaximumCooldown = TimeSpan.FromHours(1);
     private readonly Lock _gate = new();
     private readonly Dictionary<string, ScopeState> _scopes = new(StringComparer.Ordinal);
@@ -295,7 +298,14 @@ public sealed class ProviderRequestCoordinator : IDisposable
             key = string.Join(',', trakt);
         }
 
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', provider, uri.GetLeftPart(UriPartial.Authority), prefix, key))));
+        var scope = string.Join('\n', provider, uri.GetLeftPart(UriPartial.Authority), prefix, key);
+        if (request.Options.TryGetValue(ScopeDiscriminatorKey, out var discriminator))
+        {
+            // Keeps one user's or one kind of call's cooldown from pausing the others.
+            scope += "\n" + discriminator;
+        }
+
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(scope)));
     }
 
     private ProviderDeferredException Defer(TimeSpan delay, HttpStatusCode status, string reason)
