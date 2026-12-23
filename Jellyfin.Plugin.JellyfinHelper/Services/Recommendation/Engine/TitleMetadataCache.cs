@@ -27,6 +27,10 @@ public sealed class TitleMetadataCache
     private const string MovieMediaType = "movie";
     private const string TraktSource = "trakt";
     private const string SeerrSource = "seerr";
+
+    /// <summary>The source under which SIMKL's public title metadata is kept.</summary>
+    internal static readonly MetadataSourceScope SimklSource = new("simkl", "https://api.simkl.com", "public-metadata");
+
     private static readonly JsonSerializerOptions PersistenceOptions = new(JsonDefaults.Options) { WriteIndented = false };
     private readonly Lock _gate = new();
     private readonly Lock _persistenceGate = new();
@@ -75,6 +79,9 @@ public sealed class TitleMetadataCache
 
     /// <summary>Gets the live optional integration check; persisted Trakt data is not proof the plugin is still active.</summary>
     internal Func<PluginConfiguration, bool> TraktMetadataAvailable { get; init; } = config => config.TraktSourcingEnabled;
+
+    /// <summary>Gets the live check of the optional SIMKL integration, as for Trakt.</summary>
+    internal Func<PluginConfiguration, bool> SimklMetadataAvailable { get; init; } = config => config.SimklSourcingEnabled;
 
     /// <summary>Gets the caller-wait clock; production keeps the same two-second persistence deadline.</summary>
     internal TimeProvider WaitTimeProvider { get; init; } = TimeProvider.System;
@@ -198,7 +205,7 @@ public sealed class TitleMetadataCache
         var keys = IdentityKeys(Key(config, 0, mediaType, language).Split(':')[0], mediaType, tmdbId, tvdbId, imdbId).ToList();
         foreach (var source in ActiveSupplementalSources(config))
         {
-            keys.AddRange(IdentityKeys(SourceDigest(source, source.Source == TraktSource ? null : language), mediaType, tmdbId, tvdbId, imdbId));
+            keys.AddRange(IdentityKeys(SourceDigest(source, SourceLanguage(source, language)), mediaType, tmdbId, tvdbId, imdbId));
         }
 
         return keys;
@@ -369,7 +376,7 @@ public sealed class TitleMetadataCache
             return null;
         }
 
-        var scopes = ActiveSupplementalSources(config).Select(source => (source.Source, Scope: SourceDigest(source, source.Source == TraktSource ? null : language)))
+        var scopes = ActiveSupplementalSources(config).Select(source => (source.Source, Scope: SourceDigest(source, SourceLanguage(source, language))))
             .Append((Source: SeerrSource, Scope: SeerrScope(config, language))).ToHashSet();
         var observations = TitleMetadataMerger.Observations(snapshot)
             .Where(source => source.ObservationScope is not null && scopes.Contains((source.Source, source.ObservationScope)))
@@ -391,7 +398,7 @@ public sealed class TitleMetadataCache
     /// <param name="capturedLanguage">The captured language, including an explicitly absent language.</param>
     /// <returns>Only hashed source identities, without another live language read.</returns>
     internal string ProducerScope(PluginConfiguration config, string? capturedLanguage)
-        => string.Join(':', ActiveSupplementalSources(config).Select(source => SourceDigest(source, source.Source == TraktSource ? null : capturedLanguage))
+        => string.Join(':', ActiveSupplementalSources(config).Select(source => SourceDigest(source, SourceLanguage(source, capturedLanguage)))
             .Append(SeerrScope(config, capturedLanguage)).Order(StringComparer.Ordinal));
 
     /// <summary>Reserves a refresh slot, preventing duplicate title requests and rapid retries after failures.</summary>
@@ -671,7 +678,16 @@ public sealed class TitleMetadataCache
         {
             yield return new(TraktSource, "https://api.trakt.tv", "public-metadata");
         }
+
+        if (config.SimklSourcingEnabled && SimklMetadataAvailable(config))
+        {
+            yield return SimklSource;
+        }
     }
+
+    // Trakt and SIMKL send the same metadata whatever the server's language is.
+    private static string? SourceLanguage(MetadataSourceScope source, string? language)
+        => source.Source == TraktSource || source == SimklSource ? null : language;
 
     internal static string SourceDigest(MetadataSourceScope source, string? language)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', source.Source, source.Url, source.ApiKey, language))));
@@ -1002,7 +1018,7 @@ public sealed class TitleMetadataCache
     {
         lock (_gate)
         {
-            var scopes = ActiveSupplementalSources(configuration).Select(source => (source.Source, Scope: SourceDigest(source, source.Source == TraktSource ? null : MetadataLanguage))).ToHashSet();
+            var scopes = ActiveSupplementalSources(configuration).Select(source => (source.Source, Scope: SourceDigest(source, SourceLanguage(source, MetadataLanguage)))).ToHashSet();
             if (!string.IsNullOrWhiteSpace(configuration.SeerrUrl) && !string.IsNullOrWhiteSpace(configuration.SeerrApiKey))
             {
                 scopes.Add((SeerrSource, SeerrScope(configuration, MetadataLanguage)));

@@ -477,6 +477,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── SimklHistoryStoreTests.cs          # Saved history: restart, corrupt/unreadable files, on/off switch, 30-day rule, deletion and cleanup
 │   │   ├── SimklHistorySyncServiceTests.cs    # When SIMKL is called, what a full or incremental sync saves, waits, account switches, 30-day countdown, id lookups, user states
 │   │   ├── SimklWatchedSetTests.cs            # Which statuses hide a title and how TMDb, IMDb and TVDB ids match
+│   │   ├── SimklMapperTests.cs                # Media types, safe links, dropped titles, anime movies wait for Seerr's IMDb id
 │   │   ├── SimklStubHandler.cs            # Delegate-backed HTTP handler shared by the SIMKL tests
 │   │   └── External/                      # Official-SIMKL-plugin reader tests
 │   │       └── OfficialSimklPluginReaderTests.cs # Login states (usable/expired/outdated/missing/unknown), UTC expiry, hostile or changed config, token never printed
@@ -1003,6 +1004,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   │   ├── SimklHistorySyncService.cs # Full import once, then changes only; one sync per user, waits, account checks and missing-id lookups
 │   │   ├── ISimklWatchedTitles.cs   # Watched-title lookup contract for Discovery filtering
 │   │   ├── SimklWatchedSet.cs       # Watched ids of one user (TMDb, IMDb, TVDB)
+│   │   ├── SimklMapper.cs           # Maps SIMKL titles onto discovery candidates; anime movies carry the IMDb id Seerr must confirm
 │   │   └── External/                # Coupling to the OFFICIAL Jellyfin SIMKL plugin, confined to one place
 │   │       ├── IOfficialSimklPluginReader.cs # Presence probe + read-only per-user login lookup contract
 │   │       ├── OfficialSimklPluginReader.cs  # Reads Jellyfin.Plugin.Simkl.xml with a hardened XmlReader; classifies the login; never refreshes or writes

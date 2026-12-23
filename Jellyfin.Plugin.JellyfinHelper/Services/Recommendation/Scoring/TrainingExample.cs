@@ -24,7 +24,13 @@ public enum PredictionOrigin
     TraktPersonal = 3,
 
     /// <summary>A non-personal Trakt trending prediction.</summary>
-    TraktTrending = 4
+    TraktTrending = 4,
+
+    /// <summary>A personal SIMKL prediction.</summary>
+    SimklPersonal = 5,
+
+    /// <summary>A non-personal SIMKL trending prediction.</summary>
+    SimklTrending = 6
 }
 
 /// <summary>

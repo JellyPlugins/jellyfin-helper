@@ -44,6 +44,8 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
     [InlineData(PredictionOrigin.SeerrPersonal)]
     [InlineData(PredictionOrigin.TraktPersonal)]
     [InlineData(PredictionOrigin.TraktTrending)]
+    [InlineData(PredictionOrigin.SimklPersonal)]
+    [InlineData(PredictionOrigin.SimklTrending)]
     public void OriginSurvivesClonesAndSerializationWithoutBeingInferredFromLinks(PredictionOrigin origin)
     {
         var card = new DiscoveryRecommendation { PredictionOrigin = origin, TraktSlug = "not-origin-evidence" };
@@ -109,6 +111,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         var current = Plugin.Instance!.Configuration;
         current.SeerrSkipCertificateValidation = expectedSkip;
         current.RadarrInstances = [new() { Url = "https://radarr.example.test", ApiKey = "arr-key", SkipCertificateValidation = true }];
+        current.SimklSourcingEnabled = true;
         var capture = typeof(SeerrDiscoveryService).GetMethod("CurrentMetadataConfiguration", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var snapshot = Assert.IsType<PluginConfiguration>(capture.Invoke(service, [new Uri("https://seerr.example.com/"), "seerr-key", expectedSkip]));
         var scope = TitleMetadataCache.SeerrScope(snapshot, null);
@@ -122,6 +125,7 @@ public sealed class SeerrDiscoveryExternalScoringTests : IDisposable
         Assert.Equal("https://radarr.example.test", Assert.Single(snapshot.RadarrInstances).Url);
         Assert.True(snapshot.RadarrInstances[0].SkipCertificateValidation);
         Assert.NotSame(current.RadarrInstances[0], snapshot.RadarrInstances[0]);
+        Assert.True(snapshot.SimklSourcingEnabled);
     }
 
     [Theory]

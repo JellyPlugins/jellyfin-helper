@@ -352,6 +352,95 @@ public sealed class SeerrDiscoverySimklFilterTests : IDisposable
         Assert.Null(await Service(unreadable).GetUnavailableTitlesAsync(_user, [Candidate(1)], TestContext.Current.CancellationToken));
     }
 
+    [Theory]
+    [InlineData("tt0112159", true)]
+    [InlineData("tt0999999", false)]
+    [InlineData(null, false)]
+    public async Task RequiredImdbId_KeepsOnlyTheTitleSeerrConfirms(string? seerrImdb, bool kept)
+    {
+        ReturnsDetail(1, seerrImdb);
+        var candidate = Candidate(1);
+        candidate.RequiredImdbId = "tt0112159";
+
+        var result = await Service(metadata: new TitleMetadataCache()).ScoreExternalCandidatesAsync(_user, [candidate, Candidate(2)], TestContext.Current.CancellationToken);
+
+        int[] expected = kept ? [1, 2] : [2];
+        Assert.Equal(expected, Ids(result!).Order());
+    }
+
+    [Theory]
+    [InlineData("no-seerr")]
+    [InlineData("detail-fails")]
+    public async Task RequiredImdbId_IsDroppedWithoutSeerrsOwnRecord(string reason)
+    {
+        var candidate = Candidate(1, imdb: "tt0112159");
+        candidate.RequiredImdbId = "tt0112159";
+        if (reason == "no-seerr")
+        {
+            Plugin.Instance!.Configuration.SeerrUrl = string.Empty;
+        }
+        else
+        {
+            _handler.RegisterResponse(HttpMethod.Get, "/movie/1", HttpStatusCode.InternalServerError, "{}");
+        }
+
+        var result = await Service().ScoreExternalCandidatesAsync(_user, [candidate, Candidate(2)], TestContext.Current.CancellationToken);
+
+        Assert.Equal([2], Ids(result!));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RequiredImdbId_DoesNotCostAnotherRowOfTheSameTitleItsPlace(bool requiredFirst)
+    {
+        ReturnsDetail(1, "tt0999999");
+        var unconfirmed = Candidate(1);
+        unconfirmed.RequiredImdbId = "tt0112159";
+        var plain = Candidate(1);
+        plain.SimklPath = "movies/1";
+
+        var result = await Service().ScoreExternalCandidatesAsync(_user, requiredFirst ? [unconfirmed, plain] : [plain, unconfirmed], TestContext.Current.CancellationToken);
+
+        Assert.Equal("movies/1", Assert.Single(result!.Recommendations).SimklPath);
+    }
+
+    [Fact]
+    public async Task SimklPath_ReachesTheCardAndItsCopies()
+    {
+        var candidate = Candidate(1);
+        candidate.SimklPath = "movies/53536/some-slug";
+
+        var result = await Service().ScoreExternalCandidatesAsync(_user, [candidate, Candidate(2)], TestContext.Current.CancellationToken);
+
+        var card = result!.Recommendations.Single(item => item.TmdbId == 1);
+        Assert.Equal("movies/53536/some-slug", card.SimklPath);
+        Assert.Equal("movies/53536/some-slug", card.Clone().SimklPath);
+        Assert.Contains("movies/53536/some-slug", System.Text.Json.JsonSerializer.Serialize(card), StringComparison.Ordinal);
+        Assert.DoesNotContain("SimklPath", System.Text.Json.JsonSerializer.Serialize(result.Recommendations.Single(item => item.TmdbId == 2)), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SimklCard_KeepsItsIdsAndGenresAndIsHiddenWhenWatchedLaterByImdb()
+    {
+        Plugin.Instance!.Configuration.SimklSourcingEnabled = true;
+        Plugin.Instance.Configuration.SeerrUrl = string.Empty;
+        var candidate = SimklMapper.Map(
+            new SimklTrendingItem(new SimklMedia("Show", 2020, new SimklIds(9, null, 1, 76885, "tt0112159")), null, null, 8, ["Drama"]),
+            SimklType.Show,
+            DateTime.UtcNow.AddMinutes(-1))!;
+        var service = Service(metadata: new TitleMetadataCache());
+
+        var scored = await service.ScoreExternalCandidatesAsync(_user, [candidate], TestContext.Current.CancellationToken);
+
+        var card = Assert.Single(scored!.Recommendations);
+        Assert.Equal(("tt0112159", 76885), (card.TitleMetadata!.ImdbId, card.TitleMetadata.TvdbId));
+        Assert.Equal(["Drama"], card.Genres);
+
+        _watched.Set(_user, Item(SimklType.Show, imdb: "tt0112159"));
+        Assert.Empty(service.FilterConsumedItems(_user, scored).Recommendations);
+    }
+
     private static int[] Ids(DiscoveryResult result) => result.Recommendations.Select(item => item.TmdbId).ToArray();
 
     private static string ImdbOf(int id) => "tt" + (1_000_000 + id);

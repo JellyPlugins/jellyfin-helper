@@ -597,6 +597,8 @@ public sealed class EnsembleAdmissionEvaluatorTests
     [InlineData(PredictionOrigin.SeerrPersonal)]
     [InlineData(PredictionOrigin.TraktPersonal)]
     [InlineData(PredictionOrigin.TraktTrending)]
+    [InlineData(PredictionOrigin.SimklPersonal)]
+    [InlineData(PredictionOrigin.SimklTrending)]
     [InlineData(PredictionOrigin.Unknown)]
     public void CoarseExternalGuardDoesNotNeedHistoricalFineRetrievalOrigin(PredictionOrigin externalOrigin)
     {

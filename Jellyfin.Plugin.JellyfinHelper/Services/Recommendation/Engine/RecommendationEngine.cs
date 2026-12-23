@@ -2746,7 +2746,7 @@ public sealed class RecommendationEngine : IRecommendationEngine, IRecommendatio
         static ArrInstanceConfig Copy(ArrInstanceConfig instance) => new() { Name = instance.Name, Url = instance.Url, ApiKey = instance.ApiKey, Libraries = instance.Libraries, SkipCertificateValidation = instance.SkipCertificateValidation };
         var configuration = new PluginConfiguration
         {
-            SeerrUrl = source.SeerrUrl, SeerrApiKey = source.SeerrApiKey, SeerrSkipCertificateValidation = source.SeerrSkipCertificateValidation, TraktSourcingEnabled = source.TraktSourcingEnabled,
+            SeerrUrl = source.SeerrUrl, SeerrApiKey = source.SeerrApiKey, SeerrSkipCertificateValidation = source.SeerrSkipCertificateValidation, TraktSourcingEnabled = source.TraktSourcingEnabled, SimklSourcingEnabled = source.SimklSourcingEnabled,
             RadarrInstances = source.GetEffectiveRadarrInstances().Select(Copy).ToList(),
             SonarrInstances = source.GetEffectiveSonarrInstances().Select(Copy).ToList()
         };

@@ -367,7 +367,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             ExcludedLibraries = current.ExcludedLibraries,
             RadarrInstances = CaptureInstances(current.GetEffectiveRadarrInstances()),
             SonarrInstances = CaptureInstances(current.GetEffectiveSonarrInstances()),
-            TraktSourcingEnabled = current.TraktSourcingEnabled
+            TraktSourcingEnabled = current.TraktSourcingEnabled,
+            SimklSourcingEnabled = current.SimklSourcingEnabled
         };
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(TitleWarmupBudgetSeconds));
@@ -758,7 +759,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     }
 
     private ExclusionCommitStamp CaptureExclusionCommitStamp(string arrScope, PluginConfiguration config, HashSet<(int TmdbId, string MediaType)> arrExclusions)
-        => new(arrScope, UserSourceScope(config), _titleMetadataCache?.MetadataLanguage, IsTraktAliasSourceAvailable(config), (_watchHistoryService as WatchHistoryService)?.LibraryEpoch, _titleMetadataCache?.CaptureExclusionStamp(), arrExclusions);
+        => new(arrScope, UserSourceScope(config), _titleMetadataCache?.MetadataLanguage, IsTraktAliasSourceAvailable(config), IsSimklAliasSourceAvailable(config), (_watchHistoryService as WatchHistoryService)?.LibraryEpoch, _titleMetadataCache?.CaptureExclusionStamp(), arrExclusions);
 
     private ExclusionCommitStamp? CaptureExclusionCommitStampIfNeeded(Action<ExclusionCommitStamp>? capture, string arrScope, PluginConfiguration config, HashSet<(int TmdbId, string MediaType)> arrExclusions)
         => capture is null ? null : CaptureExclusionCommitStamp(arrScope, config, arrExclusions.ToHashSet());
@@ -774,11 +775,15 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private bool IsTraktAliasSourceAvailable(PluginConfiguration config)
         => config.TraktSourcingEnabled && (_titleMetadataCache?.TraktMetadataAvailable(config) ?? false);
 
+    private bool IsSimklAliasSourceAvailable(PluginConfiguration config)
+        => config.SimklSourcingEnabled && (_titleMetadataCache?.SimklMetadataAvailable(config) ?? false);
+
     private bool IsExclusionCommitStampCurrent(ExclusionCommitStamp stamp)
     {
         var current = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         return ExclusionSourceScope(current) == stamp.ArrScope && UserSourceScope(current) == stamp.SeerrScope
             && _titleMetadataCache?.MetadataLanguage == stamp.Language && IsTraktAliasSourceAvailable(current) == stamp.TraktAvailable
+            && IsSimklAliasSourceAvailable(current) == stamp.SimklAvailable
             && (_watchHistoryService as WatchHistoryService)?.LibraryEpoch == stamp.LibraryEpoch
             && (_titleMetadataCache?.IsExclusionStampCurrent(stamp.Metadata.GetValueOrDefault()) ?? true);
     }
@@ -3212,6 +3217,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             ReleaseDateFromYear = yearForDate.HasValue,
             SourceYear = yearForDate,
             TraktSlug = c.TraktSlug,
+            SimklPath = c.SimklPath,
+            RequiredImdbId = c.RequiredImdbId,
             SourceRank = c.SourceRank,
         };
         ExternalCandidateFeatureBuilder.CaptureSupplierInputs(item);
@@ -3286,6 +3293,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
         // An IMDb or TVDB id can arrive only with the details, so the history is matched again before the final cut.
         context.Candidates.RemoveAll(candidate => IsSimklWatched(context.SimklWatched, candidate.Id, NormalizeReconcileMediaType(candidate.MediaType), candidate.TitleMetadata));
+        context.Candidates.RemoveAll(candidate => !HasRequiredImdbId(candidate));
         ObserveScoringStage?.Invoke("final", featureContext, preScored);
         var recommendations = FinalScoreCandidates(context, featureContext, serving?.Strategy);
         var verified = await VerifySelectedTitlesAsync(context, recommendations, cancellationToken).ConfigureAwait(false);
@@ -3294,6 +3302,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             .Select(group => ((IReadOnlyList<CandidateFeatures>)group.Select(item => item.ScoringFeatures!).ToArray(), group.Key ? serving?.Strategy : null)));
         return verified;
     }
+
+    // Only Seerr's own record counts: merged metadata can contain what the source itself claims.
+    private static bool HasRequiredImdbId(TmdbDiscoverItem candidate)
+        => candidate.RequiredImdbId is null
+            || (candidate.MetadataFetchSucceeded
+                && string.Equals(candidate.SeerrTitleMetadata?.ImdbId, candidate.RequiredImdbId, StringComparison.OrdinalIgnoreCase));
 
     private EnsembleScoringStrategy ResolveUserScoringEnsemble(Guid userId)
     {
@@ -4086,6 +4100,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             AlreadyRequested = false,
             KnownPeople = item.KnownPeople,
             TraktSlug = item.TraktSlug,
+            SimklPath = item.SimklPath,
             SourceRank = item.SourceRank
         };
 
@@ -4807,13 +4822,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     return rows[0];
                 }
 
-                var ordered = rows.OrderByDescending(candidate => candidate.MetadataFetchSucceeded)
+                var ordered = rows.OrderBy(candidate => candidate.RequiredImdbId is not null)
+                    .ThenByDescending(candidate => candidate.MetadataFetchSucceeded)
                     .ThenByDescending(candidate => candidate.TitleMetadata?.FetchedAtUtc)
                     .ThenByDescending(candidate => candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear)
                     .ThenByDescending(candidate => candidate.VoteAverageValue)
                     .ThenBy(candidate => JsonSerializer.Serialize(candidate), StringComparer.Ordinal)
                     .ThenBy(candidate => JsonSerializer.Serialize(candidate.TitleMetadata), StringComparer.Ordinal)
-                    .ThenBy(candidate => JsonSerializer.Serialize(new { candidate.KnownPeople, candidate.Credits, candidate.KnownKeywords, candidate.KnownStudios, candidate.SourceGenres, candidate.CollectionId, candidate.CollectionName, candidate.TraktSlug, candidate.PredictionOrigin }), StringComparer.Ordinal)
+                    .ThenBy(candidate => JsonSerializer.Serialize(new { candidate.KnownPeople, candidate.Credits, candidate.KnownKeywords, candidate.KnownStudios, candidate.SourceGenres, candidate.CollectionId, candidate.CollectionName, candidate.TraktSlug, candidate.SimklPath, candidate.RequiredImdbId, candidate.PredictionOrigin }), StringComparer.Ordinal)
                     .ToArray();
                 var best = ordered[0];
                 best.MediaType = group.Key.Type;
@@ -5517,7 +5533,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             SeerrSkipCertificateValidation = current.SeerrSkipCertificateValidation,
             RadarrInstances = CaptureInstances(current.GetEffectiveRadarrInstances()),
             SonarrInstances = CaptureInstances(current.GetEffectiveSonarrInstances()),
-            TraktSourcingEnabled = current.TraktSourcingEnabled
+            TraktSourcingEnabled = current.TraktSourcingEnabled,
+            SimklSourcingEnabled = current.SimklSourcingEnabled
         };
 
         if (expectedSkipCertificateValidation.HasValue && captured.SeerrSkipCertificateValidation != expectedSkipCertificateValidation.Value)
@@ -6059,7 +6076,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private sealed record PosterHydrationContext(HttpClient Client, (Uri BaseUri, string ApiKey) Credentials, string? Language, string Scope, bool SkipCertificateValidation);
 
-    private sealed record ExclusionCommitStamp(string ArrScope, string? SeerrScope, string? Language, bool TraktAvailable, long? LibraryEpoch, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Metadata, HashSet<(int TmdbId, string MediaType)> ArrExclusions);
+    private sealed record ExclusionCommitStamp(string ArrScope, string? SeerrScope, string? Language, bool TraktAvailable, bool SimklAvailable, long? LibraryEpoch, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Metadata, HashSet<(int TmdbId, string MediaType)> ArrExclusions);
 
     private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc)
     {

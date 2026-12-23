@@ -214,7 +214,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IFileSystem>(),
             string.IsNullOrEmpty(Plugin.Instance?.DataFolderPath) ? null : Path.Join(Plugin.Instance.DataFolderPath, "title-metadata-v1.json"))
         {
-            TraktMetadataAvailable = config => sp.GetRequiredService<Services.Trakt.ITraktPersonalSourceService>().IsAvailable(config)
+            TraktMetadataAvailable = config => sp.GetRequiredService<Services.Trakt.ITraktPersonalSourceService>().IsAvailable(config),
+            SimklMetadataAvailable = config => config.SimklSourcingEnabled && sp.GetRequiredService<Services.Simkl.External.IOfficialSimklPluginReader>().IsPresent()
         });
         serviceCollection.AddSingleton(sp =>
         {
