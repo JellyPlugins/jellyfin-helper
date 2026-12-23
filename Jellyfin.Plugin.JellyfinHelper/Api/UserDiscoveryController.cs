@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyfinHelper.Services.Common;
 using Jellyfin.Plugin.JellyfinHelper.Services.ConfigAccess;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
+using Jellyfin.Plugin.JellyfinHelper.Services.Simkl;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -32,6 +33,7 @@ public sealed class UserDiscoveryController : ControllerBase
 {
     private const string DiscoveryAccessDisabledMessage = "Discovery user access is disabled by the administrator.";
     private const string TraktDisabledMessage = "Trakt is not enabled by the administrator.";
+    private const string SimklDisabledMessage = "SIMKL is not enabled by the administrator.";
     private const string MovieMediaType = "movie";
     private const string RadarrServiceType = "radarr";
     private const string ActionDeliveryUnavailableMessage = "No matching recent discovery delivery for this action.";
@@ -57,6 +59,10 @@ public sealed class UserDiscoveryController : ControllerBase
     private readonly IPluginConfigurationService _configurationService;
     private readonly ITraktDiscoveryService _traktDiscovery;
     private readonly Services.Trakt.External.IOfficialTraktPluginReader _officialTraktPlugin;
+    private readonly ISimklDiscoveryService _simklDiscovery;
+    private readonly ISimklHistorySyncService _simklHistorySync;
+    private readonly Services.Simkl.External.IOfficialSimklPluginReader _officialSimklPlugin;
+    private readonly ISimklHistoryStore _simklHistories;
     private readonly ILogger<UserDiscoveryController> _logger;
 
     /// <summary>
@@ -69,6 +75,10 @@ public sealed class UserDiscoveryController : ControllerBase
     /// <param name="memoryCache">The memory cache used for per-user rate limiting.</param>
     /// <param name="traktDiscovery">The Trakt discovery service (personal + trending).</param>
     /// <param name="officialTraktPlugin">Reader reporting whether the official Trakt plugin can source Trakt.</param>
+    /// <param name="simklDiscovery">The SIMKL discovery service (personal + trending).</param>
+    /// <param name="simklHistorySync">Keeps the saved SIMKL histories up to date.</param>
+    /// <param name="officialSimklPlugin">Reader reporting whether the official SIMKL plugin can source SIMKL.</param>
+    /// <param name="simklHistories">The saved SIMKL histories.</param>
     /// <param name="logger">The logger instance.</param>
     public UserDiscoveryController(
         DiscoveryCacheService cache,
@@ -78,6 +88,10 @@ public sealed class UserDiscoveryController : ControllerBase
         IMemoryCache memoryCache,
         ITraktDiscoveryService traktDiscovery,
         Services.Trakt.External.IOfficialTraktPluginReader officialTraktPlugin,
+        ISimklDiscoveryService simklDiscovery,
+        ISimklHistorySyncService simklHistorySync,
+        Services.Simkl.External.IOfficialSimklPluginReader officialSimklPlugin,
+        ISimklHistoryStore simklHistories,
         ILogger<UserDiscoveryController> logger)
     {
         _cache = cache;
@@ -87,6 +101,10 @@ public sealed class UserDiscoveryController : ControllerBase
         _memoryCache = memoryCache;
         _traktDiscovery = traktDiscovery;
         _officialTraktPlugin = officialTraktPlugin;
+        _simklDiscovery = simklDiscovery;
+        _simklHistorySync = simklHistorySync;
+        _officialSimklPlugin = officialSimklPlugin;
+        _simklHistories = simklHistories;
         _logger = logger;
     }
 
@@ -1087,14 +1105,124 @@ public sealed class UserDiscoveryController : ControllerBase
     }
 
     /// <summary>
-    ///     Caps a Trakt discovery result to the same visible count as the "For you" tab
-    ///     (<see cref="ISeerrDiscoveryService.MaxVisiblePerUser"/>). The Trakt services return the full scored
-    ///     pool (two lists at the Trakt limit each). Recheck consumed and current own-pool titles before capping,
-    ///     including warm Trakt results scored before the own pool changed: the user sees at most N, and when
-    ///     one is requested or dismissed the next pool item takes its slot on the following load. The pool stays
-    ///     uncapped in the Trakt cache so that backfill has something to promote.
+    ///     Returns what SIMKL can offer the current user and, when that is ready, their personal recommendations.
+    ///     Never starts a sync. 403 when SIMKL is disabled.
     /// </summary>
-    /// <param name="result">The scored Trakt result, or null when nothing was sourced.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="statusOnly">Whether to read the state without fetching or delivering recommendations.</param>
+    /// <returns>The state envelope, with the scored result when one is available.</returns>
+    [HttpGet("Simkl")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<ActionResult<SimklDiscoveryResponse>> GetMySimkl(CancellationToken cancellationToken, [FromQuery] bool statusOnly = false)
+    {
+        var accessError = CheckSimklAccess();
+        if (accessError is not null)
+        {
+            return accessError;
+        }
+
+        var userId = GetCurrentUserId();
+        if (userId == null)
+        {
+            return Unauthorized();
+        }
+
+        var state = _simklHistorySync.GetState(userId.Value);
+        var response = BuildSimklResponse(userId.Value, state);
+        if (statusOnly || state != SimklUserState.Ready)
+        {
+            return Ok(response);
+        }
+
+        var result = await _simklDiscovery.GetPersonalAsync(userId.Value, cancellationToken).ConfigureAwait(false);
+        if (result is null)
+        {
+            // The history or the login may have gone mid-fetch; report the current state.
+            response = BuildSimklResponse(userId.Value, _simklHistorySync.GetState(userId.Value));
+        }
+
+        response.Result = RememberDelivered(userId.Value, await CapToVisibleAsync(result).ConfigureAwait(false));
+        return Ok(response);
+    }
+
+    /// <summary>
+    ///     Asks for a background check of the current user's SIMKL history and returns at once. Call it when the
+    ///     user opens Discovery. 403 when SIMKL is disabled.
+    /// </summary>
+    /// <returns>202 with the state after the request and no result.</returns>
+    [HttpPost("Simkl/Sync")]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public ActionResult<SimklDiscoveryResponse> SyncMySimkl()
+    {
+        var accessError = CheckSimklAccess();
+        if (accessError is not null)
+        {
+            return accessError;
+        }
+
+        var userId = GetCurrentUserId();
+        if (userId == null)
+        {
+            return Unauthorized();
+        }
+
+        _simklHistorySync.RequestSync(userId.Value);
+        return Accepted(BuildSimklResponse(userId.Value, _simklHistorySync.GetState(userId.Value)));
+    }
+
+    /// <summary>
+    ///     Returns this week's SIMKL trending list, scored for the current user. 403 when SIMKL is disabled.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The scored trending result, or an empty result when none survive.</returns>
+    [HttpGet("Simkl/Trending")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<ActionResult<DiscoveryResult?>> GetMySimklTrending(CancellationToken cancellationToken)
+    {
+        var accessError = CheckSimklAccess();
+        if (accessError is not null)
+        {
+            return accessError;
+        }
+
+        var userId = GetCurrentUserId();
+        if (userId == null)
+        {
+            return Unauthorized();
+        }
+
+        var result = await _simklDiscovery.GetTrendingAsync(userId.Value, cancellationToken).ConfigureAwait(false);
+        var visible = RememberDelivered(userId.Value, await CapToVisibleAsync(result).ConfigureAwait(false));
+        return Ok(visible);
+    }
+
+    private SimklDiscoveryResponse BuildSimklResponse(Guid userId, SimklUserState state)
+        => new()
+        {
+            Linked = state != SimklUserState.NotLinked,
+            State = state switch
+            {
+                SimklUserState.NotLinked => "notLinked",
+                SimklUserState.SignInAgain => "signInAgain",
+                SimklUserState.Importing => "importing",
+                SimklUserState.Ready => "ready",
+                _ => "unavailable",
+            },
+            Revision = _simklHistories.Get(userId)?.Revision ?? 0,
+        };
+
+    /// <summary>
+    ///     Caps a Trakt or SIMKL discovery result to the same visible count as the "For you" tab
+    ///     (<see cref="ISeerrDiscoveryService.MaxVisiblePerUser"/>). These services return the full scored
+    ///     pool. Recheck consumed and current own-pool titles before capping,
+    ///     including warm cached results scored before the own pool changed: the user sees at most N, and when
+    ///     one is requested or dismissed the next pool item takes its slot on the following load. The pool stays
+    ///     uncapped in the service cache so that backfill has something to promote.
+    /// </summary>
+    /// <param name="result">The scored result, or null when nothing was sourced.</param>
     /// <returns>The result with its recommendations capped, or null when the input was null.</returns>
     private async Task<DiscoveryResult?> CapToVisibleAsync(DiscoveryResult? result)
     {
@@ -1175,18 +1303,23 @@ public sealed class UserDiscoveryController : ControllerBase
     ///     sourceable. Returns a 403 <see cref="ObjectResult"/> to short-circuit with, or <c>null</c> when access
     ///     is allowed. The 403 contract is what the sidebar probes to decide whether to render the Trakt tabs.
     /// </summary>
-    private ObjectResult? CheckTraktAccess() => CheckTraktAccessCore(IsTraktEnabled());
+    private ObjectResult? CheckTraktAccess() => CheckSourceAccess(IsTraktEnabled(), TraktDisabledMessage);
 
-    private ObjectResult? CheckTraktAccessCore(bool traktAvailable)
+    /// <summary>The same gate for the SIMKL endpoints: the master switch is on AND the official plugin is present.</summary>
+    private ObjectResult? CheckSimklAccess() => CheckSourceAccess(
+        _configurationService.GetConfiguration().SimklSourcingEnabled && _officialSimklPlugin.IsPresent(),
+        SimklDisabledMessage);
+
+    private ObjectResult? CheckSourceAccess(bool sourceAvailable, string disabledMessage)
     {
         if (!IsDiscoveryUserAccessEnabled())
         {
             return StatusCode(403, new RequestResult { Success = false, Message = DiscoveryAccessDisabledMessage });
         }
 
-        if (!traktAvailable)
+        if (!sourceAvailable)
         {
-            return StatusCode(403, new RequestResult { Success = false, Message = TraktDisabledMessage });
+            return StatusCode(403, new RequestResult { Success = false, Message = disabledMessage });
         }
 
         return null;

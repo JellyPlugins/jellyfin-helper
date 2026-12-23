@@ -73,7 +73,8 @@ public sealed class UserDiscoveryControllerTraktTests : IDisposable
     {
         var controller = new UserDiscoveryController(
             _cache, _discoveryMock.Object, _feedbackStoreMock.Object, _configServiceMock.Object,
-            _memoryCache, _traktDiscovery.Object, _officialPlugin.Object, new Mock<ILogger<UserDiscoveryController>>().Object);
+            _memoryCache, _traktDiscovery.Object, _officialPlugin.Object,
+            Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistorySyncService>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.External.IOfficialSimklPluginReader>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistoryStore>(), new Mock<ILogger<UserDiscoveryController>>().Object);
 
         var claims = new List<Claim>();
         if (userId.HasValue)

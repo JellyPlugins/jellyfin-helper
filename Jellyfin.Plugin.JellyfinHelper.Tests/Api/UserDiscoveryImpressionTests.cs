@@ -555,7 +555,7 @@ public sealed class UserDiscoveryImpressionTests : IDisposable
         var config = new Mock<IPluginConfigurationService>();
         config.Setup(service => service.GetConfiguration()).Returns(_configuration);
         var controller = new UserDiscoveryController(_cache, _discovery.Object, _feedback.Object, config.Object, _memory,
-            Mock.Of<ITraktDiscoveryService>(), Mock.Of<IOfficialTraktPluginReader>(), NullLogger<UserDiscoveryController>.Instance);
+            Mock.Of<ITraktDiscoveryService>(), Mock.Of<IOfficialTraktPluginReader>(), Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>(), Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistorySyncService>(), Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.External.IOfficialSimklPluginReader>(), Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistoryStore>(), NullLogger<UserDiscoveryController>.Instance);
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(new ClaimsIdentity(
             user.HasValue ? [new Claim("Jellyfin-UserId", user.Value.ToString())] : [], "Test")) } };
         return controller;

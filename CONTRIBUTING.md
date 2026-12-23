@@ -307,6 +307,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   ├── UserDiscoveryControllerAccessEnabledTests.cs  # Access gate ENABLED - request validation and permission surfaces
 │   ├── UserDiscoveryImpressionTests.cs               # Bounded opaque deliveries, exact per-user snapshots, duplicate intents, sorted reserve backfill, ownership, expiry and persistence failures
 │   ├── UserDiscoveryControllerSubmitTests.cs         # SubmitMyRequest + DismissItem with gate ENABLED
+│   ├── UserDiscoveryControllerSimklTests.cs          # SIMKL endpoints: 403/401 gates, states, syncing only on POST, result caps
 │   ├── UserDiscoveryControllerTraktTests.cs          # Trakt read endpoints: official-plugin-absent/master-switch 403 gates, linked/not-linked envelope, mid-fetch link lapse, authentication requirement
 │   ├── TraktDiscoveryDtoTests.cs                     # Trakt linked/unlinked envelope DTO: defaults, result carriage, JSON round-trip
 │   └── ...
@@ -696,6 +697,7 @@ Jellyfin.Plugin.JellyfinHelper/
 │   ├── DiscoveryDismissDto.cs           # Dismiss request DTO (TmdbId, MediaType)
 │   ├── DiscoveryImpressionsDto.cs       # Bounded visible-card identifiers; ownership and features are recovered from server-issued deliveries
 │   ├── TraktDiscoveryResponse.cs        # Trakt personal envelope (Linked flag + DiscoveryResult)
+│   ├── SimklDiscoveryResponse.cs        # SIMKL personal envelope: Linked, state, history revision and optional DiscoveryResult
 │   ├── OfficialTraktPluginStatusResponse.cs # Admin-only GET /Trakt/OfficialPluginStatus payload: Present flag so the config page can relax the own-client-id requirement
 │   ├── OfficialSimklPluginStatusResponse.cs # Admin-only GET /Simkl/OfficialPluginStatus payload: Present flag
 │   ├── FolderBrowserController.cs       # Folder browser API (server-side directory listing)
@@ -1115,6 +1117,7 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `UserActivityControllerTests.cs`
 - `UserDiscoveryControllerAccessEnabledTests.cs`
 - `UserDiscoveryControllerSubmitTests.cs`
+- `UserDiscoveryControllerSimklTests.cs`
 - `UserDiscoveryControllerTraktTests.cs`
 - `UserDiscoveryControllerTests.cs`
 
