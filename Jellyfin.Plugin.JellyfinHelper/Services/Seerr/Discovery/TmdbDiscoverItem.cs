@@ -253,6 +253,14 @@ internal sealed class TmdbDiscoverItem
     [JsonIgnore]
     public string? TraktSlug { get; set; }
 
+    /// <summary>Gets or sets the title's path on simkl.com, carried through from external candidates.</summary>
+    [JsonIgnore]
+    public string? SimklPath { get; set; }
+
+    /// <summary>Gets or sets the IMDb id that Seerr's own detail record must have, or null when any will do.</summary>
+    [JsonIgnore]
+    public string? RequiredImdbId { get; set; }
+
     /// <summary>
     ///     Gets or sets the source-assigned rank (0-based, lower is better) carried through from external
     ///     candidates so a rank-based pipeline can order by the source's own ranking instead of local score.

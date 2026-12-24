@@ -24,6 +24,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Engine;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.Scoring;
 using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Services.Security;
+using Jellyfin.Plugin.JellyfinHelper.Services.Simkl;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
@@ -320,6 +321,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     /// <summary>Gets optional process-local selection-input diagnostics, separate from historical feedback.</summary>
     internal MetadataCoverage? Coverage { get; init; }
 
+    /// <summary>Gets the lookup of titles each user has watched according to SIMKL.</summary>
+    internal ISimklWatchedTitles SimklWatched { get; init; } = new NoSimklHistory();
+
     /// <summary>Gets the test handoff hook between source capture and coherent roster-cache selection.</summary>
     internal Action? BeforeRosterCacheSelection { get; init; }
 
@@ -363,7 +367,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             ExcludedLibraries = current.ExcludedLibraries,
             RadarrInstances = CaptureInstances(current.GetEffectiveRadarrInstances()),
             SonarrInstances = CaptureInstances(current.GetEffectiveSonarrInstances()),
-            TraktSourcingEnabled = current.TraktSourcingEnabled
+            TraktSourcingEnabled = current.TraktSourcingEnabled,
+            SimklSourcingEnabled = current.SimklSourcingEnabled
         };
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(TitleWarmupBudgetSeconds));
@@ -754,7 +759,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     }
 
     private ExclusionCommitStamp CaptureExclusionCommitStamp(string arrScope, PluginConfiguration config, HashSet<(int TmdbId, string MediaType)> arrExclusions)
-        => new(arrScope, UserSourceScope(config), _titleMetadataCache?.MetadataLanguage, IsTraktAliasSourceAvailable(config), (_watchHistoryService as WatchHistoryService)?.LibraryEpoch, _titleMetadataCache?.CaptureExclusionStamp(), arrExclusions);
+        => new(arrScope, UserSourceScope(config), _titleMetadataCache?.MetadataLanguage, IsTraktAliasSourceAvailable(config), IsSimklAliasSourceAvailable(config), (_watchHistoryService as WatchHistoryService)?.LibraryEpoch, _titleMetadataCache?.CaptureExclusionStamp(), arrExclusions);
 
     private ExclusionCommitStamp? CaptureExclusionCommitStampIfNeeded(Action<ExclusionCommitStamp>? capture, string arrScope, PluginConfiguration config, HashSet<(int TmdbId, string MediaType)> arrExclusions)
         => capture is null ? null : CaptureExclusionCommitStamp(arrScope, config, arrExclusions.ToHashSet());
@@ -770,11 +775,15 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     private bool IsTraktAliasSourceAvailable(PluginConfiguration config)
         => config.TraktSourcingEnabled && (_titleMetadataCache?.TraktMetadataAvailable(config) ?? false);
 
+    private bool IsSimklAliasSourceAvailable(PluginConfiguration config)
+        => config.SimklSourcingEnabled && (_titleMetadataCache?.SimklMetadataAvailable(config) ?? false);
+
     private bool IsExclusionCommitStampCurrent(ExclusionCommitStamp stamp)
     {
         var current = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         return ExclusionSourceScope(current) == stamp.ArrScope && UserSourceScope(current) == stamp.SeerrScope
             && _titleMetadataCache?.MetadataLanguage == stamp.Language && IsTraktAliasSourceAvailable(current) == stamp.TraktAvailable
+            && IsSimklAliasSourceAvailable(current) == stamp.SimklAvailable
             && (_watchHistoryService as WatchHistoryService)?.LibraryEpoch == stamp.LibraryEpoch
             && (_titleMetadataCache?.IsExclusionStampCurrent(stamp.Metadata.GetValueOrDefault()) ?? true);
     }
@@ -2444,6 +2453,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         // Add user-specific dismissed and previously requested items to the exclusion set.
         // Best-effort: failures don't break generation.
         var userExcluded = BuildUserExclusionSet(profile, excludedTmdbIds);
+        var watched = GetSimklWatched(profile.UserId);
+        AddSimklWatched(watched, allCandidates.Select(item => new DiscoveryRecommendation { TmdbId = item.Id, MediaType = item.MediaType, TitleMetadata = item.TitleMetadata }), userExcluded);
 
         // Deduplicate and filter (includes parental rating + year + quality post-filtering)
         var minVote = isChildAccount ? MinVoteAverageChild : MinVoteAverage;
@@ -2489,6 +2500,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 Client = client,
                 BaseUri = baseUri,
                 ApiKey = apiKey,
+                SimklWatched = watched,
             },
             cancellationToken).ConfigureAwait(false);
 
@@ -2637,18 +2649,16 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             mapped.RemoveAll(c => !enrichedKeys.Contains((c.Id, c.MediaType)));
         }
 
-        var sharedExclusions = await GetCachedExclusionsCoreAsync(config, includeLibrary: false, cancellationToken).ConfigureAwait(false);
-        AddCurrentLibraryOwnership(mapped.Select(item => new DiscoveryRecommendation { TmdbId = item.Id, MediaType = item.MediaType, TitleMetadata = item.TitleMetadata }).ToList(), sharedExclusions, cancellationToken);
-        var userExcluded = TryBuildExternalExclusionSet(profile, sharedExclusions);
+        var watched = GetSimklWatched(jellyfinUserId);
+        var identities = mapped.Select(item => new DiscoveryRecommendation { TmdbId = item.Id, MediaType = item.MediaType, TitleMetadata = item.TitleMetadata }).ToList();
+        var userExcluded = await CollectUnavailableTitlesAsync(profile, config, identities, watched, cancellationToken).ConfigureAwait(false);
         if (userExcluded is null)
         {
             return null;
         }
 
-        // Drop anything our own local discovery already recommends to this user, so the Trakt tab never
-        // duplicates a title the "For you" tab is already showing. Best-effort: a cache miss or read failure
-        // must not break Trakt scoring.
-        await AddOwnRecommendationExclusionsAsync(jellyfinUserId, userExcluded, cancellationToken).ConfigureAwait(false);
+        // Mapping can discard the source's own IMDb and TVDB ids, so the original candidates are matched as well.
+        AddSimklWatched(watched, candidates.Select(ToIdentity), userExcluded);
 
         // The Trakt tab preserves Trakt's own ranking, so our soft quality floors (minimum rating, minimum
         // year) must not silently prune what Trakt deliberately surfaced. Disable both for this path by passing
@@ -2696,6 +2706,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                 // Preserve the external source's own ranking (e.g. Trakt's recommendation order) instead of
                 // re-ranking by our local score; the score still shows on the card as supporting info.
                 RankBasedOrdering = true,
+                SimklWatched = watched,
             },
             cancellationToken).ConfigureAwait(false);
 
@@ -2716,6 +2727,89 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             GeneratedAt = referenceTimeUtc,
             ActualPosterSkipCertificateValidation = actualPosterPolicy
         };
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlySet<(int TmdbId, string MediaType)>?> GetUnavailableTitlesAsync(Guid jellyfinUserId, IReadOnlyList<ExternalDiscoveryCandidate> candidates, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(candidates);
+        cancellationToken.ThrowIfCancellationRequested();
+        var profile = new UserWatchProfile { UserId = jellyfinUserId, UserName = jellyfinUserId.ToString() };
+        return await CollectUnavailableTitlesAsync(
+            profile,
+            Plugin.Instance?.Configuration ?? new PluginConfiguration(),
+            candidates.Select(ToIdentity).ToList(),
+            GetSimklWatched(jellyfinUserId),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static DiscoveryRecommendation ToIdentity(ExternalDiscoveryCandidate candidate)
+        => new() { TmdbId = candidate.TmdbId, MediaType = NormalizeReconcileMediaType(candidate.MediaType), TitleMetadata = candidate.TitleMetadata };
+
+    // Null when the user's feedback cannot be read.
+    private async Task<HashSet<(int TmdbId, string MediaType)>?> CollectUnavailableTitlesAsync(
+        UserWatchProfile profile,
+        PluginConfiguration config,
+        List<DiscoveryRecommendation> titles,
+        SimklWatchedSet watched,
+        CancellationToken cancellationToken)
+    {
+        var sharedExclusions = await GetCachedExclusionsCoreAsync(config, includeLibrary: false, cancellationToken).ConfigureAwait(false);
+        AddCurrentLibraryOwnership(titles, sharedExclusions, cancellationToken);
+        var unavailable = TryBuildExternalExclusionSet(profile, sharedExclusions);
+        if (unavailable is null)
+        {
+            return null;
+        }
+
+        // Drop anything our own local discovery already recommends to this user, so an external tab never
+        // duplicates a title the "For you" tab is already showing. Best-effort: a cache miss or read failure
+        // must not break external scoring.
+        await AddOwnRecommendationExclusionsAsync(profile.UserId, unavailable, cancellationToken).ConfigureAwait(false);
+        AddSimklWatched(watched, titles, unavailable);
+        return unavailable;
+    }
+
+    private SimklWatchedSet GetSimklWatched(Guid jellyfinUserId)
+    {
+        try
+        {
+            return SimklWatched.Get(jellyfinUserId);
+        }
+        catch (Exception ex) when (!ex.IsFatal())
+        {
+            // Only the type is logged: a message could quote the history.
+            _pluginLog.LogWarning(LogCategory, $"SIMKL history unavailable ({ex.GetType().Name}); continuing with the other filters.", logger: _logger);
+            return SimklWatchedSet.Empty;
+        }
+    }
+
+    // Titles are added under their own TMDb id, also when only their IMDb or TVDB id is in the history.
+    private void AddSimklWatched(SimklWatchedSet watched, IEnumerable<DiscoveryRecommendation> titles, HashSet<(int TmdbId, string MediaType)> excluded)
+    {
+        if (ReferenceEquals(watched, SimklWatchedSet.Empty))
+        {
+            return;
+        }
+
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        foreach (var title in titles)
+        {
+            var mediaType = NormalizeReconcileMediaType(title.MediaType);
+            if (watched.Contains(title.TmdbId, mediaType, title.ImdbId, title.TvdbId ?? 0)
+                || IsSimklWatched(watched, title.TmdbId, mediaType, title.TitleMetadata)
+                || IsSimklWatched(watched, title.TmdbId, mediaType, _titleMetadataCache?.Get(config, title.TmdbId, mediaType)))
+            {
+                excluded.Add((title.TmdbId, mediaType));
+            }
+        }
+    }
+
+    private static bool IsSimklWatched(SimklWatchedSet watched, int tmdbId, string mediaType, TitleMetadataSnapshot? metadata)
+    {
+        // Metadata of another title must not lend its ids to this one.
+        var links = metadata is not null && metadata.MediaType == mediaType && (metadata.TmdbId <= 0 || metadata.TmdbId == tmdbId) ? metadata : null;
+        return watched.Contains(tmdbId, mediaType, TitleProviderIdentity.NormalizeImdb(links?.ImdbId), links?.TvdbId ?? 0);
     }
 
     /// <inheritdoc />
@@ -2751,6 +2845,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         }
 
         excluded.UnionWith(currentFeedback ?? []);
+        AddSimklWatched(GetSimklWatched(jellyfinUserId), result.Recommendations, excluded);
 
         policy = CurrentParentalPolicy(jellyfinUserId);
         if (!policy.Available)
@@ -3122,6 +3217,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             ReleaseDateFromYear = yearForDate.HasValue,
             SourceYear = yearForDate,
             TraktSlug = c.TraktSlug,
+            SimklPath = c.SimklPath,
+            RequiredImdbId = c.RequiredImdbId,
             SourceRank = c.SourceRank,
         };
         ExternalCandidateFeatureBuilder.CaptureSupplierInputs(item);
@@ -3194,6 +3291,9 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             };
         }
 
+        // An IMDb or TVDB id can arrive only with the details, so the history is matched again before the final cut.
+        context.Candidates.RemoveAll(candidate => IsSimklWatched(context.SimklWatched, candidate.Id, NormalizeReconcileMediaType(candidate.MediaType), candidate.TitleMetadata));
+        context.Candidates.RemoveAll(candidate => !HasRequiredImdbId(candidate));
         ObserveScoringStage?.Invoke("final", featureContext, preScored);
         var recommendations = FinalScoreCandidates(context, featureContext, serving?.Strategy);
         var verified = await VerifySelectedTitlesAsync(context, recommendations, cancellationToken).ConfigureAwait(false);
@@ -3202,6 +3302,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             .Select(group => ((IReadOnlyList<CandidateFeatures>)group.Select(item => item.ScoringFeatures!).ToArray(), group.Key ? serving?.Strategy : null)));
         return verified;
     }
+
+    // Only Seerr's own record counts: merged metadata can contain what the source itself claims.
+    private static bool HasRequiredImdbId(TmdbDiscoverItem candidate)
+        => candidate.RequiredImdbId is null
+            || (candidate.MetadataFetchSucceeded
+                && string.Equals(candidate.SeerrTitleMetadata?.ImdbId, candidate.RequiredImdbId, StringComparison.OrdinalIgnoreCase));
 
     private EnsembleScoringStrategy ResolveUserScoringEnsemble(Guid userId)
     {
@@ -3220,7 +3326,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     {
         if (context.Client is not { } client || context.BaseUri is not { } baseUri || context.ApiKey is not { } apiKey)
         {
-            // Library/ARR ownership and parental filtering already ran. A Trakt-only
+            // Library/ARR ownership and parental filtering already ran. An external-only
             // result remains explicitly unverified by Seerr and cannot authorize a request.
             return DiscoverySelection.Select(candidates, MaxPoolPerUser, context.RankBasedOrdering, context.RankBasedOrdering ? null : MediaTypeBalance.TargetSeriesShare(context.Profile));
         }
@@ -3267,7 +3373,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
             foreach (var (item, status) in checks)
             {
-                if (ApplyVerifiedTitleStatus(item, status, context.RankBasedOrdering))
+                if (ApplyVerifiedTitleStatus(item, status, context.RankBasedOrdering)
+                    || (status.Verified && context.SimklWatched.Contains(item.TmdbId, item.MediaType, item.ImdbId, item.TvdbId ?? 0)))
                 {
                     candidates.Remove(item);
                 }
@@ -3281,6 +3388,12 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
     {
         // Late display images may fill a blank card, but never rewrite prediction evidence.
         item.AvailabilityVerified = status.Verified;
+        if (status.Verified)
+        {
+            item.ImdbId = status.ImdbId;
+            item.TvdbId = status.TvdbId > 0 ? status.TvdbId : null;
+        }
+
         if (status.Verified && string.IsNullOrEmpty(item.PosterPath) && status.PosterPath is not null)
         {
             item.PosterPath = status.PosterPath;
@@ -3987,6 +4100,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             AlreadyRequested = false,
             KnownPeople = item.KnownPeople,
             TraktSlug = item.TraktSlug,
+            SimklPath = item.SimklPath,
             SourceRank = item.SourceRank
         };
 
@@ -4708,13 +4822,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
                     return rows[0];
                 }
 
-                var ordered = rows.OrderByDescending(candidate => candidate.MetadataFetchSucceeded)
+                var ordered = rows.OrderBy(candidate => candidate.RequiredImdbId is not null)
+                    .ThenByDescending(candidate => candidate.MetadataFetchSucceeded)
                     .ThenByDescending(candidate => candidate.TitleMetadata?.FetchedAtUtc)
                     .ThenByDescending(candidate => candidate.EffectiveReleaseDate?.Year ?? candidate.SourceYear)
                     .ThenByDescending(candidate => candidate.VoteAverageValue)
                     .ThenBy(candidate => JsonSerializer.Serialize(candidate), StringComparer.Ordinal)
                     .ThenBy(candidate => JsonSerializer.Serialize(candidate.TitleMetadata), StringComparer.Ordinal)
-                    .ThenBy(candidate => JsonSerializer.Serialize(new { candidate.KnownPeople, candidate.Credits, candidate.KnownKeywords, candidate.KnownStudios, candidate.SourceGenres, candidate.CollectionId, candidate.CollectionName, candidate.TraktSlug, candidate.PredictionOrigin }), StringComparer.Ordinal)
+                    .ThenBy(candidate => JsonSerializer.Serialize(new { candidate.KnownPeople, candidate.Credits, candidate.KnownKeywords, candidate.KnownStudios, candidate.SourceGenres, candidate.CollectionId, candidate.CollectionName, candidate.TraktSlug, candidate.SimklPath, candidate.RequiredImdbId, candidate.PredictionOrigin }), StringComparer.Ordinal)
                     .ToArray();
                 var best = ordered[0];
                 best.MediaType = group.Key.Type;
@@ -5418,7 +5533,8 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
             SeerrSkipCertificateValidation = current.SeerrSkipCertificateValidation,
             RadarrInstances = CaptureInstances(current.GetEffectiveRadarrInstances()),
             SonarrInstances = CaptureInstances(current.GetEffectiveSonarrInstances()),
-            TraktSourcingEnabled = current.TraktSourcingEnabled
+            TraktSourcingEnabled = current.TraktSourcingEnabled,
+            SimklSourcingEnabled = current.SimklSourcingEnabled
         };
 
         if (expectedSkipCertificateValidation.HasValue && captured.SeerrSkipCertificateValidation != expectedSkipCertificateValidation.Value)
@@ -5960,7 +6076,7 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
 
     private sealed record PosterHydrationContext(HttpClient Client, (Uri BaseUri, string ApiKey) Credentials, string? Language, string Scope, bool SkipCertificateValidation);
 
-    private sealed record ExclusionCommitStamp(string ArrScope, string? SeerrScope, string? Language, bool TraktAvailable, long? LibraryEpoch, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Metadata, HashSet<(int TmdbId, string MediaType)> ArrExclusions);
+    private sealed record ExclusionCommitStamp(string ArrScope, string? SeerrScope, string? Language, bool TraktAvailable, bool SimklAvailable, long? LibraryEpoch, (long Revision, DateTime CapturedAtUtc, DateTime ValidUntilUtc)? Metadata, HashSet<(int TmdbId, string MediaType)> ArrExclusions);
 
     private sealed record CachedMediaDetail(SeerrMediaDetailResponse Detail, DateTime ExpiresAtUtc)
     {
@@ -6042,6 +6158,14 @@ public sealed class SeerrDiscoveryService : ISeerrDiscoveryService
         ///     Default false (local score ordering).
         /// </summary>
         public bool RankBasedOrdering { get; init; }
+
+        /// <summary>Gets the user's SIMKL history as read once for this pass.</summary>
+        public SimklWatchedSet SimklWatched { get; init; } = SimklWatchedSet.Empty;
+    }
+
+    private sealed class NoSimklHistory : ISimklWatchedTitles
+    {
+        public SimklWatchedSet Get(Guid userId) => SimklWatchedSet.Empty;
     }
 
     internal sealed record MetadataCacheStatistics(int CachedDetails, long CachedBytes, int ActiveFlights, long FailedFetches, int CacheByteCapacity, int EntryByteCapacity);

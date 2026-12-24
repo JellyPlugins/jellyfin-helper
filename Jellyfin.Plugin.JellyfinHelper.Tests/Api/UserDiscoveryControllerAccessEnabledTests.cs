@@ -66,7 +66,7 @@ public sealed class UserDiscoveryControllerAccessEnabledTests : IDisposable
     private UserDiscoveryController CreateController(Guid? userId = null)
     {
         var controller = new UserDiscoveryController(
-            _cache, _discoveryMock.Object, _feedbackStoreMock.Object, _configServiceMock.Object, _memoryCache, Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.IOfficialTraktPluginReader>(), _loggerMock.Object);
+            _cache, _discoveryMock.Object, _feedbackStoreMock.Object, _configServiceMock.Object, _memoryCache, Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.External.IOfficialTraktPluginReader>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistorySyncService>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.External.IOfficialSimklPluginReader>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistoryStore>(), _loggerMock.Object);
         var claims = new List<Claim>();
         if (userId.HasValue)
         {

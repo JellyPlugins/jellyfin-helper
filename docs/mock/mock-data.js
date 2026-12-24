@@ -307,7 +307,7 @@ RadarrInstances:[{Name:"Radarr Main",Url:"http://192.168.1.100:7878",ApiKey:"dem
 SonarrInstances:[{Name:"Sonarr",Url:"http://192.168.1.100:8989",ApiKey:"demo-key-abcd",Libraries:"TV Shows"},{Name:"Sonarr Anime",Url:"http://192.168.1.100:8990",ApiKey:"demo-key-efgh",Libraries:""}],
 SeerrUrl:"http://192.168.1.100:5055",SeerrApiKey:"demo-seerr-key",
 SeerrCleanupTaskMode:"DryRun",SeerrCleanupAgeDays:365,
-TraktSourcingEnabled:true,
+TraktSourcingEnabled:true,SimklSourcingEnabled:true,
 RecommendationsTaskMode:"Activate",DiscoveryUserAccessEnabled:true,ConfigVersion:3
 };
 
@@ -449,6 +449,19 @@ var MOCK_TRAKT_TRENDING={UserId:_uid1,UserName:"Alice",GeneratedAt:new Date().to
 {TmdbId:680,MediaType:"movie",Title:"Pulp Fiction",Year:1994,Score:0.81,Reason:"Trending — all-time classic",ReasonKey:"reasonTrending",Genres:["Crime","Drama"],TmdbRating:8.5,PosterPath:"/d5iIlFn5s0ImszYzBPb8JPIfbXD.jpg",TraktSlug:"pulp-fiction-1994",Overview:"The lives of two mob hitmen, a boxer, a gangster's wife and a pair of diner bandits intertwine in four tales of violence and redemption.",AlreadyRequested:false},
 {TmdbId:603,MediaType:"movie",Title:"The Matrix",Year:1999,Score:0.78,Reason:"Trending — sci-fi classic",ReasonKey:"reasonTrending",Genres:["Sci-Fi","Action"],TmdbRating:8.2,PosterPath:"/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg",TraktSlug:"the-matrix-1999",Overview:"A computer hacker learns the shocking truth about his reality and his role in the war against its controllers.",AlreadyRequested:false}
 ]};
+// The SIMKL tabs work the same way; SimklPath supplies the simkl.com link.
+var MOCK_SIMKL_PERSONAL={UserId:_uid1,UserName:"Alice",GeneratedAt:new Date().toISOString(),Recommendations:[
+{TmdbId:1429,MediaType:"tv",Title:"Attack on Titan",Year:2013,Score:0.91,Reason:"Popular among similar viewers",ReasonKey:"reasonCollaborative",Genres:["Animation","Action","Drama"],TmdbRating:8.7,PosterPath:"/hTP1DtLGFamjfu8WqjnuQdP1n4i.jpg",SimklPath:"anime/39687/shingeki-no-kyojin",Overview:"Humanity lives behind giant walls, safe from man-eating titans, until the day one of them breaks through.",AlreadyRequested:false},
+{TmdbId:1399,MediaType:"tv",Title:"Game of Thrones",Year:2011,Score:0.88,Reason:"Popular among similar viewers",ReasonKey:"reasonCollaborative",Genres:["Drama","Fantasy","Adventure"],TmdbRating:8.5,PosterPath:"/1XS1oqL89opfnbLl8WnZY1O1uJx.jpg",SimklPath:"tv/17465/game-of-thrones",Overview:"Noble families fight for the Iron Throne of Westeros while an old enemy stirs in the far north.",AlreadyRequested:false},
+{TmdbId:603,MediaType:"movie",Title:"The Matrix",Year:1999,Score:0.84,Reason:"Popular among similar viewers",ReasonKey:"reasonCollaborative",Genres:["Sci-Fi","Action"],TmdbRating:8.2,PosterPath:"/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg",SimklPath:"movies/53992/the-matrix",Overview:"A computer hacker learns the shocking truth about his reality and his role in the war against its controllers.",AlreadyRequested:false},
+{TmdbId:296,MediaType:"movie",Title:"Terminator 3: Rise of the Machines",Year:2003,Score:0.77,Reason:"Popular among similar viewers",ReasonKey:"reasonCollaborative",Genres:["Action","Sci-Fi","Thriller"],TmdbRating:6.2,PosterPath:"/vvevzdYIrk2636maNW4qeWmlPFG.jpg",SimklPath:"movies/53536/terminator-3-rise-of-the-machines",Overview:"John Connor, now living off the grid, is hunted by a more advanced machine shortly before Judgment Day.",AlreadyRequested:false}
+]};
+var MOCK_SIMKL_TRENDING={UserId:_uid1,UserName:"Alice",GeneratedAt:new Date().toISOString(),Recommendations:[
+{TmdbId:1061474,MediaType:"movie",Title:"Superman",Year:2025,Score:0.92,Reason:"Trending now",ReasonKey:"reasonTrending",Genres:["Sci-Fi","Adventure","Action"],TmdbRating:7.5,PosterPath:"/ombsmhYUqR4qqOLOxAyr5V8hbyv.jpg",SimklPath:"movies/2059585/superman",Overview:"Superman tries to reconcile his Kryptonian heritage with his human upbringing in a world that has begun to doubt him.",AlreadyRequested:false},
+{TmdbId:76479,MediaType:"tv",Title:"The Boys",Year:2019,Score:0.89,Reason:"Trending now",ReasonKey:"reasonTrending",Genres:["Sci-Fi","Action"],TmdbRating:8.5,PosterPath:"/2zmTngn1tYC1AvfnrFLhxeD82hz.jpg",SimklPath:"tv/967226/the-boys",Overview:"A group of vigilantes takes on superheroes who abuse their powers and the company that protects them.",AlreadyRequested:false},
+{TmdbId:37854,MediaType:"tv",Title:"One Piece",Year:1999,Score:0.86,Reason:"Trending now",ReasonKey:"reasonTrending",Genres:["Animation","Action","Adventure"],TmdbRating:8.7,PosterPath:"/cMD9Ygz11zjJzAovURpO75Qg7rT.jpg",SimklPath:"anime/38636/one-piece",Overview:"Monkey D. Luffy and his crew sail the Grand Line in search of the legendary treasure that will make him King of the Pirates.",AlreadyRequested:false},
+{TmdbId:71912,MediaType:"tv",Title:"The Witcher",Year:2019,Score:0.82,Reason:"Trending now",ReasonKey:"reasonTrending",Genres:["Drama","Fantasy","Action"],TmdbRating:8.0,PosterPath:"/7vjaCdMw15FEbXyLQTVa04URsPm.jpg",SimklPath:"tv/1076658/the-witcher",Overview:"Geralt of Rivia, a monster hunter for hire, looks for his place in a world where people are often worse than beasts.",AlreadyRequested:false}
+]};
 
 // Curated preview titles simulate successfully checked Seerr details and personal
 // matches. Keep this demo-only: missing availability in real payloads stays unknown.
@@ -461,6 +474,8 @@ function mockPrepareDiscoveryPool(pool){
 MOCK_DISCOVERY=MOCK_DISCOVERY.map(mockPrepareDiscoveryPool);
 mockPrepareDiscoveryPool(MOCK_TRAKT_PERSONAL);
 mockPrepareDiscoveryPool(MOCK_TRAKT_TRENDING);
+mockPrepareDiscoveryPool(MOCK_SIMKL_PERSONAL);
+mockPrepareDiscoveryPool(MOCK_SIMKL_TRENDING);
 
 // Deliver detached response evidence per request, including identical cached pools.
 // Matches the five-minute lifetime used by the real per-user controller.
@@ -488,6 +503,8 @@ function mockConsumeDiscovery(tmdbId, mediaType, userId){
   for(var u=0;u<MOCK_DISCOVERY.length;u++){ if(applies(MOCK_DISCOVERY[u])){ drop(MOCK_DISCOVERY[u].Recommendations); } }
   if(applies(MOCK_TRAKT_TRENDING)){ drop(MOCK_TRAKT_TRENDING.Recommendations); }
   if(applies(MOCK_TRAKT_PERSONAL)){ drop(MOCK_TRAKT_PERSONAL.Recommendations); }
+  if(applies(MOCK_SIMKL_TRENDING)){ drop(MOCK_SIMKL_TRENDING.Recommendations); }
+  if(applies(MOCK_SIMKL_PERSONAL)){ drop(MOCK_SIMKL_PERSONAL.Recommendations); }
 }
 
 var MOCK_SEERR_SERVICES_RADARR=[{
@@ -589,6 +606,9 @@ else if(url.includes("Discovery/Services/sonarr"))resolve(structuredClone(MOCK_S
 else if(url.includes("Discovery/Request")&&method==="POST"){try{var rqBody=JSON.parse(opts.data||"{}");mockConsumeDiscovery(rqBody.TmdbId,rqBody.MediaType);}catch(e){}resolve({Success:true,Message:"Request submitted to Seerr (demo)."});}
 else if(url.includes("Discovery/My/Trakt/Trending"))resolve(mockDiscoveryDelivery(MOCK_TRAKT_TRENDING));
 else if(url.includes("Discovery/My/Trakt"))resolve({Linked:true,Result:mockDiscoveryDelivery(MOCK_TRAKT_PERSONAL)});
+else if(url.includes("Discovery/My/Simkl/Trending"))resolve(mockDiscoveryDelivery(MOCK_SIMKL_TRENDING));
+else if(url.includes("Discovery/My/Simkl/Sync")||url.includes("Discovery/My/Simkl?statusOnly=true"))resolve({Linked:true,State:"ready",Revision:1,Result:null});
+else if(url.includes("Discovery/My/Simkl"))resolve({Linked:true,State:"ready",Revision:1,Result:mockDiscoveryDelivery(MOCK_SIMKL_PERSONAL)});
 else if(url.includes("Discovery/My/RequestPermissions"))resolve({CanRequest:true,IsTransient:false,Profiles:[],DeniedReason:null});
 else if(url.includes("Discovery/My/Request")&&method==="POST"){try{var mrBody=JSON.parse(opts.data||"{}");mockConsumeDiscovery(mrBody.TmdbId,mrBody.MediaType);}catch(e){}resolve({Success:true,Message:"Request submitted to Seerr (demo)."});}
 else if(url.includes("Discovery/My/Dismiss")&&method==="POST"){try{var mdBody=JSON.parse(opts.data||"{}");mockConsumeDiscovery(mdBody.TmdbId,mdBody.MediaType,ApiClient.getCurrentUserId());}catch(e){}resolve({Success:true,Message:"Dismissed."});}
@@ -598,6 +618,7 @@ else if(url.includes("Discovery/My"))resolve(mockDiscoveryDelivery(MOCK_DISCOVER
 else if(url.includes("Discovery")&&!url.includes("Services")&&!url.includes("Request"))resolve(structuredClone(MOCK_DISCOVERY));
 else if(url.includes("Seerr/Test"))resolve({success:true,message:"Connected to Seerr (demo)"});
 else if(url.includes("Trakt/OfficialPluginStatus"))resolve({Present:true});
+else if(url.includes("Simkl/OfficialPluginStatus"))resolve({Present:true});
 else if(url.includes("ArrIntegration/TestConnection"))resolve({Success:true,Message:"Connection successful (demo)"});
 else if(url.includes("ArrIntegration/Compare/"))resolve(structuredClone(MOCK_ARR_COMPARE));
 else if(url.includes("Logs/Download")){var lt=MOCK_LOGS.Entries.map(function(e){return e.Timestamp+" ["+e.Level+"] "+e.Source+": "+e.Message;}).join("\n");resolve(lt);}

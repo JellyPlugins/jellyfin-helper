@@ -135,7 +135,7 @@ const CONFIG_EXPECTED = [
         'updateLastScanBadge', 'loadStatistics', 'loadLatestStatistics',
         'isSeerrConfigured', 'refreshDiscoveryAccessState',
         'attachDiscoveryHintHandler',
-        'refreshTraktRowState', 'loadTraktOfficialStatus', 'updateRecsTabVisibility',
+        'refreshTraktRowState', 'loadTraktOfficialStatus', 'refreshSimklRowState', 'loadSimklOfficialStatus', 'updateRecsTabVisibility',
         'updateSeerrUIState', 'validateTrashPath', 'isSensitiveSystemPath',
         'openFolderBrowserDialog', 'initFolderBrowser', 'browseTo', 'loadLibraryPathsForBrowser',
         'appendFolderBrowserName', 'renderFolderBrowserListing',

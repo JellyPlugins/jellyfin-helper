@@ -641,7 +641,8 @@ internal static class EnsembleAdmissionEvaluator
         => example.PredictionOrigin switch
         {
             PredictionOrigin.Library => EvidenceDomain.Library,
-            PredictionOrigin.SeerrPersonal or PredictionOrigin.TraktPersonal or PredictionOrigin.TraktTrending => EvidenceDomain.External,
+            PredictionOrigin.SeerrPersonal or PredictionOrigin.TraktPersonal or PredictionOrigin.TraktTrending
+                or PredictionOrigin.SimklPersonal or PredictionOrigin.SimklTrending => EvidenceDomain.External,
             PredictionOrigin.Unknown when example.Features.IsExternalCandidate => EvidenceDomain.External,
             _ => EvidenceDomain.Unknown
         };

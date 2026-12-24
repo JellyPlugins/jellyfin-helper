@@ -30,6 +30,7 @@ public class HelperCleanupTaskTests
     private readonly Mock<ISeerrDiscoveryService> _seerrDiscoveryServiceMock;
     private readonly Mock<IRecommendationPlaylistService> _playlistServiceMock;
     private readonly Mock<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService> _traktDiscoveryMock;
+    private readonly Mock<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService> _simklDiscoveryMock;
     private readonly HelperCleanupTask _task;
     private readonly Mock<IMediaStatisticsService> _statistics;
     private readonly Mock<IGrowthTimelineService> _timeline;
@@ -115,12 +116,13 @@ public class HelperCleanupTaskTests
 
         _seerrDiscoveryServiceMock = new Mock<ISeerrDiscoveryService>();
         _traktDiscoveryMock = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>();
+        _simklDiscoveryMock = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>();
 
         _task = new HelperCleanupTask(
             new(libraryManagerMock.Object, fileSystemMock.Object, TestMockFactory.CreatePluginLogService(), loggerFactoryMock.Object, statisticsServiceMock.Object, _statisticsCache, growthServiceMock.Object),
             new(configHelperMock.Object, trackingServiceMock.Object, trashServiceMock.Object, linkRepairServiceMock.Object, _seerrServiceMock.Object, TestMockFactory.CreateSecretProtector()),
             new(userActivityInsightsMock.Object, userActivityCacheMock.Object),
-            new(recsEngineMock.Object, recsCacheMock.Object, _playlistServiceMock.Object, _seerrDiscoveryServiceMock.Object, _traktDiscoveryMock.Object));
+            new(recsEngineMock.Object, recsCacheMock.Object, _playlistServiceMock.Object, _seerrDiscoveryServiceMock.Object, _traktDiscoveryMock.Object, _simklDiscoveryMock.Object));
     }
 
     [Fact]
@@ -647,6 +649,38 @@ public class HelperCleanupTaskTests
             expectTrakt ? Times.Once() : Times.Never());
         Assert.Equal(discoveryEnabled, _config.DiscoveryUserAccessEnabled);
         Assert.Equal(traktEnabled, _config.TraktSourcingEnabled);
+    }
+
+    [Theory]
+    [InlineData(TaskMode.Activate, true, true, true)]
+    [InlineData(TaskMode.DryRun, true, true, true)]
+    [InlineData(TaskMode.Deactivate, true, true, false)]
+    [InlineData(TaskMode.Activate, false, true, false)]
+    [InlineData(TaskMode.Activate, true, false, false)]
+    public async Task ExecuteAsync_SimklTrending_NeedsDiscoveryAccessAndSimkl(
+        TaskMode mode, bool discoveryEnabled, bool simklEnabled, bool expectRefresh)
+    {
+        _config = new PluginConfiguration
+        {
+            TrickplayTaskMode = TaskMode.Deactivate,
+            EmptyMediaFolderTaskMode = TaskMode.Deactivate,
+            OrphanedSubtitleTaskMode = TaskMode.Deactivate,
+            LinkRepairTaskMode = TaskMode.Deactivate,
+            SeerrCleanupTaskMode = TaskMode.Deactivate,
+            RecommendationsTaskMode = mode,
+            DiscoveryUserAccessEnabled = discoveryEnabled,
+            SimklSourcingEnabled = simklEnabled
+        };
+
+        await _task.ExecuteAsync(new Progress<double>(), TestContext.Current.CancellationToken);
+
+        _simklDiscoveryMock.Verify(
+            d => d.RefreshTrendingAsync(It.IsAny<CancellationToken>()),
+            expectRefresh ? Times.Once() : Times.Never());
+        // Only public trending files: no user's list, and so no account call, is ever touched.
+        _simklDiscoveryMock.VerifyNoOtherCalls();
+        _traktDiscoveryMock.Verify(d => d.RefreshAllAsync(It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Contains("SIMKL Discovery", _task.Description, StringComparison.Ordinal);
     }
 
     [Fact]

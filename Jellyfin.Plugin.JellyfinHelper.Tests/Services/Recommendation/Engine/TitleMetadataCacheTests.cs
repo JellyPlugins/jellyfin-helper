@@ -368,6 +368,41 @@ public sealed class TitleMetadataCacheTests
         Assert.Equal(3, cache.CaptureStatistics().Entries);
     }
 
+    [Fact]
+    public void SimklMetadataIsFoundInAnyLanguageWhileSimklIsOnAndAvailable()
+    {
+        var serverConfig = new ServerConfiguration { PreferredMetadataLanguage = "en" };
+        var server = new Mock<IServerConfigurationManager>();
+        server.SetupGet(value => value.Configuration).Returns(serverConfig);
+        var available = true;
+        var cache = new TitleMetadataCache(server.Object, clock: _clock) { SimklMetadataAvailable = _ => available };
+        var off = cache.ProducerScope(_config);
+        var observation = DiagnosticObservation(3, _clock.Now) with { ImdbId = "tt0112159" };
+        Assert.Null(cache.StoreSupplemental(_config, observation, TitleMetadataCache.SimklSource, null));
+
+        _config.SimklSourcingEnabled = true;
+        var stored = cache.StoreSupplemental(_config, observation, TitleMetadataCache.SimklSource, null);
+
+        Assert.Equal("simkl", stored!.Source);
+        Assert.NotEqual(off, cache.ProducerScope(_config));
+        foreach (var language in new[] { "en", "de" })
+        {
+            serverConfig.PreferredMetadataLanguage = language;
+            Assert.Equal("tt0112159", cache.Get(_config, 3, observation.MediaType)!.ImdbId);
+            Assert.NotNull(cache.CurrentProjection(_config, stored, language));
+            Assert.Equal(1, cache.CaptureObservationCoverage(_config).ActiveObservations);
+        }
+
+        serverConfig.PreferredMetadataLanguage = "en";
+        available = false;
+        Assert.Equal(off, cache.ProducerScope(_config));
+        Assert.Null(cache.CurrentProjection(_config, stored, "en"));
+        available = true;
+        _config.SimklSourcingEnabled = false;
+        Assert.Equal(off, cache.ProducerScope(_config));
+        Assert.Null(cache.Get(_config, 3, observation.MediaType));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

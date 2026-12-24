@@ -81,6 +81,15 @@ public sealed class ExternalDiscoveryCandidate
     /// <summary>Gets or sets the Trakt URL slug (preferred for building working trakt.tv links).</summary>
     public string? TraktSlug { get; set; }
 
+    /// <summary>Gets or sets the title's path on simkl.com, for example <c>movies/53536/some-slug</c>.</summary>
+    public string? SimklPath { get; set; }
+
+    /// <summary>
+    ///     Gets or sets the IMDb id that Seerr's own record of <see cref="TmdbId"/> must have. Set when the source
+    ///     can pair a title with another title's TMDb id; without a match the candidate is dropped.
+    /// </summary>
+    public string? RequiredImdbId { get; set; }
+
     /// <summary>
     ///     Gets or sets the rank the source assigned this candidate (0-based, lower is better). Preserves the
     ///     external source's own ordering (e.g. Trakt's recommendation order) so a rank-based pipeline can honor

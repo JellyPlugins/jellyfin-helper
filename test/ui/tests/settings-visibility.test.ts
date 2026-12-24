@@ -132,6 +132,72 @@ describe('trakt row follows probe and discovery toggle', () => {
   });
 });
 
+function sourcingDom(checked: boolean) {
+  document.body.innerHTML =
+    '<div id="traktSourcingRow" style="display:none;"></div>' +
+    '<div id="traktSourcingHint" style="display:none;"></div>' +
+    '<div id="simklSourcingRow" style="display:none;"></div>' +
+    '<div id="simklSourcingHint" style="display:none;"></div>' +
+    `<input type="checkbox" id="cfgDiscoveryUserAccess"${checked ? ' checked' : ''}>`;
+}
+
+// null makes that service's status request fail.
+function ajaxStatus(trakt: boolean | null, simkl: boolean | null) {
+  (globalThis as any).ApiClient = {
+    getUrl: (p: string) => p,
+    getCurrentUserId: () => '',
+    ajax: (opts: any) => {
+      const present = String(opts.url).includes('Simkl/') ? simkl : trakt;
+      return present === null ? Promise.reject(new Error('down')) : Promise.resolve({ Present: present });
+    },
+  };
+}
+
+const shown = (id: string) => document.getElementById(id)!.style.display !== 'none';
+
+async function probeBoth() {
+  ui.loadTraktOfficialStatus();
+  ui.loadSimklOfficialStatus();
+  await flush();
+}
+
+describe('simkl row follows probe and discovery toggle', () => {
+  test.each([
+    ['plugin present and discovery on', true, true, true],
+    ['discovery off', true, false, false],
+    ['plugin absent', false, true, false],
+  ])('%s', async (_name, present, discovery, visible) => {
+    ajaxStatus(false, present);
+    sourcingDom(discovery);
+    await probeBoth();
+    expect(shown('simklSourcingRow')).toBe(visible);
+    expect(shown('simklSourcingHint')).toBe(visible);
+  });
+
+  test('a failing probe hides a previously shown row', async () => {
+    ajaxStatus(false, true);
+    sourcingDom(true);
+    await probeBoth();
+    expect(shown('simklSourcingRow')).toBe(true);
+    ajaxStatus(false, null);
+    await probeBoth();
+    expect(shown('simklSourcingRow')).toBe(false);
+  });
+
+  test.each([
+    ['only trakt present', true, false, true, false],
+    ['only simkl present', false, true, false, true],
+    ['simkl request fails', true, null, true, false],
+    ['trakt request fails', null, true, false, true],
+  ])('rows are independent: %s', async (_name, trakt, simkl, traktShown, simklShown) => {
+    ajaxStatus(trakt, simkl);
+    sourcingDom(true);
+    await probeBoth();
+    expect(shown('traktSourcingRow')).toBe(traktShown);
+    expect(shown('simklSourcingRow')).toBe(simklShown);
+  });
+});
+
 describe('updateRecsTabVisibility', () => {
   beforeEach(() => {
     document.body.innerHTML =

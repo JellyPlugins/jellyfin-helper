@@ -124,12 +124,52 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
             .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "trakt", () => TimeSpan.FromSeconds(Plugin.Instance?.Configuration?.TraktTimeoutSeconds ?? 30)));
 
+        // Order matters: the rate-limit handler sits inside the resilience handler, so the coordinator sees the
+        // corrected wait. Imports get their own client because a large library takes minutes to build.
+        void AddSimklClient(string name, TimeSpan timeout, long responseBytes) =>
+            serviceCollection.AddHttpClient(name, client =>
+            {
+                client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+                client.MaxResponseContentBufferSize = responseBytes;
+                client.DefaultRequestHeaders.UserAgent.ParseAdd($"{Services.Simkl.SimklApi.AppName}/{Services.Simkl.SimklApi.AppVersion}");
+            }).ConfigurePrimaryHttpMessageHandler(NoRedirectHandler)
+                .AddHttpMessageHandler(sp => new ProviderResilienceHandler(sp.GetRequiredService<ProviderRequestCoordinator>(), "simkl", () => timeout))
+                .AddHttpMessageHandler(() => new Services.Simkl.SimklRateLimitHandler());
+
+        AddSimklClient(Services.Simkl.SimklApiClient.ClientName, TimeSpan.FromSeconds(30), maxResponseBytes);
+        AddSimklClient(Services.Simkl.SimklApiClient.ImportClientName, TimeSpan.FromSeconds(300), HttpResponseReader.CatalogMaxBytes);
+
         // The provider stays private to this plugin so keyrings can neither affect nor be affected by
         // Jellyfin's or other plugins' providers. Ring files are unencrypted at rest on Linux, locked
         // down to the service account (0700) - same trust boundary as Jellyfin's own config and database.
         serviceCollection.AddSingleton<ISecretProtector>(CreateSecretProtector);
 
         serviceCollection.AddSingleton<Services.Trakt.External.IOfficialTraktPluginReader>(CreateOfficialTraktPluginReader);
+        serviceCollection.AddSingleton<Services.Simkl.External.IOfficialSimklPluginReader>(CreateOfficialSimklPluginReader);
+
+        serviceCollection.AddSingleton<Services.Simkl.ISimklApiClient, Services.Simkl.SimklApiClient>();
+        serviceCollection.AddSingleton(CreateSimklHistoryStore);
+        serviceCollection.AddSingleton<Services.Simkl.ISimklHistoryStore>(sp => sp.GetRequiredService<Services.Simkl.SimklHistoryStore>());
+        serviceCollection.AddSingleton<Services.Simkl.ISimklWatchedTitles>(sp => sp.GetRequiredService<Services.Simkl.SimklHistoryStore>());
+        serviceCollection.AddSingleton<Services.Simkl.ISimklHistorySyncService>(sp => new Services.Simkl.SimklHistorySyncService(
+            sp.GetRequiredService<Services.Simkl.External.IOfficialSimklPluginReader>(),
+            sp.GetRequiredService<Services.Simkl.ISimklApiClient>(),
+            sp.GetRequiredService<Services.Simkl.ISimklHistoryStore>(),
+            () => Plugin.Instance?.Configuration?.SimklSourcingEnabled ?? false,
+            TimeProvider.System,
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILogger<Services.Simkl.SimklHistorySyncService>>()));
+        serviceCollection.AddSingleton<Services.Simkl.ISimklDiscoveryService>(sp => new Services.Simkl.SimklDiscoveryService(
+            sp.GetRequiredService<Services.Simkl.External.IOfficialSimklPluginReader>(),
+            sp.GetRequiredService<Services.Simkl.ISimklApiClient>(),
+            sp.GetRequiredService<Services.Simkl.ISimklHistoryStore>(),
+            sp.GetRequiredService<ISeerrDiscoveryService>(),
+            TimeProvider.System,
+            sp.GetRequiredService<IPluginLogService>(),
+            sp.GetRequiredService<ILogger<Services.Simkl.SimklDiscoveryService>>())
+        {
+            MetadataCache = sp.GetRequiredService<TitleMetadataCache>()
+        });
 
         serviceCollection.AddSingleton<Services.Trakt.TraktCacheService>();
         serviceCollection.AddSingleton<Services.Trakt.ITraktPersonalSourceService>(sp =>
@@ -186,7 +226,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IFileSystem>(),
             string.IsNullOrEmpty(Plugin.Instance?.DataFolderPath) ? null : Path.Join(Plugin.Instance.DataFolderPath, "title-metadata-v1.json"))
         {
-            TraktMetadataAvailable = config => sp.GetRequiredService<Services.Trakt.ITraktPersonalSourceService>().IsAvailable(config)
+            TraktMetadataAvailable = config => sp.GetRequiredService<Services.Trakt.ITraktPersonalSourceService>().IsAvailable(config),
+            SimklMetadataAvailable = config => config.SimklSourcingEnabled && sp.GetRequiredService<Services.Simkl.External.IOfficialSimklPluginReader>().IsPresent()
         });
         serviceCollection.AddSingleton(sp =>
         {
@@ -328,7 +369,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         {
             SupplementalMetadata = sp.GetRequiredService<SupplementaryTitleMetadataService>(),
             Resources = sp.GetRequiredService<ResourceBudget>(),
-            Coverage = sp.GetRequiredService<MetadataCoverage>()
+            Coverage = sp.GetRequiredService<MetadataCoverage>(),
+            SimklWatched = sp.GetRequiredService<Services.Simkl.ISimklWatchedTitles>()
         });
 
         serviceCollection.AddSingleton(sp => new ScheduledTasks.HelperCleanupHostServices(
@@ -352,7 +394,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IRecommendationCacheService>(),
             sp.GetRequiredService<IRecommendationPlaylistService>(),
             sp.GetRequiredService<ISeerrDiscoveryService>(),
-            sp.GetRequiredService<Services.Trakt.ITraktDiscoveryService>()));
+            sp.GetRequiredService<Services.Trakt.ITraktDiscoveryService>(),
+            sp.GetRequiredService<Services.Simkl.ISimklDiscoveryService>()));
 
         // Action filter for surfacing model-binding failures into the plugin log before [ApiController]'s auto-400 short-circuits the request.
         serviceCollection.AddScoped<ModelBindingLogFilter>();
@@ -437,6 +480,41 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             configPath,
             serviceProvider.GetRequiredService<IPluginLogService>(),
             serviceProvider.GetRequiredService<ILogger<Services.Trakt.External.OfficialTraktPluginReader>>());
+    }
+
+    private static Services.Simkl.External.OfficialSimklPluginReader CreateOfficialSimklPluginReader(IServiceProvider serviceProvider)
+    {
+        var pluginManager = serviceProvider.GetService<MediaBrowser.Common.Plugins.IPluginManager>();
+        var appPaths = serviceProvider.GetService<MediaBrowser.Common.Configuration.IApplicationPaths>();
+        var configurationsPath = appPaths?.PluginConfigurationsPath;
+
+        // As for Trakt: a relative path would resolve against the process CWD, and only an active plugin counts.
+        var configPath = !string.IsNullOrEmpty(configurationsPath) && Path.IsPathFullyQualified(configurationsPath)
+            ? Path.Join(configurationsPath, Services.Simkl.External.OfficialSimklPluginReader.ConfigFileName)
+            : null;
+
+        bool IsPresent() =>
+            pluginManager?.GetPlugin(Services.Simkl.External.OfficialSimklPluginReader.PluginId) is { } plugin
+            && plugin.Manifest.Status == MediaBrowser.Model.Plugins.PluginStatus.Active;
+
+        return new Services.Simkl.External.OfficialSimklPluginReader(
+            IsPresent,
+            configPath,
+            serviceProvider.GetRequiredService<IPluginLogService>(),
+            serviceProvider.GetRequiredService<ILogger<Services.Simkl.External.OfficialSimklPluginReader>>());
+    }
+
+    private static Services.Simkl.SimklHistoryStore CreateSimklHistoryStore(IServiceProvider serviceProvider)
+    {
+        var dataFolder = Plugin.Instance?.DataFolderPath
+            ?? Path.Join(serviceProvider.GetRequiredService<MediaBrowser.Common.Configuration.IApplicationPaths>().DataPath, PluginsDirectoryName, PluginApplicationName);
+
+        return new Services.Simkl.SimklHistoryStore(
+            Path.Join(dataFolder, Services.Simkl.SimklHistoryStore.DirectoryName),
+            () => Plugin.Instance?.Configuration?.SimklSourcingEnabled ?? false,
+            TimeProvider.System,
+            serviceProvider.GetRequiredService<IPluginLogService>(),
+            serviceProvider.GetRequiredService<ILogger<Services.Simkl.SimklHistoryStore>>());
     }
 
     /// <summary>

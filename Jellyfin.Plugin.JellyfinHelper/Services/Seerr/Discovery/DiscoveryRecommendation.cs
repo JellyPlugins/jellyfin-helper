@@ -45,6 +45,14 @@ public sealed class DiscoveryRecommendation
     /// </summary>
     public string MediaType { get; set; } = "movie";
 
+    /// <summary>Gets or sets the IMDb id from the title's verified Seerr record. For recognising the title only; not prediction evidence.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ImdbId { get; set; }
+
+    /// <summary>Gets or sets the TVDB id from the title's verified Seerr record. For recognising the title only; not prediction evidence.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TvdbId { get; set; }
+
     /// <summary>
     ///     Gets or sets the display title.
     /// </summary>
@@ -126,6 +134,10 @@ public sealed class DiscoveryRecommendation
     /// </summary>
     public string? TraktSlug { get; set; }
 
+    /// <summary>Gets or sets the title's path on simkl.com; null for titles from other sources.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SimklPath { get; set; }
+
     /// <summary>
     ///     Gets or sets the source-assigned rank (0-based, lower is better) when the recommendation came from an
     ///     external source that supplies its own ordering (e.g. Trakt). Lets a rank-based tab preserve the
@@ -158,6 +170,8 @@ public sealed class DiscoveryRecommendation
         PredictionOrigin = PredictionOrigin,
         TmdbId = TmdbId,
         MediaType = MediaType,
+        ImdbId = ImdbId,
+        TvdbId = TvdbId,
         Title = Title,
         Year = Year,
         Score = Score,
@@ -175,6 +189,7 @@ public sealed class DiscoveryRecommendation
         KnownPeople = KnownPeople?.ToArray(),
         Popularity = Popularity,
         TraktSlug = TraktSlug,
+        SimklPath = SimklPath,
         SourceRank = SourceRank,
         ScoringFeatures = ScoringFeatures?.Copy(),
         TitleMetadata = TitleMetadata,

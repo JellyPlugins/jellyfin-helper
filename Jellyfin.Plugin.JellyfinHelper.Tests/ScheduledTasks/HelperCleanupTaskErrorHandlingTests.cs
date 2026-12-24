@@ -95,7 +95,7 @@ public sealed class HelperCleanupTaskErrorHandlingTests
             new(libraryManagerMock.Object, fileSystemMock.Object, TestMockFactory.CreatePluginLogService(), loggerFactoryMock.Object, _statisticsServiceMock.Object, cacheServiceMock.Object, _growthServiceMock.Object),
             new(_configHelperMock.Object, trackingServiceMock.Object, _trashServiceMock.Object, linkRepairServiceMock.Object, seerrServiceMock.Object, TestMockFactory.CreateSecretProtector()),
             new(userActivityInsightsMock.Object, userActivityCacheMock.Object),
-            new(recsEngineMock.Object, recsCacheMock.Object, playlistServiceMock.Object, _seerrDiscoveryServiceMock.Object, Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>()));
+            new(recsEngineMock.Object, recsCacheMock.Object, playlistServiceMock.Object, _seerrDiscoveryServiceMock.Object, Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Trakt.ITraktDiscoveryService>(), Moq.Mock.Of<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>()));
     }
 
     [Fact]

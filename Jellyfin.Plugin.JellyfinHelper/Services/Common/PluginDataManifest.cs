@@ -23,7 +23,8 @@ internal static class PluginDataManifest
     internal static IReadOnlyList<string> Directories { get; } =
     [
         "keys", "playlist-exposures-v1", "jellyfin-helper-playlist-recovery", "jellyfin-helper-discovery-dismissals",
-        "jellyfin-helper-feedback-recovery", "jellyfin-helper-request-intents", "jellyfin-helper-deferred-request-intents"
+        "jellyfin-helper-feedback-recovery", "jellyfin-helper-request-intents", "jellyfin-helper-deferred-request-intents",
+        "simkl-history-v1"
     ];
 
     internal static bool IsPlaylistEvidenceDirectory(string name)

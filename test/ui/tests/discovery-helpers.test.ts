@@ -1750,6 +1750,7 @@ describe('maybeRefreshInBackground guards', () => {
       accessToken: () => 't',
       ajax: (o: any) => {
         const url = String(o.url);
+        if (url.includes('Simkl')) return Promise.reject({ status: 403 });
         if (url.includes('Trakt/Trending')) return Promise.resolve({ Recommendations: [rec({ Title: 'trending' })] });
         if (url.includes('Trakt')) {
           return Promise.resolve({ Linked: true, Result: { Recommendations: [rec({ Title: 'probe' })] } });
@@ -3349,6 +3350,7 @@ describe('bootstrap + tab registration', () => {
       accessToken: () => 't',
       ajax: (o: any) => {
         const url = String(o.url);
+        if (url.includes('Simkl')) return Promise.reject({ status: 403 });
         if (url.includes('Translations') || url.includes('ExternalLinks')) return Promise.resolve({});
         if (url.includes('Trakt/Trending')) return Promise.resolve({ Recommendations: [rec()] });
         if (url.includes('Trakt')) return Promise.resolve({ Linked: true, Result: { Recommendations: [rec()] } });
@@ -3381,6 +3383,7 @@ describe('bootstrap + tab registration', () => {
       accessToken: () => 't',
       ajax: (o: any) => {
         const url = String(o.url);
+        if (url.includes('Simkl')) return Promise.reject({ status: 403 });
         if (url.includes('Translations') || url.includes('ExternalLinks')) return Promise.resolve({});
         if (url.includes('RequestPermissions')) return Promise.resolve({ CanRequest: true, Profiles: [] });
         if (url.includes('/Request') || url.includes('/Dismiss')) return Promise.resolve({ Success: true });

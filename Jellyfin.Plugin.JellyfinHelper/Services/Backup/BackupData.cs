@@ -190,6 +190,12 @@ public class BackupData
     public bool TraktSourcingEnabled { get; set; }
 
     /// <summary>
+    ///     Gets or sets a value indicating whether SIMKL discovery sourcing is enabled.
+    /// </summary>
+    [JsonPropertyName("simklSourcingEnabled")]
+    public bool SimklSourcingEnabled { get; set; }
+
+    /// <summary>
     ///     Gets or sets the growth timeline result (trend graph data).
     /// </summary>
     [JsonPropertyName("growthTimeline")]

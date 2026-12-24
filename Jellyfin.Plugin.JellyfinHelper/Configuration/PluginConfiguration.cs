@@ -111,6 +111,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool TraktSourcingEnabled { get; set; }
 
     /// <summary>
+    ///     Gets or sets a value indicating whether SIMKL discovery sourcing is enabled. When off, the Helper sources
+    ///     no SIMKL recommendations and hides nothing based on SIMKL history. Default false so SIMKL is opt-in.
+    /// </summary>
+    public bool SimklSourcingEnabled { get; set; }
+
+    /// <summary>
     ///     Gets or sets the Trakt HTTP request timeout in seconds. Default 30. Valid range 5-60; out-of-range
     ///     values are clamped.
     /// </summary>

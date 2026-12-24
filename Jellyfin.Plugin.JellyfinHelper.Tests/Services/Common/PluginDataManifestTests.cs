@@ -68,6 +68,9 @@ public sealed class PluginDataManifestTests : IDisposable
     [InlineData("jellyfin-helper-feedback-recovery", ".admission-order", true)]
     [InlineData("jellyfin-helper-feedback-recovery", ".admission-lock", true)]
     [InlineData("jellyfin-helper-request-intents", ".admission-lock", false)]
+    [InlineData("simkl-history-v1", "{N}.json", true)]
+    [InlineData("simkl-history-v1", "{N}.json.{N}.tmp", true)]
+    [InlineData("simkl-history-v1", "export.json", false)]
     public void OwnedDirectorySelectorsRequireTheCorrectGuidAndJournalSuffix(string directory, string template, bool expected)
     {
         ArgumentNullException.ThrowIfNull(template);
@@ -89,6 +92,13 @@ public sealed class PluginDataManifestTests : IDisposable
         Assert.False(PluginDataManifest.IsUnder("relative-file", _root));
         Assert.False(PluginDataManifest.IsUnder(_root, "relative-root"));
         Assert.True(PluginDataManifest.IsUnder(Path.Join(_root, "owned", "future.json"), _root + Path.DirectorySeparatorChar));
+    }
+
+    [Fact]
+    public void SavedSimklHistoryIsRemovedByDataCleanup()
+    {
+        Assert.Contains("simkl-history-v1", PluginDataManifest.Directories);
+        Assert.True(PluginDataManifest.IsOwnedDataPath(Path.Join(_root, "simkl-history-v1", Name("{N}.json")), _root));
     }
 
     [Fact]

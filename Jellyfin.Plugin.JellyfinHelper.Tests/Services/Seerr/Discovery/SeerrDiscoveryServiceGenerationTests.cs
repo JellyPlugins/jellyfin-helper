@@ -790,6 +790,9 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     [InlineData(false, false, "trakt")]
     [InlineData(true, false, "trakt")]
     [InlineData(true, true, "trakt")]
+    [InlineData(false, false, "simkl")]
+    [InlineData(true, false, "simkl")]
+    [InlineData(true, true, "simkl")]
     [InlineData(true, true, "expiry")]
     [InlineData(true, true, "revision")]
     [InlineData(true, true, "clock-back")]
@@ -801,9 +804,10 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
         Plugin.Instance!.Configuration.RadarrInstances = source == "arr" ? [new ArrInstanceConfig { Url = "https://arr.example.test", ApiKey = "test-key" }] : [];
         if (source != "arr")
         {
-            Plugin.Instance.Configuration.TraktSourcingEnabled = true;
+            Plugin.Instance.Configuration.TraktSourcingEnabled = source != "simkl";
+            Plugin.Instance.Configuration.SimklSourcingEnabled = source == "simkl";
             var acquired = DateTime.UtcNow.AddDays(-29);
-            _titleMetadata.StoreSupplemental(Plugin.Instance.Configuration, new TitleMetadataSnapshot { TmdbId = 701, TvdbId = 901, MediaType = "tv", FetchedAtUtc = acquired, FieldFetchedAtUtc = System.Collections.Immutable.ImmutableDictionary<string, DateTime>.Empty.Add(nameof(TitleMetadataSnapshot.TvdbId), acquired) }, new("trakt", "https://api.trakt.tv", "public-metadata"), null);
+            _titleMetadata.StoreSupplemental(Plugin.Instance.Configuration, new TitleMetadataSnapshot { TmdbId = 701, TvdbId = 901, MediaType = "tv", FetchedAtUtc = acquired, FieldFetchedAtUtc = System.Collections.Immutable.ImmutableDictionary<string, DateTime>.Empty.Add(nameof(TitleMetadataSnapshot.TvdbId), acquired) }, source == "simkl" ? TitleMetadataCache.SimklSource : new("trakt", "https://api.trakt.tv", "public-metadata"), null);
             _libraryManager.Setup(library => library.GetItemList(It.IsAny<InternalItemsQuery>())).Returns([new Series { Id = Guid.NewGuid(), Path = "/media/library-alias", ProviderIds = new() { ["Tvdb"] = "901" } }]);
         }
 
@@ -886,6 +890,7 @@ public sealed class SeerrDiscoveryServiceGenerationTests : IDisposable
     private void WithdrawCarriedSourceEvidence(string source)
     {
         if (source == "arr") Plugin.Instance!.Configuration.RadarrInstances = [];
+        else if (source == "simkl") Plugin.Instance!.Configuration.SimklSourcingEnabled = false;
         else if (source == "expiry") _metadataClock.Days = 2;
         else if (source == "clock-back") _metadataClock.Days = -1;
         else if (source == "revision") _titleMetadata.StoreSupplemental(Plugin.Instance!.Configuration, new TitleMetadataSnapshot { TmdbId = 701, TvdbId = 902, MediaType = "tv", FetchedAtUtc = DateTime.UtcNow }, new("trakt", "https://api.trakt.tv", "public-metadata"), null);

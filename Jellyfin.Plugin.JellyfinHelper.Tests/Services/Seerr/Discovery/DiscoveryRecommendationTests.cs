@@ -181,6 +181,21 @@ public sealed class DiscoveryRecommendationTests
     }
 
     [Fact]
+    public void ExternalIds_SurviveCloneAndJsonAndAreOmittedWhenUnknown()
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(new DiscoveryRecommendation { TmdbId = 7, ImdbId = "tt0112159", TvdbId = 76885 }.Clone());
+        var restored = System.Text.Json.JsonSerializer.Deserialize<DiscoveryRecommendation>(json)!;
+        Assert.Equal("tt0112159", restored.ImdbId);
+        Assert.Equal(76885, restored.TvdbId);
+
+        // Cache files written before these fields existed look like this.
+        var older = System.Text.Json.JsonSerializer.Serialize(new DiscoveryRecommendation { TmdbId = 7 });
+        Assert.DoesNotContain("ImdbId", older, StringComparison.Ordinal);
+        Assert.DoesNotContain("TvdbId", older, StringComparison.Ordinal);
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<DiscoveryRecommendation>(older)!.ImdbId);
+    }
+
+    [Fact]
     public void Clone_PreservesSourceRank()
     {
         // SourceRank must survive Clone(), or the Trakt tab loses its ordering on cache/FilterConsumedItems

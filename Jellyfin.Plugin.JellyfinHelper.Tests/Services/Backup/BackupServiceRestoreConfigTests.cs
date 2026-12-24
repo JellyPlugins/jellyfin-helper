@@ -1226,6 +1226,53 @@ public sealed class BackupServiceRestoreConfigTests : IDisposable
         Assert.False(liveConfig.TraktSourcingEnabled);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Backup_SimklSourcingEnabled_SurvivesFullExportRestoreCycleWithoutHistoryOrTokens(bool enabled)
+    {
+        var sourceConfig = new PluginConfiguration { SimklSourcingEnabled = enabled };
+        var sourceMock = new Mock<IPluginConfigurationService>();
+        sourceMock.Setup(c => c.GetConfiguration()).Returns(sourceConfig);
+        sourceMock.Setup(c => c.IsInitialized).Returns(true);
+        sourceMock.Setup(c => c.PluginVersion).Returns("1.0.0");
+        var historyFolder = Directory.CreateDirectory(Path.Join(_tempDir, "simkl-history-v1"));
+        File.WriteAllText(
+            Path.Join(historyFolder.FullName, Guid.NewGuid().ToString("N") + ".json"),
+            "{\"tokenFingerprint\":\"history-marker\",\"token\":\"simkl_at_secret\"}");
+        var exporter = new BackupService(
+            _tempDir,
+            sourceMock.Object,
+            TestMockFactory.CreatePluginLogService(),
+            TestMockFactory.CreateLogger<BackupService>().Object,
+            growthTimeline: null,
+            secretProtector: _secretProtector);
+
+        var json = BackupService.SerializeBackup(exporter.CreateBackup(includeSecrets: true));
+        var (service, liveConfig, _) = CreateServiceWithInitializedConfig();
+        liveConfig.SimklSourcingEnabled = !enabled;
+        service.RestoreBackup(BackupService.DeserializeBackup(json)!);
+
+        Assert.Equal(enabled, liveConfig.SimklSourcingEnabled);
+        Assert.DoesNotContain("history-marker", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("simkl_at_", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RestoreBackup_LegacyBackupWithoutSimklField_DisablesSourcing()
+    {
+        var json = "{ \"backupVersion\": 1, \"createdAt\": \"2026-10-14T13:19:44Z\","
+            + " \"pluginVersion\": \"3.1.0.0\", \"language\": \"de\", \"discoveryUserAccessEnabled\": true }";
+        var backup = BackupService.DeserializeBackup(json);
+        Assert.NotNull(backup);
+        var (service, liveConfig, _) = CreateServiceWithInitializedConfig();
+        liveConfig.SimklSourcingEnabled = true;
+
+        service.RestoreBackup(backup);
+
+        Assert.False(liveConfig.SimklSourcingEnabled);
+    }
+
     [Fact]
     public void BackupData_CoversAllUserFacingConfigurationProperties()
     {
@@ -1265,6 +1312,7 @@ public sealed class BackupServiceRestoreConfigTests : IDisposable
             nameof(PluginConfiguration.SeerrSkipCertificateValidation),
             nameof(PluginConfiguration.DiscoveryUserAccessEnabled),
             nameof(PluginConfiguration.TraktSourcingEnabled),
+            nameof(PluginConfiguration.SimklSourcingEnabled),
             nameof(PluginConfiguration.UseTrash),
             nameof(PluginConfiguration.TrashFolderPath),
             nameof(PluginConfiguration.TrashRetentionDays),

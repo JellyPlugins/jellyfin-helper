@@ -1930,6 +1930,23 @@ public class ConfigurationControllerTests : IDisposable
         Assert.True(_config.TraktSourcingEnabled);
     }
 
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, null, true)]
+    [InlineData(false, null, false)]
+    public async Task UpdateConfiguration_SimklSourcingEnabled_StoredAsSentAndKeptWhenOmitted(bool stored, bool? sent, bool expected)
+    {
+        _config.SimklSourcingEnabled = stored;
+
+        var result = await _controller.UpdateConfigurationAsync(
+            new ConfigurationUpdateRequest { SimklSourcingEnabled = sent }, CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        Assert.Equal(expected, _config.SimklSourcingEnabled);
+        Assert.Equal(expected, ConfigurationResponse.FromConfig(_config).SimklSourcingEnabled);
+    }
+
     [Fact]
     public async Task UpdateConfiguration_OrphanMinAgeDaysOmitted_PreservesStoredValue()
     {

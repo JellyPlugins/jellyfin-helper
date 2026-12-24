@@ -54,6 +54,9 @@ public sealed class ConfigurationResponse
     /// <summary>Gets a value indicating whether Trakt sourcing is enabled (user-facing toggle).</summary>
     public bool TraktSourcingEnabled { get; init; }
 
+    /// <summary>Gets a value indicating whether SIMKL sourcing is enabled (user-facing toggle).</summary>
+    public bool SimklSourcingEnabled { get; init; }
+
     /// <summary>Gets the Trakt HTTP request timeout in seconds.</summary>
     public int TraktTimeoutSeconds { get; init; }
 
@@ -137,6 +140,7 @@ public sealed class ConfigurationResponse
             SeerrSkipCertificateValidation = config.SeerrSkipCertificateValidation,
             SeerrApiKey = string.IsNullOrWhiteSpace(config.SeerrApiKey) ? string.Empty : ApiKeyMask,
             TraktSourcingEnabled = config.TraktSourcingEnabled,
+            SimklSourcingEnabled = config.SimklSourcingEnabled,
             TraktTimeoutSeconds = config.TraktTimeoutSeconds,
             UseTrash = config.UseTrash,
             TrashFolderPath = config.TrashFolderPath,

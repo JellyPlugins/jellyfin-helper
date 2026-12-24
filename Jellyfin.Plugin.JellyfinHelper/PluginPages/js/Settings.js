@@ -60,21 +60,31 @@ function refreshDiscoveryAccessState() {
         if (toggleBtn) toggleBtn.setAttribute('aria-expanded', 'false');
     }
     refreshTraktRowState();
+    refreshSimklRowState();
     return discEnabled;
 }
 
-// Set by the official Trakt plugin probe. The row shows only when present and Discovery is on.
+// Set by the official plugin probes. A sourcing row shows only when its plugin is present and Discovery is on.
 var _traktPluginPresent = false;
+var _simklPluginPresent = false;
 
 // Visible only with the official plugin present and Discovery on. The stored value is kept while hidden.
-function refreshTraktRowState() {
-    var row = document.getElementById('traktSourcingRow');
-    var hint = document.getElementById('traktSourcingHint');
+function refreshSourcingRowState(service, pluginPresent) {
+    var row = document.getElementById(service + 'SourcingRow');
+    var hint = document.getElementById(service + 'SourcingHint');
     if (!row) return;
     var discChk = document.getElementById('cfgDiscoveryUserAccess');
-    var show = _traktPluginPresent && !!(discChk?.checked && !discChk?.disabled);
+    var show = pluginPresent && !!(discChk?.checked && !discChk?.disabled);
     row.style.display = show ? '' : 'none';
     if (hint) hint.style.display = show ? '' : 'none';
+}
+
+function refreshTraktRowState() {
+    refreshSourcingRowState('trakt', _traktPluginPresent);
+}
+
+function refreshSimklRowState() {
+    refreshSourcingRowState('simkl', _simklPluginPresent);
 }
 
 // Show/hide the Recommendations tab button+content based on TaskMode
@@ -545,6 +555,9 @@ function loadSettings(onDone) {
         // Shown only with the official Trakt plugin present and Discovery on; hidden by default.
         h += '<div class="checkbox-row" id="traktSourcingRow" style="display:none;margin-top:0.2em;"><input type="checkbox" id="cfgTraktSourcingEnabled"' + (cfg.TraktSourcingEnabled === true ? ' checked' : '') + '><label for="cfgTraktSourcingEnabled">' + escHtml(T('traktSourcingEnabled', 'Enable Trakt discovery')) + '</label></div>';
         h += '<div class="help-text" id="traktSourcingHint" style="display:none;">' + escHtml(T('traktSourcingHint', 'Sources Trakt recommendations through the official Trakt plugin.')) + '</div>';
+        // Same rule for the official SIMKL plugin.
+        h += '<div class="checkbox-row" id="simklSourcingRow" style="display:none;margin-top:0.2em;"><input type="checkbox" id="cfgSimklSourcingEnabled"' + (cfg.SimklSourcingEnabled === true ? ' checked' : '') + '><label for="cfgSimklSourcingEnabled">' + escHtml(T('simklSourcingEnabled', 'Enable SIMKL discovery')) + '</label></div>';
+        h += '<div class="help-text" id="simklSourcingHint" style="display:none;">' + escHtml(T('simklSourcingHint', 'Adds SIMKL suggestions through the official SIMKL plugin and hides titles you have watched on SIMKL.')) + '</div>';
         h += '</div>';
 
         // Seerr Cleanup task mode - greyed out if not configured
@@ -669,6 +682,7 @@ function loadSettings(onDone) {
         attachBackupHandlers();
         attachSeerrHandlers();
         loadTraktOfficialStatus();
+        loadSimklOfficialStatus();
         attachTaskDescHandlers();
         attachDiscoveryHintHandler();
         attachAutoSaveHandlers();
@@ -733,6 +747,7 @@ function buildSettingsPayload() {
         SeerrSkipCertificateValidation: document.getElementById('cfgSeerrSkipCert') ? document.getElementById('cfgSeerrSkipCert').checked : false,
         // null without the official plugin so a partial PUT preserves the stored value.
         TraktSourcingEnabled: (_traktPluginPresent && document.getElementById('cfgTraktSourcingEnabled')) ? document.getElementById('cfgTraktSourcingEnabled').checked : null,
+        SimklSourcingEnabled: (_simklPluginPresent && document.getElementById('cfgSimklSourcingEnabled')) ? document.getElementById('cfgSimklSourcingEnabled').checked : null,
         SeerrCleanupTaskMode: (function () {
             var modeEl = document.getElementById('cfgSeerrMode');
             var url = document.getElementById('cfgSeerrUrl')?.value || '';
@@ -1294,22 +1309,34 @@ function attachSeerrHandlers() {
 }
 
 /**
- * Probe the official plugin status and refresh the Trakt row, which shows only
- * with the plugin present and Discovery access on.
+ * Probe an official plugin status and hand the result to its sourcing row. A failed probe counts as absent.
  */
-function loadTraktOfficialStatus() {
-    var row = document.getElementById('traktSourcingRow');
-    if (!row) return;
-    apiGet('JellyfinHelper/Trakt/OfficialPluginStatus', function (res) {
-        _traktPluginPresent = !!(res && (res.Present || res.present));
-        refreshTraktRowState();
+function probeOfficialPlugin(service, apiPath, onResult) {
+    if (!document.getElementById(service + 'SourcingRow')) return;
+    function apply(present) {
+        onResult(present);
         // Re-snapshot unless the user already edited: the load-time snapshot used the
         // pre-probe null, so tab leave would report phantom unsaved changes.
         if (!_settingsInteracted) takeSettingsSnapshot();
+    }
+    apiGet(apiPath, function (res) {
+        apply(!!(res && (res.Present || res.present)));
     }, function () {
-        _traktPluginPresent = false;
+        apply(false);
+    });
+}
+
+function loadTraktOfficialStatus() {
+    probeOfficialPlugin('trakt', 'JellyfinHelper/Trakt/OfficialPluginStatus', function (present) {
+        _traktPluginPresent = present;
         refreshTraktRowState();
-        if (!_settingsInteracted) takeSettingsSnapshot();
+    });
+}
+
+function loadSimklOfficialStatus() {
+    probeOfficialPlugin('simkl', 'JellyfinHelper/Simkl/OfficialPluginStatus', function (present) {
+        _simklPluginPresent = present;
+        refreshSimklRowState();
     });
 }
 
@@ -1443,12 +1470,13 @@ function attachAutoSaveHandlers() {
         });
     }
 
-    // Discovery user access toggle. Auto-save on change with no form reload. The Trakt row follows live and the stored choice is kept.
+    // Discovery user access toggle. Auto-save on change with no form reload. The sourcing rows follow live and the stored choices are kept.
     var discoveryEl = document.getElementById('cfgDiscoveryUserAccess');
     if (discoveryEl) {
         discoveryEl.addEventListener('change', function () {
-            // Refresh the Trakt row right away instead of waiting for the save.
+            // Refresh the sourcing rows right away instead of waiting for the save.
             refreshTraktRowState();
+            refreshSimklRowState();
             scheduleQuietSave(discoveryEl);
         });
     }
@@ -1458,6 +1486,14 @@ function attachAutoSaveHandlers() {
     if (traktEl) {
         traktEl.addEventListener('change', function () {
             scheduleQuietSave(traktEl);
+        });
+    }
+
+    // SIMKL sourcing toggle.
+    var simklEl = document.getElementById('cfgSimklSourcingEnabled');
+    if (simklEl) {
+        simklEl.addEventListener('change', function () {
+            scheduleQuietSave(simklEl);
         });
     }
 

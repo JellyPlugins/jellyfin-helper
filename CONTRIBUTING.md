@@ -301,11 +301,13 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   ├── MetadataDiagnosticsControllerTests.cs           # Read-only bounded source/cache health and 41-coordinate imputation, without fitting or history writes
 │   ├── TrashControllerTests.cs
 │   ├── TraktOfficialPluginControllerTests.cs           # OfficialPluginStatus mirrors the reader's presence probe (true/false)
+│   ├── SimklOfficialPluginControllerTests.cs           # OfficialPluginStatus mirrors the reader's presence probe; admin-only route
 │   ├── UserActivityControllerTests.cs
 │   ├── UserDiscoveryControllerTests.cs
 │   ├── UserDiscoveryControllerAccessEnabledTests.cs  # Access gate ENABLED - request validation and permission surfaces
 │   ├── UserDiscoveryImpressionTests.cs               # Bounded opaque deliveries, exact per-user snapshots, duplicate intents, sorted reserve backfill, ownership, expiry and persistence failures
 │   ├── UserDiscoveryControllerSubmitTests.cs         # SubmitMyRequest + DismissItem with gate ENABLED
+│   ├── UserDiscoveryControllerSimklTests.cs          # SIMKL endpoints: 403/401 gates, states, syncing only on POST, result caps
 │   ├── UserDiscoveryControllerTraktTests.cs          # Trakt read endpoints: official-plugin-absent/master-switch 403 gates, linked/not-linked envelope, mid-fetch link lapse, authentication requirement
 │   ├── TraktDiscoveryDtoTests.cs                     # Trakt linked/unlinked envelope DTO: defaults, result carriage, JSON round-trip
 │   └── ...
@@ -445,6 +447,7 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │       ├── SeerrDiscoveryReconcileFailureTests.cs  # Reconcile fail-safe catches: throwing feedback store (read and write) and an invalid Seerr URL reached after the roster was cached
 │   │       ├── SeerrDiscoveryServiceReasonTests.cs      # DetermineReason branches, threshold gates, priority ordering
 │   │       ├── SeerrDiscoveryExternalScoringTests.cs    # External scoring, current parental-policy/certification guards, forced request refresh, detail-cache isolation/expiry and provider failures
+│   │       ├── SeerrDiscoverySimklFilterTests.cs        # SIMKL-watched titles stay out of generated, externally scored and cached lists
 │   │       ├── SeerrPermissionExtensionsTests.cs        # SECURITY: HasPermission zero-flag, admin bypass, per-media-type flags, null-user throws
 │   │       └── TmdbDiscoverItemTests.cs                 # GenreIds null-coalesce, DisplayTitle fallback chain, EffectiveReleaseDate TV/movie, JSON round-trip
 │   ├── Statistics/                # Statistics service tests
@@ -468,6 +471,19 @@ Jellyfin.Plugin.JellyfinHelper.Tests/
 │   │   ├── LibraryInsightsServiceTraversalTests.cs  # Directory-walk over a real tree with a scripted IFileSystem for sizes/timestamps
 │   │   ├── LibraryInsightsResultTests.cs  # Null-coalescing setters; defaults safe to enumerate; reassignment-to-null clears to empty
 │   │   └── TimelineAggregatorTests.cs     # Unit tests for DetermineGranularity boundary conditions (daily/weekly/monthly/yearly thresholds), GenerateBucketStarts bucket spacing, IsDayBased detection and MergeDailySeries.
+│   ├── Simkl/                     # SIMKL discovery source tests
+│   │   ├── SimklApiTests.cs               # Base-url defaults and override rules
+│   │   ├── SimklApiClientTests.cs         # Request shapes, lenient parsing, outcomes, rate limits, one-at-a-time account calls, token never logged
+│   │   ├── SimklRateLimitHandlerTests.cs  # Which 429 bodies change Retry-After; body stays readable
+│   │   ├── SimklHistoryStoreTests.cs          # Saved history: restart, corrupt/unreadable files, on/off switch, 30-day rule, deletion and cleanup
+│   │   ├── SimklHistorySyncServiceTests.cs    # When SIMKL is called, what a full or incremental sync saves, waits, account switches, 30-day countdown, id lookups, user states
+│   │   ├── SimklWatchedSetTests.cs            # Which statuses hide a title and how TMDb, IMDb and TVDB ids match
+│   │   ├── SimklSuggestionBuilderTests.cs     # Which watched titles count as liked, how suggestions are scored, merged and interleaved
+│   │   ├── SimklMapperTests.cs                # Media types, safe links, dropped titles, anime movies wait for Seerr's IMDb id
+│   │   ├── SimklDiscoveryServiceTests.cs      # Content of both lists, caching and refresh times, failures and limits, slow builds, account switches, posters
+│   │   ├── SimklStubHandler.cs            # Delegate-backed HTTP handler shared by the SIMKL tests
+│   │   └── External/                      # Official-SIMKL-plugin reader tests
+│   │       └── OfficialSimklPluginReaderTests.cs # Login states (usable/expired/outdated/missing/unknown), UTC expiry, hostile or changed config, token never printed
 │   ├── Trakt/                     # Trakt discovery source tests
 │   │   ├── TraktMapperTests.cs            # Typed mapping, rank offsets and response acquisition times preserved across reversed publication
 │   │   ├── TraktCacheServiceTests.cs      # Per-user personal + global trending get/set, TTL expiry, invalidation, per-user isolation
@@ -674,13 +690,16 @@ Jellyfin.Plugin.JellyfinHelper/
 │   ├── ApiKeyMaskResolver.cs            # Shared logic for the ApiKeyMask sentinel: IsMask(candidate) + ResolveArrKey(incoming, url, name, stored). Used by the save path (ConfigurationController) AND the stateless Test-Connection endpoints (ArrIntegrationController/SeerrController) so a masked key echoed back is resolved to the real stored key server-side and the mask is never forwarded upstream. Unresolvable mask → empty string (caller must not test).
 │   ├── DiscoveryController.cs           # Seerr Discovery API - admin (all users, services, requests)
 │   ├── TraktOfficialPluginController.cs # Admin-only GET /JellyfinHelper/Trakt/OfficialPluginStatus: reports whether the official Trakt plugin is present (shares the route prefix with TraktController; each admin Trakt concern has exactly one controller)
+│   ├── SimklOfficialPluginController.cs # Admin-only GET /JellyfinHelper/Simkl/OfficialPluginStatus: reports whether the official SIMKL plugin is present
 │   ├── UserDiscoveryController.cs       # Seerr Discovery API - user-facing (own results, requests)
 │   ├── DiscoverySupport.cs              # Shared helpers for both discovery controllers: GetCurrentUserId(ClaimsPrincipal) claim resolution and BuildExcludedItemKeys(store, userId, onError) union of dismissed+requested items. onError is a callback so each controller keeps its own static log template (CA2254).
 │   ├── DiscoveryRequestDto.cs           # Request submission DTO (TmdbId, MediaType, overrides)
 │   ├── DiscoveryDismissDto.cs           # Dismiss request DTO (TmdbId, MediaType)
 │   ├── DiscoveryImpressionsDto.cs       # Bounded visible-card identifiers; ownership and features are recovered from server-issued deliveries
 │   ├── TraktDiscoveryResponse.cs        # Trakt personal envelope (Linked flag + DiscoveryResult)
+│   ├── SimklDiscoveryResponse.cs        # SIMKL personal envelope: Linked, state, history revision and optional DiscoveryResult
 │   ├── OfficialTraktPluginStatusResponse.cs # Admin-only GET /Trakt/OfficialPluginStatus payload: Present flag so the config page can relax the own-client-id requirement
+│   ├── OfficialSimklPluginStatusResponse.cs # Admin-only GET /Simkl/OfficialPluginStatus payload: Present flag
 │   ├── FolderBrowserController.cs       # Folder browser API (server-side directory listing)
 │   ├── RequestResult.cs                 # Generic success/failure response model
 │   ├── GrowthTimelineController.cs      # Library growth timeline API
@@ -977,6 +996,26 @@ Jellyfin.Plugin.JellyfinHelper/
 │       ├── LibraryInsightsService.cs   # Aggregates growth data into per-library insights
 │       ├── LibraryInsightsResult.cs    # Insights result DTO
 │       └── LibraryInsightEntry.cs      # Per-library insight entry
+│   ├── Simkl/                   # SIMKL discovery source (official Jellyfin SIMKL plugin, read-only)
+│   │   ├── SimklApi.cs              # SIMKL API and CDN base URLs (env-overridable for e2e) and request identity
+│   │   ├── SimklModels.cs           # SIMKL response types and the tolerant mapping of its JSON
+│   │   ├── SimklRateLimitHandler.cs # Reads a 429 body: a rate_limit burst waits one second, daily limits keep Retry-After
+│   │   ├── ISimklApiClient.cs       # Read-only SIMKL API contract
+│   │   ├── SimklApiClient.cs        # All SIMKL HTTP calls; API calls run one at a time, tokens only to the API host
+│   │   ├── SimklHistory.cs          # Saved per-user history records and the store contract
+│   │   ├── SimklHistoryStore.cs     # One JSON file per user, cached in memory; answers the watched-title lookup
+│   │   ├── ISimklHistorySyncService.cs # Background history sync contract and the per-user state it reports
+│   │   ├── SimklHistorySyncService.cs # Full import once, then changes only; one sync per user, waits, account checks and missing-id lookups
+│   │   ├── ISimklWatchedTitles.cs   # Watched-title lookup contract for Discovery filtering
+│   │   ├── SimklWatchedSet.cs       # Watched ids of one user (TMDb, IMDb, TVDB)
+│   │   ├── SimklSuggestionBuilder.cs # Picks liked titles as seeds, scores and merges their suggestions, interleaves lists
+│   │   ├── SimklMapper.cs           # Maps SIMKL titles onto discovery candidates; anime movies carry the IMDb id Seerr must confirm
+│   │   ├── ISimklDiscoveryService.cs # Personal and trending list contract
+│   │   ├── SimklDiscoveryService.cs # Builds both lists in the background, one build per user and list; in-memory caches only
+│   │   └── External/                # Coupling to the OFFICIAL Jellyfin SIMKL plugin, confined to one place
+│   │       ├── IOfficialSimklPluginReader.cs # Presence probe + read-only per-user login lookup contract
+│   │       ├── OfficialSimklPluginReader.cs  # Reads Jellyfin.Plugin.Simkl.xml with a hardened XmlReader; classifies the login; never refreshes or writes
+│   │       └── SimklLogin.cs                 # Login state + token snapshot; ToString omits the token
 │   ├── Trakt/                   # Trakt discovery source (official Jellyfin Trakt plugin, read-only)
 │   │   ├── TraktApi.cs              # Shared Trakt API base URL (env-overridable for e2e, defaults to api.trakt.tv)
 │   │   ├── ITraktDiscoveryService.cs # Personal (official-plugin token) + global trending (official client id) contract; both scored through the shared seam
@@ -1071,12 +1110,14 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `ResponseDtoTests.cs`
 - `SeerrControllerTests.cs` - Tests SeerrController TestConnection input validation and success/failure/timeout responses
 - `TraktOfficialPluginControllerTests.cs` - Tests TraktOfficialPluginController OfficialPluginStatus mirrors the reader's presence probe
+- `SimklOfficialPluginControllerTests.cs` - Tests SimklOfficialPluginController status and its admin-only route
 - `TranslationsControllerTests.cs` - Tests TranslationsController language lookup, config-default fallback, and lang-code validation
 - `TraktDiscoveryDtoTests.cs` - Tests Trakt discovery DTOs (linked/unlinked envelope, JSON round-trips)
 - `TrashControllerTests.cs`
 - `UserActivityControllerTests.cs`
 - `UserDiscoveryControllerAccessEnabledTests.cs`
 - `UserDiscoveryControllerSubmitTests.cs`
+- `UserDiscoveryControllerSimklTests.cs`
 - `UserDiscoveryControllerTraktTests.cs`
 - `UserDiscoveryControllerTests.cs`
 
@@ -1385,6 +1426,8 @@ are intentionally excluded. When you add a file, add a line for it here.
 - `SeerrController.cs`
 - `SeerrTestRequest.cs` - Request DTO carrying URL and API key for testing a Seerr connection
 - `TraktOfficialPluginController.cs` - Admin-only GET OfficialPluginStatus under the same route prefix; reports official-plugin presence
+- `SimklOfficialPluginController.cs` - Admin-only GET OfficialPluginStatus for the official SIMKL plugin
+- `OfficialSimklPluginStatusResponse.cs`
 - `SeerrUrlResponse.cs`
 - `TranslationsController.cs`
 - `TrashAccessEntry.cs`

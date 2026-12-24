@@ -17,6 +17,7 @@ using Jellyfin.Plugin.JellyfinHelper.Services.Recommendation.WatchHistory;
 using Jellyfin.Plugin.JellyfinHelper.Services.Security;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr;
 using Jellyfin.Plugin.JellyfinHelper.Services.Seerr.Discovery;
+using Jellyfin.Plugin.JellyfinHelper.Services.Simkl.External;
 using Jellyfin.Plugin.JellyfinHelper.Services.Statistics;
 using Jellyfin.Plugin.JellyfinHelper.Services.Timeline;
 using Jellyfin.Plugin.JellyfinHelper.Services.Trakt;
@@ -388,6 +389,114 @@ public class PluginServiceRegistratorTests : IDisposable
             p => (p.Product?.Name ?? string.Empty).Contains("JellyfinHelper", System.StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("Simkl", 2 * 1024 * 1024)]
+    [InlineData("SimklImport", 100 * 1024 * 1024)]
+    public void RegisterServices_SimklClients_IdentifyThemselvesAndBoundResponses(string name, int maxBytes)
+    {
+        var sc = Register();
+        sc.AddLogging();
+        using var provider = sc.BuildServiceProvider();
+
+        var client = provider.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient(name);
+
+        var product = Assert.Single(client.DefaultRequestHeaders.UserAgent).Product;
+        Assert.Equal("jellyfin-helper", product?.Name);
+        Assert.False(string.IsNullOrEmpty(product?.Version));
+        Assert.Equal(System.Threading.Timeout.InfiniteTimeSpan, client.Timeout);
+        Assert.Equal(maxBytes, client.MaxResponseContentBufferSize);
+    }
+
+    [Fact]
+    public void RegisterServices_SimklApiClient_IsOneSharedInstance()
+    {
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        using var provider = sc.BuildServiceProvider();
+
+        Assert.Same(
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklApiClient>(),
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklApiClient>());
+    }
+
+    [Fact]
+    public void RegisterServices_SimklHistory_IsOneStoreBehindBothInterfaces()
+    {
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<MediaBrowser.Common.Configuration.IApplicationPaths>(paths => paths.DataPath == Path.GetTempPath()));
+        using var provider = sc.BuildServiceProvider();
+
+        Assert.Same(
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistoryStore>(),
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklWatchedTitles>());
+    }
+
+    [Fact]
+    public void RegisterServices_Discovery_ReadsTheSharedSimklHistory()
+    {
+        ControllerTestFactory.InitializePluginInstance();
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton(Mock.Of<System.Net.Http.IHttpClientFactory>());
+        sc.AddSingleton(Mock.Of<IUserManager>());
+        sc.AddSingleton(Mock.Of<ILibraryManager>());
+        sc.AddSingleton(Mock.Of<IUserDataManager>());
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<MediaBrowser.Common.Configuration.IApplicationPaths>(paths => paths.DataPath == Path.GetTempPath()));
+        using var provider = sc.BuildServiceProvider();
+
+        var discovery = Assert.IsType<SeerrDiscoveryService>(provider.GetRequiredService<ISeerrDiscoveryService>());
+
+        Assert.Same(provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklWatchedTitles>(), discovery.SimklWatched);
+    }
+
+    [Fact]
+    public void RegisterServices_SimklDiscovery_IsOneSharedInstanceThatFeedsTheMetadataCache()
+    {
+        ControllerTestFactory.InitializePluginInstance();
+        var present = true;
+        var reader = new Mock<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.External.IOfficialSimklPluginReader>();
+        reader.Setup(value => value.IsPresent()).Returns(() => present);
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton(reader.Object);
+        sc.AddSingleton(Mock.Of<ISeerrDiscoveryService>());
+        sc.AddSingleton(Mock.Of<IServerConfigurationManager>());
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<MediaBrowser.Common.Configuration.IApplicationPaths>(paths => paths.DataPath == Path.GetTempPath()));
+        using var provider = sc.BuildServiceProvider();
+
+        var discovery = Assert.IsType<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.SimklDiscoveryService>(
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>());
+
+        Assert.Same(discovery, provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklDiscoveryService>());
+        var cache = provider.GetRequiredService<TitleMetadataCache>();
+        Assert.Same(cache, discovery.MetadataCache);
+        var config = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration();
+        Assert.False(cache.SimklMetadataAvailable(config));
+        config.SimklSourcingEnabled = true;
+        Assert.True(cache.SimklMetadataAvailable(config));
+        present = false;
+        Assert.False(cache.SimklMetadataAvailable(config));
+    }
+
+    [Fact]
+    public void RegisterServices_SimklHistorySync_IsOneSharedInstance()
+    {
+        var sc = Register();
+        sc.AddLogging();
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<MediaBrowser.Common.Configuration.IApplicationPaths>(paths => paths.DataPath == Path.GetTempPath()));
+        using var provider = sc.BuildServiceProvider();
+
+        Assert.Same(
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistorySyncService>(),
+            provider.GetRequiredService<Jellyfin.Plugin.JellyfinHelper.Services.Simkl.ISimklHistorySyncService>());
+    }
+
     [Fact]
     public void RegisterServices_UnknownClientName_FallsBackToDefaultTimeout()
     {
@@ -664,6 +773,72 @@ public class PluginServiceRegistratorTests : IDisposable
             {
                 Directory.Delete(configDir, true);
             }
+        }
+    }
+
+    [Fact]
+    public void RegisterServices_ResolvesOfficialSimklPluginReader_AsAbsentWithoutHostServices()
+    {
+        var sc = Register();
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<ILogger<OfficialSimklPluginReader>>());
+
+        var reader = sc.BuildServiceProvider().GetRequiredService<IOfficialSimklPluginReader>();
+
+        Assert.False(reader.IsPresent());
+        Assert.Equal(SimklLoginState.Unknown, reader.Read(Guid.NewGuid(), DateTimeOffset.UtcNow).State);
+    }
+
+    [Theory]
+    [InlineData(PluginStatus.Active, true)]
+    [InlineData(PluginStatus.Disabled, false)]
+    public void RegisterServices_OfficialSimklPluginReader_ReflectsPluginStatus(PluginStatus status, bool expected)
+    {
+        var managerMock = new Mock<IPluginManager>();
+        managerMock
+            .Setup(m => m.GetPlugin(new Guid("07CAEF58-A94B-4211-A62C-F9774E04EBDB"), It.IsAny<Version>()))
+            .Returns(new LocalPlugin("test-path", true, new PluginManifest { Status = status }));
+
+        var sc = Register();
+        sc.AddSingleton(managerMock.Object);
+        sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+        sc.AddSingleton(Mock.Of<ILogger<OfficialSimklPluginReader>>());
+
+        var reader = sc.BuildServiceProvider().GetRequiredService<IOfficialSimklPluginReader>();
+
+        Assert.Equal(expected, reader.IsPresent());
+    }
+
+    [Fact]
+    public void RegisterServices_OfficialSimklPluginReader_ReadsLoginFromComposedConfigPath()
+    {
+        var userId = Guid.NewGuid();
+        var configDir = Path.Join(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(configDir);
+        try
+        {
+            File.WriteAllText(
+                Path.Join(configDir, "Jellyfin.Plugin.Simkl.xml"),
+                "<PluginConfiguration><UserConfigs><UserConfig>"
+                + $"<Id>{userId:D}</Id>"
+                + "<UserToken>simkl_at_seeded</UserToken>"
+                + "<TokenExpiresAt>2099-01-01T00:00:00Z</TokenExpiresAt>"
+                + "</UserConfig></UserConfigs></PluginConfiguration>");
+            var pathsMock = new Mock<IApplicationPaths>();
+            pathsMock.SetupGet(p => p.PluginConfigurationsPath).Returns(configDir);
+
+            var sc = Register();
+            sc.AddSingleton(pathsMock.Object);
+            sc.AddSingleton<IPluginLogService>(TestMockFactory.CreatePluginLogService());
+            sc.AddSingleton(Mock.Of<ILogger<OfficialSimklPluginReader>>());
+
+            var reader = sc.BuildServiceProvider().GetRequiredService<IOfficialSimklPluginReader>();
+
+            Assert.Equal("simkl_at_seeded", reader.Read(userId, DateTimeOffset.UtcNow).AccessToken);
+        }
+        finally
+        {
+            Directory.Delete(configDir, true);
         }
     }
 

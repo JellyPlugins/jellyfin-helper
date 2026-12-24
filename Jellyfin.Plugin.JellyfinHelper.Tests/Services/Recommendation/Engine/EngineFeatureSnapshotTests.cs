@@ -206,7 +206,7 @@ public sealed class EngineFeatureSnapshotTests
     [Fact]
     public void ProductionProviderCaptureReadsLanguageOnceAndPinsItsSourceScopeAndUtcClock()
     {
-        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://captured-language.example.test", SeerrApiKey = "key" };
+        var configuration = new Jellyfin.Plugin.JellyfinHelper.Configuration.PluginConfiguration { SeerrUrl = "https://captured-language.example.test", SeerrApiKey = "key", SimklSourcingEnabled = true };
         var server = new Mock<MediaBrowser.Controller.Configuration.IServerConfigurationManager>();
         var languageReads = 0;
         server.SetupGet(manager => manager.Configuration).Returns(() => new MediaBrowser.Model.Configuration.ServerConfiguration { PreferredMetadataLanguage = ++languageReads == 1 ? "en" : "de" });

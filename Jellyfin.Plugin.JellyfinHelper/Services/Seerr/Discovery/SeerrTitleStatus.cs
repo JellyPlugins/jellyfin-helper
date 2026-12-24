@@ -11,6 +11,12 @@ internal readonly record struct SeerrTitleStatus(bool Verified, bool AlreadyRequ
     /// <summary>Gets an optional display-only TMDb image path from a validated status response.</summary>
     internal string? PosterPath { get; init; }
 
+    /// <summary>Gets the title's validated IMDb id, when the record has one.</summary>
+    internal string? ImdbId { get; init; }
+
+    /// <summary>Gets the title's TVDB id, or 0.</summary>
+    internal int TvdbId { get; init; }
+
     internal static SeerrTitleStatus Parse(string json, int tmdbId, string mediaType)
     {
         using var document = JsonDocument.Parse(json);
@@ -21,9 +27,11 @@ internal readonly record struct SeerrTitleStatus(bool Verified, bool AlreadyRequ
             return default;
         }
 
+        // The detail model already validates these ids.
+        var ids = new SeerrMediaDetailResponse { ExternalIds = root.TryGetProperty("externalIds", out var externalIds) ? externalIds : default };
         if (!root.TryGetProperty("mediaInfo", out var media) || media.ValueKind == JsonValueKind.Null)
         {
-            return new(true, false, false) { PosterPath = ReadPosterPath(root) };
+            return new(true, false, false) { PosterPath = ReadPosterPath(root), ImdbId = ids.ImdbId, TvdbId = ids.TvdbId };
         }
 
         if (media.ValueKind != JsonValueKind.Object || !MatchesId(media, "tmdbId", tmdbId, required: false)
@@ -39,7 +47,7 @@ internal readonly record struct SeerrTitleStatus(bool Verified, bool AlreadyRequ
             return default;
         }
 
-        return new(true, value != SeerrMediaStatus.Blocklisted && (value is 2 or 3 || activeRequest), value is SeerrMediaStatus.PartiallyAvailable or SeerrMediaStatus.Available) { PosterPath = ReadPosterPath(root) };
+        return new(true, value != SeerrMediaStatus.Blocklisted && (value is 2 or 3 || activeRequest), value is SeerrMediaStatus.PartiallyAvailable or SeerrMediaStatus.Available) { PosterPath = ReadPosterPath(root), ImdbId = ids.ImdbId, TvdbId = ids.TvdbId };
     }
 
     private static string? ReadPosterPath(JsonElement root)

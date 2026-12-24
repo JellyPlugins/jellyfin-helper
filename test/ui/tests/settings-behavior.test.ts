@@ -863,6 +863,43 @@ describe('loadSettings wiring and interactions', () => {
     expect(puts()).toBeGreaterThan(before);
   });
 
+  test('simkl row sits below the trakt row, off by default, and auto-saves changes', async () => {
+    const calls = await renderSettings({ 'Simkl/OfficialPluginStatus': { Present: true } });
+    const row = document.getElementById('simklSourcingRow')!;
+    expect(document.getElementById('traktSourcingHint')!.nextElementSibling).toBe(row);
+    expect(row.nextElementSibling!.id).toBe('simklSourcingHint');
+    expect(row.style.display).toBe('');
+    expect(row.textContent).toBe('Enable SIMKL discovery');
+    expect(document.getElementById('simklSourcingHint')!.textContent).toBe(
+      'Adds SIMKL suggestions through the official SIMKL plugin and hides titles you have watched on SIMKL.');
+    const simkl = document.getElementById('cfgSimklSourcingEnabled') as HTMLInputElement;
+    expect(simkl.checked).toBe(false);
+    expect(ui.hasUnsavedSettings()).toBe(false);
+    simkl.checked = true;
+    simkl.dispatchEvent(new window.Event('change', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+    const puts = calls.filter((c) => c.url === 'JellyfinHelper/Configuration' && c.method === 'PUT');
+    expect(puts).toHaveLength(1);
+    expect((puts[0].body as Record<string, unknown>).SimklSourcingEnabled).toBe(true);
+  });
+
+  test('stored simkl choice is checked, and the row follows the discovery toggle live', async () => {
+    await renderSettings({
+      'Simkl/OfficialPluginStatus': { Present: true },
+      'JellyfinHelper/Configuration': { ...RENDER_CFG, SimklSourcingEnabled: true },
+    });
+    expect((document.getElementById('cfgSimklSourcingEnabled') as HTMLInputElement).checked).toBe(true);
+    const disc = document.getElementById('cfgDiscoveryUserAccess') as HTMLInputElement;
+    disc.checked = false;
+    disc.dispatchEvent(new window.Event('change', { bubbles: true }));
+    expect(document.getElementById('simklSourcingRow')!.style.display).toBe('none');
+    expect(document.getElementById('simklSourcingHint')!.style.display).toBe('none');
+    disc.checked = true;
+    disc.dispatchEvent(new window.Event('change', { bubbles: true }));
+    expect(document.getElementById('simklSourcingRow')!.style.display).toBe('');
+    await vi.advanceTimersByTimeAsync(400);
+  });
+
   test('playlist sync toggle quiet-saves and shows an inline indicator', async () => {
     const calls = await renderSettings();
     const sync = document.getElementById('cfgSyncPlaylist') as HTMLInputElement;
