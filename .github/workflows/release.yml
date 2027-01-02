@@ -340,7 +340,7 @@ jobs:
 
     - name: Create GitHub Release
       if: env.TAG_EXISTS == 'false'
-      uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+      uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
       with:
         tag_name: ${{ env.VERSION }}
         name: v${{ env.VERSION }}
@@ -387,7 +387,7 @@ jobs:
 
     - name: Create metadata update PR
       if: env.TAG_EXISTS == 'false'
-      uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+      uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
       with:
         commit-message: "chore: update release metadata for ${{ env.VERSION }} [skip release]"
         title: "chore: update release metadata for ${{ env.VERSION }}"
